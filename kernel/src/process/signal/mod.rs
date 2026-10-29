@@ -50,6 +50,15 @@ pub trait SignalContext {
 /// Handles a pending signal for the current process.
 pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     ctx.process.notify_group_stop();
+    // This runs once per system call, and the overwhelming majority of them
+    // happen with nothing queued. Both queues keep an atomic count, so the
+    // common path can skip the disposition and job-control locks that
+    // `dequeue_pending_signal` takes. A signal enqueued right after this check
+    // is picked up on the next syscall, exactly as it would be if the enqueue
+    // had happened one system call later.
+    if ctx.posix_thread.sig_queues().is_empty() && ctx.process.sig_queues().is_empty() {
+        return;
+    }
     // A temporary mask belongs to the whole delivery decision, not one stop
     // checkpoint or one internal restart code. Keep its saved original in
     // ThreadLocal until a user handler consumes it or the final return restores
