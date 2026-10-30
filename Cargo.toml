@@ -117,6 +117,7 @@ exclude = [
     "kernel/libs/comp-sys/component-macro",
     "kernel/libs/comp-sys/controlled",
     "osdk",
+    "third_party/smoltcp",
     "tools/sctrace",
     "tools/vnc-capture",
 ]
@@ -238,7 +239,7 @@ lru = "0.16.3"
 owo-colors = "4.2.2"
 paste = "1.0.15"
 postcard = "1.0.6"
-smoltcp = { git = "https://github.com/asterinas/smoltcp", tag = "r_2024-11-08_f07e5b5", default-features = false, features = [
+smoltcp = { path = "third_party/smoltcp", default-features = false, features = [
     "alloc",
     "log",
     "medium-ethernet",
@@ -298,3 +299,14 @@ lto = true
 panic = "abort"
 # set codegen-units as the smallest number
 codegen-units = 1
+
+# `third_party/smoltcp` is asterinas/smoltcp at tag r_2024-11-08_f07e5b5 with
+# one change: `SeqNumber - SeqNumber` saturates instead of panicking. Megrez
+# took an uncaught panic -- "attempt to subtract sequence numbers with
+# underflow" -- out of `<smoltcp::socket::tcp::Socket>::process` while a
+# Firefox page was loading, and one segment outside the receive window is
+# enough to take the whole kernel down.
+#
+# It is a path dependency rather than a `[patch]` because cargo-osdk builds the
+# kernel from a generated base crate that copies only `[profile]` out of this
+# manifest and locks the rest itself, so a patch section never reaches it.
