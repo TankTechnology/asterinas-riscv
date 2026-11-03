@@ -444,12 +444,28 @@ impl<E: Ext> TcpConnection<E> {
 
         let result = NonZeroUsize::new(result).ok_or(IoError::NoProgress)?;
         let key = self.0.connection_key();
+        // The kernel trace records the write and, separately, the three
+        // inputs of smoltcp's transmit decision, so a write that is accepted
+        // but never leaves the interface can be told apart from one that is
+        // refused at the socket level.
+        let (remote_win, in_flight, nagle) = socket.egress_diagnostic_state();
         record_tcp_diagnostic(
             TcpDiagnosticStage::SendBuffered,
             key.hash(),
             key.local_port(),
             key.remote_port(),
-            [result.get() as u64, 0, 0],
+            [
+                result.get() as u64,
+                remote_win as u64,
+                socket.send_queue() as u64,
+            ],
+        );
+        record_tcp_diagnostic(
+            TcpDiagnosticStage::EgressState,
+            key.hash(),
+            key.local_port(),
+            key.remote_port(),
+            [remote_win as u64, in_flight as u64, u64::from(nagle)],
         );
         if TCP_EGRESS_TRACE.record(TcpEgressStage::Buffered) {
             ostd::info!(
