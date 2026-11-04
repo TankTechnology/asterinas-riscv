@@ -3314,6 +3314,7 @@ mod tests {
         PrimeFdToHandle: 0xc00c642e, DrmPrimeHandle, 12;
         SetMaster: 0x0000641e, NoData, 0;
         DropMaster: 0x0000641f, NoData, 0;
+        WaitVblank: 0xc018643a, DrmWaitVblank, 24;
         VirtgpuMap: 0xc0106441, DrmVirtgpuMap, 16;
         VirtgpuExecbuffer: 0xc0406442, DrmVirtgpuExecbuffer, 64;
         VirtgpuGetparam: 0xc0106443, DrmVirtgpuGetparam, 16;

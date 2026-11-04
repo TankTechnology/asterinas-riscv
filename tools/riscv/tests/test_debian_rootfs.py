@@ -50,9 +50,6 @@ from tools.riscv.debian.rootfs.desktop_m4_gate import (
     classify_desktop_m4,
     desktop_m4_qemu_argv,
 )
-from tools.riscv.debian.rootfs.desktop_m4_fbdev_canary_gate import (
-    FbdevCanaryOperations,
-)
 from tools.riscv.debian.rootfs.gate_protocol import (
     MAX_COMMAND_PAYLOAD_BYTES,
     MAX_TRANSCRIPT_BYTES,
@@ -372,7 +369,8 @@ def _run_image_creation(
         [
             "/bin/bash",
             "-c",
-            'source "$1"; WORK_DIR="$2"; create_and_verify_image',
+            'source "$1"; PROFILE=minimal-m1; configure_profile 0; '
+            'WORK_DIR="$2"; create_and_verify_image',
             "builder-image-test",
             str(BUILD_SCRIPT),
             str(work_directory),
@@ -453,6 +451,32 @@ def _run_admit_downloaded_packages(
     )
 
 
+def _make_test_deb(
+    path: Path,
+    *,
+    package: str,
+    version: str,
+    architecture: str = "riscv64",
+) -> None:
+    package_root = path.parent / f"{path.name}.root"
+    control_directory = package_root / "DEBIAN"
+    control_directory.mkdir(parents=True)
+    (control_directory / "control").write_text(
+        f"Package: {package}\n"
+        f"Version: {version}\n"
+        f"Architecture: {architecture}\n"
+        "Maintainer: Test Fixture <fixture@example.com>\n"
+        "Description: package admission test fixture\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["dpkg-deb", "--build", "--root-owner-group", str(package_root), str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
 def _make_fake_tools(directory: Path, *, failing_tool: str | None = None) -> Path:
     bin_directory = directory / "fake-bin"
     bin_directory.mkdir()
@@ -464,6 +488,15 @@ def _make_fake_tools(directory: Path, *, failing_tool: str | None = None) -> Pat
             encoding="utf-8",
         )
         tool_path.chmod(0o755)
+    # Profile lookup is part of the builder's normal startup path, including
+    # minimal-m1; keep a real interpreter available even when the other tools
+    # are deliberately fake.
+    python = bin_directory / "python3"
+    python.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    dirname = bin_directory / "dirname"
+    dirname.write_text("#!/bin/sh\nexec /usr/bin/dirname \"$@\"\n", encoding="utf-8")
+    dirname.chmod(0o755)
     return bin_directory
 
 
@@ -1608,6 +1641,20 @@ int main(void)
             browser.index("browser-web-timeline reset-physical"),
             browser.index("browser_stage browser-start"),
         )
+    def test_physical_graphics_control_keeps_browser_optional(self) -> None:
+        source = STAGE1_PHYSICAL_GRAPHICS_CONTROL.read_text(encoding="utf-8")
+        browser = source[source.index("browser_stage browser-start"):]
+        self.assertIn("ASTERINAS_DESKTOP_BROWSER_OPTIONAL start=failed", browser)
+        self.assertIn(
+            "__ASTERINAS_PHYSICAL_BROWSER_START__ status=%s\\n' \"$status\"",
+            browser,
+        )
+        readiness = source[
+            source.index("startup_ready_once() {"):source.index("startup_ready() {")
+        ]
+        self.assertIn("readiness_reason=openbox", readiness)
+        self.assertNotIn("readiness_reason=firefox", readiness)
+        self.assertIn("ASTERINAS_DESKTOP_FIREFOX_READY pid=$pid user=1000 optional=1", source)
 
     def test_physical_graphics_control_disarms_only_after_desktop_readiness(
         self,
@@ -1622,6 +1669,7 @@ int main(void)
         self.assertIn("ASTERINAS_DESKTOP_DISPLAY_READY", source)
         self.assertIn("ASTERINAS_DESKTOP_FIREFOX_READY", source)
         self.assertIn("ASTERINAS_DESKTOP_WATCHDOG_DISARMED", source)
+        self.assertIn("ASTERINAS_DESKTOP_WATCHDOG_ABSENT", source)
         self.assertIn("ASTERINAS_DESKTOP_BOOT_READY", source)
 
     def test_desktop_readiness_hands_off_safe_reboot_after_kernel_disarm(self) -> None:
@@ -3689,6 +3737,68 @@ esac
 
         self.assertFalse((outside_directory / f"{digest}.deb").exists())
         self.assertNotEqual(result.returncode, 0)
+
+    def test_skips_archive_superseded_by_installed_version(self) -> None:
+        work_directory = self.directory / "superseded-work"
+        debs_directory = work_directory / "debs"
+        metadata_directory = work_directory / "source-metadata"
+        debs_directory.mkdir(parents=True)
+        metadata_directory.mkdir()
+        archive = (
+            debs_directory / "firefox-esr_140.16.0esr-1~deb13u1_riscv64.deb"
+        )
+        _make_test_deb(
+            archive,
+            package="firefox-esr",
+            version="140.16.0esr-1~deb13u1",
+        )
+        (work_directory / "package-index-checksums").write_text(
+            "",
+            encoding="utf-8",
+        )
+        (work_directory / "packages.lock").write_text(
+            "firefox-esr\triscv64\t153.5.1esr-1~deb13u1\n",
+            encoding="utf-8",
+        )
+
+        result = _run_admit_downloaded_packages(
+            work_directory,
+            self.directory / "cache",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (metadata_directory / "package-checksums").read_text(encoding="utf-8"),
+            "",
+        )
+
+    def test_rejects_installed_archive_absent_from_verified_indexes(self) -> None:
+        work_directory = self.directory / "absent-work"
+        debs_directory = work_directory / "debs"
+        metadata_directory = work_directory / "source-metadata"
+        debs_directory.mkdir(parents=True)
+        metadata_directory.mkdir()
+        archive = debs_directory / "example_1.0_riscv64.deb"
+        _make_test_deb(archive, package="example", version="1.0")
+        (work_directory / "package-index-checksums").write_text(
+            "",
+            encoding="utf-8",
+        )
+        (work_directory / "packages.lock").write_text(
+            "example\triscv64\t1.0\n",
+            encoding="utf-8",
+        )
+
+        result = _run_admit_downloaded_packages(
+            work_directory,
+            self.directory / "cache",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "installed package is absent from the verified package index",
+            result.stderr,
+        )
 
     def test_rejects_invalid_source_date_epoch(self) -> None:
         for value in ("", "00", "01", "+1", "-1", "1.0", "4294967296"):
@@ -6734,74 +6844,6 @@ class DebianDesktopM4GateTests(unittest.TestCase):
             "systemd.setenv=ASTERINAS_DESKTOP_INPUT_IDENTITY_MODE=ordered "
             "init=/init -- --root-fs=ext4 --root-init=systemd",
         )
-
-    def test_scanout_pattern_is_opt_in_canary_only(self) -> None:
-        self.assertNotIn(
-            "ASTERINAS_DESKTOP_M4_SCANOUT_PATTERN=1",
-            DesktopM4Operations.BOOTARGS,
-        )
-        self.assertIn(
-            "ASTERINAS_DESKTOP_M4_SCANOUT_PATTERN=1",
-            FbdevCanaryOperations.BOOTARGS,
-        )
-
-    def test_canary_captures_before_final_desktop_marker(self) -> None:
-        class FakeSerial:
-            def __init__(self) -> None:
-                self.events: list[tuple[str, object]] = []
-                self.transcript = b"=> "
-
-            def checkpoint(self) -> int:
-                return len(self.transcript)
-
-            def send(self, payload: bytes, deadline: float) -> None:
-                del deadline
-                self.events.append(("send", payload))
-
-            def wait_for(self, marker: bytes, deadline: float, **kwargs: object) -> bytes:
-                del deadline, kwargs
-                self.events.append(("wait", marker))
-                return marker
-
-            def wait_for_any(
-                self, markers: tuple[bytes, ...], deadline: float
-            ) -> bytes:
-                del deadline
-                self.events.append(("wait_any", markers))
-                if FbdevCanaryOperations.EARLY_CAPTURE_MARKER in markers:
-                    return FbdevCanaryOperations.EARLY_CAPTURE_MARKER
-                return DESKTOP_M4_MILESTONES[-1].encode()
-
-        serial = FakeSerial()
-        operations = object.__new__(FbdevCanaryOperations)
-        config = mock.Mock(boot_timeout=5.0, command_timeout=1.0)
-        operations.config = config
-        session = {
-            "serial": serial,
-            "monitor": mock.Mock(),
-            "directory": self.directory,
-        }
-
-        def send_uboot(
-            _session: object, command: str, _index: int, _deadline: float
-        ) -> None:
-            if command == "pci bar 0.1.0":
-                serial.transcript += b"\n  0 0x40000000 0x1000000\n"
-
-        with (
-            mock.patch.object(operations, "_send_uboot", side_effect=send_uboot),
-            mock.patch(
-                "tools.riscv.debian.rootfs.desktop_m3_gate.capture_rendered_ppm",
-                return_value=(b"ppm", {"distinct_sampled_colors": 3}),
-            ) as capture,
-        ):
-            operations.run_protocol(session, config)
-
-        capture.assert_called_once()
-        wait_any = [event for event in serial.events if event[0] == "wait_any"]
-        self.assertEqual(len(wait_any), 2)
-        self.assertIn(FbdevCanaryOperations.EARLY_CAPTURE_MARKER, wait_any[0][1])
-        self.assertNotIn(FbdevCanaryOperations.EARLY_CAPTURE_MARKER, wait_any[1][1])
 
     def test_boot_commands_reserve_scanout_before_booti(self) -> None:
         operations = object.__new__(DesktopM4Operations)

@@ -19,6 +19,8 @@ from tools.riscv.debian.rootfs.desktop_m5_network_gate import (
     DESKTOP_M5_MEGREZ_MILESTONES,
 )
 from tools.riscv.debian.rootfs.desktop_m6_browser_gate import (
+    DESKTOP_M6_JAVASCRIPT_PREFIX,
+    DESKTOP_M6_READY_PREFIX,
     DESKTOP_M6_REMOTE_MARKER,
 )
 from tools.riscv.debian.rootfs.desktop_m7_baidu_gate import (
@@ -26,35 +28,38 @@ from tools.riscv.debian.rootfs.desktop_m7_baidu_gate import (
     DESKTOP_M7_READY_MARKER,
     DESKTOP_M7_SEARCH_MARKER,
 )
+from tools.riscv.debian.rootfs.profiles import PROFILE_NAMES, get_profile
+from tools.riscv.megrez_contract import (
+    ROOTFS_ARTIFACT_NAMES,
+    ROOTFS_METADATA_ARTIFACT_NAMES,
+)
 
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 METADATA_ARTIFACT_BYTES = 8 * 1024 * 1024
-ROOT_IMAGE_BYTES = 1024 * 1024 * 1024
-BROWSER_ROOT_IMAGE_BYTES = 2 * ROOT_IMAGE_BYTES
-ROOT_IMAGE_SIZES = frozenset((ROOT_IMAGE_BYTES, BROWSER_ROOT_IMAGE_BYTES))
+ROOT_IMAGE_BYTES = get_profile("minimal-m1").root_size_bytes
+BROWSER_ROOT_IMAGE_BYTES = get_profile("browser-web").root_size_bytes
+ROOT_IMAGE_SIZES = frozenset(
+    get_profile(name).root_size_bytes for name in PROFILE_NAMES
+)
+ROOT_IMAGE_MIN_BYTES = min(ROOT_IMAGE_SIZES)
+ROOT_IMAGE_MAX_BYTES = max(ROOT_IMAGE_SIZES)
 DEBIAN_BROWSER_MIN_REBOOT_AFTER = 600
 ARTIFACT_ORDER = ("kernel", "initramfs", "qemu_dtb", "megrez_dtb")
 DEBIAN_BROWSER_ARTIFACT_ORDER = (
     *ARTIFACT_ORDER,
     "u_boot",
-    "root_image",
-    "root_manifest",
-    "packages_lock",
-    "package_checksums",
-    "in_release",
+    *ROOTFS_ARTIFACT_NAMES,
 )
 ARTIFACT_NAMES = frozenset(DEBIAN_BROWSER_ARTIFACT_ORDER)
 LOADED_ARTIFACT_NAMES = frozenset(ARTIFACT_ORDER)
-METADATA_ARTIFACT_NAMES = frozenset(
-    ("root_manifest", "packages_lock", "package_checksums", "in_release")
-)
+METADATA_ARTIFACT_NAMES = frozenset(ROOTFS_METADATA_ARTIFACT_NAMES)
 DEBIAN_BROWSER_MARKERS = (
     "ASTERINAS_GMAC_SELECTED key=eic7700-rj45 ",
     *DESKTOP_M5_MEGREZ_MILESTONES,
     *DESKTOP_M4_MILESTONES,
     DESKTOP_M6_REMOTE_MARKER,
-    "DEBIAN_BROWSER_M6_JAVASCRIPT status=",
-    "DEBIAN_BROWSER_M6_READY remote=baidu javascript=",
+    DESKTOP_M6_JAVASCRIPT_PREFIX,
+    DESKTOP_M6_READY_PREFIX,
     DESKTOP_M7_HOME_MARKER,
     DESKTOP_M7_SEARCH_MARKER,
     DESKTOP_M7_READY_MARKER,
@@ -113,7 +118,7 @@ class DebugContractError(ValueError):
 
 def _artifact_size_bounds(name: str) -> tuple[int, int]:
     if name == "root_image":
-        return ROOT_IMAGE_BYTES, BROWSER_ROOT_IMAGE_BYTES
+        return ROOT_IMAGE_MIN_BYTES, ROOT_IMAGE_MAX_BYTES
     if name in METADATA_ARTIFACT_NAMES:
         return 1, METADATA_ARTIFACT_BYTES
     return 1, MAX_ARTIFACT_BYTES
@@ -151,7 +156,9 @@ class ArtifactIdentity:
             raise DebugContractError("artifact must be a regular non-symlink file")
         minimum_size, maximum_size = _artifact_size_bounds(name)
         if name == "root_image" and before.st_size not in ROOT_IMAGE_SIZES:
-            raise DebugContractError("root image must be exactly 1 GiB or 2 GiB")
+            raise DebugContractError(
+                "root image size must match a registered rootfs profile"
+            )
         if before.st_size < minimum_size:
             raise DebugContractError("artifact is empty")
         if before.st_size > maximum_size:
