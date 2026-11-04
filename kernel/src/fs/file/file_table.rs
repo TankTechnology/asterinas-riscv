@@ -2,7 +2,7 @@
 
 use core::{
     fmt::Display,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use aster_util::{ranged_integer::RangedU32, slot_vec::SlotVec};
@@ -10,7 +10,12 @@ use ostd::sync::RwArc;
 
 use super::file_handle::FileLike;
 use crate::{
-    fs::vfs::range_lock::RangeLockOwner, prelude::*, process::posix_thread::FileTableRefMut,
+    fs::vfs::range_lock::RangeLockOwner,
+    prelude::*,
+    process::{
+        posix_thread::FileTableRefMut,
+        rlimit::INIT_RLIMIT_NOFILE_CUR,
+    },
 };
 
 /// Represents a validated, non-negative file descriptor.
@@ -104,6 +109,12 @@ impl TryFrom<RawFileDesc> for FileDesc {
 /// not try to move the file table to a different address.
 pub struct FileTable {
     table: SlotVec<FileTableEntry>,
+    /// The soft `RLIMIT_NOFILE` in effect for this table.
+    ///
+    /// Linux refuses to allocate a descriptor number at or above this limit
+    /// (`EMFILE`); the value is a property of the table so that allocation does
+    /// not need the process, which the filesystem layer does not have.
+    fd_limit: AtomicU64,
 }
 
 impl FileTable {
@@ -111,6 +122,7 @@ impl FileTable {
     pub fn new() -> RwArc<Self> {
         RwArc::new(Self {
             table: SlotVec::new(),
+            fd_limit: AtomicU64::new(INIT_RLIMIT_NOFILE_CUR),
         })
     }
 
@@ -118,7 +130,26 @@ impl FileTable {
     pub fn fork_from(parent: &Self) -> RwArc<Self> {
         RwArc::new(Self {
             table: parent.table.clone(),
+            fd_limit: AtomicU64::new(parent.fd_limit.load(Ordering::Relaxed)),
         })
+    }
+
+    /// Applies a new soft `RLIMIT_NOFILE` to this table.
+    pub fn set_fd_limit(&self, limit: u64) {
+        self.fd_limit
+            .store(limit.min(i32::MAX as u64), Ordering::Relaxed);
+    }
+
+    /// Returns the lowest free descriptor number at or above `start`, if it is
+    /// below the current `RLIMIT_NOFILE`.
+    fn find_free_fd(&self, start: usize) -> Option<usize> {
+        let limit = self.fd_limit.load(Ordering::Relaxed) as usize;
+        if start >= limit {
+            return None;
+        }
+        // `SlotVec::get` returns `None` both for holes and for slots past the
+        // end, so scanning up to the limit also covers growing the table.
+        (start..limit).find(|&idx| self.table.get(idx).is_none())
     }
 
     /// Returns the range-lock owner of `file_table`.
@@ -144,24 +175,10 @@ impl FileTable {
     ) -> Result<FileDesc> {
         let entry = self.duplicate_entry(fd, flags)?;
 
-        // Get the lowest-numbered available fd equal to or greater than `ceil_fd`.
-        let get_min_free_fd = || -> usize {
-            let ceil_fd = ceil_fd.into();
-            if self.table.get(ceil_fd).is_none() {
-                return ceil_fd;
-            }
-
-            for idx in ceil_fd + 1..self.len() {
-                if self.table.get(idx).is_none() {
-                    return idx;
-                }
-            }
-            self.len()
-        };
-
-        let min_free_fd = get_min_free_fd();
+        let min_free_fd = self.find_free_fd(ceil_fd.into()).ok_or_else(|| {
+            Error::with_message(Errno::EMFILE, "the descriptor limit has been reached")
+        })?;
         self.table.put_at(min_free_fd, entry);
-        // Resource limits guarantee the table never exceeds `i32::MAX` entries.
         Ok((min_free_fd as RawFileDesc).try_into().unwrap())
     }
 
@@ -172,6 +189,11 @@ impl FileTable {
         new_fd: FileDesc,
         flags: FdFlags,
     ) -> Result<Option<ClosedFile>> {
+        // Linux rejects a target at or above `RLIMIT_NOFILE` with `EBADF`
+        // (`dup2`, like `dup3`, does not grow the descriptor table).
+        if usize::from(new_fd) >= self.fd_limit.load(Ordering::Relaxed) as usize {
+            return_errno_with_message!(Errno::EBADF, "the target FD exceeds the limit");
+        }
         let entry = self.duplicate_entry(fd, flags)?;
         let closed_file = self.close_file(new_fd);
         self.table.put_at(new_fd.into(), entry);
@@ -187,10 +209,20 @@ impl FileTable {
         Ok(FileTableEntry::new(file, flags))
     }
 
-    pub fn insert(&mut self, item: Arc<dyn FileLike>, flags: FdFlags) -> FileDesc {
-        let entry = FileTableEntry::new(item, flags);
-        // Resource limits guarantee the table never exceeds `i32::MAX` entries.
-        (self.table.put(entry) as RawFileDesc).try_into().unwrap()
+    pub fn insert(&mut self, item: Arc<dyn FileLike>, flags: FdFlags) -> Result<FileDesc> {
+        let limit = self.fd_limit.load(Ordering::Relaxed) as usize;
+        // `SlotVec::put` is the fast path: it reuses the lowest hole or pushes
+        // at the end. If it landed at or past the limit there was no free
+        // descriptor number below the limit, so undo it and report EMFILE.
+        let idx = self.table.put(FileTableEntry::new(item, flags));
+        if idx >= limit {
+            self.table.remove(idx);
+            return_errno_with_message!(
+                Errno::EMFILE,
+                "the descriptor limit has been reached"
+            );
+        }
+        Ok((idx as RawFileDesc).try_into().unwrap())
     }
 
     pub fn close_file(&mut self, fd: FileDesc) -> Option<ClosedFile> {

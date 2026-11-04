@@ -145,7 +145,7 @@ pub fn sys_open_by_handle_at(
             } else {
                 FdFlags::empty()
             };
-        file_table_locked.insert(file_handle.clone(), fd_flags)
+        file_table_locked.insert(file_handle.clone(), fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

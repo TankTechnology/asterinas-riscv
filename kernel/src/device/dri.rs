@@ -1415,7 +1415,7 @@ fn install_file(file: Arc<dyn FileLike>, fd_flags: FdFlags) -> Result<i32> {
     // syscall through a descriptor in one — so this cannot be absent.
     let file_table = thread_local.borrow_file_table();
     let mut file_table_locked = file_table.unwrap().write();
-    Ok(file_table_locked.insert(file, fd_flags).into())
+    Ok(file_table_locked.insert(file, fd_flags)?.into())
 }
 
 /// Creates a completed-fence descriptor in the calling thread's file table.

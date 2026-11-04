@@ -24,7 +24,7 @@ pub fn sys_timerfd_create(clockid: clockid_t, flags: i32, ctx: &Context) -> Resu
         } else {
             FdFlags::empty()
         };
-        file_table_locked.insert(Arc::new(timerfd_file), fd_flags)
+        file_table_locked.insert(Arc::new(timerfd_file), fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

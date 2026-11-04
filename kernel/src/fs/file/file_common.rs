@@ -2,7 +2,7 @@
 
 //! State shared by all references to a file description.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use super::{AtomicStatusFlags, FileLike, StatusFlags, file_handle::StatusFlagsUpdate};
 use crate::{
@@ -24,9 +24,19 @@ pub struct FileCommon {
     status_flags: AtomicStatusFlags,
     owner: FileOwner,
     ofd_lock_id: usize,
+    /// The lease this open file description holds, if any.
+    ///
+    /// Linux keeps leases on the inode; this port keeps them on the open file
+    /// description, which is enough for the `fcntl(2)` lease commands that are
+    /// supported. Lease breaks (`SIGIO` + a blocking `open`) are not
+    /// implemented, so a conflicting `open` does not wait for the holder.
+    lease_type: AtomicU16,
 }
 
 static NEXT_OFD_LOCK_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// `F_UNLCK`, the value `F_GETLEASE` returns when no lease is held.
+pub const LEASE_UNLCK: u16 = 2;
 
 impl FileCommon {
     /// Creates common state for a file description.
@@ -36,7 +46,18 @@ impl FileCommon {
             status_flags: AtomicStatusFlags::new(status_flags),
             owner: FileOwner::new(),
             ofd_lock_id: NEXT_OFD_LOCK_ID.fetch_add(1, Ordering::Relaxed),
+            lease_type: AtomicU16::new(LEASE_UNLCK),
         }
+    }
+
+    /// Returns the lease held on this file description (`F_GETLEASE`).
+    pub fn lease_type(&self) -> u16 {
+        self.lease_type.load(Ordering::Relaxed)
+    }
+
+    /// Sets the lease held on this file description (`F_SETLEASE`).
+    pub fn set_lease_type(&self, lease: u16) {
+        self.lease_type.store(lease, Ordering::Relaxed);
     }
 
     /// Returns the path associated with the file description.

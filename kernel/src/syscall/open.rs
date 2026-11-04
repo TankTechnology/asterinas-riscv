@@ -60,7 +60,7 @@ pub fn sys_openat(
             } else {
                 FdFlags::empty()
             };
-        file_table_locked.insert(file_handle.clone(), fd_flags)
+        file_table_locked.insert(file_handle.clone(), fd_flags)?
     };
     let file_like: Arc<dyn FileLike> = file_handle;
     fs::vfs::notify::on_open(&file_like);

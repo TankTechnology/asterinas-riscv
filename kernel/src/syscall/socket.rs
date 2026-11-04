@@ -17,7 +17,13 @@ use crate::{
 };
 
 pub fn sys_socket(domain: i32, type_: i32, protocol: i32, ctx: &Context) -> Result<SyscallReturn> {
-    let domain = CSocketAddrFamily::try_from(domain)?;
+    // Linux reports an unknown or `AF_UNSPEC` address family as
+    // `EAFNOSUPPORT`, before looking at the socket type or protocol.
+    let domain = CSocketAddrFamily::try_from(domain)
+        .map_err(|_| Error::with_message(Errno::EAFNOSUPPORT, "unsupported address family"))?;
+    if domain == CSocketAddrFamily::AF_UNSPEC {
+        return_errno_with_message!(Errno::EAFNOSUPPORT, "unsupported address family");
+    }
     let sock_type = SockType::try_from(type_ & SOCK_TYPE_MASK)?;
     let sock_flags = SockFlags::from_bits_truncate(type_ & !SOCK_TYPE_MASK);
     debug!(
@@ -96,6 +102,11 @@ pub fn sys_socket(domain: i32, type_: i32, protocol: i32, ctx: &Context) -> Resu
                 }
             }
         }
+        // The family is supported, but raw sockets are not: report the
+        // protocol as unsupported rather than the address family.
+        (CSocketAddrFamily::AF_INET | CSocketAddrFamily::AF_INET6, SockType::SOCK_RAW) => {
+            return_errno_with_message!(Errno::EPROTONOSUPPORT, "raw sockets are not supported")
+        }
         (CSocketAddrFamily::AF_VSOCK, SockType::SOCK_STREAM) => {
             VsockStreamSocket::new(is_nonblocking)? as Arc<dyn FileLike>
         }
@@ -110,7 +121,7 @@ pub fn sys_socket(domain: i32, type_: i32, protocol: i32, ctx: &Context) -> Resu
         } else {
             FdFlags::empty()
         };
-        file_table_locked.insert(file_like, fd_flags)
+        file_table_locked.insert(file_like, fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

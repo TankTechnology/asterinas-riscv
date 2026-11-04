@@ -54,7 +54,7 @@ fn do_sys_eventfd2(init_val: u32, flags: Flags, ctx: &Context) -> Result<Syscall
         FdFlags::empty()
     };
 
-    let fd = file_table_locked.insert(Arc::new(event_file), fd_flags);
+    let fd = file_table_locked.insert(Arc::new(event_file), fd_flags)?;
     Ok(SyscallReturn::Return(fd.into()))
 }
 

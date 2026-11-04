@@ -22,6 +22,12 @@ pub fn sys_getsockopt(
     let user_space = ctx.user_space();
     let optlen: u32 = user_space.read_val(optlen_addr)?;
 
+    // `socklen_t` is unsigned, but the kernel treats the value as a signed
+    // length; a negative one (e.g. `(socklen_t)-1`) is EINVAL.
+    if (optlen as i32) < 0 {
+        return_errno_with_message!(Errno::EINVAL, "the option length is negative");
+    }
+
     debug!("level = {level:?}, sockfd = {sockfd}, optname = {optname:?}, optlen = {optlen}");
 
     // Validate optval pointer before option-name lookup: Linux returns EFAULT
