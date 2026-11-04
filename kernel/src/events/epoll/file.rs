@@ -7,6 +7,8 @@ use core::{
     time::Duration,
 };
 
+use ostd::sync::Mutex as OstdMutex;
+
 use keyable_arc::KeyableWeak;
 
 use super::{
@@ -42,6 +44,15 @@ use crate::{
 /// on the files. To do so, the `EpollFile` registers itself as an `Observer` to
 /// the monotored files. Thus, we can add a file to the ready list when an interesting
 /// event happens on the file.
+/// Serializes epoll-to-epoll structure walks.
+///
+/// A cycle check walks the interest entries of other epoll sets, so two
+/// concurrent `EPOLL_CTL_ADD`s of opposite direction could each hold their own
+/// interest lock and wait for the other's. Linux keeps a global `epmutex` for
+/// exactly this; the lock below is its equivalent. It is taken before the
+/// per-file interest lock and is the only place that takes two interest locks.
+static LOOP_CHECK: OstdMutex<()> = OstdMutex::new(());
+
 pub struct EpollFile {
     // All interesting entries.
     interest: Mutex<BTreeSet<EntryHolder>>,
@@ -104,6 +115,10 @@ impl EpollFile {
     ) -> Result<()> {
         self.warn_unsupported_flags(&ep_flags);
 
+        // Serialize structure walks so the cycle check below can take another
+        // epoll set's interest lock without forming a lock cycle.
+        let _loop_guard = LOOP_CHECK.lock();
+
         // Add the new entry to the interest list and start monitoring its events
         let ready_entry = {
             let mut interest = self.interest.lock();
@@ -112,6 +127,17 @@ impl EpollFile {
                 if core::ptr::eq(child, self) {
                     return_errno_with_message!(Errno::ELOOP, "an epoll set cannot watch itself");
                 }
+                // Adding an epoll set that already watches this one (directly or
+                // through a chain) would create a cycle of sets monitoring each
+                // other; Linux reports ELOOP and so do we (`epoll_ctl05`).
+                let target: *const EpollFile = self;
+                if child.reaches(target, &mut alloc::vec::Vec::new()) {
+                    return_errno_with_message!(
+                        Errno::ELOOP,
+                        "the added epoll set already watches this one"
+                    );
+                }
+
                 // `LTP`'s epoll_ctl04 builds a chain of `EPOLL_MAX_NESTS`
                 // sets and requires the next addition to fail.
                 const EPOLL_MAX_NESTS: usize = 5;
@@ -154,6 +180,46 @@ impl EpollFile {
         }
 
         Ok(())
+    }
+
+    /// Returns whether `target` is reachable from this epoll set through the
+    /// epoll sets it watches, i.e. whether adding this set to `target` would
+    /// close a cycle.
+    ///
+    /// The walk collects each set's entries under its interest lock and drops
+    /// the lock before recursing; `visited` bounds the walk even if the
+    /// structure somehow already contains a cycle.
+    fn reaches(&self, target: *const EpollFile, visited: &mut alloc::vec::Vec<*const EpollFile>) -> bool {
+        if core::ptr::eq(self, target) {
+            return true;
+        }
+
+        let this: *const EpollFile = self;
+        if visited.contains(&this) {
+            return false;
+        }
+        visited.push(this);
+
+        let watched: alloc::vec::Vec<_> = {
+            let interest = self.interest.lock();
+            interest
+                .iter()
+                .map(|EntryHolder(entry)| entry.file_weak().clone())
+                .collect()
+        };
+
+        for weak in watched {
+            let Some(file) = weak.upgrade() else {
+                continue;
+            };
+            if let Some(child) = file.downcast_ref::<EpollFile>() {
+                if child.reaches(target, visited) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn del_interest(&self, fd: FileDesc, file: KeyableWeak<dyn FileLike>) -> Result<()> {
