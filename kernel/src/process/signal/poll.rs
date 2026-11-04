@@ -157,11 +157,33 @@ impl Pollee {
     /// the same poller. Unlike [`Self::poll_with`], this method performs poller registration
     /// without checking (and perhaps caching) the current events.
     pub fn register_poller(&self, poller: &mut PollHandle, mask: IoEvents) {
+        // One handle may register on the same pollee more than once: `poll(2)`
+        // accepts duplicate entries for one descriptor, and the entries may
+        // carry different masks (OpenSSH polls a connection with `POLLIN` and
+        // then with an empty mask that only asks for `ERR`/`HUP`). The subject
+        // keeps a single filter per observer, so an unmerged second
+        // registration would replace the first one and silently drop the
+        // wakeups the earlier mask asked for. Merge the masks of all
+        // registrations of this handle on this pollee instead.
+        let weak_inner = Arc::downgrade(&self.inner);
+        let merged_mask = match poller
+            .pollees
+            .iter_mut()
+            .find(|(pollee, _)| Weak::ptr_eq(pollee, &weak_inner))
+        {
+            Some((_, registered_mask)) => {
+                *registered_mask |= mask;
+                *registered_mask
+            }
+            None => {
+                poller.pollees.push((weak_inner, mask));
+                mask
+            }
+        };
+
         self.inner
             .subject
-            .register_observer(poller.observer.clone(), mask);
-
-        poller.pollees.push(Arc::downgrade(&self.inner));
+            .register_observer(poller.observer.clone(), merged_mask);
     }
 
     /// Notifies pollers of some events.
@@ -199,8 +221,11 @@ impl Pollee {
 pub struct PollHandle {
     // The event observer.
     observer: Weak<dyn Observer<IoEvents>>,
-    // The associated pollees.
-    pollees: Vec<Weak<PolleeInner>>,
+    // The associated pollees and the event mask registered on each one.
+    //
+    // A handle may register on one pollee repeatedly with different masks (see
+    // `Pollee::register_poller`), so the mask has to be remembered per pollee.
+    pollees: Vec<(Weak<PolleeInner>, IoEvents)>,
 }
 
 impl PollHandle {
@@ -224,7 +249,7 @@ impl PollHandle {
 
         self.pollees
             .iter()
-            .filter_map(Weak::upgrade)
+            .filter_map(|(pollee, _)| pollee.upgrade())
             .for_each(|pollee| {
                 pollee.subject.unregister_observer(observer);
             });
@@ -396,11 +421,12 @@ pub trait Pollable {
 
 #[cfg(ktest)]
 mod test {
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicU32};
 
     use ostd::{prelude::*, task::TaskOptions};
 
     use super::*;
+    use crate::events::Observer;
 
     #[ktest]
     fn one_poller_wakes_from_one_of_three_pollees() {
@@ -449,6 +475,46 @@ mod test {
                 }
             );
         }
+    }
+
+    #[ktest]
+    fn duplicate_registration_keeps_the_earlier_mask() {
+        // `poll(2)` allows the same descriptor to appear more than once with
+        // different masks. Registering the second entry must not replace the
+        // first entry's interest in `IN`, or the waiter never wakes for data.
+        // Recording the delivery through an observer keeps the check
+        // deterministic: no task has to be scheduled for the assertion.
+        struct RecordingObserver {
+            events: Arc<AtomicU32>,
+        }
+
+        impl Observer<IoEvents> for RecordingObserver {
+            fn on_events(&self, events: &IoEvents) {
+                self.events.fetch_or(events.bits(), Ordering::Relaxed);
+            }
+        }
+
+        let pollee = Pollee::new();
+        let delivered = Arc::new(AtomicU32::new(0));
+        let mut observer = PollAdaptor::with_observer(RecordingObserver {
+            events: delivered.clone(),
+        });
+
+        let events = pollee.poll_with(IoEvents::IN, Some(observer.as_handle_mut()), || {
+            IoEvents::empty()
+        });
+        assert!(events.is_empty());
+        let events = pollee.poll_with(IoEvents::empty(), Some(observer.as_handle_mut()), || {
+            IoEvents::empty()
+        });
+        assert!(events.is_empty());
+
+        pollee.notify(IoEvents::IN);
+
+        assert!(
+            IoEvents::from_bits_truncate(delivered.load(Ordering::Relaxed)).contains(IoEvents::IN),
+            "the second registration dropped the interest in IN"
+        );
     }
 
     #[ktest]
