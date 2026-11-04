@@ -8,7 +8,8 @@ use crate::{
     context::current_userspace,
     prelude::*,
     process::posix_thread::futex::{
-        FutexFlags, FutexOp, FutexVisibility, futex_op_and_flags_from_u32, futex_requeue,
+        FutexFlags, FutexOp, FutexVisibility, futex_cmp_requeue, futex_op_and_flags_from_u32,
+        futex_requeue,
         futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
     },
     syscall::{SyscallReturn, restart_syscall::RestartBlock},
@@ -107,11 +108,23 @@ pub fn sys_futex(
             let max_count = futex_val_to_max_count(futex_val);
             futex_wake_bitset(futex_addr as _, max_count, bitset as _, visibility)
         }
+        FutexOp::FUTEX_CMP_REQUEUE => {
+            let (max_nwakes, max_nrequeues) = requeue_counts(futex_val, utime_addr)?;
+            // As with FUTEX_REQUEUE, `utime_addr` carries the requeue limit;
+            // the last argument (parsed as `bitset`) is the value the futex
+            // word must still hold.
+            futex_cmp_requeue(
+                futex_addr as _,
+                bitset,
+                max_nwakes,
+                max_nrequeues,
+                futex_new_addr as _,
+                ctx,
+                visibility,
+            )
+        }
         FutexOp::FUTEX_REQUEUE => {
-            let max_nwakes = futex_val_to_max_count(futex_val);
-            // The `utime_addr` is used as the maximum number of requeues in this case.
-            // When `utime_addr` is 0 or negative, it means no requeues.
-            let max_nrequeues = (utime_addr as i32).max(0) as usize;
+            let (max_nwakes, max_nrequeues) = requeue_counts(futex_val, utime_addr)?;
             futex_requeue(
                 futex_addr as _,
                 max_nwakes,
@@ -202,6 +215,21 @@ fn futex_val_to_max_count(futex_val: u32) -> usize {
     // waiter even if val is 0 or negative." To be consistent with Linux, we set
     // the max_count to 1 if it is 0 or negative.
     (futex_val as i32).max(1) as usize
+}
+
+/// The count interpretation used by `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`.
+///
+/// Unlike `FUTEX_WAKE`, a zero here really means "wake none": LTP's
+/// `futex_cmp_requeue01` runs the wake-zero and requeue-only cases and checks
+/// that no waiter reports being woken. A negative count is EINVAL, as Linux
+/// rejects it in `futex_requeue`.
+fn requeue_counts(futex_val: u32, requeue_limit: Vaddr) -> Result<(usize, usize)> {
+    let nr_wake = futex_val as i32;
+    let nr_requeue = requeue_limit as u32 as i32;
+    if nr_wake < 0 || nr_requeue < 0 {
+        return_errno_with_message!(Errno::EINVAL, "negative futex wake or requeue count");
+    }
+    Ok((nr_wake as usize, nr_requeue as usize))
 }
 
 #[cfg(ktest)]
