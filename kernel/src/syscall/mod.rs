@@ -446,6 +446,7 @@ mod shmget;
 mod shutdown;
 mod sigaltstack;
 mod signalfd;
+mod sigqueueinfo;
 mod socket;
 mod socketpair;
 mod stat;
