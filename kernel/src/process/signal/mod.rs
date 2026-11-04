@@ -36,11 +36,21 @@ use crate::{
     cpu::LinuxAbi,
     prelude::*,
     process::{
-        TermStatus,
+        ResourceType, TermStatus,
         posix_thread::{ContextPthreadAdminApi, do_exit_group, ptrace::PtraceStopResult},
         signal::{c_types::stack_t, constants::SIGKILL},
     },
 };
+
+/// Whether the current process allows core dumps (`RLIMIT_CORE` above zero).
+fn core_dumps_enabled(ctx: &Context) -> bool {
+    let limit = ctx
+        .process
+        .resource_limits()
+        .get_rlimit(ResourceType::RLIMIT_CORE)
+        .get_raw_rlimit();
+    limit.cur > 0
+}
 
 pub trait SignalContext {
     /// Sets signal handler arguments.
@@ -172,7 +182,16 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                             sig_num.sig_name()
                         );
                         // The signal terminates the current process. Therefore, we should exit here.
-                        do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+                        // A core-dumping signal reports `WCOREDUMP` in the wait
+                        // status when core dumps are enabled, even though this
+                        // kernel does not write a core file.
+                        let term_status = match sig_default_action {
+                            SigDefaultAction::Core if core_dumps_enabled(ctx) => {
+                                TermStatus::KilledWithCore(sig_num)
+                            }
+                            _ => TermStatus::Killed(sig_num),
+                        };
+                        do_exit_group(term_status, ctx, user_ctx);
                         return;
                     }
                     SigDefaultAction::Ign => {}

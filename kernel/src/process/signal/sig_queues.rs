@@ -35,6 +35,11 @@ impl SigQueues {
         self.count.load(Ordering::Relaxed) == 0
     }
 
+    /// Returns the number of signals waiting in this queue set.
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
     /// Mutates the queue without calling observers under an outer signal lock.
     pub(in crate::process) fn enqueue_without_notify(&self, signal: Box<dyn Signal>) -> bool {
         let mut queues = self.queues.lock();
