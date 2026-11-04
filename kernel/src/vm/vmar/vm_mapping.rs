@@ -550,12 +550,26 @@ impl VmMapping {
                     // If the forked child or parent immediately unmaps the page after
                     // the fork without accessing it, we are the only reference to the
                     // frame. We can directly map the frame as writable without copying.
-                    let only_reference = frame.reference_count() == 1;
+                    //
+                    // The rule lives in `cow-decision`, where `cargo kani` proves
+                    // that a private mapping is upgraded in place only when it is
+                    // the frame's sole reference.
+                    let action = cow_decision::decide(
+                        is_write,
+                        prop.flags.contains(PageFlags::W),
+                        self.is_shared,
+                        frame.reference_count() as usize,
+                    );
+                    debug_assert_ne!(
+                        action,
+                        cow_decision::CowAction::None,
+                        "the checks above already handled no-op faults"
+                    );
 
                     let mut new_flags = PageFlags::W;
                     new_flags.record_access(PageAccess::Write);
 
-                    if self.is_shared || only_reference {
+                    if action == cow_decision::CowAction::Upgrade {
                         cursor.protect_next(PAGE_SIZE, |flags, _cache| {
                             *flags |= new_flags;
                         });

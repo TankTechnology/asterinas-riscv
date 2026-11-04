@@ -35,6 +35,7 @@ bitflags.workspace = true
 bitvec.workspace = true
 cfg-if.workspace = true
 component.workspace = true
+cow-decision.workspace = true
 const_format.workspace = true
 controlled.workspace = true
 cpio-decoder.workspace = true
