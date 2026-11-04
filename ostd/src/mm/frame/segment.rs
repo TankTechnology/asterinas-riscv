@@ -5,7 +5,7 @@
 use core::{fmt::Debug, mem::ManuallyDrop, ops::Range};
 
 use super::{
-    Frame, inc_frame_ref_count,
+    Frame, allocator, inc_frame_ref_count,
     meta::{AnyFrameMeta, GetFrameError},
 };
 use crate::mm::{AnyUFrameMeta, HasPaddr, HasSize, PAGE_SIZE, Paddr, Split};
@@ -45,11 +45,42 @@ pub type USegment = Segment<dyn AnyUFrameMeta>;
 
 impl<M: AnyFrameMeta + ?Sized> Drop for Segment<M> {
     fn drop(&mut self) {
+        // The frames of a segment are physically contiguous, so the frames
+        // this drop releases form a few contiguous runs. Returning each run to
+        // the allocator in one call keeps e.g. a 64 KiB pipe buffer from taking
+        // sixteen separate trips through the per-CPU caches and the buddy
+        // pools. A frame that is still referenced by a cloned segment stays
+        // allocated and simply splits the run.
+        let mut run: Option<Range<Paddr>> = None;
+
         for paddr in self.range.clone().step_by(PAGE_SIZE) {
-            // SAFETY: for each frame there would be a forgotten handle
-            // when creating the `Segment` object.
-            drop(unsafe { Frame::<M>::from_raw(paddr) });
+            // SAFETY: for each frame there would be a forgotten handle when
+            // creating the `Segment` object.
+            let released = unsafe { Frame::<M>::release_ref(paddr) };
+            if !released {
+                continue;
+            }
+
+            match run.as_mut() {
+                Some(run) if run.end == paddr => run.end = paddr + PAGE_SIZE,
+                Some(run) => {
+                    let finished = core::mem::replace(run, paddr..paddr + PAGE_SIZE);
+                    dealloc_range(finished);
+                }
+                None => run = Some(paddr..paddr + PAGE_SIZE),
+            }
         }
+
+        if let Some(run) = run {
+            dealloc_range(run);
+        }
+    }
+}
+
+fn dealloc_range(range: Range<Paddr>) {
+    let size = range.end - range.start;
+    if size > 0 {
+        allocator::get_global_frame_allocator().dealloc(range.start, size);
     }
 }
 
