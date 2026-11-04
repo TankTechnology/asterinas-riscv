@@ -22,6 +22,21 @@ use crate::{
 
 const BUFFER_CAPACITY: usize = 8192;
 
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn pty_fds_are_scm_rights_leaves() {
+        // OpenSSH sends the pty master to its privsep child with SCM_RIGHTS;
+        // the send is refused with EPERM unless the file classifies as an
+        // ownership leaf. The master opts in separately in `master.rs`.
+        assert!(PtyDriver::SCM_RIGHTS_PROVEN_LEAF);
+    }
+}
+
 /// A pseudoterminal driver.
 ///
 /// This is contained in the pty slave, but it maintains the output buffer and the pollee of the
@@ -116,6 +131,14 @@ impl PtyDriver {
 impl TtyDriver for PtyDriver {
     // Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/uapi/linux/major.h#L147>.
     const DEVICE_MAJOR_ID: u32 = 136;
+
+    /// A pty is the same `Tty` core as the serial and hvc drivers, which
+    /// already pass through `SCM_RIGHTS`: the line discipline, the pollees
+    /// (weak observers only) and the job control (weak session and process
+    /// group references) cannot retain a file description. OpenSSH's privsep
+    /// monitor hands a pty to its session child over a Unix socket, so
+    /// without this opt-in every interactive login fails with `EPERM`.
+    const SCM_RIGHTS_PROVEN_LEAF: bool = true;
 
     fn devtmpfs_meta(&self, _index: u32) -> Option<DevtmpfsInodeMeta<'_>> {
         None
