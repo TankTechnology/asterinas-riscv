@@ -12,7 +12,7 @@ use super::{
 use crate::{
     events::EpollFile,
     fs::file::{
-        FileLike, InodeHandle,
+        FileLike,
         file_table::{FdFlags, get_file_fast},
     },
     net::socket::util::{CControlHeader, ControlMessage, RecvFlags},

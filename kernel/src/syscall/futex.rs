@@ -9,8 +9,7 @@ use crate::{
     prelude::*,
     process::posix_thread::futex::{
         FutexFlags, FutexOp, FutexVisibility, futex_cmp_requeue, futex_op_and_flags_from_u32,
-        futex_requeue,
-        futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
+        futex_requeue, futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
     },
     syscall::{SyscallReturn, restart_syscall::RestartBlock},
     time::{

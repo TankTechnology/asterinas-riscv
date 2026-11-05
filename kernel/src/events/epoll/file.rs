@@ -7,9 +7,8 @@ use core::{
     time::Duration,
 };
 
-use ostd::sync::Mutex as OstdMutex;
-
 use keyable_arc::KeyableWeak;
+use ostd::sync::Mutex as OstdMutex;
 
 use super::{
     EpollCtl, EpollEvent, EpollFlags,
@@ -131,7 +130,7 @@ impl EpollFile {
                 // through a chain) would create a cycle of sets monitoring each
                 // other; Linux reports ELOOP and so do we (`epoll_ctl05`).
                 let target: *const EpollFile = self;
-                if child.reaches(target, &mut alloc::vec::Vec::new()) {
+                if child.reaches(target, &mut Vec::new()) {
                     return_errno_with_message!(
                         Errno::ELOOP,
                         "the added epoll set already watches this one"
@@ -148,8 +147,7 @@ impl EpollFile {
                         "the epoll nesting depth limit has been reached"
                     );
                 }
-                self.depth
-                    .fetch_max(child_depth + 1, Ordering::Relaxed);
+                self.depth.fetch_max(child_depth + 1, Ordering::Relaxed);
             }
 
             if interest.contains(&EntryKey::from((fd, &file))) {
@@ -189,7 +187,7 @@ impl EpollFile {
     /// The walk collects each set's entries under its interest lock and drops
     /// the lock before recursing; `visited` bounds the walk even if the
     /// structure somehow already contains a cycle.
-    fn reaches(&self, target: *const EpollFile, visited: &mut alloc::vec::Vec<*const EpollFile>) -> bool {
+    fn reaches(&self, target: *const EpollFile, visited: &mut Vec<*const EpollFile>) -> bool {
         if core::ptr::eq(self, target) {
             return true;
         }
@@ -200,7 +198,7 @@ impl EpollFile {
         }
         visited.push(this);
 
-        let watched: alloc::vec::Vec<_> = {
+        let watched: Vec<_> = {
             let interest = self.interest.lock();
             interest
                 .iter()

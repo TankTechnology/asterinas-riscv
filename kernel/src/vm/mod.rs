@@ -41,14 +41,13 @@ pub fn mem_total() -> usize {
 
 #[cfg(ktest)]
 mod tests {
-    use super::mem_total;
     use ostd::{
         Error,
-        mm::{
-            FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, io::util::HasVmReaderWriter,
-        },
+        mm::{FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, io::util::HasVmReaderWriter},
         prelude::*,
     };
+
+    use super::mem_total;
 
     #[ktest]
     fn frame_alloc_free_roundtrip() {
@@ -66,9 +65,7 @@ mod tests {
     fn frame_alloc_multipage_is_contiguous() {
         const NR_FRAMES: usize = 4;
 
-        let segment = FrameAllocOptions::new()
-            .alloc_segment(NR_FRAMES)
-            .unwrap();
+        let segment = FrameAllocOptions::new().alloc_segment(NR_FRAMES).unwrap();
         assert_eq!(segment.size(), NR_FRAMES * PAGE_SIZE);
         assert_eq!(segment.paddr() % PAGE_SIZE, 0);
 
@@ -83,10 +80,7 @@ mod tests {
 
     #[ktest]
     fn frame_free_is_reused() {
-        let paddr = FrameAllocOptions::new()
-            .alloc_frame()
-            .unwrap()
-            .paddr();
+        let paddr = FrameAllocOptions::new().alloc_frame().unwrap().paddr();
         let frame = FrameAllocOptions::new().alloc_frame().unwrap();
         assert_eq!(frame.paddr(), paddr);
     }

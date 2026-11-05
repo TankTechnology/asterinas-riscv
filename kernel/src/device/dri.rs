@@ -45,9 +45,6 @@ use ostd::{
     sync::{Waiter, Waker},
     task::Task,
 };
-/// The dma-buf descriptor, reachable so that the SCM_RIGHTS classifier can
-/// recognize one. See [`prime::DmaBufFile`].
-pub(crate) use prime::DmaBufFile;
 
 use self::{
     backend::{
@@ -1052,7 +1049,7 @@ impl DrmEventVblank {
     fn new(event_type: u32, user_data: u64, time: Duration, sequence: u32) -> Self {
         Self {
             event_type,
-            length: core::mem::size_of::<Self>() as u32,
+            length: size_of::<Self>() as u32,
             user_data,
             tv_sec: time.as_secs() as u32,
             tv_usec: time.subsec_micros(),
@@ -1228,7 +1225,7 @@ fn read_dirty_clips(req: &DrmModeFbDirtyCmd) -> Result<Vec<DrmClipRect>> {
 /// Device-wide and monotonic, so two files never share one. `DRM_IOCTL_AUTH_MAGIC`
 /// only has to recognise a token this device issued, and a counter is enough to
 /// answer that -- which is honest only because nothing here checks the result.
-static NEXT_MAGIC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+static NEXT_MAGIC: AtomicU32 = AtomicU32::new(1);
 
 mod ioctl_defs {
     use super::{
@@ -2708,9 +2705,9 @@ impl PerOpenFileOps for DriHandle {
                 // `_IOR`: nothing comes in, the token goes out.
                 let magic = {
                     let mut inner = self.inner.lock();
-                    *inner.magic.get_or_insert_with(|| {
-                        NEXT_MAGIC.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                    })
+                    *inner
+                        .magic
+                        .get_or_insert_with(|| NEXT_MAGIC.fetch_add(1, Ordering::Relaxed))
                 };
                 cmd.write(&DrmAuth { magic })?;
                 Ok(0)
@@ -2723,9 +2720,7 @@ impl PerOpenFileOps for DriHandle {
                 // recognition -- a token this device issued is accepted and
                 // anything else is refused, rather than the request quietly
                 // succeeding on a value nothing produced.
-                if auth.magic == 0
-                    || auth.magic >= NEXT_MAGIC.load(core::sync::atomic::Ordering::Relaxed)
-                {
+                if auth.magic == 0 || auth.magic >= NEXT_MAGIC.load(Ordering::Relaxed) {
                     return_errno_with_message!(Errno::EINVAL, "unknown magic");
                 }
                 Ok(0)
@@ -3170,7 +3165,7 @@ mod tests {
             u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
             CRTC_ID
         );
-        assert_eq!(core::mem::size_of::<DrmWaitVblank>(), 24);
+        assert_eq!(size_of::<DrmWaitVblank>(), 24);
     }
 
     /// The sequence comparison has to survive the counter wrapping at `u32`.

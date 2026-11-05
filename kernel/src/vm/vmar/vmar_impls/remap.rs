@@ -121,8 +121,7 @@ impl Vmar {
             let Some(new_end) = new_addr.checked_add(new_size) else {
                 return_errno_with_message!(Errno::EINVAL, "remap: the new range overflows");
             };
-            if !new_addr.is_multiple_of(PAGE_SIZE)
-                || !is_userspace_vaddr_range(new_addr, new_size)
+            if !new_addr.is_multiple_of(PAGE_SIZE) || !is_userspace_vaddr_range(new_addr, new_size)
             {
                 return_errno_with_message!(
                     Errno::EINVAL,

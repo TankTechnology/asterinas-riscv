@@ -12,10 +12,7 @@ use super::file_handle::FileLike;
 use crate::{
     fs::vfs::range_lock::RangeLockOwner,
     prelude::*,
-    process::{
-        posix_thread::FileTableRefMut,
-        rlimit::INIT_RLIMIT_NOFILE_CUR,
-    },
+    process::{posix_thread::FileTableRefMut, rlimit::INIT_RLIMIT_NOFILE_CUR},
 };
 
 /// Represents a validated, non-negative file descriptor.
@@ -217,10 +214,7 @@ impl FileTable {
         let idx = self.table.put(FileTableEntry::new(item, flags));
         if idx >= limit {
             self.table.remove(idx);
-            return_errno_with_message!(
-                Errno::EMFILE,
-                "the descriptor limit has been reached"
-            );
+            return_errno_with_message!(Errno::EMFILE, "the descriptor limit has been reached");
         }
         Ok((idx as RawFileDesc).try_into().unwrap())
     }

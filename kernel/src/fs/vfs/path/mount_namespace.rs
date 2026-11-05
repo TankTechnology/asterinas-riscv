@@ -15,7 +15,7 @@ use crate::{
         fs_impls::ramfs::RamFs,
         pseudofs::{NsCommonOps, NsType, StashedDentry},
         vfs::{
-            file_system::{FileSystem, sync_file_systems},
+            file_system::sync_file_systems,
             path::{Dentry, Mount, Path, PathResolver},
         },
     },

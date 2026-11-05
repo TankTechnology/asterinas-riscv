@@ -27,7 +27,7 @@
 //! - `inode_cache` — protects the per-group live inode map. Uses
 //!   double-checked locking (read then promote to write on miss).
 
-use core::{fmt, ops::Range};
+use core::fmt;
 
 use aster_block::bio::BioCompleteFn;
 use ostd::const_assert;
