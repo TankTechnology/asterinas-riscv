@@ -158,14 +158,18 @@ impl LineDiscipline {
 
         // Canonical mode
 
+        let mut interpreted = false;
+
         if ch == self.termios.special_char(CCtrlCharId::VKILL) {
             // Erase current line
             self.current_line.drain();
+            interpreted = true;
         }
 
         if ch == self.termios.special_char(CCtrlCharId::VERASE) {
             // Type backspace
             self.current_line.backspace();
+            interpreted = true;
         }
 
         if ch == self.termios.special_char(CCtrlCharId::VWERASE)
@@ -173,6 +177,7 @@ impl LineDiscipline {
         {
             // Erase the last word (WERASE; only meaningful when IEXTEN is set).
             self.current_line.word_backspace();
+            interpreted = true;
         }
 
         if is_line_terminator(ch, &self.termios) {
@@ -180,10 +185,14 @@ impl LineDiscipline {
             // Note that `unwrap()` below won't fail because we checked `is_full()` above.
             self.flush_line().unwrap();
             self.read_buffer.push(ch).unwrap();
+            interpreted = true;
         }
 
-        if is_printable_char(ch) {
-            // Printable character
+        if !interpreted {
+            // Everything else is data, including TAB and the control bytes
+            // that have no canonical-mode meaning. Linux's n_tty stores them
+            // verbatim; filtering out "non-printable" bytes silently dropped
+            // every tab (and control byte) typed into a canonical terminal.
             self.current_line.push_char(ch);
         }
 
@@ -197,6 +206,9 @@ impl LineDiscipline {
         match ch {
             b'\n' => echo_callback(b"\n"),
             b'\r' => echo_callback(b"\r\n"),
+            // Linux echoes a tab as a tab even when ECHOCTL is set; only the
+            // other control characters are shown as ^X.
+            b'\t' => echo_callback(b"\t"),
             ch if canonical && ch == self.termios.special_char(CCtrlCharId::VERASE) => {
                 if local_flags.contains(CLocalFlags::ECHOE) {
                     echo_callback(b"\x08 \x08");
@@ -435,5 +447,23 @@ mod tests {
         let mut dst = [0u8; 16];
         let read = line_discipline.try_read(&mut dst).unwrap();
         assert_eq!(&dst[..read], "你好\n".as_bytes());
+    }
+
+    #[ktest]
+    fn canonical_mode_keeps_tab_and_control_bytes() {
+        let mut line_discipline = LineDiscipline::new();
+        let mut echoed = Vec::new();
+
+        for &ch in b"a\tb\x01c\n" {
+            let mut echo = |bytes: &[u8]| echoed.extend_from_slice(bytes);
+            line_discipline.push_char(ch, |_| {}, &mut echo).unwrap();
+        }
+
+        // TAB is echoed as itself; the other control byte is shown as ^A.
+        assert_eq!(echoed, b"a\tb^Ac\n");
+
+        let mut dst = [0u8; 16];
+        let read = line_discipline.try_read(&mut dst).unwrap();
+        assert_eq!(&dst[..read], b"a\tb\x01c\n");
     }
 }
