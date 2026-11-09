@@ -5,6 +5,7 @@ use core::{fmt, mem};
 use aster_bigtcp::socket::ReceiveBehavior;
 use aster_rights::ReadOp;
 use ostd::task::Task;
+use spin::Once;
 
 use super::{
     CUserCred, UnixDatagramSocket, UnixStreamSocket, cred::SocketCred, scm_graph::SocketNode,
@@ -299,7 +300,13 @@ impl AuxiliaryData {
     /// syscall behavior.
     pub(super) fn enforce_legacy_send_policy(&self) -> Result<()> {
         self.enforce_legacy_send_policy_with(|| {
-            warn!("UNIX sockets in SCM_RIGHTS messages can leak kernel resource");
+            // This is a property of the compatibility policy, not an event:
+            // dbus and systemd pass sockets on every boot, and one warning
+            // per sendmsg drowns the console.
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                warn!("UNIX sockets in SCM_RIGHTS messages can leak kernel resource");
+            });
 
             let current = current_thread!();
             let posix_thread = current.as_posix_thread().unwrap();
