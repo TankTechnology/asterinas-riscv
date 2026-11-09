@@ -265,6 +265,7 @@ pub(crate) use arch::SYS_RESTART_SYSCALL;
 
 mod accept;
 mod access;
+mod adjtimex;
 mod alarm;
 #[cfg(target_arch = "x86_64")]
 mod arch_prctl;

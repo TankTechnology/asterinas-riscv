@@ -26,7 +26,8 @@ use crate::{
             options::{Error as SocketError, SocketOption, macros::sock_option_mut},
             private::SocketPrivate,
             util::{
-                MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
+                CTimespec, CTimeval, ControlMessage, MessageHeader, RecvFlags, RecvOutput,
+                SendFlags, SocketAddr, SocketControlMessage,
                 datagram_common::{Bound, Inner, select_remote_and_bind},
                 options::{
                     GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
@@ -36,6 +37,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
+    time::SystemTime,
     util::{MultiRead, MultiWrite, net::SockType},
 };
 
@@ -284,9 +286,40 @@ impl Socket for DatagramSocket {
             })?
         };
 
-        // TODO: Receive control message
+        let control_messages = {
+            let options = self.options.read();
+            let socket = &options.socket;
+            if socket.timestamp() || socket.timestamp_ns() {
+                // The timestamp is taken when the packet is delivered to the
+                // caller, not when it arrived at the device; queueing delay is
+                // therefore part of the value. Arrival-time stamping would
+                // have to live in the network stack (smoltcp).
+                let elapsed = SystemTime::now()
+                    .duration_since(&SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let sec = elapsed.as_secs() as i64;
+                let nsec = elapsed.subsec_nanos() as i64;
+                let mut messages = Vec::new();
+                if socket.timestamp() {
+                    messages.push(ControlMessage::Socket(SocketControlMessage::Timestamp(
+                        CTimeval {
+                            sec,
+                            usec: nsec / 1000,
+                        },
+                    )));
+                }
+                if socket.timestamp_ns() {
+                    messages.push(ControlMessage::Socket(SocketControlMessage::TimestampNs(
+                        CTimespec { sec, nsec },
+                    )));
+                }
+                messages
+            } else {
+                Vec::new()
+            }
+        };
 
-        let message_header = MessageHeader::new(Some(peer_addr), Vec::new());
+        let message_header = MessageHeader::new(Some(peer_addr), control_messages);
 
         Ok((output, message_header))
     }
