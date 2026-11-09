@@ -78,15 +78,15 @@ pub fn sys_clock_getres(
 /// Returns the resolution (precision) of the clock specified by `clockid`.
 ///
 /// The coarse clocks (`CLOCK_REALTIME_COARSE`/`CLOCK_MONOTONIC_COARSE`) are
-/// updated once per system timer tick (see `ostd::timer::TIMER_FREQ`, 1000 Hz),
-/// so their resolution is one tick (1 ms). The remaining supported clocks,
-/// including CPU clocks, read a nanosecond-granular clocksource.
+/// updated once per system timer tick (see `ostd::timer::TIMER_FREQ`), so their
+/// resolution is one tick. The remaining supported clocks, including CPU
+/// clocks, read a nanosecond-granular clocksource.
 fn read_clock_resolution(clockid: clockid_t) -> Result<Duration> {
     if clockid >= 0 {
         let clock_id = ClockId::try_from(clockid)?;
         let resolution = match clock_id {
             ClockId::CLOCK_REALTIME_COARSE | ClockId::CLOCK_MONOTONIC_COARSE => {
-                Duration::from_millis(1)
+                Duration::from_nanos(1_000_000_000 / ostd::timer::TIMER_FREQ)
             }
             _ => Duration::from_nanos(1),
         };
