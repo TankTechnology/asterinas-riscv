@@ -26,8 +26,8 @@ use crate::{
             options::{Error as SocketError, SocketOption, macros::sock_option_mut},
             private::SocketPrivate,
             util::{
-                CTimespec, CTimeval, ControlMessage, MessageHeader, RecvFlags, RecvOutput,
-                SendFlags, SocketAddr, SocketControlMessage,
+                ControlMessage, MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
+                SocketControlMessage,
                 datagram_common::{Bound, Inner, select_remote_and_bind},
                 options::{
                     GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
@@ -37,7 +37,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
-    time::SystemTime,
+    time::{SystemTime, suseconds_t, time_t, timespec_t, timeval_t},
     util::{MultiRead, MultiWrite, net::SockType},
 };
 
@@ -297,23 +297,21 @@ impl Socket for DatagramSocket {
                 let elapsed = SystemTime::now()
                     .duration_since(&SystemTime::UNIX_EPOCH)
                     .unwrap_or_default();
-                let sec = elapsed.as_secs() as i64;
-                let nsec = elapsed.subsec_nanos() as i64;
-                let mut messages = Vec::new();
-                if socket.timestamp() {
-                    messages.push(ControlMessage::Socket(SocketControlMessage::Timestamp(
-                        CTimeval {
-                            sec,
-                            usec: nsec / 1000,
-                        },
-                    )));
-                }
-                if socket.timestamp_ns() {
-                    messages.push(ControlMessage::Socket(SocketControlMessage::TimestampNs(
-                        CTimespec { sec, nsec },
-                    )));
-                }
-                messages
+                let sec = elapsed.as_secs() as time_t;
+                // Like Linux, a socket with both options set reports the
+                // nanosecond variant only, so the caller sees one cmsg.
+                let message = if socket.timestamp_ns() {
+                    SocketControlMessage::TimestampNs(timespec_t {
+                        sec,
+                        nsec: elapsed.subsec_nanos() as i64,
+                    })
+                } else {
+                    SocketControlMessage::Timestamp(timeval_t {
+                        sec,
+                        usec: elapsed.subsec_micros() as suseconds_t,
+                    })
+                };
+                vec![ControlMessage::Socket(message)]
             } else {
                 Vec::new()
             }

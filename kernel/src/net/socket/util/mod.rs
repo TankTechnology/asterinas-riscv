@@ -14,9 +14,7 @@ mod socket_timeout;
 pub use linger_option::LingerOption;
 pub use message_flags::{RecvFlags, SendFlags};
 pub(super) use message_header::CControlHeader;
-pub use message_header::{
-    CTimespec, CTimeval, ControlMessage, MessageHeader, SocketControlMessage,
-};
+pub use message_header::{ControlMessage, MessageHeader, SocketControlMessage};
 pub(super) use port_privilege::check_port_privilege;
 pub use recv_output::RecvOutput;
 pub use shutdown_cmd::SockShutdownCmd;
