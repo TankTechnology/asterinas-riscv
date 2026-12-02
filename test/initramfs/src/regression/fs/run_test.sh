@@ -160,6 +160,7 @@ echo "All mount bind file test passed."
 ./statx/btime
 
 ./symlink/symlink
+./symlink/openat2_links
 
 ./sync/sync
 
