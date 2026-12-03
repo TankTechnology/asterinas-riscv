@@ -60,8 +60,13 @@ impl FrameAllocOptions {
 
         if self.zeroed {
             let addr = paddr_to_vaddr(frame.paddr()) as *mut u8;
-            // SAFETY: The newly allocated frame is guaranteed to be valid.
-            unsafe { core::ptr::write_bytes(addr, 0, PAGE_SIZE) }
+            // SAFETY: The allocator returned a page-aligned, exclusively owned RAM frame.
+            unsafe {
+                #[cfg(target_arch = "riscv64")]
+                crate::arch::mm::__riscv_zero_frame(addr);
+                #[cfg(not(target_arch = "riscv64"))]
+                core::ptr::write_bytes(addr, 0, PAGE_SIZE);
+            }
         }
 
         Ok(frame)

@@ -5,6 +5,7 @@ use core::ops::Range;
 use spin::Once;
 pub(crate) use util::{
     __atomic_cmpxchg_fallible, __atomic_load_fallible, __memcpy_fallible, __memset_fallible,
+    __riscv_zero_frame,
 };
 
 use crate::{
