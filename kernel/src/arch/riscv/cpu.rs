@@ -20,8 +20,8 @@ pub(crate) fn elf_hwcap() -> u64 {
 
     // OSTD uses the Linux A-through-Z bit positions for these extensions.
     // Vector registers require additional context-switch and signal-frame support.
-    (Isa::I | Isa::M | Isa::A | Isa::F | Isa::D | Isa::C)
-        .iter()
+    [Isa::I, Isa::M, Isa::A, Isa::F, Isa::D, Isa::C]
+        .into_iter()
         .filter(|&extension| has_extensions(extension))
         .fold(0, |bits, extension| bits | extension.bits() as u64)
 }
