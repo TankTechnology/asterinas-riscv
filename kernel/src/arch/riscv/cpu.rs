@@ -14,6 +14,18 @@ use crate::{
     vm::{perms::VmPerms, vmar::PageFaultInfo},
 };
 
+/// Single-letter ISA extensions usable by an RV64 userspace process on every hart.
+pub(crate) fn elf_hwcap() -> u64 {
+    use ostd::arch::cpu::extension::{IsaExtensions as Isa, has_extensions};
+
+    // OSTD uses the Linux A-through-Z bit positions for these extensions.
+    // Vector registers require additional context-switch and signal-frame support.
+    (Isa::I | Isa::M | Isa::A | Isa::F | Isa::D | Isa::C)
+        .iter()
+        .filter(|&extension| has_extensions(extension))
+        .fold(0, |bits, extension| bits | extension.bits() as u64)
+}
+
 impl LinuxAbi for UserContext {
     fn syscall_num(&self) -> usize {
         self.a7()

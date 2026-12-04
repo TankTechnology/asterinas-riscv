@@ -55,6 +55,19 @@ FN_TEST(clock_tick_frequency)
 }
 END_TEST()
 
+#if defined(__riscv) && __riscv_xlen == 64
+FN_TEST(rv64_elf_hardware_capabilities)
+{
+	/* This riscv64gc userspace requires I, M, A, F, D and C. */
+	const char *letters = "IMAFDC";
+	unsigned long required = 0;
+	for (const char *c = letters; *c; c++)
+		required |= 1UL << (*c - 'A');
+	TEST_RES(getauxval(AT_HWCAP), (_ret & required) == required);
+}
+END_TEST()
+#endif
+
 static double idle_seconds(void)
 {
 	FILE *file = CHECK_WITH(fopen("/proc/uptime", "r"), _ret != NULL);

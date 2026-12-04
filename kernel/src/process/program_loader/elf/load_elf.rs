@@ -466,6 +466,8 @@ fn init_aux_vec(
 
     aux_vec.set(AuxKey::AT_PAGESZ, PAGE_SIZE as _);
     aux_vec.set(AuxKey::AT_CLKTCK, time::USER_HZ);
+    #[cfg(target_arch = "riscv64")]
+    aux_vec.set(AuxKey::AT_HWCAP, crate::arch::cpu::elf_hwcap());
 
     let Some(ph_vaddr) = elf_map_range.relocated_addr_of(elf.find_vaddr_of_phdrs()?) else {
         return_errno_with_message!(
