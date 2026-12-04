@@ -38,6 +38,15 @@ FN_SETUP(create_mount_dirs)
 }
 END_SETUP()
 
+FN_TEST(mount_rejects_non_block_sources)
+{
+	TEST_ERRNO(mount("/dev/zero", PRIMARY_MOUNT, "ext2", MS_RDONLY, NULL),
+		   ENOTBLK);
+	TEST_ERRNO(mount(SECONDARY_MOUNT, PRIMARY_MOUNT, "ext2", MS_RDONLY, NULL),
+		   ENOTBLK);
+}
+END_TEST()
+
 FN_TEST(mounts_of_same_block_device_share_filesystem)
 {
 	const char *payload = "shared ext2 instance";

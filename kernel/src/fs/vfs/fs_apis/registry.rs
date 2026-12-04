@@ -10,6 +10,7 @@ use spin::Once;
 
 use crate::{
     fs::{
+        file::InodeType,
         fs_impls::sysfs,
         vfs::{
             file_system::{FileSystem, FsFlags},
@@ -164,8 +165,8 @@ impl<'a> FsCreationCtx<'a> {
             .read()
             .lookup(&fs_path)?;
 
-        if !path.type_().is_device() {
-            return_errno_with_message!(Errno::ENODEV, "the path is not a device file");
+        if path.type_() != InodeType::BlockDevice {
+            return_errno_with_message!(Errno::ENOTBLK, "the mount source is not a block device");
         }
         let id = path.metadata()?.self_dev_id;
 
