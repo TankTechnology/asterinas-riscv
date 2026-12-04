@@ -1,0 +1,45 @@
+{
+  "qemu": {
+    "editor": "Code - OSS",
+    "versionCode": "1.143.0",
+    "upstreamCommit": "2d0b7506a36c1d6db9a466440131a8e01eab2289",
+    "architecture": "riscv64",
+    "extension": "rust-lang.rust-analyzer",
+    "version": "0.3.2228",
+    "active": true,
+    "fromLine": 2,
+    "definitionCursorLine": 1,
+    "saved": true,
+    "terminalCargoTest": "1 passed"
+  },
+  "megrez": {
+    "editor": "Code - OSS",
+    "versionCode": "1.143.0",
+    "upstreamCommit": "2d0b7506a36c1d6db9a466440131a8e01eab2289",
+    "architecture": "riscv64",
+    "extension": "rust-lang.rust-analyzer",
+    "version": "0.3.2228",
+    "active": true,
+    "fromLine": 2,
+    "definitionCursorLine": 1,
+    "saved": true,
+    "terminalCargoTest": "1 passed",
+    "gui_user": 1000,
+    "display": ":0",
+    "render_seccomp": "2",
+    "render_no_new_privs": "1",
+    "separate_namespaces": [
+      "user",
+      "pid",
+      "net"
+    ],
+    "terminal_exit": 0,
+    "normal_return_to_default": true
+  },
+  "kernel": {
+    "candidate_source": "1bb34ba3aa7570e325aa055f31176e9a875c876a",
+    "base": "583a7e2289c733db17600a187664fcaaa62f99f6",
+    "image_sha256": "e9febb5a8f49f80df08d7b921c75a71f36dba83ef7341d888ed9b016b0c8f463",
+    "default_image_sha256": "6142073afdb1d632c60b0d258d40c8c01073ff3d3fd7cfb2d3f1355e660e2bfe"
+  }
+}

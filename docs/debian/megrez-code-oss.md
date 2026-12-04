@@ -1,0 +1,76 @@
+# Code - OSS on the Milk-V Megrez
+
+The board compiled the 28 desktop, bootstrap and preload entry points from
+[microsoft/vscode 1.143.0](https://github.com/microsoft/vscode/commit/2d0b7506a36c1d6db9a466440131a8e01eab2289).
+The build uses the Debian riscv64 userspace and the upstream project's esbuild version.
+The Electron 43.7.3 runtime, native Node modules and built-in extensions come from VSCodium 1.143.17232.
+The upstream Electron target is 43.7.7. This recipe builds the English workbench.
+
+## Kernel and acceptance status, December 4, 2026
+
+| Kernel image (SHA-256 prefix) | Result |
+|---|---|
+| Board default `6142073a` | Native build and CLI pass. The graphical launch exits with Electron's `No usable sandbox!`. |
+| Trial `e9febb5a` | On both QEMU and physical Megrez, rust-analyzer activated, Go to Definition moved from line 2 to line 1, the editor saved the file, and the integrated terminal passed one offline Cargo test. |
+
+On the physical display the app ran as UID 1000.
+Its renderer used seccomp filter mode, NoNewPrivs and separate user, PID and network namespaces.
+The board returned to its default entry by timer. Three SSH connections, Firefox and Debian HTTPS succeeded after reboot.
+Starting the application from an installed menu entry on a promoted stable kernel remains an open acceptance step.
+The [recorded results](../../tools/riscv/apps/code-oss/acceptance-megrez.json) identify the source tree and both kernel images.
+
+The Git branch `release/megrez-code-oss-candidate` names the tested kernel source snapshot
+`1bb34ba3aa7570e325aa055f31176e9a875c876a`, based on `583a7e2289`.
+To inspect the kernel and its regression tests, use
+`git diff 583a7e2289 1bb34ba3aa -- kernel test tools/riscv/nsmatrix`.
+The snapshot reconstructs the frozen patch whose SHA-256 is
+`3f4419566725f726b8bb8aba27441431de8984b490152e893629f023646f960f`.
+The acceptance results describe this specific candidate image.
+
+## Reproduce the application build
+
+Run the following in the ordinary user's board session with Python 3.12 or newer and GNU coreutils.
+Use the absolute path to this repository's tools in `recipe`.
+The tested board already has the unpacked runtime at `/data/apps/vscodium-1.143.17232`.
+For a fresh board, the [upstream riscv64 runtime archive](https://github.com/VSCodium/vscodium/releases/download/1.143.17232/VSCodium-linux-riscv64-1.143.17232.tar.gz)
+has SHA-256 `afee6330c093e80477a2495acb33926dd3579014a5e6728ab72f031d8c33ed81`.
+Use `--runtime /absolute/path` with the builder for a different unpack location.
+Keep the unpacked runtime available after building.
+
+```sh
+recipe=/absolute/path/to/tools/riscv/apps/code-oss
+workspace=/data/workspaces/code-oss-2d0b7506
+mkdir -p "$workspace/npm-tar"
+cd "$workspace"
+curl -fL https://codeload.github.com/microsoft/vscode/tar.gz/2d0b7506a36c1d6db9a466440131a8e01eab2289 -o source.tar.gz
+curl -fL https://registry.npmjs.org/@esbuild/linux-riscv64/-/linux-riscv64-0.27.2.tgz -o npm-tar/linux-riscv64.tgz
+curl -fL https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.46-46.tgz -o npm-tar/codicons.tgz
+curl -fL https://registry.npmjs.org/minimist/-/minimist-1.2.8.tgz -o npm-tar/minimist.tgz
+nice -n 10 python3 "$recipe/build.py"
+install -m 0755 "$recipe/run-code-oss" "$workspace/run-code-oss"
+```
+
+A workspace with the four cached inputs can start at the Python command.
+The builder checks their SHA-256 digests and places each new build in a separate directory.
+It copies runtime dependencies inside the app so Electron can resolve modules and themes relative to the application root.
+It publishes `selected-build` once packaging finishes.
+The integration check ran riscv64 esbuild under QEMU user-mode on the development host.
+All 314 regular files in the original board-built application archive matched byte for byte,
+including 29 JavaScript files.
+Allow the board's filesystem to finish writing the many small files before rebooting.
+
+## Launch and check Rust editing
+
+The tested Rust profile uses `/data/apps/megrez-rust-1.85.1/bin` for cargo, rustc and rust-analyzer,
+and the installed `rust-lang.rust-analyzer` 0.3.2228 extension in
+`/data/asterinas-development/users/$(id -u)/vscodium-rust/extensions`.
+On the provisioned board with the candidate kernel, run from the graphical session:
+
+```sh
+"$workspace/run-code-oss" /path/to/your/project
+```
+
+For the automated check, run `"$recipe/check-workbench.sh" "$workspace"` as the same user.
+It creates a fresh Rust project and editor profile under the Rust profile's `acceptance.*` directory,
+trusts that test directory, and uses the workbench's definition command and integrated terminal.
+It prints the session path containing the result, cursor trace and Cargo output.

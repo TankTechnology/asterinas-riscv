@@ -1,0 +1,15 @@
+{
+  "rust-analyzer.server.path": "/data/apps/megrez-rust-1.85.1/bin/rust-analyzer",
+  "extensions.autoUpdate": false,
+  "terminal.integrated.env.linux": {
+    "PATH": "/data/apps/megrez-rust-1.85.1/bin:${env:PATH}"
+  },
+  "terminal.integrated.profiles.linux": {
+    "Debian Rust": {
+      "path": "/bin/bash",
+      "args": []
+    }
+  },
+  "terminal.integrated.defaultProfile.linux": "Debian Rust",
+  "editor.experimental.asyncTokenization": false
+}
