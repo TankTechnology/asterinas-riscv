@@ -35,6 +35,28 @@ The snapshot reconstructs the frozen patch whose SHA-256 is
 `3f4419566725f726b8bb8aba27441431de8984b490152e893629f023646f960f`.
 The acceptance results describe this specific candidate image.
 
+## Boot diagnosis on December 5
+
+Two additional physical boots used the same trial kernel and initramfs as the
+menu trial. Each reached the desktop and responded to the Firefox Marionette
+probe. With a host monotonic clock starting at the U-Boot `printenv bootcmd`
+command, the desktop marker arrived at 29.221 s with a watchdog message every
+three kicks and at 30.010 s with the original quiet settings. These runs
+checked boot and recovery. The editor and Cargo results above are from December 4.
+
+The failed run had no per-read host timestamps. The host recorded 49.624 s
+from parking U-Boot until it detected the next firmware boot. Aligning each
+of two quiet successful boots at the first submitted TCP data message (the
+last line of the failed boot) gives estimated remaining intervals of 30.712 s
+and 30.576 s. The same board previously reset about 31 s after a deliberate
+stop in watchdog feeding. The true silent interval and the reason for the
+restart remain unknown. The TCP message occurred on healthy boots as well.
+
+For the next candidate window, the serial bridge accepts `--rx-timing PATH`
+to index each received block by host monotonic time, byte offset and length.
+Timestamp a complete line at the block containing its final byte. This works
+with the ordinary quiet boot settings. The board's default remains `6142073a`.
+
 ## Reproduce the application build
 
 Run the following in the ordinary user's board session with Python 3.12 or newer and GNU coreutils.

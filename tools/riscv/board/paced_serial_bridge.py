@@ -18,6 +18,8 @@ Options:
     --baud 115200     line rate (the board's U-Boot uses 115200 8N1)
     --char-delay 0.008  seconds between transmitted characters
     --no-timestamps   log received bytes without a timestamp prefix
+    --rx-timing PATH  save raw RX bytes and index each read in a new TSV file
+                      (host monotonic nanoseconds, raw log offset, byte count)
 
 Exit with Ctrl-] (0x1d), the same key screen uses to detach.
 
@@ -27,6 +29,7 @@ Python 3 interpreter.
 """
 
 import argparse
+from contextlib import ExitStack
 import errno
 import fcntl
 import os
@@ -89,15 +92,17 @@ def make_raw_stdin() -> int:
     return fd
 
 
-def run(port: str, log_path: str, baud: int, char_delay: float, timestamps: bool) -> int:
-    serial_fd = open_exclusive(port, baud)
-    stdin_fd = make_raw_stdin()
-    log = open(log_path, "ab", buffering=0)
-    last_was_newline = True
+def run(port: str, log_path: str, baud: int, char_delay: float, timestamps: bool,
+        rx_timing=None) -> int:
+    with ExitStack() as stack:
+        log = stack.enter_context(open(log_path, "ab", buffering=0))
+        timing = stack.enter_context(open(rx_timing, "x", buffering=1)) if rx_timing else None
+        serial_fd = open_exclusive(port, baud)
+        stack.callback(os.close, serial_fd)
+        stdin_fd = make_raw_stdin()
+        last_was_newline = True
+        print(f"[bridge] {port} @ {baud} 8N1, log -> {log_path}, exit with Ctrl-]", file=sys.stderr)
 
-    print(f"[bridge] {port} @ {baud} 8N1, log -> {log_path}, exit with Ctrl-]", file=sys.stderr)
-
-    try:
         while True:
             ready, _, _ = select.select([serial_fd, stdin_fd], [], [], 1.0)
 
@@ -110,7 +115,12 @@ def run(port: str, log_path: str, baud: int, char_delay: float, timestamps: bool
                         return 1
                     raise
                 if chunk:
-                    if timestamps:
+                    if timing is not None:
+                        received_ns = time.monotonic_ns()
+                        offset = log.tell()
+                        log.write(chunk)
+                        timing.write(f"{received_ns}\t{offset}\t{len(chunk)}\n")
+                    elif timestamps:
                         # Timestamp at the start of each line only, so the
                         # transcript stays readable and still comparable.
                         for byte in chunk:
@@ -132,9 +142,6 @@ def run(port: str, log_path: str, baud: int, char_delay: float, timestamps: bool
                         return 0
                     os.write(serial_fd, bytes([byte]))
                     time.sleep(char_delay)
-    finally:
-        log.close()
-        os.close(serial_fd)
 
 
 def main() -> int:
@@ -153,12 +160,16 @@ def main() -> int:
         action="store_true",
         help="log received bytes without per-line timestamps",
     )
+    parser.add_argument(
+        "--rx-timing", metavar="PATH",
+        help="index raw RX reads in a new TSV (monotonic ns, log offset, bytes); disables log prefixes",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.port):
         print(f"[bridge] {args.port} does not exist; plug the USB-UART in", file=sys.stderr)
         return 2
-    return run(args.port, args.log, args.baud, args.char_delay, not args.no_timestamps)
+    return run(args.port, args.log, args.baud, args.char_delay, not args.no_timestamps, args.rx_timing)
 
 
 if __name__ == "__main__":
