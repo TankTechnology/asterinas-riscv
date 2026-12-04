@@ -16,7 +16,15 @@ The upstream Electron target is 43.7.7. This recipe builds the English workbench
 On the physical display the app ran as UID 1000.
 Its renderer used seccomp filter mode, NoNewPrivs and separate user, PID and network namespaces.
 The board returned to its default entry by timer. Three SSH connections, Firefox and Debian HTTPS succeeded after reboot.
-Starting the application from an installed menu entry on a promoted stable kernel remains an open acceptance step.
+On a later hardware trial the desktop user launched the installed entry in their normal profile,
+edited and saved a file, closed the window, reopened it in a new process,
+appended to the existing text and saved again.
+A separate mouse click on **Development → Code - OSS** in LXPanel opened another native window.
+The two observed window closes took 13.65 s and 13.44 s.
+An earlier 12 s close deadline expired after the edit was already saved.
+Another boot returned to firmware before reaching the desktop;
+its last kernel message was at 9.028 s and the reset cause remains undetermined.
+Daily use on the default kernel still requires a stable release with sandbox support.
 The [recorded results](../../tools/riscv/apps/code-oss/acceptance-megrez.json) identify the source tree and both kernel images.
 
 The Git branch `release/megrez-code-oss-candidate` names the tested kernel source snapshot
@@ -48,6 +56,8 @@ curl -fL https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.46-46.tgz -o
 curl -fL https://registry.npmjs.org/minimist/-/minimist-1.2.8.tgz -o npm-tar/minimist.tgz
 nice -n 10 python3 "$recipe/build.py"
 install -m 0755 "$recipe/run-code-oss" "$workspace/run-code-oss"
+install -d "$HOME/.local/share/applications"
+install -m 0644 "$recipe/megrez-code-oss.desktop" "$HOME/.local/share/applications/"
 ```
 
 A workspace with the four cached inputs can start at the Python command.
@@ -64,7 +74,8 @@ Allow the board's filesystem to finish writing the many small files before reboo
 The tested Rust profile uses `/data/apps/megrez-rust-1.85.1/bin` for cargo, rustc and rust-analyzer,
 and the installed `rust-lang.rust-analyzer` 0.3.2228 extension in
 `/data/asterinas-development/users/$(id -u)/vscodium-rust/extensions`.
-On the provisioned board with the candidate kernel, run from the graphical session:
+The application menu entry **Code - OSS** uses the workspace path and runtime icon shown above.
+On the provisioned board with the candidate kernel you can also open a project from the graphical session:
 
 ```sh
 "$workspace/run-code-oss" /path/to/your/project
