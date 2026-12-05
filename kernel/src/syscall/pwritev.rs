@@ -152,6 +152,16 @@ fn do_sys_writev(
         return Ok(0);
     }
 
+    if let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
+    {
+        let len = pipe.write(&mut reader_array, inode.status_flags())?;
+        if len > 0 {
+            fs::vfs::notify::on_modify(&file);
+        }
+        return Ok(len);
+    }
+
     if let Some(socket) = file.as_socket() {
         let supports_partial_send = socket.supports_partial_send();
         if !supports_partial_send {

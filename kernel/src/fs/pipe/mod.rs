@@ -20,13 +20,17 @@ use crate::prelude::*;
 pub static PIPE_MAX_SIZE: AtomicUsize = AtomicUsize::new(1024 * 1024);
 
 /// Sets [`PIPE_MAX_SIZE`], rejecting values Linux would refuse.
-pub fn set_pipe_max_size(value: usize) -> Result<()> {
-    // Linux caps the value at 2^31 - 1 bytes.
-    if value > (1 << 30) {
-        return_errno_with_message!(Errno::EINVAL, "the pipe size limit is too large");
-    }
-    PIPE_MAX_SIZE.store(value, Ordering::Relaxed);
+pub fn set_pipe_max_size(value: u32) -> Result<()> {
+    PIPE_MAX_SIZE.store(round_pipe_size(value as usize)?, Ordering::Relaxed);
     Ok(())
+}
+
+/// Rounds a pipe capacity to a power of two in the inclusive range PAGE_SIZE..=2 GiB.
+fn round_pipe_size(value: usize) -> Result<usize> {
+    if value > (1 << 31) {
+        return_errno_with_message!(Errno::EINVAL, "the requested pipe size is too large");
+    }
+    Ok(value.max(PAGE_SIZE).next_power_of_two())
 }
 
 mod anon_pipe;

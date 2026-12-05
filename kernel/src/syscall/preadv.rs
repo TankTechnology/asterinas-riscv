@@ -154,6 +154,17 @@ fn do_sys_readv(
 
     let user_space = ctx.user_space();
     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    if !writer_array.writers_mut().is_empty()
+        && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
+    {
+        let len = pipe.read(&mut writer_array, inode.status_flags())?;
+        if len > 0 {
+            fs::vfs::notify::on_access(&file);
+        }
+        return Ok(len);
+    }
+
     if let Some(socket) = file.as_socket() {
         let _ = writer_array.prefault(&user_space, socket.max_recv_len().unwrap_or(usize::MAX))?;
         let read_len = read_socket(socket, &mut writer_array)?;

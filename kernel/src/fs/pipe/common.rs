@@ -5,7 +5,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ostd::sync::WaitQueue;
+use ostd::{mm::io::util::HasVmReaderWriter, sync::WaitQueue};
 
 use crate::{
     events::IoEvents,
@@ -16,16 +16,23 @@ use crate::{
     },
     prelude::*,
     process::{
-        posix_thread::AsPosixThread,
+        UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::{AsPosixThread, PosixThread},
         signal::{
             PollHandle, Pollable,
             constants::SIGPIPE,
             signals::user::{UserSignal, UserSignalKind},
         },
     },
+    security::lsm::hooks as lsm_hooks,
+    thread::Thread,
     util::{
+        MultiRead, MultiWrite,
         ioctl::{RawIoctl, dispatch_ioctl},
-        ring_buffer::{ConsumerU8Ext, ProducerU8Ext, RbConsumer, RbProducer, RingBuffer},
+        ring_buffer::{
+            ConsumerU8Ext, ProducerU8Ext, RbConsumer, RbProducer, RingBuffer, RingBufferU8Ext,
+        },
     },
 };
 
@@ -45,26 +52,55 @@ impl PipeHandle {
     }
 
     /// Resizes the pipe buffer and returns the new capacity.
-    pub(crate) fn resize_buffer(&self, requested: usize) -> Result<usize> {
-        self.inner.resize(requested)
+    pub(crate) fn resize_buffer(&self, requested: usize, ctx: &Context) -> Result<usize> {
+        self.inner.resize(requested, ctx)
     }
 
     fn new(inner: Arc<PipeObj>, access_mode: AccessMode) -> Box<Self> {
         Box::new(Self { inner, access_mode })
     }
 
-    fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
-        // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
-        debug_assert!(self.access_mode.is_readable());
+    pub(crate) fn read(&self, writer: &mut dyn MultiWrite, flags: StatusFlags) -> Result<usize> {
+        if !self.access_mode.is_readable() {
+            return_errno_with_message!(Errno::EBADF, "the pipe is not opened readable");
+        }
+        if writer.is_empty() {
+            return Ok(0);
+        }
 
-        self.inner.reader.try_read(writer)
+        if flags.contains(StatusFlags::O_NONBLOCK) {
+            self.inner.reader.try_read(writer)
+        } else {
+            self.wait_events(IoEvents::IN, None, || self.inner.reader.try_read(writer))
+        }
     }
 
-    fn try_write(&self, reader: &mut VmReader) -> Result<usize> {
-        // `InodeHandle` checks the access mode before calling methods in `PerOpenFileOps`.
-        debug_assert!(self.access_mode.is_writable());
+    pub(crate) fn write(&self, reader: &mut dyn MultiRead, flags: StatusFlags) -> Result<usize> {
+        if !self.access_mode.is_writable() {
+            return_errno_with_message!(Errno::EBADF, "the pipe is not opened writable");
+        }
+        if reader.is_empty() {
+            return Ok(0);
+        }
 
-        self.inner.writer.try_write(reader)
+        let packet = flags.contains(StatusFlags::O_DIRECT);
+        let mut total = 0;
+        loop {
+            let mut try_write = || self.inner.try_write(reader, packet);
+            let result = if flags.contains(StatusFlags::O_NONBLOCK) {
+                try_write()
+            } else {
+                self.wait_events(IoEvents::OUT, None, try_write)
+            };
+            match result {
+                Ok(n) => total += n,
+                Err(_) if total != 0 => return Ok(total),
+                Err(err) => return Err(err),
+            }
+            if !packet || reader.is_empty() {
+                return Ok(total);
+            }
+        }
     }
 
     fn bytes_to_read(&self) -> usize {
@@ -113,17 +149,7 @@ impl FileOps for PipeHandle {
         writer: &mut VmWriter,
         status_flags: StatusFlags,
     ) -> Result<usize> {
-        if !writer.has_avail() {
-            // Even the peer endpoint has been closed, reading an empty buffer is
-            // still fine.
-            return Ok(0);
-        }
-
-        if status_flags.contains(StatusFlags::O_NONBLOCK) {
-            self.try_read(writer)
-        } else {
-            self.wait_events(IoEvents::IN, None, || self.try_read(writer))
-        }
+        self.read(writer, status_flags)
     }
 
     fn write_at(
@@ -132,17 +158,7 @@ impl FileOps for PipeHandle {
         reader: &mut VmReader,
         status_flags: StatusFlags,
     ) -> Result<usize> {
-        if !reader.has_remain() {
-            // Even the peer endpoint has been closed, writing an empty buffer is
-            // still fine.
-            return Ok(0);
-        }
-
-        if status_flags.contains(StatusFlags::O_NONBLOCK) {
-            self.try_write(reader)
-        } else {
-            self.wait_events(IoEvents::OUT, None, || self.try_write(reader))
-        }
+        self.write(reader, status_flags)
     }
 }
 
@@ -170,8 +186,9 @@ impl PerOpenFileOps for PipeHandle {
     }
 
     fn settable_status_flags(&self) -> SettableStatusFlags {
-        // TODO: Support "packet" mode for pipes then `O_DIRECT` can be supported.
-        SettableStatusFlags::minimal().with_o_async()
+        SettableStatusFlags::minimal()
+            .with_o_async()
+            .with_o_direct()
     }
 }
 
@@ -213,6 +230,9 @@ impl Pipe {
         access_mode: AccessMode,
         status_flags: StatusFlags,
     ) -> Result<Box<dyn PerOpenFileOps>> {
+        if status_flags.contains(StatusFlags::O_DIRECT) {
+            return_errno_with_message!(Errno::EINVAL, "cannot open a named FIFO with O_DIRECT");
+        }
         self.open_handle(access_mode, status_flags, true)
     }
 
@@ -232,10 +252,8 @@ impl Pipe {
         status_flags: StatusFlags,
         is_named_pipe: bool,
     ) -> Result<Box<dyn PerOpenFileOps>> {
-        check_status_flags(status_flags)?;
-
         let mut pipe = self.pipe.lock();
-        let pipe_obj = pipe.get_or_create_pipe_obj();
+        let pipe_obj = pipe.get_or_create_pipe_obj()?;
 
         let handle = match access_mode {
             AccessMode::O_RDONLY => {
@@ -307,24 +325,6 @@ impl Pipe {
     }
 }
 
-pub(in crate::fs) fn check_status_flags(status_flags: StatusFlags) -> Result<()> {
-    if status_flags.contains(StatusFlags::O_DIRECT) {
-        // TODO: Support "packet" mode for pipes.
-        //
-        // The `O_DIRECT` flag indicates that the pipe should operate in "packet" mode.
-        // "O_DIRECT .. Older kernels that do not support this flag will indicate this via an
-        // EINVAL error."
-        //
-        // See <https://man7.org/linux/man-pages/man2/pipe.2.html>.
-        return_errno_with_message!(Errno::EINVAL, "the `O_DIRECT` flag is not supported");
-    }
-
-    // TODO: Setting most of the other flags will succeed on Linux, but their effects need to be
-    // validated.
-
-    Ok(())
-}
-
 struct PipeObj {
     reader: PipeReader,
     writer: PipeWriter,
@@ -333,19 +333,52 @@ struct PipeObj {
 }
 
 impl PipeObj {
-    fn new() -> Arc<Self> {
-        let (reader, writer) = new_pair();
-        Arc::new(Self {
+    fn new() -> Result<Arc<Self>> {
+        let (reader, writer) = new_pair()?;
+        Ok(Arc::new(Self {
             reader,
             writer,
             num_reader: AtomicUsize::new(0),
             num_writer: AtomicUsize::new(0),
-        })
+        }))
+    }
+
+    fn try_write(&self, reader: &mut dyn MultiRead, packet: bool) -> Result<usize> {
+        let write = || {
+            if packet {
+                let mut buffer = self.reader.consumer.lock();
+                return buffer.write_packet(&mut self.writer.producer.lock(), reader);
+            }
+
+            let mut producer = self.writer.producer.lock();
+            if reader.sum_lens() <= PIPE_BUF && producer.free_len() < reader.sum_lens() {
+                // No sufficient space for an atomic write
+                return Ok(0);
+            }
+            producer.write_fallible(reader)
+        };
+
+        let res = self.writer.state.write_with(write);
+        if res.is_ok() {
+            self.writer.state.notify_write();
+        }
+        if res.is_err_and(|e| e.error() == Errno::EPIPE)
+            && let Some(posix_thread) = current_thread!().as_posix_thread()
+        {
+            posix_thread.enqueue_signal(Box::new(UserSignal::new(
+                SIGPIPE,
+                UserSignalKind::Kill,
+                posix_thread.process().pid(),
+                posix_thread.credentials().ruid(),
+            )));
+        }
+
+        res
     }
 
     /// Returns the capacity of the ring buffer in bytes (`F_GETPIPE_SZ`).
     fn capacity(&self) -> usize {
-        self.reader.consumer.lock().capacity()
+        self.reader.consumer.lock().bytes.capacity()
     }
 
     /// Replaces the ring buffer with one of `requested` bytes, preserving the
@@ -353,25 +386,26 @@ impl PipeObj {
     ///
     /// The size is rounded up to a power of two, which the ring buffer
     /// requires and which matches Linux's page-based rounding.
-    fn resize(&self, requested: usize) -> Result<usize> {
-        let new_capacity = requested
-            .max(PAGE_SIZE)
-            .checked_next_power_of_two()
-            .ok_or_else(|| {
-                Error::with_message(Errno::EINVAL, "the requested pipe size is too large")
-            })?;
+    fn resize(&self, requested: usize, ctx: &Context) -> Result<usize> {
+        let new_capacity = super::round_pipe_size(requested)?;
 
-        // Reading and writing take only one of these locks at a time, so
-        // holding both here is the same discipline as a concurrent reader and
-        // writer and cannot deadlock with them.
+        // Packet writes and resizing both lock the consumer before the producer.
         let mut consumer = self.reader.consumer.lock();
         let mut producer = self.writer.producer.lock();
 
-        if new_capacity == consumer.capacity() {
+        if new_capacity == consumer.bytes.capacity() {
             return Ok(new_capacity);
         }
 
-        let buffered = consumer.len();
+        // Shrinking remains permitted when a limit was lowered after creation.
+        // Check against the current capacity while both endpoints are locked.
+        if new_capacity > consumer.bytes.capacity()
+            && new_capacity > super::PIPE_MAX_SIZE.load(Ordering::Relaxed)
+        {
+            check_pipe_size_privilege(ctx.posix_thread)?;
+        }
+
+        let buffered = consumer.bytes.len();
         if new_capacity < buffered {
             return_errno_with_message!(
                 Errno::EBUSY,
@@ -379,26 +413,35 @@ impl PipeObj {
             );
         }
 
-        let mut data = alloc::vec![0u8; buffered];
-        if buffered > 0 {
-            let mut writer = VmWriter::from(data.as_mut_slice()).to_fallible();
-            let read = consumer.read_fallible(&mut writer)?;
-            debug_assert_eq!(read, buffered);
-        }
-
         let Some((new_producer, new_consumer)) =
             RingBuffer::try_new(new_capacity).map(|buffer| buffer.split())
         else {
             return_errno_with_message!(Errno::ENOMEM, "cannot allocate the new pipe buffer");
         };
-        *consumer = new_consumer;
-        *producer = new_producer;
-
+        // Preserve the old ring until allocation and copying have both succeeded.
+        // In particular, ENOMEM must not consume the pipe's existing contents.
         if buffered > 0 {
-            let mut reader = VmReader::from(data.as_slice()).to_fallible();
-            let written = producer.write_fallible(&mut reader)?;
-            debug_assert_eq!(written, buffered);
+            let mut writer = new_producer.segment().writer().to_fallible();
+            let head = consumer.bytes.head();
+            let copied = consumer
+                .bytes
+                .ring_buffer()
+                .pick_fallible(head..head + Wrapping(buffered), &mut writer)?;
+            debug_assert_eq!(copied, buffered);
         }
+        new_producer.commit_write(buffered);
+        let old_head = consumer.bytes.head();
+        for packet in &mut consumer.packets {
+            packet.start -= old_head;
+        }
+        consumer.bytes = new_consumer;
+        *producer = new_producer;
+        drop(producer);
+        drop(consumer);
+
+        // Resizing can make a full pipe writable without a read. Invalidate
+        // cached readiness and wake blocked write/poll/epoll callers.
+        self.reader.state.notify_read();
 
         Ok(new_capacity)
     }
@@ -415,15 +458,15 @@ struct PipeInner {
 }
 
 impl PipeInner {
-    fn get_or_create_pipe_obj(&mut self) -> Arc<PipeObj> {
+    fn get_or_create_pipe_obj(&mut self) -> Result<Arc<PipeObj>> {
         if let Some(pipe_obj) = self.pipe_obj.upgrade() {
-            return pipe_obj;
+            return Ok(pipe_obj);
         }
 
-        let pipe_obj = PipeObj::new();
+        let pipe_obj = PipeObj::new()?;
         self.pipe_obj = Arc::downgrade(&pipe_obj);
 
-        pipe_obj
+        Ok(pipe_obj)
     }
 }
 
@@ -445,38 +488,124 @@ const PIPE_BUF: usize = 4096;
 #[cfg(ktest)]
 const PIPE_BUF: usize = 2;
 
-fn new_pair() -> (PipeReader, PipeWriter) {
-    new_pair_with_capacity(DEFAULT_PIPE_BUF_SIZE)
+fn check_pipe_size_privilege(thread: &PosixThread) -> Result<()> {
+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+        UserNamespace::get_init_singleton(),
+        thread,
+        CapSet::SYS_RESOURCE,
+    ))
 }
 
-fn new_pair_with_capacity(capacity: usize) -> (PipeReader, PipeWriter) {
-    let (producer, consumer) = RingBuffer::new(capacity).split();
+fn new_pair() -> Result<(PipeReader, PipeWriter)> {
+    let limit = super::PIPE_MAX_SIZE.load(Ordering::Relaxed);
+    let capacity = if DEFAULT_PIPE_BUF_SIZE > limit
+        && let Some(thread) = Thread::current()
+        && let Some(posix_thread) = thread.as_posix_thread()
+        && check_pipe_size_privilege(posix_thread).is_err()
+    {
+        limit
+    } else {
+        DEFAULT_PIPE_BUF_SIZE
+    };
+    // A smaller default pipe can still make progress when the allocator
+    // cannot find a contiguous run for the normal buffer. Keep two packet
+    // slots when permitted; F_GETPIPE_SZ reports the capacity allocated.
+    let min_capacity = capacity.min(2 * PIPE_BUF);
+    let mut size = capacity;
+    let ring = loop {
+        if let Some(ring) = RingBuffer::try_new(size) {
+            break ring;
+        }
+        if size <= min_capacity {
+            return_errno_with_message!(Errno::ENOMEM, "cannot allocate a pipe buffer");
+        }
+        size /= 2;
+    };
+    let (producer, consumer) = ring.split();
     let (producer_state, consumer_state) =
         Endpoint::new_pair(EndpointState::default(), EndpointState::default());
 
-    (
+    Ok((
         PipeReader::new(consumer, consumer_state),
         PipeWriter::new(producer, producer_state),
-    )
+    ))
+}
+
+/// A packet occupies one PIPE_BUF-sized slot, including its unused tail. This
+/// bounds both the number of outstanding packets and their metadata by pipe
+/// capacity. Ordinary stream writes use the byte ring directly.
+struct Packet {
+    start: Wrapping<usize>,
+    len: usize,
+}
+
+struct ReadBuffer {
+    bytes: RbConsumer<u8>,
+    packets: VecDeque<Packet>,
+    padding: usize,
+}
+
+impl ReadBuffer {
+    fn write_packet(
+        &mut self,
+        producer: &mut RbProducer<u8>,
+        input: &mut dyn MultiRead,
+    ) -> Result<usize> {
+        if producer.free_len() < PIPE_BUF {
+            return Ok(0);
+        }
+        if self.packets.try_reserve(1).is_err() {
+            return_errno_with_message!(Errno::ENOMEM, "cannot reserve pipe packet metadata");
+        }
+        let start = producer.tail();
+        let len = producer.write_fallible_with_max_len(input, PIPE_BUF)?;
+        producer.commit_write(PIPE_BUF - len);
+        self.padding += PIPE_BUF - len;
+        self.packets.push_back(Packet { start, len });
+        Ok(len)
+    }
+
+    fn read(&mut self, output: &mut dyn MultiWrite) -> Result<usize> {
+        let Some(packet) = self.packets.front() else {
+            return self.bytes.read_fallible(output);
+        };
+
+        // A stream prefix can share a read with the following packet. Stop
+        // at that packet's end, even if the caller supplied a larger buffer.
+        let prefix = (packet.start - self.bytes.head()).0;
+        let n = self
+            .bytes
+            .read_fallible_with_max_len(output, prefix + packet.len)?;
+        if n > prefix {
+            self.bytes.skip(PIPE_BUF - (n - prefix));
+            self.padding -= PIPE_BUF - packet.len;
+            self.packets.pop_front();
+        }
+        Ok(n)
+    }
 }
 
 struct PipeReader {
-    consumer: Mutex<RbConsumer<u8>>,
+    consumer: Mutex<ReadBuffer>,
     state: Endpoint<EndpointState>,
 }
 
 impl PipeReader {
     fn new(consumer: RbConsumer<u8>, state: Endpoint<EndpointState>) -> Self {
         Self {
-            consumer: Mutex::new(consumer),
+            consumer: Mutex::new(ReadBuffer {
+                bytes: consumer,
+                packets: VecDeque::new(),
+                padding: 0,
+            }),
             state,
         }
     }
 
-    fn try_read(&self, writer: &mut VmWriter) -> Result<usize> {
+    fn try_read(&self, writer: &mut dyn MultiWrite) -> Result<usize> {
         let read = || {
             let mut consumer = self.consumer.lock();
-            consumer.read_fallible(writer)
+            consumer.read(writer)
         };
 
         let read_len = self.state.read_with(read)?;
@@ -488,7 +617,8 @@ impl PipeReader {
     }
 
     fn buffer_len(&self) -> usize {
-        self.consumer.lock().len()
+        let consumer = self.consumer.lock();
+        consumer.bytes.len() - consumer.padding
     }
 
     fn peer_shutdown(&self) {
@@ -504,7 +634,7 @@ impl PipeReader {
         if self.state.is_peer_shutdown() {
             events |= IoEvents::HUP;
         }
-        if !self.consumer.lock().is_empty() {
+        if !self.consumer.lock().bytes.is_empty() {
             events |= IoEvents::IN;
         }
         events
@@ -529,34 +659,6 @@ impl PipeWriter {
             producer: Mutex::new(producer),
             state,
         }
-    }
-
-    fn try_write(&self, reader: &mut VmReader) -> Result<usize> {
-        let write = || {
-            let mut producer = self.producer.lock();
-            if reader.remain() <= PIPE_BUF && producer.free_len() < reader.remain() {
-                // No sufficient space for an atomic write
-                return Ok(0);
-            }
-            producer.write_fallible(reader)
-        };
-
-        let res = self.state.write_with(write);
-        if res.is_ok() {
-            self.state.notify_write();
-        }
-        if res.is_err_and(|e| e.error() == Errno::EPIPE)
-            && let Some(posix_thread) = current_thread!().as_posix_thread()
-        {
-            posix_thread.enqueue_signal(Box::new(UserSignal::new(
-                SIGPIPE,
-                UserSignalKind::Kill,
-                posix_thread.process().pid(),
-                posix_thread.credentials().ruid(),
-            )));
-        }
-
-        res
     }
 
     fn shutdown(&self) {

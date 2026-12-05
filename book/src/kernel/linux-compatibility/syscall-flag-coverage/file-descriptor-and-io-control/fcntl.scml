@@ -25,3 +25,6 @@ fcntl(fd, cmd = F_ADD_SEALS, arg = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F
 
 // Get seals from the inode referred to
 fcntl(fd, cmd = F_GET_SEALS);
+// Read or change the capacity of an anonymous pipe or FIFO
+fcntl(fd, cmd = F_GETPIPE_SZ);
+fcntl(fd, cmd = F_SETPIPE_SZ, arg);

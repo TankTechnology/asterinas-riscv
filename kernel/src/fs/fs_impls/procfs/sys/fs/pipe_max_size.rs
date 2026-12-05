@@ -51,9 +51,9 @@ impl ProcFileOps for PipeMaxSizeFileOps {
             .parse()
             .map_err(|_| Error::with_message(Errno::EINVAL, "the value is not a valid integer"))?;
 
-        // Linux clamps the minimum to the page size; a smaller value would
-        // make a pipe buffer unable to hold even one byte in practice.
-        set_pipe_max_size(value.max(4096))?;
+        // This sysctl stores an unsigned int, even when userspace writes
+        // a decimal value that fits only in an unsigned long.
+        set_pipe_max_size(value as u32)?;
 
         Ok(len)
     }

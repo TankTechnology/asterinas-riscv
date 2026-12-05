@@ -15,13 +15,16 @@ Supported functionality in SCML:
 {{#include fcntl.scml}}
 ```
 
+`F_GETPIPE_SZ` reports the buffer capacity. `F_SETPIPE_SZ` rounds a new
+capacity up to a power of two and preserves data already in the pipe.
+`/proc/sys/fs/pipe-max-size` sets the growth limit for unprivileged processes.
+
 Unsupported commands:
 * `F_NOTIFY`
 * `F_OFD_SETLK`, `F_OFD_SETLKW` and `F_OFD_GETLK`
 * `F_GETOWN_EX` and `F_SETOWN_EX`
 * `F_GETSIG` and `F_SETSIG`
 * `F_SETLEASE` and `F_GETLEASE`
-* `F_SETPIPE_SZ` and `F_GETPIPE_SZ`
 * `F_GET_RW_HINT` and `F_SET_RW_HINT`
 * `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT`
 
@@ -36,9 +39,8 @@ Supported functionality in SCML:
 {{#include pipe_and_pipe2.scml}}
 ```
 
-Silently-ignored flags:
-* `O_DIRECT`
-* `O_NONBLOCK`
+`O_DIRECT` enables packet mode on the write end. A short read discards the
+rest of that packet, and writes larger than `PIPE_BUF` are split into packets.
 
 For more information,
 see [the man page](https://man7.org/linux/man-pages/man2/pipe.2.html).

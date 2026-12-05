@@ -2,4 +2,4 @@
 pipe(pipefd);
 
 // Create pipe with enhanced behavior control
-pipe2(pipefd, flags = O_CLOEXEC);
+pipe2(pipefd, flags = O_CLOEXEC | O_DIRECT | O_NONBLOCK);
