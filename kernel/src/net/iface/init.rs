@@ -75,17 +75,23 @@ impl FromStr for BootNetworkProfile {
             return Err(BootProfileError::InvalidValue);
         }
 
-        let (address, prefix) = cidr.split_once('/').ok_or(BootProfileError::InvalidValue)?;
-        if prefix.contains('/') {
+        let (address, mask) = cidr.split_once('/').ok_or(BootProfileError::InvalidValue)?;
+        if mask.contains('/') {
             return Err(BootProfileError::InvalidValue);
         }
         let address = parse_unicast_ipv4(address)?;
-        let prefix = prefix
-            .parse::<u8>()
-            .ok()
-            .filter(|prefix| *prefix <= 32)
-            .ok_or(BootProfileError::InvalidValue)?;
-        let address = Ipv4Cidr::new(address, prefix);
+        let address = match mask.parse::<u8>() {
+            Ok(prefix) if prefix <= 32 => Ipv4Cidr::new(address, prefix),
+            _ => {
+                // Megrez firmware passes its IPv4 netmask in dotted form.
+                let netmask = mask
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| BootProfileError::InvalidValue)?;
+                let [a, b, c, d] = netmask.octets();
+                Ipv4Cidr::from_netmask(address, Ipv4Address::new(a, b, c, d))
+                    .map_err(|_| BootProfileError::InvalidValue)?
+            }
+        };
         let gateway = gateway.map(parse_unicast_ipv4).transpose()?;
         if (address.prefix_len() < 31
             && (address.network().address() == address.address()
@@ -437,6 +443,20 @@ mod tests {
         assert_eq!(profile.device_key(), "eic7700-rj45");
         assert_eq!(profile.address().to_string(), "10.100.19.200/21");
         assert_eq!(profile.gateway(), None);
+    }
+
+    #[ktest]
+    fn dotted_netmask_is_accepted_like_the_board_boot_cmdline() {
+        let profile =
+            BootNetworkProfile::from_str("eic7700-rj45,198.51.100.20/255.255.255.0,198.51.100.1")
+                .unwrap();
+        let cidr_profile =
+            BootNetworkProfile::from_str("eic7700-rj45,198.51.100.20/24,198.51.100.1").unwrap();
+        assert_eq!(profile, cidr_profile);
+        assert_eq!(
+            BootNetworkProfile::from_str("eic7700-rj45,198.51.100.20/255.0.255.0"),
+            Err(BootProfileError::InvalidValue)
+        );
     }
 
     #[ktest]
