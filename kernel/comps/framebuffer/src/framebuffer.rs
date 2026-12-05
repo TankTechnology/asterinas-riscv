@@ -7,7 +7,7 @@ use ostd::{
     boot::{BootloaderFramebufferArg, BootloaderFramebufferFormat, boot_info},
     io::IoMem,
     mm::{CachePolicy, HasSize, VmIo},
-    sync::Mutex,
+    sync::{Mutex, SpinLock},
 };
 use spin::Once;
 
@@ -32,6 +32,23 @@ pub struct FrameBuffer {
     line_size: usize,
     pixel_format: PixelFormat,
     cmap: Mutex<FbCmap>,
+    scanout_access: Option<SpinLock<ScanoutAccess>>,
+}
+
+#[derive(Debug, Default)]
+struct ScanoutAccess {
+    generation: u64,
+    writers: usize,
+    untracked_mapping: bool,
+}
+
+/// Records a framebuffer write outside DRM scanout.
+pub struct FramebufferWriter<'a>(&'a SpinLock<ScanoutAccess>);
+
+impl Drop for FramebufferWriter<'_> {
+    fn drop(&mut self) {
+        self.0.disable_irq().lock().writers -= 1;
+    }
 }
 
 /// A single entry in the color map with 16-bit color values.
@@ -146,6 +163,12 @@ pub(crate) fn init() {
             line_size: config.line_size,
             pixel_format: config.pixel_format,
             cmap: Mutex::new(default_cmap),
+            scanout_access: boot_info()
+                .kernel_cmdline
+                .split_whitespace()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "asterinas.scanout_diff=1")
+                .then(|| SpinLock::new(ScanoutAccess::default())),
         }
     };
 
@@ -191,6 +214,28 @@ impl FrameBuffer {
         &self.io_mem
     }
 
+    /// Starts a console or fbdev write that can invalidate DRM's pixel history.
+    pub fn external_writer(&self) -> Option<FramebufferWriter<'_>> {
+        let access = self.scanout_access.as_ref()?;
+        let mut state = access.disable_irq().lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.writers += 1;
+        Some(FramebufferWriter(access))
+    }
+
+    /// Disables pixel comparison when raw fbdev mappings can outlive the fd.
+    pub fn disable_scanout_history_for_mapping(&self) {
+        if let Some(access) = &self.scanout_access {
+            access.disable_irq().lock().untracked_mapping = true;
+        }
+    }
+
+    /// Returns the current pixel history generation, if scanout can track it.
+    pub fn scanout_generation(&self) -> Option<u64> {
+        let state = self.scanout_access.as_ref()?.disable_irq().lock();
+        (!state.untracked_mapping && state.writers == 0).then_some(state.generation)
+    }
+
     /// Returns the pixel format of the framebuffer.
     pub fn pixel_format(&self) -> PixelFormat {
         self.pixel_format
@@ -216,6 +261,7 @@ impl FrameBuffer {
 
     /// Writes raw bytes at the specified offset.
     pub fn write_bytes_at(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let _writer = self.external_writer();
         self.io_mem.write_bytes(offset, bytes)?;
         let end = offset.checked_add(bytes.len()).ok_or(Error::InvalidArgs)?;
         self.io_mem.sync_to_device(offset..end)

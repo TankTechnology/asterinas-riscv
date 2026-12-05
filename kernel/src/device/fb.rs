@@ -476,6 +476,7 @@ impl FileOps for FbHandle {
         let mut new_reader = reader.clone();
         new_reader.limit(len);
 
+        let _writer = self.framebuffer.external_writer();
         let result = io_mem.write_fallible(offset, &mut new_reader);
         let copied = match result {
             Ok(copied) => copied,
@@ -503,6 +504,7 @@ impl PerOpenFileOps for FbHandle {
     }
 
     fn mappable(&self) -> Result<Mappable> {
+        self.framebuffer.disable_scanout_history_for_mapping();
         let iomem = self.framebuffer.io_mem();
         Ok(Mappable::IoMem(iomem.clone()))
     }
