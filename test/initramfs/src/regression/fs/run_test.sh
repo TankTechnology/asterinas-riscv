@@ -125,6 +125,7 @@ echo "All mount bind file test passed."
 ./inotify/inotify_isdir
 ./inotify/inotify_o_path
 ./inotify/inotify_poll
+./inotify/inotify_rename
 ./inotify/inotify_unlink
 
 ./isolation/chroot

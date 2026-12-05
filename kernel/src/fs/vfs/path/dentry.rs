@@ -785,7 +785,7 @@ impl DirDentry<'_> {
             return_errno_with_message!(Errno::ENAMETOOLONG, "old_name or new_name is too long");
         }
 
-        if core::ptr::eq(self.inner, new_dir.inner) {
+        let (source, target) = if core::ptr::eq(self.inner, new_dir.inner) {
             // The two are the same dentry, we just modify the name
             if old_name == new_name {
                 match mode {
@@ -819,6 +819,8 @@ impl DirDentry<'_> {
             }
 
             old_dir_inode.rename(old_name, old_dir_inode, new_name, mode)?;
+            let source = old_dentry.inode().clone();
+            let target = new_dentry.as_ref().map(|entry| entry.inode().clone());
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
@@ -843,6 +845,7 @@ impl DirDentry<'_> {
                     self.insert_positive_child(&mut children, old_name, new_dentry);
                 }
             }
+            (source, target)
         } else {
             // The two are different dentries
             let (mut old_children, mut new_children) =
@@ -872,6 +875,8 @@ impl DirDentry<'_> {
             }
 
             old_dir_inode.rename(old_name, new_dir_inode, new_name, mode)?;
+            let source = old_dentry.inode().clone();
+            let target = new_dentry.as_ref().map(|entry| entry.inode().clone());
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
@@ -896,6 +901,18 @@ impl DirDentry<'_> {
                     self.insert_positive_child(&mut old_children, old_name, new_dentry);
                 }
             }
+            (source, target)
+        };
+
+        let old_location = (old_dir_inode, old_name);
+        let new_location = (new_dir_inode, new_name);
+        if mode == RenameMode::Exchange {
+            fs::vfs::notify::on_move(old_location, new_location, &source, None);
+            if let Some(target) = target.as_ref() {
+                fs::vfs::notify::on_move(new_location, old_location, target, None);
+            }
+        } else {
+            fs::vfs::notify::on_move(old_location, new_location, &source, target.as_ref());
         }
         Ok(())
     }
