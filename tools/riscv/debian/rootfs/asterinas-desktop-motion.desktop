@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0
+[Desktop Entry]
+Type=Application
+Name=Desktop motion
+Name[zh_CN]=桌面动效
+Comment=Choose smooth or reduced motion for GTK applications
+Comment[zh_CN]=选择 GTK 应用的平滑滚动或减少动效
+Exec=/usr/lib/asterinas/desktop-motion
+Icon=preferences-desktop-accessibility
+Terminal=false
+Categories=Settings;Accessibility;

@@ -455,6 +455,8 @@ BROWSER_WEB_DESKTOP_PACKAGES = BROWSER_WEB_SCHEMA_SEVEN_PACKAGES + (
     # API-drivable Python harnesses (DeepSeek and friends) install cleanly
     # into a venv; Debian splits ensurepip out of the base interpreter.
     "python3-venv",
+    # The desktop motion dialog uses GLib to edit the user's GTK key file.
+    "python3-gi",
 )
 
 

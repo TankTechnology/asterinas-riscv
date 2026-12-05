@@ -1728,6 +1728,10 @@ install_online_desktop_shell() {
     install -D -m 0755 -- \
         "$script_directory/browser_web_open_firefox.sh" \
         "$stage/usr/lib/asterinas/browser-web-open-firefox"
+    install -D -m 0755 -- "$script_directory/desktop_motion.py" \
+        "$stage/usr/lib/asterinas/desktop-motion"
+    install -D -m 0644 -- "$script_directory/asterinas-desktop-motion.desktop" \
+        "$stage/usr/share/applications/asterinas-desktop-motion.desktop"
     install -D -m 0644 -- \
         "$script_directory/asterinas_firefox.desktop" \
         "$stage/usr/share/applications/asterinas-browser.desktop"
@@ -2767,6 +2771,8 @@ browser_web_runtime_digest() {
         asterinas-files.desktop
         asterinas-terminal.desktop
         browser_web_open_firefox.sh
+        desktop_motion.py
+        asterinas-desktop-motion.desktop
         desktop_m5_network_evidence.sh
         desktop_m5_network_gate.py
         browser_web_firefox.sh
