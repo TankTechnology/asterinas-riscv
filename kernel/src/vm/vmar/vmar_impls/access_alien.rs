@@ -73,9 +73,12 @@ impl Vmar {
     pub fn fill_zeros_alien(&self, vaddr: Vaddr, len: usize) -> Result<usize, (Error, usize)> {
         let mut remain = len;
         let write = |frame: UFrame, skip_offset: usize| {
-            let mut writer = frame.writer();
-            writer.skip(skip_offset);
-            let res = writer.fill_zeros(remain);
+            #[cfg(target_arch = "riscv64")]
+            let res = frame
+                .fill_zeros_aligned(skip_offset, remain)
+                .map_err(|err| (err, 0))?;
+            #[cfg(not(target_arch = "riscv64"))]
+            let res = frame.writer().skip(skip_offset).fill_zeros(remain);
             remain -= res;
             Ok(res)
         };
