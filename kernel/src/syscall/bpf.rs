@@ -84,10 +84,7 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
     let key_address = u64_at(&attr, 8);
     let value_address = u64_at(&attr, 16);
     let flags = u64_at(&attr, 24);
-    if u32_at(&attr, 4) != 0
-        || (cmd != MAP_UPDATE_ELEM && flags != 0)
-        || (cmd == MAP_DELETE_ELEM && value_address != 0)
-    {
+    if (cmd != MAP_UPDATE_ELEM && flags != 0) || (cmd == MAP_DELETE_ELEM && value_address != 0) {
         return_errno_with_message!(Errno::EINVAL, "unsupported bpf element attributes");
     }
     let file = {
@@ -192,7 +189,7 @@ struct MapCharge(usize);
 
 impl MapCharge {
     fn new(bytes: usize) -> Result<Self> {
-        let charge = bytes.max(PAGE_SIZE);
+        let charge = bytes.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
         MAP_BYTES
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 let total = current + charge;
@@ -372,7 +369,7 @@ impl MapFile {
 
 impl Pollable for MapFile {
     fn poll(&self, _mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
-        IoEvents::empty()
+        IoEvents::ERR
     }
 }
 

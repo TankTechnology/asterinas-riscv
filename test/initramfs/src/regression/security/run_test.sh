@@ -4,6 +4,8 @@
 
 set -e
 
+./bpf/maps
+
 ./capability/ambient
 ./capability/capabilities
 ./capability/capset
