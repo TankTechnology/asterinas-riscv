@@ -2,6 +2,7 @@
 
 //! File-level abstractions and management.
 
+pub(crate) mod async_owner;
 mod file_attr;
 mod file_common;
 mod file_handle;

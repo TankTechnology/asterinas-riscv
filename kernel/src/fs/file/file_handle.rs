@@ -21,7 +21,7 @@ use crate::{
     },
     net::socket::Socket,
     prelude::*,
-    process::{Process, posix_thread::FileTableRefMut, signal::Pollable},
+    process::{posix_thread::FileTableRefMut, signal::Pollable},
     util::ioctl::RawIoctl,
     vm::page_cache::Vmo,
 };
@@ -264,15 +264,6 @@ impl dyn FileLike {
 
         self.common().update_status_flags(self, update);
         Ok(())
-    }
-
-    /// Sets a process as the owner of the file description.
-    ///
-    /// Passing `None` clears the current owner.
-    ///
-    /// The owner receives `SIGIO` for I/O events on the file description when `O_ASYNC` is set.
-    pub fn set_owner(&self, owner: Option<&Arc<Process>>, ctx: &Context) {
-        self.common().owner().set(self, owner, ctx);
     }
 
     pub fn downcast_ref<T: FileLike>(&self) -> Option<&T> {

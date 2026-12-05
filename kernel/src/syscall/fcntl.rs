@@ -7,6 +7,7 @@ use crate::{
     fs::{
         file::{
             AccessMode, FileLike, InodeHandle, StatusFlags, StatusFlagsUpdate,
+            async_owner::FileOwnerKind,
             file_table::{FdFlags, FileDesc, FileTable, RawFileDesc, WithFileTable, get_file_fast},
         },
         pipe::PipeHandle,
@@ -17,7 +18,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::{Pid, pid_table, signal::sig_num::SigNum},
+    process::{Pid, signal::sig_num::SigNum},
 };
 
 pub fn sys_fcntl(raw_fd: RawFileDesc, cmd: i32, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
@@ -55,6 +56,8 @@ pub fn sys_fcntl(raw_fd: RawFileDesc, cmd: i32, arg: u64, ctx: &Context) -> Resu
         }
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
+        FcntlCmd::F_SETOWN_EX => handle_setown_ex(fd, arg, ctx),
+        FcntlCmd::F_GETOWN_EX => handle_getown_ex(fd, arg, ctx),
         FcntlCmd::F_SETSIG => handle_notify_signal(fd, Some(arg as i32), ctx),
         FcntlCmd::F_GETSIG => handle_notify_signal(fd, None, ctx),
         FcntlCmd::F_NOTIFY => handle_notify(fd, arg as u32, ctx),
@@ -118,6 +121,11 @@ fn handle_setfl(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> 
     let file = get_file_fast!(&mut file_table, fd);
 
     let new_flags = StatusFlags::from_bits_truncate(arg as _);
+    if new_flags.contains(StatusFlags::O_ASYNC)
+        && !file.status_flags().contains(StatusFlags::O_ASYNC)
+    {
+        file.common().owner().set_async_fd(i32::from(fd));
+    }
     file.update_status_flags(StatusFlagsUpdate::replace(new_flags))?;
 
     Ok(SyscallReturn::Return(0))
@@ -228,38 +236,71 @@ fn handle_setlk(
 }
 
 fn handle_getown(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, fd);
-
-    let pid = file.common().owner().pid().unwrap_or(0);
-    Ok(SyscallReturn::Return(pid as _))
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    let (kind, pid) = file.common().owner().get();
+    let value = if matches!(kind, FileOwnerKind::Group) {
+        -(pid as isize)
+    } else {
+        pid as isize
+    };
+    Ok(SyscallReturn::Return(value))
 }
 
 fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
-    // A process ID is specified as a positive value; a process group ID is specified as a negative value.
-    // TODO: Support process groups instead of falling back to processes.
-    let pid = (arg as i32).unsigned_abs();
-    if pid.cast_signed() < 0 {
-        return_errno_with_message!(Errno::EINVAL, "negative PIDs are not valid");
+    let pid = arg as i32;
+    if pid == i32::MIN {
+        return_errno_with_message!(Errno::EINVAL, "invalid owner PID");
     }
-
-    let owner_process = if pid == 0 {
-        None
+    let kind = if pid < 0 {
+        FileOwnerKind::Group
     } else {
-        Some(pid_table::pid_table_mut().get_process(pid).ok_or_else(|| {
-            Error::with_message(
-                Errno::ESRCH,
-                "the process to be a file owner does not exist",
-            )
-        })?)
+        FileOwnerKind::Process
     };
-
     let file = {
-        let mut file_table = ctx.thread_local.borrow_file_table_mut();
-        get_file_fast!(&mut file_table, fd).into_owned()
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, fd).into_owned()
     };
-    file.set_owner(owner_process.as_ref(), ctx);
+    file.common()
+        .owner()
+        .set(&*file, kind, pid.unsigned_abs(), ctx)?;
+    Ok(SyscallReturn::Return(0))
+}
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct RawFileOwner {
+    kind: i32,
+    pid: i32,
+}
+
+fn handle_getown_ex(fd: FileDesc, addr: u64, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    let (kind, pid) = file.common().owner().get();
+    ctx.user_space().write_val(
+        addr as Vaddr,
+        &RawFileOwner {
+            kind: kind as i32,
+            pid: pid as i32,
+        },
+    )?;
+    Ok(SyscallReturn::Return(0))
+}
+
+fn handle_setown_ex(fd: FileDesc, addr: u64, ctx: &Context) -> Result<SyscallReturn> {
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, fd).into_owned()
+    };
+    let raw: RawFileOwner = ctx.user_space().read_val(addr as Vaddr)?;
+    let kind = FileOwnerKind::try_from(raw.kind)?;
+    if raw.pid < 0 {
+        return_errno_with_message!(Errno::ESRCH, "the owner PID does not exist");
+    }
+    file.common()
+        .owner()
+        .set(&*file, kind, raw.pid as u32, ctx)?;
     Ok(SyscallReturn::Return(0))
 }
 
@@ -276,10 +317,10 @@ fn handle_notify_signal(fd: FileDesc, signal: Option<i32>, ctx: &Context) -> Res
         if signal != 0 {
             SigNum::try_from(signal)?;
         }
-        owner.set_notification_signal(signal);
+        owner.set_signal(signal);
         return Ok(SyscallReturn::Return(0));
     }
-    Ok(SyscallReturn::Return(owner.notification_signal().into()))
+    Ok(SyscallReturn::Return(owner.signal().into()))
 }
 
 fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn> {
@@ -302,7 +343,7 @@ fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn
         }
         file.common()
             .owner()
-            .install_directory_owner(&*file, ctx, update)
+            .install_with_default_owner(&*file, ctx, update)
     };
     // A racing close already removed the original descriptor, so skip the replacement.
     if let Err(error) = result
@@ -411,6 +452,8 @@ enum FcntlCmd {
     F_GETOWN = 9,
     F_SETSIG = 10,
     F_GETSIG = 11,
+    F_SETOWN_EX = 15,
+    F_GETOWN_EX = 16,
     F_SETLEASE = 1024,
     F_GETLEASE = 1025,
     F_NOTIFY = 1026,
