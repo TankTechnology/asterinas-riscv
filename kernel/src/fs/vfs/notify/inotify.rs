@@ -205,7 +205,8 @@ impl InotifyFile {
         let fs = path.fs();
         let stats = fs.fs_event_subscriber_stats();
         let registry = stats.inotify_watches();
-        let inotify_subscriber = InotifySubscriber::new(self, interesting, options, inode, registry)?;
+        let inotify_subscriber =
+            InotifySubscriber::new(self, interesting, options, inode, registry)?;
         let subscriber = inotify_subscriber.clone() as Arc<dyn FsEventSubscriber>;
 
         stats.add_subscriber();
@@ -350,7 +351,6 @@ impl InotifyQueue {
             IoEvents::IN
         }
     }
-
 }
 
 impl Pollable for InotifyFile {
@@ -556,7 +556,10 @@ impl InotifySubscriber {
 impl Drop for InotifySubscriber {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry.watches.lock().remove(&(self as *const Self as usize));
+            registry
+                .watches
+                .lock()
+                .remove(&(self as *const Self as usize));
         }
     }
 }
