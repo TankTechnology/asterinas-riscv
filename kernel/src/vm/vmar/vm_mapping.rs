@@ -913,9 +913,19 @@ fn record_page_access(cursor: &mut CursorMut<'_>, va: Range<Vaddr>, access: Page
     });
     debug_assert_eq!(protected_range, Some(va.clone()));
 
-    cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
-    cursor.flusher().dispatch_tlb_flush();
-    cursor.flusher().sync_tlb_flush();
+    let flush = TlbFlushOp::for_range(va);
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Setting A/D bits leaves the frame and its permissions intact. A remote
+        // hart with stale A/D bits under Svade faults and fences locally too.
+        flush.perform_on_current();
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        cursor.flusher().issue_tlb_flush(flush);
+        cursor.flusher().dispatch_tlb_flush();
+        cursor.flusher().sync_tlb_flush();
+    }
 }
 
 /**************************** Transformations ********************************/
