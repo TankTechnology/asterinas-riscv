@@ -18,4 +18,5 @@ set -e
 
 if [ "$(uname -m)" = "riscv64" ]; then
     ./riscv_icache/cross_hart
+    ./riscv_page_access/cross_hart
 fi

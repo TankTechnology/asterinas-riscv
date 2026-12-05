@@ -918,6 +918,8 @@ fn record_page_access(cursor: &mut CursorMut<'_>, va: Range<Vaddr>, access: Page
     {
         // Setting A/D bits leaves the frame and its permissions intact. A remote
         // hart with stale A/D bits under Svade faults and fences locally too.
+        // See the page-translation rules in the RISC-V supervisor specification:
+        // https://docs.riscv.org/reference/isa/priv/supervisor.html
         flush.perform_on_current();
     }
     #[cfg(not(target_arch = "riscv64"))]
