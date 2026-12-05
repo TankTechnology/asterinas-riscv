@@ -93,16 +93,11 @@ where
 
 /// Submit a work item to a global work queue.
 pub fn submit_work_item(work_item: Arc<WorkItem>, work_priority: WorkPriority) -> bool {
-    match work_priority {
-        WorkPriority::High => WORKQUEUE_GLOBAL_HIGH_PRI
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
-        WorkPriority::Normal => WORKQUEUE_GLOBAL_NORMAL
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
-    }
+    let queue = match work_priority {
+        WorkPriority::High => &WORKQUEUE_GLOBAL_HIGH_PRI,
+        WorkPriority::Normal => &WORKQUEUE_GLOBAL_NORMAL,
+    };
+    queue.get().unwrap().enqueue(work_item)
 }
 
 /// Tries to submit preallocated recovery work after the high-priority queue is ready.
@@ -152,7 +147,13 @@ impl WorkQueue {
             .disable_irq()
             .lock()
             .pending_work_items
-            .push_back(work_item);
+            .push_back(work_item.clone());
+
+        // Publish first: a worker registering its waiter also rechecks the
+        // queue. Drop the queue lock before waking an eligible worker.
+        if let Some(pool) = self.worker_pool.upgrade() {
+            pool.wake_idle_worker_for(&work_item);
+        }
 
         true
     }

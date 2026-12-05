@@ -195,6 +195,15 @@ impl WorkerPool {
         self.local_pool(cpu_id).wake_worker()
     }
 
+    /// Wakes one idle worker whose CPU can run the item.
+    pub(super) fn wake_idle_worker_for(&self, item: &WorkItem) {
+        for local in &self.local_pools {
+            if item.is_valid_cpu(local.cpu_id) && local.wake_worker() {
+                break;
+            }
+        }
+    }
+
     pub(super) fn add_worker(&self, cpu_id: CpuId) {
         self.local_pool(cpu_id).add_worker();
     }

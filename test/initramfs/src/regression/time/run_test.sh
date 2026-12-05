@@ -9,5 +9,6 @@ set -e
 ./gettimeofday/gettimeofday
 
 ./itimer/setitimer
+./itimer/profile_cadence
 ./itimer/timer_create
 ./itimer/dynamic_clock
