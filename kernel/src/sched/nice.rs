@@ -5,10 +5,9 @@ use core::sync::atomic::AtomicI8;
 use aster_util::ranged_integer::RangedI8;
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 
-/// The process scheduling nice value.
+/// The thread scheduling nice value.
 ///
-/// It is an integer in the range of [-20, 19]. Process with a smaller nice
-/// value is more favorable in scheduling.
+/// It ranges from -20 to 19. A smaller value gives the thread more fair scheduling weight.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Nice(NiceValue);
 

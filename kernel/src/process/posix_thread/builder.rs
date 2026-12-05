@@ -23,7 +23,7 @@ use crate::{
         process::timer_manager::CpuTimeAccounting,
         signal::{sig_mask::AtomicSigMask, sig_queues::SigQueues},
     },
-    sched::{Nice, SchedPolicy},
+    sched::{Nice, SchedAttr, SchedPolicy},
     thread::{Thread, Tid, task},
     time::{TimerManager, clocks::ProfClock},
     vm::vmar::VmarHandle,
@@ -48,6 +48,7 @@ pub struct PosixThreadBuilder {
     sig_queues: SigQueues,
     cpu_affinity: CpuSet,
     sched_policy: SchedPolicy,
+    inherited_nice: Option<Nice>,
     supp_user_context: SuppUserContext,
     user_ns: Option<Arc<UserNamespace>>,
     ns_proxy: Option<Arc<NsProxy>>,
@@ -82,6 +83,7 @@ impl PosixThreadBuilder {
             sig_queues: SigQueues::new(),
             cpu_affinity: CpuSet::new_full(),
             sched_policy: SchedPolicy::Fair(Nice::default()),
+            inherited_nice: None,
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
@@ -192,8 +194,10 @@ impl PosixThreadBuilder {
         self
     }
 
-    pub fn sched_policy(mut self, sched_policy: SchedPolicy) -> Self {
-        self.sched_policy = sched_policy;
+    pub fn inherit_scheduling(mut self, parent: &SchedAttr) -> Self {
+        let (policy, nice) = parent.fork_child_policy();
+        self.sched_policy = policy;
+        self.inherited_nice = Some(nice);
         self
     }
 
@@ -213,6 +217,7 @@ impl PosixThreadBuilder {
             sig_queues,
             cpu_affinity,
             sched_policy,
+            inherited_nice,
             supp_user_context,
             user_ns,
             ns_proxy,
@@ -278,6 +283,12 @@ impl PosixThreadBuilder {
                 sched_policy,
             ));
 
+            if let Some(nice) = inherited_nice {
+                thread
+                    .sched_attr()
+                    .set_nice(nice, |_| Ok::<_, core::convert::Infallible>(()))
+                    .unwrap();
+            }
             let thread_local = ThreadLocal::new(
                 set_child_tid,
                 clear_child_tid,

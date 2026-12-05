@@ -1,77 +1,62 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::Ordering;
-
 use super::SyscallReturn;
 use crate::{
     prelude::*,
-    process::{Pgid, Pid, Process, Uid, pid_table, posix_thread::AsPosixThread},
-    sched::Nice,
+    process::{Pgid, Uid, pid_table, posix_thread::AsPosixThread},
+    thread::{Thread, Tid},
 };
 
 pub fn sys_get_priority(which: i32, who: u32, ctx: &Context) -> Result<SyscallReturn> {
     let prio_target = PriorityTarget::new(which, who, ctx)?;
     debug!("get_priority prio_target: {:?}", prio_target);
 
-    let processes = get_processes(prio_target)?;
-    let highest_prio = {
-        let mut nice = Nice::MAX.value().get();
-        for process in processes.iter() {
-            let proc_nice = process.nice().load(Ordering::Relaxed).value().get();
-            // Returns the highest priority enjoyed by the processes
-            if proc_nice < nice {
-                nice = proc_nice;
-            }
-        }
-
-        // The system call returns nice values translated to the range 40 to 1,
-        // since a negative return value would be interpreted as an error.
-        20 - nice
-    };
-
-    Ok(SyscallReturn::Return(highest_prio as _))
+    let threads = get_threads(prio_target)?;
+    let minimum = threads
+        .iter()
+        .map(|thread| thread.sched_attr().nice())
+        .min()
+        .unwrap();
+    // The kernel ABI encodes nice values -20 through 19 as 40 through 1.
+    Ok(SyscallReturn::Return((20 - minimum.value().get()) as _))
 }
 
-pub(super) fn get_processes(prio_target: PriorityTarget) -> Result<Vec<Arc<Process>>> {
-    Ok(match prio_target {
-        PriorityTarget::Process(pid) => {
-            let process = pid_table::pid_table_mut()
-                .get_process(pid)
-                .ok_or(Error::new(Errno::ESRCH))?;
-            vec![process]
-        }
-        PriorityTarget::ProcessGroup(pgid) => {
-            let process_group = pid_table::pid_table_mut()
-                .get_process_group(&pgid)
-                .ok_or(Error::new(Errno::ESRCH))?;
-            let processes: Vec<Arc<Process>> = process_group.lock().iter().collect();
-            if processes.is_empty() {
-                return_errno!(Errno::ESRCH);
-            }
-            processes
-        }
-        PriorityTarget::User(uid) => {
-            // Get the processes that are running under the specified user
-            // Lock order: PID table -> tasks of process.
-            let processes: Vec<Arc<Process>> = pid_table::pid_table_mut()
-                .iter_processes()
-                .filter(|process| {
-                    let main_thread = process.main_thread();
-                    let posix_thread = main_thread.as_posix_thread().unwrap();
-                    uid == posix_thread.credentials().ruid()
+pub(super) fn get_threads(target: PriorityTarget) -> Result<Vec<Arc<Thread>>> {
+    let threads: Vec<_> = match target {
+        PriorityTarget::Thread(tid) => pid_table::pid_table_mut()
+            .get_thread(tid)
+            .into_iter()
+            .collect(),
+        PriorityTarget::ProcessGroup(_) | PriorityTarget::User(_) => {
+            // Release the PID table before inspecting thread credentials or groups.
+            let snapshot: Vec<_> = pid_table::pid_table_mut().iter_threads().collect();
+            snapshot
+                .into_iter()
+                .filter(|thread| {
+                    let Some(thread) = thread.as_posix_thread() else {
+                        return false;
+                    };
+                    match target {
+                        PriorityTarget::ProcessGroup(pgid) => thread
+                            .weak_process()
+                            .upgrade()
+                            .is_some_and(|process| process.pgid() == pgid),
+                        PriorityTarget::User(uid) => thread.credentials().ruid() == uid,
+                        PriorityTarget::Thread(_) => unreachable!(),
+                    }
                 })
-                .collect();
-            if processes.is_empty() {
-                return_errno!(Errno::ESRCH);
-            }
-            processes
+                .collect()
         }
-    })
+    };
+    if threads.is_empty() {
+        return_errno_with_message!(Errno::ESRCH, "the priority target does not exist");
+    }
+    Ok(threads)
 }
 
 #[derive(Debug)]
 pub(super) enum PriorityTarget {
-    Process(Pid),
+    Thread(Tid),
     ProcessGroup(Pgid),
     User(Uid),
 }
@@ -82,12 +67,12 @@ impl PriorityTarget {
             .map_err(|_| Error::with_message(Errno::EINVAL, "invalid which value"))?;
         Ok(match which {
             Which::PRIO_PROCESS => {
-                let pid = if who == 0 {
-                    ctx.process.pid()
+                let tid = if who == 0 {
+                    ctx.posix_thread.tid()
                 } else {
-                    who as Pid
+                    who
                 };
-                Self::Process(pid)
+                Self::Thread(tid)
             }
             Which::PRIO_PGRP => {
                 let pgid = if who == 0 {

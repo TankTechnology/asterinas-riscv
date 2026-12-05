@@ -171,6 +171,14 @@ impl SchedPolicyState {
         *self.policy.disable_irq().lock()
     }
 
+    pub(super) fn modify<R>(&self, update: impl FnOnce(&mut SchedPolicy) -> R) -> R {
+        let mut policy = self.policy.disable_irq().lock();
+        let kind = policy.kind();
+        let result = update(&mut policy);
+        debug_assert_eq!(kind, policy.kind());
+        result
+    }
+
     pub fn set(&self, mut policy: SchedPolicy, update: impl FnOnce(SchedPolicy)) {
         let mut this = self.policy.disable_irq().lock();
 

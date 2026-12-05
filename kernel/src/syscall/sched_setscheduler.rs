@@ -6,7 +6,7 @@ use super::{
     SyscallReturn,
     sched_getattr::{LinuxSchedAttr, SCHED_RESET_ON_FORK, update_sched_attr_with},
 };
-use crate::{prelude::*, thread::Tid};
+use crate::{prelude::*, sched::SchedPolicy, thread::Tid};
 
 pub fn sys_sched_setscheduler(
     tid: Tid,
@@ -32,7 +32,13 @@ pub fn sys_sched_setscheduler(
     };
 
     let policy = attr.try_into()?;
-    update_sched_attr_with(tid, ctx, Some(reset_on_fork), |_| Ok(policy))?;
+    update_sched_attr_with(tid, ctx, Some(reset_on_fork), |_, nice| {
+        Ok(match policy {
+            SchedPolicy::Fair(_) => SchedPolicy::Fair(nice),
+            SchedPolicy::Batch(_) => SchedPolicy::Batch(nice),
+            policy => policy,
+        })
+    })?;
 
     Ok(SyscallReturn::Return(0))
 }

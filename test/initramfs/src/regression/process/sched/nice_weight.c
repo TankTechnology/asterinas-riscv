@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../../common/test.h"
@@ -34,7 +35,7 @@ FN_TEST(setpriority_updates_fair_scheduler)
 }
 END_TEST()
 
-FN_TEST(setpriority_updates_existing_worker)
+FN_TEST(setpriority_is_per_thread)
 {
 	pthread_t worker;
 	struct sched_attr attr = { 0 };
@@ -45,11 +46,33 @@ FN_TEST(setpriority_updates_existing_worker)
 		   _ret == 0);
 	pthread_barrier_wait(&worker_barrier);
 	TEST_RES(setpriority(PRIO_PROCESS, 0, 10), _ret == 0);
+	TEST_RES(getpriority(PRIO_PROCESS, worker_tid), _ret == 5);
+	TEST_RES(setpriority(PRIO_PROCESS, worker_tid, 15), _ret == 0);
+	TEST_RES(getpriority(PRIO_PROCESS, 0), _ret == 10);
 	TEST_RES(syscall(SYS_sched_getattr, worker_tid, &attr, sizeof(attr), 0),
 		 _ret == 0 && attr.sched_policy == SCHED_NORMAL &&
-			 attr.sched_nice == 10);
+			 attr.sched_nice == 15);
 	pthread_barrier_wait(&worker_barrier);
 	CHECK_WITH(pthread_join(worker, NULL), _ret == 0);
 	CHECK_WITH(pthread_barrier_destroy(&worker_barrier), _ret == 0);
+}
+END_TEST()
+
+FN_TEST(nice_survives_legacy_policy_change_and_fork)
+{
+	struct sched_param param = { 0 };
+	struct sched_attr attr = { 0 };
+	int status;
+
+	TEST_RES(sched_setscheduler(0, SCHED_BATCH, &param), _ret == 0);
+	TEST_RES(syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0),
+		 _ret == 0 && attr.sched_policy == SCHED_BATCH &&
+			 attr.sched_nice == 10);
+	pid_t child = fork();
+	CHECK_WITH(child, _ret >= 0);
+	if (child == 0)
+		_exit(getpriority(PRIO_PROCESS, 0) == 10 ? 0 : 1);
+	TEST_RES(waitpid(child, &status, 0),
+		 _ret == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 END_TEST()

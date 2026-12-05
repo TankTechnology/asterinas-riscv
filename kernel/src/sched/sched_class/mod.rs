@@ -153,6 +153,7 @@ trait SchedClassRq: Send + fmt::Debug {
 #[derive(Debug)]
 pub struct SchedAttr {
     policy: SchedPolicyState,
+    nice: crate::sched::AtomicNice,
     last_cpu: AtomicCpuId,
     sched_info: SchedInfo,
     real_time: real_time::RealTimeAttr,
@@ -163,8 +164,13 @@ pub struct SchedAttr {
 impl SchedAttr {
     /// Constructs a new `SchedAttr` with the given scheduling policy.
     pub fn new(policy: SchedPolicy) -> Self {
+        let nice = match policy {
+            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
+            _ => Nice::default(),
+        };
         Self {
             policy: SchedPolicyState::new(policy),
+            nice: crate::sched::AtomicNice::new(nice),
             last_cpu: AtomicCpuId::default(),
             sched_info: SchedInfo::new(),
             real_time: {
@@ -174,10 +180,7 @@ impl SchedAttr {
                 };
                 real_time::RealTimeAttr::new(prio, policy)
             },
-            fair: fair::FairAttr::new(match policy {
-                SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
-                _ => Nice::default(),
-            }),
+            fair: fair::FairAttr::new(nice),
             reset_on_fork: AtomicBool::new(false),
         }
     }
@@ -185,6 +188,27 @@ impl SchedAttr {
     /// Retrieves the current scheduling policy of the thread.
     pub fn policy(&self) -> SchedPolicy {
         self.policy.get()
+    }
+
+    /// Returns this thread's nice value, including outside the fair class.
+    pub fn nice(&self) -> Nice {
+        self.nice.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_nice<E>(
+        &self,
+        nice: Nice,
+        check: impl FnOnce(Nice) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.policy.modify(|policy| {
+            check(self.nice())?;
+            self.nice.store(nice, Ordering::Relaxed);
+            if let SchedPolicy::Fair(current) | SchedPolicy::Batch(current) = policy {
+                *current = nice;
+                self.fair.update(nice);
+            }
+            Ok(())
+        })
     }
 
     /// Sets whether the thread's scheduling policy is reset on `fork`.
@@ -199,16 +223,24 @@ impl SchedAttr {
         self.reset_on_fork.load(Ordering::Relaxed)
     }
 
-    /// Returns the scheduling policy a forked child should inherit.
-    ///
-    /// When `SCHED_RESET_ON_FORK` is set, the child is reset to the default
-    /// `SCHED_NORMAL` policy; otherwise it inherits the parent's policy.
-    pub fn fork_child_policy(&self) -> SchedPolicy {
-        if self.reset_on_fork() {
-            SchedPolicy::Fair(Nice::default())
-        } else {
-            self.policy()
-        }
+    /// Returns the scheduling policy and nice value for a newly cloned task.
+    pub(crate) fn fork_child_policy(&self) -> (SchedPolicy, Nice) {
+        self.policy.modify(|policy| {
+            let nice = self.nice();
+            if !self.reset_on_fork() {
+                return (*policy, nice);
+            }
+            let nice = nice.max(Nice::default());
+            let policy = match *policy {
+                SchedPolicy::Fair(_) => SchedPolicy::Fair(nice),
+                SchedPolicy::Batch(_) => SchedPolicy::Batch(nice),
+                SchedPolicy::Deadline { .. } | SchedPolicy::RealTime { .. } => {
+                    SchedPolicy::Fair(nice)
+                }
+                policy => policy,
+            };
+            (policy, nice)
+        })
     }
 
     fn policy_kind(&self) -> SchedPolicyKind {
@@ -224,7 +256,10 @@ impl SchedAttr {
             SchedPolicy::RealTime { rt_prio, rt_policy } => {
                 self.real_time.update(rt_prio.get(), rt_policy);
             }
-            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => self.fair.update(nice),
+            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
+                self.nice.store(nice, Ordering::Relaxed);
+                self.fair.update(nice);
+            }
             _ => {}
         });
     }

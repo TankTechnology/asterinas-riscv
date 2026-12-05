@@ -256,19 +256,20 @@ pub(super) fn update_sched_attr_with(
     tid: Tid,
     ctx: &Context,
     reset_on_fork: Option<bool>,
-    update_policy: impl FnOnce(SchedPolicy) -> Result<SchedPolicy>,
+    update_policy: impl FnOnce(SchedPolicy, Nice) -> Result<SchedPolicy>,
 ) -> Result<()> {
     let thread = find_sched_target(tid, ctx)?;
     let attr = thread.sched_attr();
     let old_policy = attr.policy();
-    let new_policy = update_policy(old_policy)?;
+    let old_nice = attr.nice();
+    let new_policy = update_policy(old_policy, old_nice)?;
 
     check_sched_update_permission(
         thread
             .as_posix_thread()
             .expect("a scheduling syscall target must be a POSIX thread"),
         attr,
-        old_policy,
+        (old_policy, old_nice),
         new_policy,
         reset_on_fork,
         ctx,
@@ -304,7 +305,7 @@ fn find_sched_target(tid: Tid, ctx: &Context) -> Result<Arc<Thread>> {
 fn check_sched_update_permission(
     target: &PosixThread,
     attr: &SchedAttr,
-    old_policy: SchedPolicy,
+    (old_policy, old_nice): (SchedPolicy, Nice),
     new_policy: SchedPolicy,
     reset_on_fork: Option<bool>,
     ctx: &Context,
@@ -318,7 +319,7 @@ fn check_sched_update_permission(
     let target_process = target.process();
     let limits = target_process.resource_limits();
     let requires_privilege = !same_owner
-        || policy_update_requires_privilege(old_policy, new_policy, limits)
+        || policy_update_requires_privilege(old_policy, old_nice, new_policy, limits)
         || (attr.reset_on_fork() && reset_on_fork == Some(false));
     if !requires_privilege {
         return Ok(());
@@ -345,6 +346,7 @@ fn check_sched_update_permission(
 
 fn policy_update_requires_privilege(
     old_policy: SchedPolicy,
+    old_nice: Nice,
     new_policy: SchedPolicy,
     limits: &crate::process::rlimit::ResourceLimits,
 ) -> bool {
@@ -364,10 +366,6 @@ fn policy_update_requires_privilege(
             (!same_policy && rlimit == 0) || (new_priority > old_priority && new_priority > rlimit)
         }
         SchedPolicy::Fair(new_nice) | SchedPolicy::Batch(new_nice) => {
-            let old_nice = match old_policy {
-                SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
-                _ => Nice::default(),
-            };
             let nice_rlimit = u64::try_from(20 - i32::from(new_nice.value().get()))
                 .expect("a valid nice value always maps to a positive rlimit");
             new_nice < old_nice && nice_rlimit > limits.get_rlimit(RLIMIT_NICE).get_cur()

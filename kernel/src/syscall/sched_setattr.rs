@@ -30,7 +30,7 @@ pub fn sys_sched_setattr(
     let reset_on_fork = (attr.sched_flags & SCHED_FLAG_RESET_ON_FORK) != 0;
 
     let policy = SchedPolicy::try_from(attr)?;
-    update_sched_attr_with(tid, ctx, Some(reset_on_fork), |_| Ok(policy))?;
+    update_sched_attr_with(tid, ctx, Some(reset_on_fork), |_, _| Ok(policy))?;
 
     Ok(SyscallReturn::Return(0))
 }

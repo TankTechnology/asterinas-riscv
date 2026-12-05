@@ -12,7 +12,7 @@ pub fn sys_sched_setparam(tid: Tid, addr: Vaddr, ctx: &Context) -> Result<Syscal
 
     let prio: i32 = ctx.user_space().read_val(addr)?;
 
-    let update = |mut policy: SchedPolicy| {
+    let update = |mut policy: SchedPolicy, _| {
         match &mut policy {
             SchedPolicy::RealTime { rt_prio, .. } => {
                 *rt_prio = u8::try_from(prio)

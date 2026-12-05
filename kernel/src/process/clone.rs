@@ -34,7 +34,6 @@ use crate::{
         posix_thread::{PosixThread, ThreadLocal, reserve_posix_tid},
         stats::PROCESS_CREATION_COUNTER,
     },
-    sched::Nice,
     security::lsm::hooks as lsm_hooks,
     thread::{AsThread, Tid},
     vm::vmar::{Vmar, VmarHandle},
@@ -607,7 +606,8 @@ fn clone_child_task(
                 .io_context()
                 .fork(clone_flags.contains(CloneFlags::CLONE_IO)),
         )
-        .default_timer_slack_ns(default_timer_slack_ns);
+        .default_timer_slack_ns(default_timer_slack_ns)
+        .inherit_scheduling(ctx.thread.sched_attr());
         #[cfg(target_arch = "x86_64")]
         {
             thread_builder = thread_builder.fs_base(child_fs_base).gs_base(child_gs_base);
@@ -724,9 +724,6 @@ fn clone_child_process(
     // Inherit the parent's resource limits
     let child_resource_limits = process.resource_limits().clone();
 
-    // Inherit the parent's nice value
-    let child_nice = process.nice().load(Ordering::Relaxed);
-
     // Inherit the parent's OOM score adjustment
     let child_oom_score_adj = process.oom_score_adj().load(Ordering::Relaxed);
 
@@ -793,7 +790,7 @@ fn clone_child_process(
             .default_timer_slack_ns(default_timer_slack_ns)
             .seccomp_mode(child_seccomp_mode)
             .seccomp_filter(child_seccomp_filter)
-            .sched_policy(ctx.thread.sched_attr().fork_child_policy())
+            .inherit_scheduling(ctx.thread.sched_attr())
         };
         #[cfg(target_arch = "x86_64")]
         {
@@ -813,7 +810,6 @@ fn clone_child_process(
             child_tid,
             child_vmar_arc,
             child_resource_limits,
-            child_nice,
             child_oom_score_adj,
             child_sig_dispositions,
             child_user_ns,
@@ -1048,7 +1044,6 @@ fn create_child_process(
     pid: Pid,
     vmar: Arc<Vmar>,
     resource_limits: ResourceLimits,
-    nice: Nice,
     oom_score_adj: i16,
     sig_dispositions: Arc<Mutex<SigDispositions>>,
     user_ns: Arc<UserNamespace>,
@@ -1060,7 +1055,6 @@ fn create_child_process(
         pid,
         vmar,
         resource_limits,
-        nice,
         oom_score_adj,
         sig_dispositions,
         user_ns,
