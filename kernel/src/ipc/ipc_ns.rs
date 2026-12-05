@@ -43,11 +43,13 @@ use crate::{
 /// Each namespace maintains its own independent set
 /// of IPC resources and identifier allocator.
 ///
+/// Semaphore lock ordering: `sem_keys` -> `sem_ids` -> a semaphore set.
 /// Shared-memory lock ordering:
 /// `shm_keys` -> `shm_ids` -> `shm_attachments`.
 pub struct IpcNamespace {
     /// Semaphore sets within this namespace.
     sem_ids: IpcIds<SemaphoreSet>,
+    sem_keys: RwMutex<BTreeMap<IpcKey, IpcId>>,
     /// Shared memory segments within this namespace.
     shm_ids: IpcIds<ShmSet>,
     /// Discoverable non-private shared memory keys.
@@ -87,6 +89,7 @@ impl IpcNamespace {
 
         Arc::new(Self {
             sem_ids,
+            sem_keys: RwMutex::new(BTreeMap::new()),
             shm_ids,
             shm_keys: RwMutex::new(BTreeMap::new()),
             shm_attachments: RwMutex::new(BTreeMap::new()),
@@ -171,7 +174,15 @@ impl IpcNamespace {
     where
         F: FnOnce(&SemaphoreSet) -> Result<()>,
     {
-        self.sem_ids.remove(semid, may_remove)
+        let mut keys = self.sem_keys.write();
+        self.sem_ids.remove(semid, |set| {
+            may_remove(set)?;
+            let key = set.permission().key();
+            if key != IPC_PRIVATE {
+                keys.remove(&key);
+            }
+            Ok(())
+        })
     }
 
     /// Returns the existing semaphore set or creates a new one.
@@ -181,66 +192,35 @@ impl IpcNamespace {
         num_sems: usize,
         flags: IpcFlags,
         mode: u16,
-        credentials: Credentials<ReadOp>,
+        thread: &PosixThread,
     ) -> Result<IpcId> {
+        let credentials = thread.credentials();
         if key == IPC_PRIVATE {
             return self.create_sem_set(num_sems, mode, credentials);
         }
 
-        // For now, we compute `semid` by hashing `key`. If the hash conflicts, we will simply
-        // return an error. See the TODO below.
-        const { assert!(SEMMNI <= u32::MAX as usize) };
-        let semid = IpcId::new(key.cast_unsigned() % SEMMNI as u32 + 1);
-
-        loop {
-            match self.sem_ids.with(semid, |sem_set| {
-                if sem_set.permission().key() != key {
-                    if flags.contains(IpcFlags::IPC_CREAT) {
-                        // TODO: Manage all keys in a data structure (e.g., a map)
-                        return_errno_with_message!(Errno::ENOSPC, "key hashes conflict");
-                    }
-                    return_errno_with_message!(Errno::ENOENT, "the key does not exist");
-                }
-
-                Self::validate_sem_set(sem_set, PermissionMode::ALTER | PermissionMode::READ)?;
-
-                if flags.contains(IpcFlags::IPC_CREAT | IpcFlags::IPC_EXCL) {
-                    return_errno_with_message!(
-                        Errno::EEXIST,
-                        "the semaphore set already exists with IPC_EXCL"
-                    );
-                }
-
-                if sem_set.num_sems() < num_sems {
+        let mut keys = self.sem_keys.write();
+        if let Some(&id) = keys.get(&key) {
+            if flags.contains(IpcFlags::IPC_CREAT | IpcFlags::IPC_EXCL) {
+                return_errno_with_message!(Errno::EEXIST, "the set already exists with IPC_EXCL");
+            }
+            let requested = PermissionMode::from_bits_truncate(mode | (mode >> 3) | (mode >> 6));
+            return self.with_sem_set(id, requested, thread, |set| {
+                if num_sems > set.num_sems() {
                     return_errno_with_message!(Errno::EINVAL, "the semaphore set is too small");
                 }
-
-                Ok(semid)
-            }) {
-                Err(_id_not_exist) if flags.contains(IpcFlags::IPC_CREAT) => {}
-                Err(_id_not_exist) => {
-                    return_errno_with_message!(Errno::ENOENT, "the key does not exist");
-                }
-                Ok(result) => return result,
-            }
-
-            match self.sem_ids.insert_at(semid, |_| {
-                SemaphoreSet::new(key, num_sems, mode, &credentials)
-            }) {
-                Ok(()) => return Ok(semid),
-                Err(err) if err.error() == Errno::EEXIST => continue,
-                Err(err) => return Err(err),
-            }
+                Ok(id)
+            });
         }
-    }
-
-    fn validate_sem_set(_sem_set: &SemaphoreSet, required_perm: PermissionMode) -> Result<()> {
-        if !required_perm.is_empty() {
-            // TODO: Support permission check
-            warn!("Semaphore doesn't support permission check now");
+        if !flags.contains(IpcFlags::IPC_CREAT) {
+            return_errno_with_message!(Errno::ENOENT, "the key does not exist");
         }
 
-        Ok(())
+        let id = self
+            .sem_ids
+            .insert_auto(|_| SemaphoreSet::new(key, num_sems, mode, &credentials))?;
+        keys.insert(key, id);
+        Ok(id)
     }
 
     fn validate_sem_access(
