@@ -17,8 +17,8 @@ pub const SECCOMP_MODE_STRICT: u32 = 1;
 pub const SECCOMP_MODE_FILTER: u32 = 2;
 
 // --- `seccomp(2)` operations (`linux/seccomp.h`) ---
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
+pub(super) const SECCOMP_SET_MODE_STRICT: u32 = 0;
+pub(super) const SECCOMP_SET_MODE_FILTER: u32 = 1;
 
 /// Synchronize a newly installed filter to all threads in the process.
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1 << 0;
@@ -48,8 +48,15 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
 const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 
-/// `AUDIT_ARCH_RISCV64` = `EM_RISCV | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
-const AUDIT_ARCH_RISCV64: u32 = 0xc000_00f3;
+// ELF machine number with the 64-bit and little-endian audit bits.
+#[cfg(target_arch = "riscv64")]
+const AUDIT_ARCH: u32 = 0xc000_00f3;
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(target_arch = "loongarch64")]
+const AUDIT_ARCH: u32 = 0xc000_0102;
 
 /// The outcome of evaluating a thread's seccomp policy for a syscall.
 #[derive(Debug, PartialEq)]
@@ -58,6 +65,8 @@ pub enum SeccompDecision {
     Allow,
     /// The syscall is blocked: deliver `SIGSYS` and return `ENOSYS`.
     Kill,
+    /// Deliver a synchronous SIGSYS to the caller.
+    Trap(u16),
     /// The syscall is blocked: return the given `-errno` without a signal.
     Errno(i32),
 }
@@ -105,7 +114,7 @@ fn build_seccomp_data(
 ) -> [u8; 64] {
     let mut data = [0u8; 64];
     data[0..4].copy_from_slice(&(syscall_number as i32).to_ne_bytes());
-    data[4..8].copy_from_slice(&AUDIT_ARCH_RISCV64.to_ne_bytes());
+    data[4..8].copy_from_slice(&AUDIT_ARCH.to_ne_bytes());
     data[8..16].copy_from_slice(&(instruction_pointer as u64).to_ne_bytes());
     for (i, arg) in args.iter().enumerate() {
         data[16 + 8 * i..24 + 8 * i].copy_from_slice(&arg.to_ne_bytes());
@@ -118,7 +127,8 @@ fn seccomp_action_to_decision(action: u32) -> SeccompDecision {
     match action & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => SeccompDecision::Allow,
         SECCOMP_RET_ERRNO => SeccompDecision::Errno((action & SECCOMP_RET_DATA) as i32),
-        // KILL (thread/process), TRAP, TRACE and USER_NOTIF all block the syscall
+        SECCOMP_RET_TRAP => SeccompDecision::Trap((action & SECCOMP_RET_DATA) as u16),
+        // KILL (thread/process), TRACE and USER_NOTIF all block the syscall
         // and deliver `SIGSYS` (there is no ptrace/user-notification support, so
         // the signal path is the closest available behaviour).
         _ => SeccompDecision::Kill,
@@ -152,20 +162,21 @@ fn run_filter_chain(chain: &SeccompFilter, data: &[u8; 64]) -> u32 {
     selected
 }
 
-/// A `SIGSYS` signal raised by seccomp.
-///
-/// The `_sigsys` detail fields (`si_call_addr` / `si_syscall` / `si_arch`) are
-/// not populated (the `siginfo_t` model does not expose them yet); `si_code` is
-/// set to `SYS_SECCOMP` so a proper `SIGSYS` handler can distinguish seccomp
-/// kills from other sources.
+/// A SIGSYS signal raised by seccomp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SigsysSignal {
     syscall: u32,
+    instruction_pointer: Vaddr,
+    data: u16,
 }
 
 impl SigsysSignal {
-    pub const fn new(syscall: u32) -> Self {
-        Self { syscall }
+    pub const fn new(syscall: u32, instruction_pointer: Vaddr, data: u16) -> Self {
+        Self {
+            syscall,
+            instruction_pointer,
+            data,
+        }
     }
 }
 
@@ -175,8 +186,10 @@ impl Signal for SigsysSignal {
     }
 
     fn to_info(&self) -> siginfo_t {
-        let _ = self.syscall;
-        siginfo_t::new(SIGSYS, SYS_SECCOMP)
+        let mut info = siginfo_t::new(SIGSYS, SYS_SECCOMP);
+        info.si_errno = i32::from(self.data);
+        info.set_seccomp_fields(self.instruction_pointer, self.syscall as i32, AUDIT_ARCH);
+        info
     }
 }
 

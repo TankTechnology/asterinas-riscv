@@ -2,7 +2,10 @@
 
 use ostd::mm::VmIo;
 
-use super::SyscallReturn;
+use super::{
+    SyscallReturn,
+    seccomp::{SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, sys_seccomp},
+};
 use crate::{
     prelude::*,
     process::{
@@ -12,6 +15,9 @@ use crate::{
     },
 };
 
+const PR_GET_SECCOMP: i32 = 21;
+const PR_SET_SECCOMP: i32 = 22;
+
 pub fn sys_prctl(
     option: i32,
     arg2: u64,
@@ -20,6 +26,21 @@ pub fn sys_prctl(
     arg5: u64,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    match option {
+        PR_GET_SECCOMP => {
+            return Ok(SyscallReturn::Return(ctx.posix_thread.seccomp_mode() as _));
+        }
+        PR_SET_SECCOMP => {
+            let operation = match arg2 {
+                1 => SECCOMP_SET_MODE_STRICT,
+                2 => SECCOMP_SET_MODE_FILTER,
+                _ => return_errno_with_message!(Errno::EINVAL, "invalid seccomp mode"),
+            };
+            return sys_seccomp(operation, 0, arg3 as Vaddr, ctx);
+        }
+        _ => {}
+    }
+
     let prctl_cmd = PrctlCmd::from_args(option, arg2, arg3, arg4, arg5)?;
     debug!("prctl_cmd = {:x?}", prctl_cmd);
 

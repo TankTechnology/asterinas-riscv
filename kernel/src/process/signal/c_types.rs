@@ -55,6 +55,14 @@ impl siginfo_t {
         self.siginfo_fields.sigfault_mut().addr = si_addr;
     }
 
+    pub(crate) fn set_seccomp_fields(&mut self, addr: Vaddr, syscall: i32, arch: u32) {
+        self.siginfo_fields = siginfo_fields_t::new_sigsys(siginfo_sigsys_t {
+            addr,
+            syscall,
+            arch,
+        });
+    }
+
     pub fn set_pid_uid(&mut self, pid: Pid, uid: Uid) {
         let pid_uid = {
             let pid_uid = siginfo_piduid_t { pid, uid };
@@ -97,6 +105,15 @@ union siginfo_fields_t {
     bytes: [u8; 128 - size_of::<i32>() * 4],
     common: siginfo_common_t,
     sigfault: siginfo_sigfault_t,
+    sigsys: siginfo_sigsys_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct siginfo_sigsys_t {
+    addr: Vaddr,
+    syscall: i32,
+    arch: u32,
 }
 
 impl Default for siginfo_fields_t {

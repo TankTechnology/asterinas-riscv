@@ -660,11 +660,8 @@ pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     let profile_start = syscall_profile_begin(syscall_frame.syscall_number, ctx);
     syscall_profile_log_process_boundary(syscall_frame.syscall_number, &syscall_frame.args, ctx);
 
-    // seccomp: consult the thread's policy (strict allowlist or BPF filter)
-    // before the syscall executes. On a block, deliver SIGSYS and return ENOSYS;
-    // an ERRNO action returns the error directly without a signal. If the signal
-    // is ignored/blocked, the syscall returns ENOSYS (matching Linux's
-    // `secure_computing` behaviour).
+    // Check the thread's seccomp policy before executing the syscall.
+    // TRAP delivers synchronous SIGSYS with the original arguments intact.
     match seccomp::check(
         ctx,
         syscall_frame.syscall_number,
@@ -676,10 +673,30 @@ pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
             ctx.posix_thread
                 .enqueue_signal(Box::new(seccomp::SigsysSignal::new(
                     syscall_frame.syscall_number as u32,
+                    user_ctx.instruction_pointer(),
+                    0,
                 )));
             user_ctx.set_syscall_ret(-(Errno::ENOSYS as i32) as usize);
             diagnostics::complete(ctx, diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)));
             syscall_profile_end(profile_start);
+            return;
+        }
+        seccomp::SeccompDecision::Trap(data) => {
+            use crate::process::signal::signals::Signal;
+
+            let signal = seccomp::SigsysSignal::new(
+                syscall_frame.syscall_number as u32,
+                user_ctx.instruction_pointer(),
+                data,
+            );
+            // On RISC-V a0 still contains the first syscall argument.
+            #[cfg(not(target_arch = "riscv64"))]
+            user_ctx.set_syscall_ret(-(Errno::ENOSYS as i32) as usize);
+            ctx.thread_local.set_orig_syscall_ret(None);
+            ctx.thread_local.restart_block().take();
+            diagnostics::complete(ctx, diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)));
+            syscall_profile_end(profile_start);
+            crate::process::signal::deliver_seccomp_trap(ctx, user_ctx, signal.to_info());
             return;
         }
         seccomp::SeccompDecision::Errno(errno) => {

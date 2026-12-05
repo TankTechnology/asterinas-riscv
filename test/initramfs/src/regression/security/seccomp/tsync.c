@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/capability.h>
 #include <linux/seccomp.h>
@@ -13,6 +14,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define BLOCK_ERRNO 99
@@ -541,10 +543,54 @@ static int test_tsync_stacking_single_thread(void)
 	return syscall(SYS_getppid) == -1 && errno == STACK_ERRNO ? 0 : 1;
 }
 
+/* Linux reads only the mode and filter arguments of PR_SET_SECCOMP.
+ * Chromium probes filter availability with a NULL filter and expects EFAULT. */
+static int test_prctl_seccomp_probe(void)
+{
+	int mode = prctl(PR_GET_SECCOMP, 0UL, 0UL, 0UL, 0UL);
+	if (mode < 0 || prctl(PR_GET_SECCOMP, 1UL, 2UL, 3UL, 4UL) != mode)
+		return 1;
+	errno = 0;
+	return prctl(PR_SET_SECCOMP, 2UL, 0UL, 3UL, 4UL) != -1 ||
+	       errno != EFAULT;
+}
+
+#if defined(__riscv) && __riscv_xlen == 64
+#define TRAP_DATA 41
+
+static void affinity_trap(int signo, siginfo_t *info, void *context)
+{
+	ucontext_t *uc = context;
+	unsigned long *regs = uc->uc_mcontext.__gregs;
+	if (signo != SIGSYS || info->si_syscall != SYS_sched_getaffinity ||
+	    info->si_errno != TRAP_DATA || info->si_arch != AUDIT_ARCH_RISCV64 ||
+	    regs[REG_A0] != 123 || regs[REG_A0 + 1] != sizeof(unsigned long))
+		_exit(1);
+	regs[REG_A0] = 27;
+}
+
+static int test_trap_argument_context(void)
+{
+	struct sigaction sa = { .sa_sigaction = affinity_trap, .sa_flags = SA_SIGINFO };
+	unsigned long mask = 0;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGSYS, &sa, NULL) ||
+	    install_action_filter(SYS_sched_getaffinity, 0,
+				  SECCOMP_RET_TRAP | TRAP_DATA))
+		return 1;
+	return syscall(SYS_sched_getaffinity, 123, sizeof(mask), &mask) != 27 ||
+	       mask != 0;
+}
+#endif
+
 int main(void)
 {
 	int failures = 0;
 
+#if defined(__riscv) && __riscv_xlen == 64
+	failures += run_isolated(test_trap_argument_context, "SIGSYS preserves a0");
+#endif
+	failures += run_isolated(test_prctl_seccomp_probe, "prctl seccomp probe");
 	failures += run_isolated(test_tsync, "sibling synchronization");
 	failures += run_isolated_without_nnp(test_filter_requires_privilege,
 					     "filter privilege requirement");
