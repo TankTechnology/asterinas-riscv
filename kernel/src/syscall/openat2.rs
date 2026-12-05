@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::mm::VmIo;
-
 use super::{SyscallReturn, open::sys_openat};
 use crate::{
-    fs::file::{CreationFlags, file_table::RawFileDesc},
+    fs::file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
     prelude::*,
-    syscall::constants::MAX_FILENAME_LEN,
+    util::CopyCompat,
 };
 
 /// Linux's `struct open_how`.
@@ -55,17 +53,36 @@ pub fn sys_openat2(
     size: usize,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
-    debug!(
-        "openat2: dirfd = {}, path = {:?}, how_addr = 0x{:x}, size = {}",
-        dirfd, path, how_addr, size
-    );
-
     if size < size_of::<OpenHow>() {
         return_errno_with_message!(Errno::EINVAL, "open_how size is too small");
     }
+    if size > PAGE_SIZE {
+        return_errno_with_message!(Errno::E2BIG, "open_how exceeds one page");
+    }
 
-    let how: OpenHow = ctx.user_space().read_val(how_addr)?;
+    let how: OpenHow = ctx.user_space().read_val_compat(how_addr, size)?;
+    // O_LARGEFILE is accepted by the kernel even when libc defines it as zero.
+    const VALID_FLAGS: u32 =
+        CreationFlags::all().bits() | StatusFlags::all().bits() | (1 << 15) | 3;
+    if how.flags & !u64::from(VALID_FLAGS) != 0 {
+        return_errno_with_message!(Errno::EINVAL, "unknown open flag");
+    }
+    let mut flags = how.flags as u32;
+    let creation = CreationFlags::from_bits_truncate(flags);
+    if how.mode & !0o7777 != 0
+        || (how.mode != 0
+            && !creation.intersects(CreationFlags::O_CREAT | CreationFlags::O_TMPFILE))
+    {
+        return_errno_with_message!(Errno::EINVAL, "invalid open mode");
+    }
+    if flags & StatusFlags::O_PATH.bits() != 0 {
+        let path_flags = StatusFlags::O_PATH.bits()
+            | (CreationFlags::O_DIRECTORY | CreationFlags::O_NOFOLLOW | CreationFlags::O_CLOEXEC)
+                .bits();
+        if flags & !path_flags != 0 {
+            return_errno_with_message!(Errno::EINVAL, "invalid flag for O_PATH");
+        }
+    }
     if how.resolve & !RESOLVE_KNOWN != 0 {
         return_errno_with_message!(Errno::EINVAL, "unknown RESOLVE flag in open_how");
     }
@@ -73,7 +90,6 @@ pub fn sys_openat2(
         return_errno_with_message!(Errno::EINVAL, "RESOLVE flag is not yet supported");
     }
 
-    let mut flags = how.flags as u32;
     if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
         flags |= CreationFlags::O_NOFOLLOW.bits();
     }
