@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use int_to_c_enum::TryFromInt;
 use ostd::{
@@ -19,6 +19,8 @@ use crate::{
 };
 
 type FutexBitSet = u32;
+
+const WOKEN: usize = usize::MAX;
 
 const FUTEX_BITSET_MATCH_ANY: FutexBitSet = 0xFFFF_FFFF;
 
@@ -73,8 +75,12 @@ pub fn futex_wait_bitset(
 
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, bitset, &user_space, visibility)?;
-    let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let (futex_item, waiter) = FutexItem::create(futex_key);
+    let (bucket_index, futex_bucket_ref) = get_futex_bucket(&futex_key);
+    let location = ctx
+        .thread_local
+        .futex_bucket
+        .get_or_init(|| Arc::new(AtomicUsize::new(WOKEN)));
+    let (futex_item, waiter) = FutexItem::create(futex_key, location.clone());
 
     let (mut futex_bucket, val) = loop {
         // Lock the futex bucket first to avoid race conditions.
@@ -108,6 +114,7 @@ pub fn futex_wait_bitset(
         );
     }
 
+    location.store(bucket_index, Ordering::Relaxed);
     futex_bucket.add_item(futex_item);
 
     // Release the lock.
@@ -124,8 +131,10 @@ pub fn futex_wait_bitset(
     // repeated timeout/spurious-wakeup behavior.  Record the wait identity and
     // outcome so the next bounded diagnostic run can distinguish those cases
     // without tracing every syscall or perturbing normal boots.
-    let item = futex_bucket_ref.lock().remove_by_waker(&waiter.waker());
-    let was_woken = item.is_none();
+    let was_woken = FUTEX_BUCKETS
+        .get()
+        .unwrap()
+        .finish_wait(location, &waiter.waker());
     if let (Some(elapsed), true) = (elapsed, FUTEX_PROFILE.load(Ordering::Relaxed)) {
         if elapsed >= FUTEX_WAIT_DETAIL_THRESHOLD_JIFFIES {
             let event = FUTEX_WAIT_DETAIL_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -393,161 +402,55 @@ pub fn futex_wake_op(
     Ok(res)
 }
 
-pub fn futex_requeue(
+/// Wakes and transfers waiters as one operation, optionally comparing the source word first.
+pub(crate) fn futex_requeue(
     futex_addr: Vaddr,
     max_nwakes: usize,
     max_nrequeues: usize,
     futex_new_addr: Vaddr,
+    expected: Option<u32>,
     ctx: &Context,
     visibility: FutexVisibility,
 ) -> Result<usize> {
-    if futex_new_addr == futex_addr {
-        return futex_wake(futex_addr, max_nwakes, visibility);
-    }
-
     let user_space = ctx.user_space();
-    let futex_key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
-    let futex_new_key = FutexKey::new(
-        futex_new_addr,
-        FUTEX_BITSET_MATCH_ANY,
-        &user_space,
-        visibility,
-    )?;
-
-    let (mut futex_bucket, futex_new_bucket) = lock_bucket_pairs(&futex_key, &futex_new_key);
-
-    let nwakes = futex_bucket.remove_and_wake_items(&futex_key, max_nwakes);
-
-    // Linux reports the waiters woken plus the waiters moved to the second
-    // address; callers (LTP included) check that sum.
-    let nrequeued = if let Some(mut futex_new_bucket) = futex_new_bucket {
-        futex_bucket.requeue_items_to_another_bucket(
-            &futex_key,
-            &mut futex_new_bucket,
-            &futex_new_key,
-            max_nrequeues,
-        )
-    } else {
-        futex_bucket.update_item_keys(&futex_key, &futex_new_key, max_nrequeues)
-    };
-
-    Ok(nwakes + nrequeued)
-}
-
-/// `FUTEX_CMP_REQUEUE`: requeue only if the futex word still holds
-/// `expected_val`.
-///
-/// The comparison happens while the bucket pair is locked, exactly like
-/// `FUTEX_WAKE_OP` reads its word, so a concurrent `FUTEX_WAIT`/`FUTEX_WAKE`
-/// cannot slip between the check and the requeue.
-pub fn futex_cmp_requeue(
-    futex_addr: Vaddr,
-    expected_val: u32,
-    max_nwakes: usize,
-    max_nrequeues: usize,
-    futex_new_addr: Vaddr,
-    ctx: &Context,
-    visibility: FutexVisibility,
-) -> Result<usize> {
-    if futex_new_addr == futex_addr {
-        // Requeueing to the same address is a pure wake; only the compare
-        // still applies (Linux does the same).
-        let user_space = ctx.user_space();
-        let futex_key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
-        let (mut futex_bucket, _) = lock_bucket_pairs(&futex_key, &futex_key);
-        let current_val = loop {
-            let pf_result = ctx.thread_local.with_page_fault_disabled(|| {
-                user_space.atomic_fetch_update::<u32>(futex_addr, |val| val)
-            });
-            if let Some(result) = pf_result {
-                break result?;
+    loop {
+        let key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
+        let new_key = FutexKey::new(
+            futex_new_addr,
+            FUTEX_BITSET_MATCH_ANY,
+            &user_space,
+            visibility,
+        )?;
+        let (mut source, target) = lock_bucket_pairs(&key, &new_key);
+        if let Some(expected) = expected {
+            let Some(word) = ctx
+                .thread_local
+                .with_page_fault_disabled(|| user_space.atomic_load::<u32>(futex_addr))
+            else {
+                drop(target);
+                drop(source);
+                user_space
+                    .vmar()
+                    .handle_page_fault(&PageFaultInfo::new(futex_addr, VmPerms::READ))
+                    .map_err(|_| {
+                        Error::with_message(Errno::EFAULT, "cannot read the source futex word")
+                    })?;
+                // The backing of a shared address may have changed while handling the fault.
+                continue;
+            };
+            if word? != expected {
+                return_errno_with_message!(Errno::EAGAIN, "the futex word changed");
             }
-            // The futex word is 4-byte aligned, so it cannot cross a page boundary.
-            drop(futex_bucket);
-            user_space
-                .vmar()
-                .handle_page_fault(&PageFaultInfo::new(
-                    futex_addr,
-                    VmPerms::READ | VmPerms::WRITE,
-                ))
-                .map_err(|_| {
-                    Error::with_message(
-                        Errno::EFAULT,
-                        "the page fault of the futex word cannot be resolved",
-                    )
-                })?;
-            let (bucket, _) = lock_bucket_pairs(&futex_key, &futex_key);
-            futex_bucket = bucket;
+        }
+
+        let woken = source.remove_and_wake_items(&key, max_nwakes);
+        let moved = if let Some(mut target) = target {
+            source.requeue_items_to_another_bucket(&key, &mut target, &new_key, max_nrequeues)
+        } else {
+            source.update_item_keys(&key, &new_key, max_nrequeues)
         };
-        if current_val != expected_val {
-            return_errno_with_message!(
-                Errno::EAGAIN,
-                "the futex word does not hold the expected value"
-            );
-        }
-        return Ok(futex_bucket.remove_and_wake_items(&futex_key, max_nwakes));
+        return Ok(woken + moved);
     }
-
-    let user_space = ctx.user_space();
-    let futex_key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
-    let futex_new_key = FutexKey::new(
-        futex_new_addr,
-        FUTEX_BITSET_MATCH_ANY,
-        &user_space,
-        visibility,
-    )?;
-
-    let (mut futex_bucket, futex_new_bucket, current_val) = loop {
-        let (futex_bucket, futex_new_bucket) = lock_bucket_pairs(&futex_key, &futex_new_key);
-
-        let pf_result = ctx.thread_local.with_page_fault_disabled(|| {
-            user_space.atomic_fetch_update::<u32>(futex_addr, |val| val)
-        });
-        if let Some(result) = pf_result {
-            break (futex_bucket, futex_new_bucket, result?);
-        }
-
-        drop(futex_bucket);
-        drop(futex_new_bucket);
-
-        // The futex word is 4-byte aligned, so it cannot cross a page boundary.
-        user_space
-            .vmar()
-            .handle_page_fault(&PageFaultInfo::new(
-                futex_addr,
-                VmPerms::READ | VmPerms::WRITE,
-            ))
-            .map_err(|_| {
-                Error::with_message(
-                    Errno::EFAULT,
-                    "the page fault of the futex word cannot be resolved",
-                )
-            })?;
-    };
-
-    if current_val != expected_val {
-        return_errno_with_message!(
-            Errno::EAGAIN,
-            "the futex word does not hold the expected value"
-        );
-    }
-
-    let nwakes = futex_bucket.remove_and_wake_items(&futex_key, max_nwakes);
-
-    // Linux reports the waiters woken plus the waiters moved to the second
-    // address; callers (LTP included) check that sum.
-    let nrequeued = if let Some(mut futex_new_bucket) = futex_new_bucket {
-        futex_bucket.requeue_items_to_another_bucket(
-            &futex_key,
-            &mut futex_new_bucket,
-            &futex_new_key,
-            max_nrequeues,
-        )
-    } else {
-        futex_bucket.update_item_keys(&futex_key, &futex_new_key, max_nrequeues)
-    };
-
-    Ok(nwakes + nrequeued)
 }
 
 static FUTEX_BUCKETS: Once<FutexBucketVec> = Once::new();
@@ -623,6 +526,23 @@ impl FutexBucketVec {
         (index, &self.vec[index])
     }
 
+    /// A requeue can move a sleeping thread while it is entering timeout or signal cleanup.
+    /// Recheck under the indicated bucket's lock, which serializes both moves and wakes.
+    fn finish_wait(&self, location: &AtomicUsize, waker: &Arc<Waker>) -> bool {
+        loop {
+            let index = location.load(Ordering::Acquire);
+            if index == WOKEN {
+                return true;
+            }
+            let mut bucket = self.vec[index].lock();
+            if location.load(Ordering::Relaxed) == index {
+                let item = bucket.remove_by_waker(waker);
+                debug_assert!(item.is_some());
+                return false;
+            }
+        }
+    }
+
     pub(self) fn size(&self) -> usize {
         self.vec.len()
     }
@@ -673,14 +593,14 @@ impl FutexBucket {
         max_count: usize,
     ) -> usize {
         let mut count = 0;
-        for item in self.items.iter_mut() {
-            if item.key.match_up(key) {
-                item.key = new_key.clone();
-                count += 1;
-            }
-            if count >= max_count {
-                break;
-            }
+        for item in self
+            .items
+            .iter_mut()
+            .filter(|item| item.key.match_up(key))
+            .take(max_count)
+        {
+            item.set_key(new_key);
+            count += 1;
         }
         count
     }
@@ -693,6 +613,7 @@ impl FutexBucket {
         max_nrequeues: usize,
     ) -> usize {
         let mut count = 0;
+        let (index, _) = get_futex_bucket(new_key);
         self.items
             .extract_if(.., |item| {
                 if item.key.match_up(key) && count < max_nrequeues {
@@ -703,7 +624,8 @@ impl FutexBucket {
                 }
             })
             .for_each(|mut extracted| {
-                extracted.key = new_key.clone();
+                extracted.set_key(new_key);
+                extracted.location.store(index, Ordering::Release);
                 another.add_item(extracted);
             });
         count
@@ -711,21 +633,37 @@ impl FutexBucket {
 }
 
 struct FutexItem {
+    location: Arc<AtomicUsize>,
     key: FutexKey,
     waker: Arc<Waker>,
 }
 
 impl FutexItem {
-    pub(self) fn create(key: FutexKey) -> (Self, Waiter) {
+    pub(self) fn create(key: FutexKey, location: Arc<AtomicUsize>) -> (Self, Waiter) {
         let (waiter, waker) = Waiter::new_pair();
-        let futex_item = FutexItem { key, waker };
+        let futex_item = FutexItem {
+            key,
+            waker,
+            location,
+        };
 
         (futex_item, waiter)
     }
 
+    fn set_key(&mut self, new_key: &FutexKey) {
+        self.key = FutexKey {
+            bitset: self.key.bitset,
+            ..new_key.clone()
+        };
+    }
+
     #[must_use]
     pub(self) fn wake(&self) -> bool {
-        self.waker.wake_up()
+        let woken = self.waker.wake_up();
+        if woken {
+            self.location.store(WOKEN, Ordering::Release);
+        }
+        woken
     }
 }
 

@@ -8,8 +8,8 @@ use crate::{
     context::current_userspace,
     prelude::*,
     process::posix_thread::futex::{
-        FutexFlags, FutexOp, FutexVisibility, futex_cmp_requeue, futex_op_and_flags_from_u32,
-        futex_requeue, futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
+        FutexFlags, FutexOp, FutexVisibility, futex_op_and_flags_from_u32, futex_requeue,
+        futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
     },
     syscall::{SyscallReturn, restart_syscall::RestartBlock},
     time::{
@@ -107,28 +107,19 @@ pub fn sys_futex(
             let max_count = futex_val_to_max_count(futex_val);
             futex_wake_bitset(futex_addr as _, max_count, bitset as _, visibility)
         }
-        FutexOp::FUTEX_CMP_REQUEUE => {
-            let (max_nwakes, max_nrequeues) = requeue_counts(futex_val, utime_addr)?;
-            // As with FUTEX_REQUEUE, `utime_addr` carries the requeue limit;
-            // the last argument (parsed as `bitset`) is the value the futex
-            // word must still hold.
-            futex_cmp_requeue(
-                futex_addr as _,
-                bitset,
-                max_nwakes,
-                max_nrequeues,
-                futex_new_addr as _,
-                ctx,
-                visibility,
-            )
-        }
-        FutexOp::FUTEX_REQUEUE => {
+        FutexOp::FUTEX_REQUEUE | FutexOp::FUTEX_CMP_REQUEUE => {
+            if is_real_time {
+                return_errno_with_message!(Errno::ENOSYS, "requeue does not accept a clock flag");
+            }
+            // The fourth argument carries the requeue limit. CMP_REQUEUE uses the last
+            // argument as the expected source word.
             let (max_nwakes, max_nrequeues) = requeue_counts(futex_val, utime_addr)?;
             futex_requeue(
-                futex_addr as _,
+                futex_addr,
                 max_nwakes,
                 max_nrequeues,
-                futex_new_addr as _,
+                futex_new_addr,
+                (futex_op == FutexOp::FUTEX_CMP_REQUEUE).then_some(bitset),
                 ctx,
                 visibility,
             )

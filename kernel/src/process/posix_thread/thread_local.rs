@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::cell::{Cell, Ref, RefCell, RefMut};
+use core::{
+    cell::{Cell, OnceCell, Ref, RefCell, RefMut},
+    sync::atomic::AtomicUsize,
+};
 
 #[cfg(target_arch = "x86_64")]
 use ostd::arch::cpu::context::{FsBase, GsBase};
@@ -26,6 +29,9 @@ pub struct ThreadLocal {
     // https://man7.org/linux/man-pages/man2/set_tid_address.2.html
     set_child_tid: Cell<Vaddr>,
     clear_child_tid: Cell<Vaddr>,
+
+    /// The bucket holding this thread's single active futex wait. Reused across waits.
+    pub(super) futex_bucket: OnceCell<Arc<AtomicUsize>>,
 
     // Virtual memory address regions.
     vmar: RefCell<Option<VmarHandle>>,
@@ -75,6 +81,7 @@ impl ThreadLocal {
         Self {
             set_child_tid: Cell::new(set_child_tid),
             clear_child_tid: Cell::new(clear_child_tid),
+            futex_bucket: OnceCell::new(),
             vmar: RefCell::new(Some(vmar)),
             page_fault_disabled: Cell::new(false),
             robust_list: RefCell::new(None),
