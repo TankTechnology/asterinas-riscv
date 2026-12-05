@@ -639,7 +639,9 @@ impl Path {
             &self.dentry,
             &current_mnt_ns_weak,
             recursive,
-            MountTreeCopy::Bind,
+            MountTreeCopy::Bind {
+                preserve_propagation: self.mount.mnt_ns().ptr_eq(&current_mnt_ns_weak),
+            },
             &mut pending,
         )?;
         let copied_to = new_mount

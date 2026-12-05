@@ -33,7 +33,7 @@ use crate::{
 /// Selects the mount-tree copy rules of the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MountTreeCopy {
-    Bind,
+    Bind { preserve_propagation: bool },
     Namespace { lock_inherited: bool },
     SharedPropagation,
     SlavePropagation,
@@ -517,7 +517,7 @@ impl Mount {
             }
         );
         let mount = Arc::new_cyclic(|weak_self| Self {
-            attachment_id: if copy == MountTreeCopy::Bind {
+            attachment_id: if matches!(copy, MountTreeCopy::Bind { .. }) {
                 id.unique_id()
             } else {
                 self.attachment_id
@@ -564,10 +564,10 @@ impl Mount {
         copy: MountTreeCopy,
         pending: &mut PendingPropagationChanges,
     ) -> Result<Arc<Self>> {
-        if copy == MountTreeCopy::Bind && self.is_unbindable() {
+        if matches!(copy, MountTreeCopy::Bind { .. }) && self.is_unbindable() {
             return_errno_with_message!(Errno::EINVAL, "cannot bind an unbindable mount");
         }
-        if copy == MountTreeCopy::Bind
+        if matches!(copy, MountTreeCopy::Bind { .. })
             && !recursive
             && self.children.read().values().any(|child| {
                 child.locked_against_pruning
@@ -581,15 +581,23 @@ impl Mount {
         let mut clone_mount = |source: &Self, dentry: &Arc<Dentry>| -> Result<Arc<Self>> {
             let original = source.propagation();
             let propagation = match copy {
-                MountTreeCopy::Bind => original,
+                MountTreeCopy::Bind {
+                    preserve_propagation: true,
+                } => original,
+                MountTreeCopy::Bind {
+                    preserve_propagation: false,
+                } => MountPropagation::private(),
                 MountTreeCopy::Namespace { .. } if original.is_unbindable() => {
                     MountPropagation::private()
                 }
                 MountTreeCopy::Namespace {
                     lock_inherited: true,
-                } => original
-                    .peer_group_id()
-                    .map_or(original, MountPropagation::slave),
+                } => {
+                    // Copying into a different user namespace requires locking
+                    // inherited mount attributes as well as descendants before
+                    // the new namespace can receive topology changes.
+                    MountPropagation::private()
+                }
                 MountTreeCopy::Namespace {
                     lock_inherited: false,
                 } => original,
@@ -624,7 +632,7 @@ impl Mount {
                     continue;
                 }
                 let prune = match copy {
-                    MountTreeCopy::Bind => old_child_mount.is_unbindable(),
+                    MountTreeCopy::Bind { .. } => old_child_mount.is_unbindable(),
                     MountTreeCopy::Namespace { .. }
                     | MountTreeCopy::SharedPropagation
                     | MountTreeCopy::SlavePropagation => {
@@ -632,7 +640,9 @@ impl Mount {
                     }
                 };
                 if prune {
-                    if copy == MountTreeCopy::Bind && old_child_mount.locked_against_pruning {
+                    if matches!(copy, MountTreeCopy::Bind { .. })
+                        && old_child_mount.locked_against_pruning
+                    {
                         return_errno_with_message!(
                             Errno::EPERM,
                             "cannot prune a locked mount from a cloned tree"
