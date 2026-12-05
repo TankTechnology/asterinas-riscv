@@ -11,10 +11,13 @@ use crate::{
         },
         pipe::PipeHandle,
         ramfs::memfd::{FileSeals, MemfdInodeHandle},
-        vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockOwner, RangeLockType},
+        vfs::{
+            notify::dnotify,
+            range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockOwner, RangeLockType},
+        },
     },
     prelude::*,
-    process::{Pid, pid_table},
+    process::{Pid, pid_table, signal::sig_num::SigNum},
 };
 
 pub fn sys_fcntl(raw_fd: RawFileDesc, cmd: i32, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
@@ -52,6 +55,9 @@ pub fn sys_fcntl(raw_fd: RawFileDesc, cmd: i32, arg: u64, ctx: &Context) -> Resu
         }
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
+        FcntlCmd::F_SETSIG => handle_notify_signal(fd, Some(arg as i32), ctx),
+        FcntlCmd::F_GETSIG => handle_notify_signal(fd, None, ctx),
+        FcntlCmd::F_NOTIFY => handle_notify(fd, arg as u32, ctx),
         FcntlCmd::F_SETLEASE => handle_setlease(fd, arg, ctx),
         FcntlCmd::F_GETLEASE => handle_getlease(fd, ctx),
         FcntlCmd::F_SETPIPE_SZ => handle_pipe_size(fd, Some(arg as u32 as usize), ctx),
@@ -248,10 +254,62 @@ fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn>
         })?)
     };
 
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, fd);
-    file.set_owner(owner_process.as_ref());
+    let file = {
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut file_table, fd).into_owned()
+    };
+    file.set_owner(owner_process.as_ref(), ctx);
 
+    Ok(SyscallReturn::Return(0))
+}
+
+fn handle_notify_signal(fd: FileDesc, signal: Option<i32>, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+    }
+    let owner = file.common().owner();
+    if let Some(signal) = signal {
+        let signal = u8::try_from(signal)
+            .map_err(|_| Error::with_message(Errno::EINVAL, "invalid signal number"))?;
+        if signal != 0 {
+            SigNum::try_from(signal)?;
+        }
+        owner.set_notification_signal(signal);
+        return Ok(SyscallReturn::Return(0));
+    }
+    Ok(SyscallReturn::Return(owner.notification_signal().into()))
+}
+
+fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn> {
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, fd).into_owned()
+    };
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+    }
+    let update = || {
+        let table = ctx.thread_local.borrow_file_table();
+        table.unwrap().write().set_directory_watch(fd, &file, mask)
+    };
+    let result = if dnotify::is_cancellation(mask) {
+        update()
+    } else {
+        if file.path().inode().type_() != crate::fs::file::InodeType::Dir {
+            return_errno_with_message!(Errno::ENOTDIR, "directory notification needs a directory");
+        }
+        file.common()
+            .owner()
+            .install_directory_owner(&*file, ctx, update)
+    };
+    // A racing close already removed the original descriptor, so skip the replacement.
+    if let Err(error) = result
+        && error.error() != Errno::EBADF
+    {
+        return Err(error);
+    }
     Ok(SyscallReturn::Return(0))
 }
 
@@ -351,8 +409,11 @@ enum FcntlCmd {
     F_SETLKW = 7,
     F_SETOWN = 8,
     F_GETOWN = 9,
+    F_SETSIG = 10,
+    F_GETSIG = 11,
     F_SETLEASE = 1024,
     F_GETLEASE = 1025,
+    F_NOTIFY = 1026,
     F_SETPIPE_SZ = 1031,
     F_GETPIPE_SZ = 1032,
     F_OFD_GETLK = 36,

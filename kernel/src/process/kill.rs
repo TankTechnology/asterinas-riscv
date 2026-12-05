@@ -237,7 +237,7 @@ fn kill_process(
 /// Linux counts the signals a user has queued and reports `EAGAIN` when the
 /// limit is reached; the test that exercises this (`tgkill02`) sets the limit
 /// to zero for its own process and sends `SIGRTMIN`.
-fn check_sigpending_limit(target: &PosixThread, signal: &dyn Signal) -> Result<()> {
+pub(crate) fn check_sigpending_limit(target: &PosixThread, signal: &dyn Signal) -> Result<()> {
     if !signal.num().is_real_time() {
         return Ok(());
     }

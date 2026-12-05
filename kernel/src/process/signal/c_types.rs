@@ -96,6 +96,14 @@ impl siginfo_t {
     pub fn si_addr(&self) -> Vaddr {
         self.siginfo_fields.sigfault().addr
     }
+
+    pub(crate) fn set_poll_fields(&mut self, band: i64, fd: i32) {
+        self.siginfo_fields = siginfo_fields_t::new_sigpoll(siginfo_sigpoll_t {
+            band,
+            fd,
+            padding: 0,
+        });
+    }
 }
 
 #[pod_union]
@@ -106,6 +114,15 @@ union siginfo_fields_t {
     common: siginfo_common_t,
     sigfault: siginfo_sigfault_t,
     sigsys: siginfo_sigsys_t,
+    sigpoll: siginfo_sigpoll_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct siginfo_sigpoll_t {
+    band: i64,
+    fd: i32,
+    padding: i32,
 }
 
 #[repr(C)]

@@ -10,7 +10,7 @@ use ostd::sync::RwArc;
 
 use super::file_handle::FileLike;
 use crate::{
-    fs::vfs::range_lock::RangeLockOwner,
+    fs::vfs::{inode_ext::InodeExt, notify::dnotify, range_lock::RangeLockOwner},
     prelude::*,
     process::{posix_thread::FileTableRefMut, rlimit::INIT_RLIMIT_NOFILE_CUR},
 };
@@ -106,6 +106,7 @@ impl TryFrom<RawFileDesc> for FileDesc {
 /// not try to move the file table to a different address.
 pub struct FileTable {
     table: SlotVec<FileTableEntry>,
+    registered_directory_watches: bool,
     /// The soft `RLIMIT_NOFILE` in effect for this table.
     ///
     /// Linux refuses to allocate a descriptor number at or above this limit
@@ -119,6 +120,7 @@ impl FileTable {
     pub fn new() -> RwArc<Self> {
         RwArc::new(Self {
             table: SlotVec::new(),
+            registered_directory_watches: false,
             fd_limit: AtomicU64::new(INIT_RLIMIT_NOFILE_CUR),
         })
     }
@@ -127,6 +129,7 @@ impl FileTable {
     pub fn fork_from(parent: &Self) -> RwArc<Self> {
         RwArc::new(Self {
             table: parent.table.clone(),
+            registered_directory_watches: false,
             fd_limit: AtomicU64::new(parent.fd_limit.load(Ordering::Relaxed)),
         })
     }
@@ -219,8 +222,38 @@ impl FileTable {
         Ok((idx as RawFileDesc).try_into().unwrap())
     }
 
+    pub(crate) fn set_directory_watch(
+        &mut self,
+        fd: FileDesc,
+        file: &Arc<dyn FileLike>,
+        mask: u32,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(self.get_file(fd)?, file) {
+            return_errno_with_message!(Errno::EBADF, "the file descriptor was replaced");
+        }
+        if dnotify::is_cancellation(mask) {
+            self.remove_directory_watch(file);
+        } else {
+            self.registered_directory_watches = true;
+            file.path()
+                .inode()
+                .fs_event_publisher_or_init()
+                .add_directory_watch(self as *const Self as usize, file, fd, mask);
+        }
+        Ok(())
+    }
+
+    fn remove_directory_watch(&self, file: &Arc<dyn FileLike>) {
+        if self.registered_directory_watches
+            && let Some(publisher) = file.path().inode().fs_event_publisher()
+        {
+            publisher.remove_directory_watch(self as *const Self as usize, file);
+        }
+    }
+
     pub fn close_file(&mut self, fd: FileDesc) -> Option<ClosedFile> {
         let removed_entry = self.table.remove(fd.into())?;
+        self.remove_directory_watch(&removed_entry.file);
         // POSIX record locks are process-associated and Linux drops them when any fd for the inode is
         // closed by that process, even if duplicated descriptors still exist.
         //
@@ -290,6 +323,7 @@ impl FileTable {
 impl Drop for FileTable {
     fn drop(&mut self) {
         for (_, file) in self.fds_and_files() {
+            self.remove_directory_watch(file);
             file.release_range_locks(self.as_range_lock_owner());
         }
     }

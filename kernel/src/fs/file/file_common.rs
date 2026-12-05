@@ -2,7 +2,7 @@
 
 //! State shared by all references to a file description.
 
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering};
 
 use super::{AtomicStatusFlags, FileLike, StatusFlags, file_handle::StatusFlagsUpdate};
 use crate::{
@@ -10,9 +10,19 @@ use crate::{
     fs::vfs::{inode_ext::InodeExt, path::Path, range_lock::RangeLockOwner},
     prelude::*,
     process::{
-        Pid, Process,
-        signal::{PollAdaptor, constants::SIGIO},
+        Pid, Process, Uid, check_sigpending_limit,
+        posix_thread::AsPosixThread,
+        signal::{
+            PollAdaptor,
+            c_types::siginfo_t,
+            constants::{
+                SI_SIGIO, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGIO, SIGSEGV, SIGSYS, SIGTRAP,
+            },
+            sig_num::SigNum,
+            signals::{kernel::KernelSignal, raw::RawSignal},
+        },
     },
+    thread::work_queue,
 };
 
 /// Common fields for a file description.
@@ -127,6 +137,7 @@ impl Drop for FileCommon {
 /// The process that receives asynchronous I/O signals for a file description.
 pub struct FileOwner {
     inner: Mutex<Option<Owner>>,
+    notification_signal: AtomicU8,
 }
 
 impl FileOwner {
@@ -134,6 +145,7 @@ impl FileOwner {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            notification_signal: AtomicU8::new(0),
         }
     }
 
@@ -142,7 +154,7 @@ impl FileOwner {
         self.inner.lock().as_ref().map(|owner| owner.pid)
     }
 
-    pub(super) fn set(&self, file: &dyn FileLike, owner: Option<&Arc<Process>>) {
+    pub(super) fn set(&self, file: &dyn FileLike, owner: Option<&Arc<Process>>, ctx: &Context) {
         let mut owner_guard = self.inner.lock();
         *owner_guard = None;
 
@@ -150,11 +162,88 @@ impl FileOwner {
             return;
         };
 
-        let mut owner = Owner::new(process);
+        let mut owner = Owner::new(process, ctx);
         if file.status_flags().contains(StatusFlags::O_ASYNC) {
             owner.register_observer(file);
         }
         *owner_guard = Some(owner);
+    }
+
+    /// Installs a directory watch and its default process owner as one operation.
+    pub(crate) fn install_directory_owner(
+        &self,
+        file: &dyn FileLike,
+        ctx: &Context,
+        update: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut owner_guard = self.inner.lock();
+        update()?;
+        if owner_guard.is_none() {
+            let mut owner = Owner::new(&ctx.process, ctx);
+            if file.status_flags().contains(StatusFlags::O_ASYNC) {
+                owner.register_observer(file);
+            }
+            *owner_guard = Some(owner);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn notification_signal(&self) -> u8 {
+        self.notification_signal.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_notification_signal(&self, signal: u8) {
+        self.notification_signal.store(signal, Ordering::Relaxed);
+    }
+
+    pub(crate) fn notify_message(&self, fd: i32) {
+        let (process, ruid, euid) = {
+            let guard = self.inner.lock();
+            let Some(owner) = guard.as_ref() else {
+                return;
+            };
+            (owner.process.clone(), owner.ruid, owner.euid)
+        };
+        let signum = self.notification_signal();
+        work_queue::submit_work_func(
+            move || {
+                let Some(process) = process.upgrade().filter(|p| !p.status().is_zombie()) else {
+                    return;
+                };
+                let main = process.main_thread();
+                let Some(thread) = main.as_posix_thread() else {
+                    return;
+                };
+                let cred = thread.credentials();
+                if !euid.is_root()
+                    && ![cred.ruid(), cred.suid()].contains(&ruid)
+                    && ![cred.ruid(), cred.suid()].contains(&euid)
+                {
+                    return;
+                }
+                if signum != 0 {
+                    const POLL_MSG: i32 = 3;
+                    const MESSAGE_BAND: i64 = 0x441;
+                    let signal = SigNum::from_u8(signum);
+                    let code = if [SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGTRAP, SIGCHLD, SIGSYS]
+                        .contains(&signal)
+                    {
+                        SI_SIGIO
+                    } else {
+                        POLL_MSG
+                    };
+                    let mut info = siginfo_t::new(signal, code);
+                    info.set_poll_fields(MESSAGE_BAND, fd);
+                    let signal = RawSignal::new(info);
+                    if check_sigpending_limit(thread, &signal).is_ok() {
+                        process.enqueue_signal(Box::new(signal));
+                        return;
+                    }
+                }
+                process.enqueue_signal(Box::new(KernelSignal::new(SIGIO)));
+            },
+            work_queue::WorkPriority::High,
+        );
     }
 }
 
@@ -167,14 +256,19 @@ impl Default for FileOwner {
 struct Owner {
     pid: Pid,
     process: Weak<Process>,
+    ruid: Uid,
+    euid: Uid,
     poller: Option<PollAdaptor<OwnerObserver>>,
 }
 
 impl Owner {
-    fn new(process: &Arc<Process>) -> Self {
+    fn new(process: &Arc<Process>, ctx: &Context) -> Self {
+        let cred = ctx.posix_thread.credentials();
         Self {
             pid: process.pid(),
             process: Arc::downgrade(process),
+            ruid: cred.ruid(),
+            euid: cred.euid(),
             poller: None,
         }
     }
