@@ -25,7 +25,7 @@ impl Vmar {
         } else {
             let mut inner = self.inner.write();
             if inner.vm_mappings.find_one(&address).is_none() {
-                inner.try_expand_growsdown_mapping(address)?;
+                inner.try_expand_growsdown_mapping(self, address)?;
             }
             inner
                 .vm_mappings
@@ -49,7 +49,7 @@ impl Vmar {
 
 impl super::VmarInner {
     /// Expands the closest `MAP_GROWSDOWN` VMA to cover the faulting page.
-    fn try_expand_growsdown_mapping(&mut self, address: Vaddr) -> Result<()> {
+    fn try_expand_growsdown_mapping(&mut self, vmar: &Vmar, address: Vaddr) -> Result<()> {
         let new_start = address.align_down(PAGE_SIZE);
         let Some(next) = self.vm_mappings.find_next(&new_start) else {
             return Ok(());
@@ -79,8 +79,9 @@ impl super::VmarInner {
             })?;
         self.check_extra_size_fits_rlimit(extra_size)?;
 
-        let mapping = self.remove(&old_start).unwrap();
-        self.insert_without_try_merge(mapping.enlarge_down(new_start));
+        let (mapping, mut rmap_to_remove) = self.remove(&old_start).unwrap();
+        let mut rmap = rmap_to_remove.remove(vmar, old_start);
+        self.insert_without_try_merge(vmar, mapping.enlarge_down(new_start), rmap.as_deref_mut());
         Ok(())
     }
 }

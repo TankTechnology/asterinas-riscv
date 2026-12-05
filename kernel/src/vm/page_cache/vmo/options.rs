@@ -11,7 +11,10 @@ use xarray::XArray;
 use super::{Vmo, VmoFlags, WritableMappingStatus};
 use crate::{
     prelude::*,
-    vm::page_cache::{CachePage, CachePageMeta, PageCacheBackend},
+    vm::{
+        page_cache::{CachePage, CachePageMeta, PageCacheBackend},
+        vmar::Rmap,
+    },
 };
 
 /// Options for allocating a root VMO.
@@ -134,6 +137,7 @@ fn alloc_vmo(
         pages,
         size: AtomicUsize::new(size),
         writable_mapping_status,
+        rmap: Mutex::new(Rmap::new()),
     })
 }
 
