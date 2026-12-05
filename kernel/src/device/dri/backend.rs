@@ -176,15 +176,53 @@ impl DamageRect {
         Ok(Self { x1, y1, x2, y2 })
     }
 
-    fn copied_bytes(&self) -> u64 {
-        u64::from(self.x2 - self.x1)
-            .saturating_mul(u64::from(self.y2 - self.y1))
-            .saturating_mul(BGRX8888_BYTES_PER_PIXEL as u64)
-    }
-
     pub(super) fn bounds(&self) -> (u32, u32, u32, u32) {
         (self.x1, self.y1, self.x2, self.y2)
     }
+}
+
+/// Visits disjoint rectangles covering exactly the supplied damage.
+///
+/// Rectangles are split into bands at clip edges. Within each band, merge
+/// horizontal spans so overlapping clips cannot copy the same pixels twice.
+/// Working storage grows with the clip count, independent of the mode.
+fn visit_damage_union(
+    damage: &[DamageRect],
+    mut visit: impl FnMut(DamageRect) -> Result<()>,
+) -> Result<()> {
+    if let [rect] = damage {
+        return visit(*rect);
+    }
+
+    let mut edges = Vec::with_capacity(damage.len() * 2);
+    for rect in damage {
+        edges.extend([rect.y1, rect.y2]);
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut by_x = damage.to_vec();
+    by_x.sort_unstable_by_key(|rect| (rect.x1, rect.x2));
+    for band in edges.windows(2) {
+        let (y1, y2) = (band[0], band[1]);
+        let mut spans = by_x
+            .iter()
+            .filter(|rect| rect.y1 <= y1 && y2 <= rect.y2)
+            .map(|rect| (rect.x1, rect.x2));
+        let Some((mut x1, mut x2)) = spans.next() else {
+            continue;
+        };
+        for (start, end) in spans {
+            if start <= x2 {
+                x2 = x2.max(end);
+            } else {
+                visit(DamageRect { x1, y1, x2, y2 })?;
+                (x1, x2) = (start, end);
+            }
+        }
+        visit(DamageRect { x1, y1, x2, y2 })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -834,9 +872,7 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             return self.present_framebuffer(buffer);
         }
         self.validate_buffer(&buffer)?;
-        let copied_bytes = damage
-            .iter()
-            .fold(0u64, |sum, rect| sum.saturating_add(rect.copied_bytes()));
+        let mut copied_bytes = 0u64;
         let started = aster_time::read_monotonic_time();
 
         let (source, pitch, base) = (
@@ -847,7 +883,7 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
         let mut scratch_row = self.scratch_row.lock();
         let profile = PHASE_PROFILE.load(Ordering::Relaxed);
         let mut phase = PhaseStats::default();
-        for rect in damage {
+        visit_damage_union(damage, |rect| {
             let x_offset = (rect.x1 as usize)
                 .checked_mul(BGRX8888_BYTES_PER_PIXEL)
                 .ok_or_else(|| Error::with_message(Errno::EINVAL, "damage offset overflows"))?;
@@ -882,8 +918,10 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
                     sample,
                     &mut phase,
                 )?;
+                copied_bytes = copied_bytes.saturating_add(span_bytes as u64);
             }
-        }
+            Ok(())
+        })?;
         let finished = aster_time::read_monotonic_time();
         let report = self.record_present(
             PresentKind::Dirty,
@@ -1266,13 +1304,38 @@ mod tests {
     }
 
     #[ktest]
-    fn dirty_copy_bytes_count_the_region_actually_copied() {
-        let small = DamageRect::new(0, 0, 16, 16, 1920, 1080).unwrap();
-        let wide = DamageRect::new(0, 4, 1920, 8, 1920, 1080).unwrap();
-        assert_eq!(small.copied_bytes(), 1_024);
-        assert_eq!(wide.copied_bytes(), 30_720);
-        // Overlapping clips cause overlapping copies, so both count.
-        assert_eq!(small.copied_bytes() + wide.copied_bytes(), 31_744);
+    fn dirty_copy_visits_each_damaged_pixel_once() {
+        let rect = |x1, y1, x2, y2| DamageRect::new(x1, y1, x2, y2, 8, 5).unwrap();
+        let damage = [
+            rect(0, 0, 3, 3),
+            rect(2, 1, 5, 2),
+            rect(5, 1, 6, 2),
+            rect(7, 1, 8, 2),
+            rect(0, 0, 3, 3),
+            rect(1, 4, 2, 5),
+        ];
+        let mut covered = [[false; 8]; 5];
+        visit_damage_union(&damage, |rect| {
+            for row in &mut covered[rect.y1 as usize..rect.y2 as usize] {
+                for pixel in &mut row[rect.x1 as usize..rect.x2 as usize] {
+                    assert!(!*pixel);
+                    *pixel = true;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (y, row) in covered.iter().enumerate() {
+            for (x, &pixel) in row.iter().enumerate() {
+                assert_eq!(
+                    pixel,
+                    damage.iter().any(|rect| {
+                        (rect.x1..rect.x2).contains(&(x as u32))
+                            && (rect.y1..rect.y2).contains(&(y as u32))
+                    })
+                );
+            }
+        }
     }
 
     #[ktest]
