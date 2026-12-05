@@ -29,6 +29,7 @@ pub fn sys_semctl(
         semid, semnum, cmd, arg
     );
 
+    let user_space = ctx.user_space();
     let ns_proxy = ctx.thread_local.borrow_ns_proxy();
     let ipc_ns = ns_proxy.unwrap().ipc_ns();
 
@@ -49,8 +50,13 @@ pub fn sys_semctl(
                 Ok(())
             })?;
         }
+        IpcControlCmd::IPC_SET => {
+            let entry = user_space.read_val(arg)?;
+            let user_ns = ctx.thread_local.borrow_user_ns();
+            ipc_ns.set_sem_permission(semid, entry, &user_ns, ctx.posix_thread)?;
+        }
         IpcControlCmd::IPC_STAT => {
-            ipc_ns.with_sem_set(semid, PermissionMode::READ, |sem_set| {
+            ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
                 let semid_ds = sem_set.semid_ds();
                 Ok(ctx.user_space().write_val(arg as Vaddr, &semid_ds)?)
             })?;
@@ -59,9 +65,10 @@ pub fn sys_semctl(
             fn sem_pid(sem: &Semaphore) -> Pid {
                 sem.latest_modified_pid()
             }
-            let pid: Pid = ipc_ns.with_sem_set(semid, PermissionMode::READ, |sem_set| {
-                sem_set.get(semnum as usize, sem_pid)
-            })?;
+            let pid: Pid =
+                ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
+                    sem_set.get(semnum as usize, sem_pid)
+                })?;
 
             return Ok(SyscallReturn::Return(pid as isize));
         }
@@ -69,23 +76,33 @@ pub fn sys_semctl(
             fn sem_val(sem: &Semaphore) -> i32 {
                 sem.val()
             }
-            let val: i32 = ipc_ns.with_sem_set(semid, PermissionMode::READ, |sem_set| {
-                sem_set.get(semnum as usize, sem_val)
-            })?;
+            let val: i32 =
+                ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
+                    sem_set.get(semnum as usize, sem_val)
+                })?;
 
             return Ok(SyscallReturn::Return(val as isize));
         }
+        IpcControlCmd::SEM_GETALL => {
+            let values =
+                ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |set| {
+                    set.getall()
+                })?;
+            user_space.write_slice(arg, &values)?;
+        }
         IpcControlCmd::SEM_GETNCNT => {
-            let cnt: usize = ipc_ns.with_sem_set(semid, PermissionMode::READ, |sem_set| {
-                sem_set.pending_decrease_count(semnum as usize)
-            })?;
+            let cnt: usize =
+                ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
+                    sem_set.pending_decrease_count(semnum as usize)
+                })?;
 
             return Ok(SyscallReturn::Return(cnt as isize));
         }
         IpcControlCmd::SEM_GETZCNT => {
-            let cnt: usize = ipc_ns.with_sem_set(semid, PermissionMode::READ, |sem_set| {
-                sem_set.pending_zero_count(semnum as usize)
-            })?;
+            let cnt: usize =
+                ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
+                    sem_set.pending_zero_count(semnum as usize)
+                })?;
 
             return Ok(SyscallReturn::Return(cnt as isize));
         }
@@ -93,8 +110,19 @@ pub fn sys_semctl(
             // In `SEM_SETVAL`, the argument is parsed as an `i32`.
             let val = arg as i32;
 
-            ipc_ns.with_sem_set(semid, PermissionMode::ALTER, |sem_set| {
+            ipc_ns.with_sem_set(semid, PermissionMode::ALTER, ctx.posix_thread, |sem_set| {
                 sem_set.setval(semnum as usize, val, ctx.process.pid())
+            })?;
+        }
+        IpcControlCmd::SEM_SETALL => {
+            ipc_ns.with_sem_set(semid, PermissionMode::ALTER, ctx.posix_thread, |set| {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(set.num_sems())
+                    .map_err(|_| Error::new(Errno::ENOMEM))?;
+                values.resize(set.num_sems(), 0u16);
+                user_space.read_slice(arg, &mut values)?;
+                set.setall(&values, ctx.process.pid())
             })?;
         }
     }

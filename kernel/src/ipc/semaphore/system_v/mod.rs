@@ -6,6 +6,7 @@ use bitflags::bitflags;
 
 pub mod sem;
 pub mod sem_set;
+pub(crate) mod undo;
 
 bitflags! {
     pub struct PermissionMode: u16{

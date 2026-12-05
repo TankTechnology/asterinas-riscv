@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aster_rights::ReadOp;
@@ -10,7 +11,7 @@ use super::sem::{
 use crate::{
     ipc::{IpcKey, IpcPerm, IpcPermission},
     prelude::*,
-    process::{Credentials, Pid},
+    process::{Credentials, Pid, UserNamespace},
     time::clocks::RealTimeCoarseClock,
 };
 
@@ -32,6 +33,7 @@ pub const SEMAEM: i32 = SEMVMX;
 
 #[derive(Debug)]
 pub struct SemaphoreSet {
+    pub(in crate::ipc) identity: Arc<()>,
     /// Number of semaphores in the set
     num_sems: usize,
     /// Inner
@@ -83,11 +85,6 @@ pub(super) struct SemSetInner {
     pub(super) pending_alter: LinkedList<PendingOp>,
     /// Pending zeros operations.
     pub(super) pending_const: LinkedList<PendingOp>,
-    /// Per-process `SEM_UNDO` adjustments, indexed by the semaphore number.
-    ///
-    /// An entry is created when a process first uses `SEM_UNDO` on this set and
-    /// is applied when that process exits.
-    pub(super) undo: BTreeMap<Pid, Box<[i32]>>,
 }
 
 impl SemSetInner {
@@ -97,13 +94,11 @@ impl SemSetInner {
         &mut Box<[Semaphore]>,
         &mut LinkedList<PendingOp>,
         &mut LinkedList<PendingOp>,
-        &mut BTreeMap<Pid, Box<[i32]>>,
     ) {
         (
             &mut self.sems,
             &mut self.pending_alter,
             &mut self.pending_const,
-            &mut self.undo,
         )
     }
 }
@@ -150,27 +145,70 @@ impl SemaphoreSet {
         self.num_sems
     }
 
-    pub fn setval(&self, sem_num: usize, val: i32, pid: Pid) -> Result<()> {
+    pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: Pid) -> Result<()> {
         if !(0..=SEMVMX).contains(&val) {
             return_errno_with_message!(Errno::ERANGE, "the semaphore value exceeds SEMVMX");
         }
 
         let mut inner = self.inner();
-        let (sems, pending_alter, pending_const, undo) = inner.field_mut();
-        let Some(sem) = sems.get_mut(sem_num) else {
+        let Some(sem) = inner.sems.get_mut(sem_num) else {
             return_errno_with_message!(Errno::EINVAL, "the semaphore number is out of bounds");
         };
 
         sem.set_val(val);
         sem.set_latest_modified_pid(pid);
+        self.update_ctime();
+        self.finish_set(&mut inner, val == 0);
 
+        Ok(())
+    }
+
+    pub(crate) fn getall(&self) -> Result<Vec<u16>> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.num_sems)
+            .map_err(|_| Error::new(Errno::ENOMEM))?;
+        values.extend(self.inner().sems.iter().map(|sem| sem.val() as u16));
+        Ok(values)
+    }
+
+    pub(crate) fn setall(&self, values: &[u16], pid: Pid) -> Result<()> {
+        debug_assert_eq!(values.len(), self.num_sems);
+        if values.iter().any(|&value| i32::from(value) > SEMVMX) {
+            return_errno_with_message!(Errno::ERANGE, "a semaphore value exceeds SEMVMX");
+        }
+
+        let mut inner = self.inner();
+        for (sem, &value) in inner.sems.iter_mut().zip(values) {
+            sem.set_val(i32::from(value));
+            sem.set_latest_modified_pid(pid);
+        }
+        self.update_ctime();
+        self.finish_set(&mut inner, values.contains(&0));
+        Ok(())
+    }
+
+    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: Pid) {
+        let mut inner = self.inner();
+        let mut applied = false;
+        for sem in &mut inner.sems {
+            applied |= sem.apply_undo(owner, pid);
+        }
+        if applied {
+            self.finish_set(&mut inner, true);
+            self.update_otime();
+        }
+    }
+
+    fn finish_set(&self, inner: &mut SemSetInner, check_zero: bool) {
+        let (sems, pending_alter, pending_const) = inner.field_mut();
         let mut wake_queue = LinkedList::new();
         let mut has_completed_op = false;
-        if val == 0 {
-            has_completed_op |= wake_const_ops(sems, undo, pending_const, &mut wake_queue);
+        if check_zero {
+            has_completed_op |= wake_const_ops(sems, pending_const, &mut wake_queue);
         }
         has_completed_op |=
-            update_pending_alter(sems, undo, pending_alter, pending_const, &mut wake_queue);
+            update_pending_alter(sems, pending_alter, pending_const, &mut wake_queue);
 
         for wake_op in wake_queue {
             if let Some(waker) = wake_op.waker() {
@@ -178,12 +216,9 @@ impl SemaphoreSet {
             }
         }
 
-        self.update_ctime();
         if has_completed_op {
             self.update_otime();
         }
-
-        Ok(())
     }
 
     pub fn get<T>(&self, sem_num: usize, func: fn(&Semaphore) -> T) -> Result<T> {
@@ -198,6 +233,20 @@ impl SemaphoreSet {
 
     pub fn permission(&self) -> &IpcPermission {
         &self.permission
+    }
+
+    pub(in crate::ipc) fn set_permission(
+        &mut self,
+        entry: SemidDs,
+        user_ns: &UserNamespace,
+    ) -> Result<()> {
+        let uid = user_ns.make_kuid(entry.sem_perm.uid)?;
+        let gid = user_ns.make_kgid(entry.sem_perm.gid)?;
+        self.permission.uid = uid;
+        self.permission.gid = gid;
+        self.permission.mode = entry.sem_perm.mode & 0o777;
+        self.update_ctime();
+        Ok(())
     }
 
     fn update_ctime(&self) {
@@ -216,48 +265,6 @@ impl SemaphoreSet {
 
     pub(super) fn inner(&self) -> MutexGuard<'_, SemSetInner> {
         self.inner.lock()
-    }
-
-    /// Applies the `SEM_UNDO` adjustments recorded for `pid`, if any.
-    ///
-    /// This is called when a process exits. The adjustments are clamped to the
-    /// legal semaphore range, as Linux does in `sem_exit`; pending operations
-    /// that become satisfiable are woken up. Returns whether any semaphore
-    /// value changed.
-    pub(crate) fn apply_undo(&self, pid: Pid) -> bool {
-        let mut inner = self.inner.lock();
-        let Some(adjustments) = inner.undo.remove(&pid) else {
-            return false;
-        };
-
-        let (sems, pending_alter, pending_const, undo) = inner.field_mut();
-
-        let mut changed = false;
-        for (sem, adjustment) in sems.iter_mut().zip(adjustments.iter()) {
-            let adjustment = *adjustment;
-            if adjustment == 0 {
-                continue;
-            }
-            let new_val = (sem.val() + adjustment).clamp(0, SEMVMX);
-            if new_val != sem.val() {
-                sem.set_val(new_val);
-                changed = true;
-            }
-            sem.set_latest_modified_pid(pid);
-        }
-
-        if changed {
-            let mut wake_queue = LinkedList::new();
-            let _ = wake_const_ops(sems, undo, pending_const, &mut wake_queue);
-            let _ = update_pending_alter(sems, undo, pending_alter, pending_const, &mut wake_queue);
-            for pending_op in wake_queue {
-                if let Some(waker) = pending_op.waker() {
-                    waker.wake_up();
-                }
-            }
-        }
-
-        changed
     }
 
     pub(in crate::ipc) fn new(
@@ -282,12 +289,12 @@ impl SemaphoreSet {
             IpcPermission::new_sem_perm(key, credentials.euid(), credentials.egid(), mode);
 
         Ok(Self {
+            identity: Arc::new(()),
             num_sems,
             inner: Mutex::new(SemSetInner {
                 sems: sems.into_boxed_slice(),
                 pending_alter: LinkedList::new(),
                 pending_const: LinkedList::new(),
-                undo: BTreeMap::new(),
             }),
             permission,
             sem_ctime: AtomicU64::new(RealTimeCoarseClock::get().read_time().as_secs()),

@@ -17,7 +17,8 @@ use super::{
     ipc_ids::IpcIds,
     semaphore::system_v::{
         PermissionMode,
-        sem_set::{SEMMNI, SemaphoreSet},
+        sem_set::{SEMMNI, SemaphoreSet, SemidDs},
+        undo::UndoList,
     },
     shared_memory::{
         PermissionMode as ShmPermissionMode,
@@ -115,23 +116,53 @@ impl IpcNamespace {
         &self,
         semid: IpcId,
         required_perm: PermissionMode,
+        thread: &PosixThread,
         op: F,
     ) -> Result<T>
     where
         F: FnOnce(&SemaphoreSet) -> Result<T>,
     {
         self.sem_ids.with(semid, |sem_set| {
-            Self::validate_sem_set(sem_set, required_perm)?;
+            self.validate_sem_access(sem_set, required_perm, thread)?;
             op(sem_set)
         })?
     }
 
-    /// Applies the pending `SEM_UNDO` adjustments recorded for `pid`.
-    ///
-    /// This runs when the process exits. See [`SemaphoreSet::apply_undo`].
-    pub fn apply_sem_undo(&self, pid: Pid) {
-        self.sem_ids.for_each(|sem_set| {
-            sem_set.apply_undo(pid);
+    /// Prepares a semop request under the table lock. Linux attaches the undo
+    /// record before checking indices and checks indices before permissions.
+    /// Only the authorized callback can perform the operation on the set.
+    pub(super) fn with_semop_set<T>(
+        self: &Arc<Self>,
+        id: IpcId,
+        max_num: u16,
+        undo: Option<&UndoList>,
+        required_perm: PermissionMode,
+        thread: &PosixThread,
+        op: impl FnOnce(&SemaphoreSet) -> Result<T>,
+    ) -> Result<T> {
+        self.sem_ids.with(id, |set| {
+            if let Some(undo) = undo {
+                undo.register(self, id, set);
+            }
+            if usize::from(max_num) >= set.num_sems() {
+                return_errno_with_message!(Errno::EFBIG, "the semaphore number is out of bounds");
+            }
+            self.validate_sem_access(set, required_perm, thread)?;
+            op(set)
+        })?
+    }
+
+    pub(super) fn apply_sem_undo(
+        &self,
+        id: IpcId,
+        identity: &Weak<()>,
+        owner: u64,
+        pid: crate::process::Pid,
+    ) {
+        let _ = self.sem_ids.with(id, |set| {
+            if Weak::ptr_eq(identity, &Arc::downgrade(&set.identity)) {
+                set.apply_undo(owner, pid);
+            }
         });
     }
 
@@ -210,6 +241,47 @@ impl IpcNamespace {
         }
 
         Ok(())
+    }
+
+    fn validate_sem_access(
+        &self,
+        set: &SemaphoreSet,
+        required: PermissionMode,
+        thread: &PosixThread,
+    ) -> Result<()> {
+        if required.is_empty()
+            || set
+                .permission()
+                .allows(required.bits(), &thread.credentials())
+        {
+            return Ok(());
+        }
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self.owner.as_ref(),
+            thread,
+            CapSet::IPC_OWNER,
+        ))
+        .map_err(|_| Error::with_message(Errno::EACCES, "semaphore access is denied"))
+    }
+
+    pub(crate) fn set_sem_permission(
+        &self,
+        id: IpcId,
+        entry: SemidDs,
+        user_ns: &UserNamespace,
+        thread: &PosixThread,
+    ) -> Result<()> {
+        self.sem_ids.with_mut(id, |set| {
+            let euid = thread.credentials().euid();
+            if euid != set.permission().uid() && euid != set.permission().cuid() {
+                lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                    &self.owner,
+                    thread,
+                    CapSet::SYS_ADMIN,
+                ))?;
+            }
+            set.set_permission(entry, user_ns)
+        })?
     }
 
     /// Creates a new semaphore set and returns its ID.

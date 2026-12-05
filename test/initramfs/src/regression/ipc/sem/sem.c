@@ -413,16 +413,7 @@ FN_TEST(semop_duplicate_semnum)
 	};
 	int semid = TEST_SUCC(create_sem_set(1));
 
-	/*
-	 * FIXME: Linux supports multiple operations on the same semaphore in a
-	 * single `semop`, but Asterinas rejects this unsupported case before
-	 * applying any operation.
-	 */
-#ifdef __asterinas__
-	TEST_ERRNO(semop(semid, ops, 2), EOPNOTSUPP);
-#else
 	TEST_SUCC(semop(semid, ops, 2));
-#endif
 	TEST_RES(get_sem_val(semid, 0), _ret == 0);
 
 	TEST_SUCC(remove_sem_set(semid));
@@ -438,17 +429,8 @@ FN_TEST(semop_sem_undo)
 	};
 	int semid = TEST_SUCC(create_sem_set(1));
 
-	/*
-	 * FIXME: Linux applies `SEM_UNDO`, but Asterinas rejects the flag as it
-	 * is not supported.
-	 */
-#ifdef __asterinas__
-	TEST_ERRNO(semop(semid, &op, 1), EINVAL);
-	TEST_RES(get_sem_val(semid, 0), _ret == 0);
-#else
 	TEST_SUCC(semop(semid, &op, 1));
 	TEST_RES(get_sem_val(semid, 0), _ret == 1);
-#endif
 
 	TEST_SUCC(remove_sem_set(semid));
 }

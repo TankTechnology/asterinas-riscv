@@ -25,6 +25,7 @@ use super::{
 use crate::{
     events::IoEvents,
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
+    ipc::semaphore::system_v::undo::SemUndo,
     prelude::*,
     process::{
         ExitCode, Pid,
@@ -205,6 +206,7 @@ pub struct PosixThread {
 
     /// The personality value for this thread.
     personality: AtomicU32,
+    sem_undo: SemUndo,
 
     /// The seccomp mode of this thread (`0` = disabled, `1` = strict,
     /// `2` = filter; see `crate::syscall::seccomp`).
@@ -216,6 +218,11 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    /// Returns the thread's System V semaphore adjustment list.
+    pub(crate) fn sem_undo(&self) -> &SemUndo {
+        &self.sem_undo
+    }
+
     pub(crate) fn syscall_diagnostics(&self) -> &ThreadDiagnostics {
         &self.syscall_diagnostics
     }

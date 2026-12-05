@@ -10,6 +10,8 @@ set -e
 ./pipe/packet
 
 ./sem/sem
+./sem/undo
+./sem/undo_errors
 
 ./shm/posix_shm
 ./shm/sysv_shm

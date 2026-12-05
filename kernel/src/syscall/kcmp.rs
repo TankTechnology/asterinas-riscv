@@ -19,14 +19,13 @@ use crate::{
 
 const KCMP_FILE: u32 = 0;
 const KCMP_FILES: u32 = 2;
+const KCMP_SYSVSEM: u32 = 6;
 const KCMP_TYPES: u32 = 8;
 const KCMP_UNEQUAL_NO_ORDER: isize = 3;
 
 /// Compares whether two processes refer to the same kernel resource.
 ///
-/// This initial implementation supports the file-description and file-table
-/// comparisons needed by service managers. Other Linux-defined comparison
-/// types fail explicitly instead of silently producing a false result.
+/// Supports file descriptions, file tables, and System V semaphore undo lists.
 pub fn sys_kcmp(
     pid1: Pid,
     pid2: Pid,
@@ -48,6 +47,29 @@ pub fn sys_kcmp(
     let equal = match comparison_type {
         KCMP_FILE => compare_files(&process1, &process2, idx1, idx2)?,
         KCMP_FILES => compare_file_tables(&process1, &process2)?,
+        KCMP_SYSVSEM => {
+            if Arc::ptr_eq(&process1, &process2) {
+                return Ok(SyscallReturn::Return(0));
+            }
+            let first = process1
+                .main_thread()
+                .as_posix_thread()
+                .unwrap()
+                .sem_undo()
+                .id();
+            let second = process2
+                .main_thread()
+                .as_posix_thread()
+                .unwrap()
+                .sem_undo()
+                .id();
+            let order = match first.cmp(&second) {
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Less => 1,
+                core::cmp::Ordering::Greater => 2,
+            };
+            return Ok(SyscallReturn::Return(order));
+        }
         KCMP_TYPES.. => {
             return_errno_with_message!(Errno::EINVAL, "invalid kcmp comparison type");
         }

@@ -44,15 +44,15 @@ impl<T> IpcIds<T> {
         Ok(op(object))
     }
 
-    /// Calls `op` with every object in the table.
-    pub(super) fn for_each<F>(&self, mut op: F)
-    where
-        F: FnMut(&T),
-    {
-        let objects = self.objects.read();
-        for object in objects.values() {
-            op(object);
-        }
+    /// Calls `op` with the object under the table's write lock.
+    pub(super) fn with_mut<R>(
+        &self,
+        id: IpcId,
+        op: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, IdNotExistError> {
+        let mut objects = self.objects.write();
+        let object = objects.get_mut(&id).ok_or(IdNotExistError)?;
+        Ok(op(object))
     }
 
     /// Removes the object identified by `id`.

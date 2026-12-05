@@ -63,6 +63,9 @@ fn exit_internal(
     let thread_local = current_task.as_thread_local().unwrap();
     let posix_process = posix_thread.process();
 
+    // Apply the final shared adjustment before another thread can report group exit.
+    posix_thread.sem_undo().detach(posix_process.pid());
+
     let (is_last_thread, completed_stop) = {
         let mut tasks = posix_process.tasks().lock();
         let has_exited_group = tasks.has_exited_group();
@@ -130,19 +133,6 @@ fn exit_internal(
     // process is reaped by its parent.
     if posix_thread.tid() != posix_process.pid() {
         pid_table::pid_table_mut().remove_thread(posix_thread.tid());
-    }
-
-    // Apply the process's pending `SEM_UNDO` adjustments while the namespace
-    // proxy is still available, as Linux does in `sem_exit`.
-    if is_last_thread {
-        let ipc_ns = posix_thread
-            .ns_proxy()
-            .lock()
-            .as_ref()
-            .map(|ns_proxy| ns_proxy.ipc_ns().clone());
-        if let Some(ipc_ns) = ipc_ns {
-            ipc_ns.apply_sem_undo(posix_process.pid());
-        }
     }
 
     // Drop fields in `PosixThread`.

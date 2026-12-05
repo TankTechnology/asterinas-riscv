@@ -238,6 +238,13 @@ impl CloneArgs {
             }
         }
 
+        if clone_flags.contains(CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_SYSVSEM) {
+            return_errno_with_message!(
+                Errno::EINVAL,
+                "a new IPC namespace cannot share semaphore adjustments"
+            );
+        }
+
         // Reject invalid argument combinations related to the CLONE_SIGHAND flag.
         if clone_flags.contains(CloneFlags::CLONE_SIGHAND)
             && !clone_flags.contains(CloneFlags::CLONE_VM)
@@ -507,9 +514,6 @@ fn clone_child_task(
         ..
     } = ctx;
 
-    // Clone system V semaphore
-    clone_sysvsem(clone_flags)?;
-
     // Clone VMAR
     let child_vmar = thread_local
         .vmar()
@@ -592,6 +596,11 @@ fn clone_child_task(
         .user_ns(child_user_ns)
         .ns_proxy(child_ns_proxy)
         .personality(posix_thread.personality())
+        .sem_undo(
+            posix_thread
+                .sem_undo()
+                .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
+        )
         .default_timer_slack_ns(default_timer_slack_ns);
         #[cfg(target_arch = "x86_64")]
         {
@@ -671,9 +680,6 @@ fn clone_child_process(
 
     // Clone signal dispositions
     let child_sig_dispositions = clone_sighand(process.sig_dispositions(), clone_flags);
-
-    // Clone System V semaphore
-    clone_sysvsem(clone_flags)?;
 
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
@@ -768,6 +774,11 @@ fn clone_child_process(
             .user_ns(child_user_ns.clone())
             .ns_proxy(child_ns_proxy)
             .personality(posix_thread.personality())
+            .sem_undo(
+                posix_thread
+                    .sem_undo()
+                    .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
+            )
             .default_timer_slack_ns(default_timer_slack_ns)
             .seccomp_mode(child_seccomp_mode)
             .seccomp_filter(child_seccomp_filter)
@@ -954,16 +965,6 @@ fn clone_sighand(
         let sig_dispositions = sig_dispositions.lock();
         Arc::new(Mutex::new(*sig_dispositions))
     }
-}
-
-fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {
-    if clone_flags.contains(CloneFlags::CLONE_SYSVSEM) {
-        // Sharing the System V semaphore undo list is a no-op: `SEM_UNDO`
-        // itself is not supported yet, so there is no undo list whose
-        // sharing semantics could be observed.
-        debug!("CLONE_SYSVSEM is accepted as a no-op (SEM_UNDO is not supported)");
-    }
-    Ok(())
 }
 
 fn clone_pidfd(
