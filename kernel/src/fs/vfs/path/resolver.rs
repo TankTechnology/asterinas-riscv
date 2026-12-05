@@ -4,7 +4,7 @@ use alloc::str;
 
 use ostd::task::Task;
 
-use super::{Mount, Path, mount::MountTopology};
+use super::{Mount, MountLookup, Path, mount::MountTopology};
 use crate::{
     fs::{
         file::{
@@ -275,14 +275,18 @@ impl PathResolver {
                 return current.name();
             }
 
-            let Some(parent) = current.mount_node().parent() else {
+            let Some(parent) = current
+                .mount_node()
+                .parent()
+                .and_then(|parent| parent.upgrade())
+            else {
                 return current.name();
             };
             let Some(mountpoint) = current.mount_node().mountpoint() else {
                 return current.name();
             };
 
-            owned = Path::new(parent.upgrade().unwrap(), mountpoint);
+            owned = Path::new(parent, mountpoint);
             current = &owned;
         }
     }
@@ -322,7 +326,7 @@ impl PathResolver {
             let parent = current.mount.parent()?;
             let mountpoint = current.mount.mountpoint()?;
 
-            owned = Path::new(parent.upgrade().unwrap(), mountpoint);
+            owned = Path::new(parent.upgrade()?, mountpoint);
             current = &owned;
         }
     }
@@ -571,6 +575,10 @@ impl PathResolver {
 impl PathResolver {
     /// Looks up a child entry with `name` within a directory `path`.
     pub fn lookup_at_path(&self, path: &Path, name: &str) -> Result<Path> {
+        self.lookup_component(path, name, MountLookup::Access)
+    }
+
+    fn lookup_component(&self, path: &Path, name: &str, lookup: MountLookup) -> Result<Path> {
         let dir_dentry = path.dentry.as_dir_dentry_or_err()?;
 
         if path.inode().check_permission(Permission::MAY_EXEC).is_err() {
@@ -589,7 +597,7 @@ impl PathResolver {
             Path::new(path.mount.clone(), target_dentry)
         };
 
-        Ok(target_path.get_top_path())
+        Ok(target_path.get_top_path_for(lookup))
     }
 
     /// Lookups the target `Path` according to the `fs_path`.
@@ -637,15 +645,43 @@ impl PathResolver {
         follow_tail_link: bool,
         policy: SymlinkPolicy,
     ) -> Result<LookupResult> {
+        self.walk(fs_path, follow_tail_link, policy, MountLookup::Access)
+    }
+
+    pub(crate) fn lookup_for_unmount(
+        &self,
+        fs_path: &FsPath,
+        follow_tail_link: bool,
+    ) -> Result<Path> {
+        let path = self
+            .walk(
+                fs_path,
+                follow_tail_link,
+                SymlinkPolicy::Follow,
+                MountLookup::Unmount,
+            )?
+            .into_path()?;
+        // Unmounting "." can target a mount stacked over the current cwd.
+        Ok(path.get_top_path_for(MountLookup::Unmount))
+    }
+
+    fn walk(
+        &self,
+        fs_path: &FsPath,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        lookup: MountLookup,
+    ) -> Result<LookupResult> {
         let lookup_res = match fs_path.inner {
             FsPathInner::Absolute(path) => self.lookup_from_parent(
                 &self.root,
                 path.trim_start_matches('/'),
                 follow_tail_link,
                 policy,
+                lookup,
             )?,
             FsPathInner::CwdRelative(path) => {
-                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy)?
+                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy, lookup)?
             }
             FsPathInner::Cwd => LookupResult::Resolved(self.cwd.clone()),
             FsPathInner::FdRelative(fd, path) => {
@@ -655,7 +691,7 @@ impl PathResolver {
                     let file = get_file_fast!(&mut file_table, fd);
                     file.path().clone()
                 };
-                self.lookup_from_parent(&parent, path, follow_tail_link, policy)?
+                self.lookup_from_parent(&parent, path, follow_tail_link, policy, lookup)?
             }
             FsPathInner::Fd(fd) => {
                 let task = Task::current().unwrap();
@@ -686,6 +722,7 @@ impl PathResolver {
         relative_path: &str,
         follow_tail_link: bool,
         policy: SymlinkPolicy,
+        lookup: MountLookup,
     ) -> Result<LookupResult> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -714,7 +751,7 @@ impl PathResolver {
 
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
-            let next_path = match self.lookup_at_path(&current_path, next_name) {
+            let next_path = match self.lookup_component(&current_path, next_name, lookup) {
                 Ok(child) => child,
                 Err(e) => {
                     if next_is_tail && e.error() == Errno::ENOENT {

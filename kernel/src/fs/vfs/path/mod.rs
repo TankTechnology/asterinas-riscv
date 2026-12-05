@@ -42,6 +42,19 @@ mod mount_stat;
 pub(crate) use mount_stat::MountStat;
 mod resolver;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmountMode {
+    Normal,
+    Lazy,
+    Expire,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MountLookup {
+    Access,
+    Unmount,
+}
+
 /// A `Path` is used to represent an exact location in the VFS tree.
 ///
 /// Each `Path` corresponds to a node in the VFS tree, and a single node
@@ -203,9 +216,21 @@ impl Path {
     /// For example, first `mount /dev/sda1 /mnt` and then `mount /dev/sda2 /mnt`.
     /// After the second mount is completed, the content of the first mount will be overridden.
     /// We need to recursively obtain the top `Path`.
-    pub fn get_top_path(mut self) -> Self {
+    pub fn get_top_path(self) -> Self {
+        self.get_top_path_for(MountLookup::Access)
+    }
+
+    fn get_top_path_for(mut self, lookup: MountLookup) -> Self {
+        if !self.dentry.is_mountpoint() {
+            return self;
+        }
+        // Serialize taking a mount reference with ordinary unmount.
+        let _topology = MountTopology::read_lock();
         while self.dentry.is_mountpoint() {
             if let Some(child_mount) = self.mount.get(&self.dentry) {
+                if lookup == MountLookup::Access {
+                    child_mount.clear_expiry_mark();
+                }
                 let inner = child_mount.root_dentry().clone();
                 self = Self::new(child_mount, inner);
             } else {
@@ -458,7 +483,7 @@ impl Path {
 
     /// Unmounts the filesystem mounted at the current path.
     ///
-    /// Returns the unmounted child mount on success.
+    /// Ordinary unmount requires an idle mount. Lazy unmount preserves old paths.
     ///
     /// # Errors
     ///
@@ -466,9 +491,23 @@ impl Path {
     /// - The current path is not a mount root.
     /// - The mount of the current path is the root mount.
     /// - The current path is not in the current mount namespace.
-    pub fn unmount(&self, ctx: &Context) -> Result<Arc<Mount>> {
+    pub(crate) fn unmount(&self, mode: UnmountMode, ctx: &Context) -> Result<()> {
         if !self.is_mount_root() {
             return_errno_with_message!(Errno::EINVAL, "the path is not a mount root");
+        }
+
+        if mode == UnmountMode::Expire
+            && Arc::ptr_eq(
+                &self.mount,
+                ctx.thread_local
+                    .borrow_fs()
+                    .resolver()
+                    .read()
+                    .root()
+                    .mount_node(),
+            )
+        {
+            return_errno!(Errno::EINVAL);
         }
 
         let Some(_mountpoint) = self.mount.mountpoint() else {
@@ -477,22 +516,28 @@ impl Path {
 
         let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
         let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_admin(ctx.posix_thread)?;
         if !current_mnt_ns.owns(&self.mount) {
             return_errno_with_message!(Errno::EINVAL, "the path is not in this mount namespace");
         }
-
-        self.mount.sync()?;
 
         let mut topology_guard = MountTopology::write_lock();
         let Some(mountpoint) = self.mount.mountpoint() else {
             return_errno_with_message!(Errno::EINVAL, "the mount has been detached");
         };
-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();
-        let child_mount = parent_mount.do_unmount(&mountpoint, &mut topology_guard)?;
+        let parent_mount = self
+            .mount
+            .parent()
+            .and_then(|parent| parent.upgrade())
+            .ok_or(Error::new(Errno::EINVAL))?;
+        let child_mount = parent_mount.do_unmount(&mountpoint, mode, &mut topology_guard)?;
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
 
-        Ok(child_mount)
+        if mode != UnmountMode::Lazy {
+            child_mount.sync()?;
+        }
+        Ok(())
     }
 
     /// Remounts the filesystem with new `PerMountFlags` and optionally new `FsFlags`.

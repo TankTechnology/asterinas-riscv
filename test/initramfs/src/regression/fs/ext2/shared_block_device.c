@@ -105,6 +105,48 @@ FN_TEST(mounts_of_same_block_device_reject_different_readonly_flags)
 }
 END_TEST()
 
+FN_TEST(lazy_unmount_keeps_open_file_and_flushes_writes)
+{
+	static const char payload[] = "written after detach";
+	char buffer[sizeof(payload)];
+	int block_fd = TEST_SUCC(open_block_device(BLOCK_VDC_EXT2));
+
+	TEST_SUCC(mount_block_device(block_fd, PRIMARY_MOUNT, "ext2", 0));
+	unlink_if_exists(PRIMARY_FILE);
+	int file = TEST_SUCC(open(PRIMARY_FILE, O_CREAT | O_EXCL | O_RDWR, 0600));
+	TEST_ERRNO(umount(PRIMARY_MOUNT), EBUSY);
+	TEST_SUCC(umount2(PRIMARY_MOUNT, MNT_DETACH));
+	TEST_ERRNO(open(PRIMARY_FILE, O_RDONLY), ENOENT);
+	TEST_RES(write(file, payload, sizeof(payload)), _ret == sizeof(payload));
+	TEST_SUCC(close(file));
+
+	TEST_SUCC(mount_block_device(block_fd, SECONDARY_MOUNT, "ext2", MS_RDONLY));
+	file = TEST_SUCC(open(SECONDARY_FILE, O_RDONLY));
+	TEST_RES(read(file, buffer, sizeof(buffer)), _ret == sizeof(buffer));
+	TEST_RES(memcmp(buffer, payload, sizeof(payload)), _ret == 0);
+	TEST_SUCC(close(file));
+	TEST_SUCC(umount(SECONDARY_MOUNT));
+
+	TEST_SUCC(mount_block_device(block_fd, PRIMARY_MOUNT, "ext2", 0));
+	TEST_SUCC(unlink(PRIMARY_FILE));
+	TEST_SUCC(umount(PRIMARY_MOUNT));
+	TEST_SUCC(close_block_device(block_fd));
+}
+END_TEST()
+
+FN_TEST(expire_requires_two_attempts_without_access)
+{
+	struct stat metadata;
+
+	TEST_SUCC(mount("tmpfs", PRIMARY_MOUNT, "tmpfs", 0, NULL));
+	TEST_ERRNO(umount2(PRIMARY_MOUNT, MNT_EXPIRE | MNT_DETACH), EINVAL);
+	TEST_ERRNO(umount2(PRIMARY_MOUNT, MNT_EXPIRE), EAGAIN);
+	TEST_SUCC(stat(PRIMARY_MOUNT, &metadata));
+	TEST_ERRNO(umount2(PRIMARY_MOUNT, MNT_EXPIRE), EAGAIN);
+	TEST_SUCC(umount2(PRIMARY_MOUNT, MNT_EXPIRE));
+}
+END_TEST()
+
 FN_SETUP(cleanup)
 {
 	CHECK(rmdir(PRIMARY_MOUNT));

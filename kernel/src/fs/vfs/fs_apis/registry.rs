@@ -13,7 +13,7 @@ use crate::{
         file::InodeType,
         fs_impls::sysfs,
         vfs::{
-            file_system::{FileSystem, FsFlags},
+            file_system::{FileSystem, FsFlags, wait_for_detached_sync},
             path::{AT_FDCWD, Dentry, EmptyPathStr, FsPath},
         },
     },
@@ -312,38 +312,41 @@ impl<K: Eq + Ord + Clone + Send + Sync + 'static> FsCache<K> {
     where
         F: FnOnce() -> Result<Arc<dyn FileSystem>>,
     {
-        let mut entries = self.entries.lock();
-        match entries.entry(key) {
-            Entry::Occupied(mut entry) => {
-                if let Some(fs_and_root) = entry.get_mut().upgrade() {
-                    let extant_readonly = fs_and_root.fs.flags().contains(FsFlags::RDONLY);
-                    let requested_readonly = required_flags.contains(FsFlags::RDONLY);
-                    if extant_readonly != requested_readonly {
-                        return_errno_with_message!(
-                            Errno::EBUSY,
-                            "the read-only flag of the extant file system does not match"
-                        );
-                    }
-                    return Ok(fs_and_root);
+        loop {
+            let mut entries = self.entries.lock();
+            let mut entry = entries.entry(key.clone());
+            if let Entry::Occupied(slot) = &mut entry
+                && let Some(live) = slot.get_mut().upgrade()
+            {
+                if live.fs.flags().contains(FsFlags::RDONLY)
+                    == required_flags.contains(FsFlags::RDONLY)
+                {
+                    return Ok(live);
                 }
+                let old_fs = slot.get().fs.clone();
+                drop(live);
+                drop(entries);
+                if wait_for_detached_sync(&old_fs) || old_fs.strong_count() == 0 {
+                    continue;
+                }
+                return_errno_with_message!(
+                    Errno::EBUSY,
+                    "the read-only flag of the extant file system does not match"
+                );
+            }
 
-                let fs = match create_fn() {
-                    Ok(fs) => fs,
-                    Err(err) => {
-                        entry.remove();
-                        return Err(err);
+            let fs = match create_fn() {
+                Ok(fs) => fs,
+                Err(err) => {
+                    if let Entry::Occupied(slot) = entry {
+                        slot.remove();
                     }
-                };
-                let fs_and_root = FsAndRoot::new(fs);
-                entry.insert(fs_and_root.downgrade());
-                Ok(fs_and_root)
-            }
-            Entry::Vacant(entry) => {
-                let fs = create_fn()?;
-                let fs_and_root = FsAndRoot::new(fs);
-                entry.insert(fs_and_root.downgrade());
-                Ok(fs_and_root)
-            }
+                    return Err(err);
+                }
+            };
+            let new_fs = FsAndRoot::new(fs);
+            entries.insert(key, new_fs.downgrade());
+            return Ok(new_fs);
         }
     }
 }

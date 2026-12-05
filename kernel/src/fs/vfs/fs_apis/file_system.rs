@@ -4,9 +4,55 @@ use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use device_id::DeviceId;
+use ostd::sync::{LocalIrqDisabled, WaitQueue};
 
 use super::inode::Inode;
 use crate::{fs::vfs::notify::inotify::InotifyWatchRegistry, prelude::*};
+
+// A detached mount can schedule its final writeback from Drop. Track the
+// superblock while the work item holds the last strong reference.
+static DETACHED_WRITES: SpinLock<BTreeMap<usize, usize>, LocalIrqDisabled> =
+    SpinLock::new(BTreeMap::new());
+static DETACHED_WRITE_WAITERS: WaitQueue = WaitQueue::new();
+
+pub(in crate::fs) fn schedule_detached_sync(fs: Arc<dyn FileSystem>) {
+    let identity = Arc::downgrade(&fs);
+    let key = identity.as_ptr() as *const () as usize;
+    *DETACHED_WRITES.lock().entry(key).or_default() += 1;
+    let pending_fs: SpinLock<_> = SpinLock::new(Some(fs));
+    crate::thread::work_queue::submit_work_func(
+        move || {
+            let key = identity.as_ptr() as *const () as usize;
+            let Some(fs) = pending_fs.lock().take() else {
+                return;
+            };
+            if let Err(err) = fs.sync() {
+                error!("lazy unmount writeback failed for {}: {:?}", fs.name(), err);
+            }
+            drop(fs);
+            let mut pending = DETACHED_WRITES.lock();
+            let count = pending.get_mut(&key).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(&key);
+                drop(pending);
+                DETACHED_WRITE_WAITERS.wake_all();
+            }
+        },
+        crate::thread::work_queue::WorkPriority::Normal,
+    );
+}
+
+/// The weak reference keeps the superblock identity stable across this wait.
+pub(super) fn wait_for_detached_sync(fs: &Weak<dyn FileSystem>) -> bool {
+    let key = fs.as_ptr() as *const () as usize;
+    let pending = || DETACHED_WRITES.lock().contains_key(&key);
+    if !pending() {
+        return false;
+    }
+    DETACHED_WRITE_WAITERS.wait_until(|| (!pending()).then_some(()));
+    true
+}
 
 /// Tracks live filesystem instances without keeping an unmounted filesystem alive.
 struct LiveFileSystems {

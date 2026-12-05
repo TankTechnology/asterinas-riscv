@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use hashbrown::HashMap;
 use ostd::sync::{RwMutexReadGuard, RwMutexWriteGuard};
 use sparse_id_alloc::SparseIdAlloc;
 
-use super::try_get_mnt_ns_inode;
+use super::{UnmountMode, try_get_mnt_ns_inode};
 use crate::{
     fs::{
         file::InodeType,
         vfs::{
-            file_system::{FileSystem, FsFlags, register_live_file_system},
+            file_system::{FileSystem, FsFlags, register_live_file_system, schedule_detached_sync},
             path::{
                 Path,
                 dentry::{Dentry, DentryKey},
@@ -278,6 +278,8 @@ pub struct Mount {
     propagation: RwLock<MountPropType>,
     /// The flags of this mount.
     flags: AtomicPerMountFlags,
+    sync_on_release: AtomicBool,
+    expiry_mark: AtomicBool,
     /// Reference to self.
     this: Weak<Self>,
 }
@@ -369,6 +371,8 @@ impl Mount {
             mnt_ns,
             propagation: RwLock::new(MountPropType::default()),
             flags: AtomicPerMountFlags::new(flags),
+            sync_on_release: AtomicBool::new(false),
+            expiry_mark: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         // `upgrade` returns `None` for pseudo mounts (no namespace) and for
@@ -447,14 +451,31 @@ impl Mount {
     pub(super) fn do_unmount(
         &self,
         mountpoint: &Dentry,
+        mode: UnmountMode,
         topology: &mut MountTopology,
     ) -> Result<Arc<Self>> {
         let child_mount = self
-            .children
-            .write()
-            .remove(&mountpoint.key())
+            .get(mountpoint)
             .ok_or_else(|| Error::with_message(Errno::ENOENT, "can not find child mount"))?;
+        if mode == UnmountMode::Lazy {
+            let mut pending = VecDeque::from([child_mount.clone()]);
+            while let Some(mount) = pending.pop_front() {
+                mount.sync_on_release.store(true, Ordering::Relaxed);
+                pending.extend(mount.children.read().values().cloned());
+            }
+        } else {
+            // The caller's Path, the parent map and this local variable
+            // account for three strong references.
+            if !child_mount.children.read().is_empty() || Arc::strong_count(&child_mount) > 3 {
+                return_errno!(Errno::EBUSY);
+            }
+            if mode == UnmountMode::Expire && !child_mount.expiry_mark.swap(true, Ordering::Relaxed)
+            {
+                return_errno!(Errno::EAGAIN);
+            }
+        }
 
+        self.children.write().remove(&mountpoint.key());
         child_mount.clear_topology_link(topology);
 
         Ok(child_mount)
@@ -485,6 +506,8 @@ impl Mount {
             mnt_ns: new_ns.clone(),
             propagation: RwLock::new(MountPropType::default()),
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
+            sync_on_release: AtomicBool::new(false),
+            expiry_mark: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         if let Some(ns) = mount.mnt_ns.upgrade() {
@@ -622,6 +645,12 @@ impl Mount {
     /// Gets a child mount node from the mountpoint if any.
     pub(super) fn get(&self, mountpoint: &Dentry) -> Option<Arc<Self>> {
         self.children.read().get(&mountpoint.key()).cloned()
+    }
+
+    pub(super) fn clear_expiry_mark(&self) {
+        if self.expiry_mark.load(Ordering::Relaxed) {
+            self.expiry_mark.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Gets the root `Dentry` of this mount node.
@@ -789,6 +818,9 @@ impl Debug for Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        if *self.sync_on_release.get_mut() {
+            schedule_detached_sync(self.fs.clone());
+        }
         self.clear_mountpoint();
         // `upgrade` returns `None` for pseudo mounts (no namespace) and for
         // mounts whose namespace is itself being dropped (the `mounts` map

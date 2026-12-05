@@ -17,7 +17,7 @@ use ostd::{
 use spin::Once;
 
 use crate::{
-    fs::vfs::path::MountNamespace,
+    fs::vfs::file_system::sync_all_live_file_systems,
     thread::work_queue::{self, work_item::WorkItem},
 };
 
@@ -125,7 +125,7 @@ fn graceful_reboot() {
         return;
     }
     ostd::early_println!("ASTERINAS_SOFTWARE_REBOOT_SYNC_START");
-    if let Err(error) = MountNamespace::get_init_singleton().sync() {
+    if let Err(error) = sync_all_live_file_systems() {
         ostd::error!("software reboot filesystem sync failed: {:?}", error);
         return;
     }
