@@ -45,6 +45,7 @@ fi
 ./getpid/getpid
 
 ./personality/personality
+./personality/sticky_timeouts
 
 ./prctl/capbset
 ./prctl/no_new_privs

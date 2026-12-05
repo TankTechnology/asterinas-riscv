@@ -50,6 +50,7 @@ pub struct PosixThreadBuilder {
     supp_user_context: SuppUserContext,
     user_ns: Option<Arc<UserNamespace>>,
     ns_proxy: Option<Arc<NsProxy>>,
+    personality: u32,
     default_timer_slack_ns: u64,
     seccomp_mode: u32,
     seccomp_filter: Option<Arc<SeccompFilter>>,
@@ -81,6 +82,7 @@ impl PosixThreadBuilder {
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
+            personality: 0,
             default_timer_slack_ns: 50_000, // 50 usec default slack
             seccomp_mode: 0,
             seccomp_filter: None,
@@ -155,6 +157,11 @@ impl PosixThreadBuilder {
         self
     }
 
+    pub(crate) fn personality(mut self, personality: u32) -> Self {
+        self.personality = personality;
+        self
+    }
+
     pub fn default_timer_slack_ns(mut self, slack_ns: u64) -> Self {
         self.default_timer_slack_ns = slack_ns;
         self
@@ -194,6 +201,7 @@ impl PosixThreadBuilder {
             supp_user_context,
             user_ns,
             ns_proxy,
+            personality,
             default_timer_slack_ns,
             seccomp_mode,
             seccomp_filter,
@@ -239,7 +247,7 @@ impl PosixThreadBuilder {
                     tracee_status: Once::new(),
                     tracees: Once::new(),
                     exit_code: AtomicU32::new(0),
-                    personality: AtomicU32::new(0),
+                    personality: AtomicU32::new(personality),
                     seccomp_mode: AtomicU32::new(seccomp_mode),
                     seccomp_filter: Mutex::new(seccomp_filter),
                 }

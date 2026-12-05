@@ -591,6 +591,7 @@ fn clone_child_task(
         .fpu_context(child_fpu_context)
         .user_ns(child_user_ns)
         .ns_proxy(child_ns_proxy)
+        .personality(posix_thread.personality())
         .default_timer_slack_ns(default_timer_slack_ns);
         #[cfg(target_arch = "x86_64")]
         {
@@ -766,6 +767,7 @@ fn clone_child_process(
             .fpu_context(child_fpu_context)
             .user_ns(child_user_ns.clone())
             .ns_proxy(child_ns_proxy)
+            .personality(posix_thread.personality())
             .default_timer_slack_ns(default_timer_slack_ns)
             .seccomp_mode(child_seccomp_mode)
             .seccomp_filter(child_seccomp_filter)

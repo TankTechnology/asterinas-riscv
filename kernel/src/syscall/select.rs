@@ -12,6 +12,7 @@ use crate::{
     events::IoEvents,
     fs::file::file_table::{FileDesc, RawFileDesc},
     prelude::*,
+    process::posix_thread::Personality,
     time::{clocks::MonotonicClock, timer::Timeout, timeval_t},
 };
 
@@ -33,31 +34,46 @@ pub fn sys_select(
         Some(Duration::try_from(timeval)?)
     };
 
-    let clock = MonotonicClock::timer_manager().clock();
-    let started = timeout.map(|_| clock.read_time());
-    let result = do_sys_select(
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        timeout,
-        ctx,
-    );
+    with_poll_select_timeout::<timeval_t>(timeout, timeval_addr, ctx, || {
+        do_sys_select(
+            nfds,
+            readfds_addr,
+            writefds_addr,
+            exceptfds_addr,
+            timeout,
+            ctx,
+        )
+    })
+}
 
-    // Linux v6.12 fs/select.c: poll_select_finish. Like pselect6, select
-    // replays its arguments only when no caught handler runs. Preserve the
-    // remaining duration first; a failed copyback must disable replay without
-    // replacing the original result (including success) with EFAULT.
-    if let Some(duration) = timeout
-        && !duration.is_zero()
-    {
-        let remaining = duration.saturating_sub(clock.read_time() - started.unwrap());
-        if ctx
-            .user_space()
-            .write_val(timeval_addr, &timeval_t::from(remaining))
-            .is_err()
+/// Applies Linux timeout copyback and restart semantics for select and poll waits.
+pub(super) fn with_poll_select_timeout<T: Pod + From<Duration>>(
+    timeout: Option<Duration>,
+    address: Vaddr,
+    ctx: &Context,
+    wait: impl FnOnce() -> Result<SyscallReturn>,
+) -> Result<SyscallReturn> {
+    let clock = MonotonicClock::timer_manager().clock();
+    let deadline = timeout.map(|duration| clock.read_time().saturating_add(duration));
+    let result = wait();
+
+    if let Some(deadline) = deadline {
+        if Personality::from_bits_truncate(ctx.posix_thread.personality())
+            .contains(Personality::STICKY_TIMEOUTS)
         {
             return result;
+        }
+        if timeout.is_some_and(|duration| !duration.is_zero()) {
+            let remaining = deadline.saturating_sub(clock.read_time());
+            if ctx
+                .user_space()
+                .write_val(address, &T::from(remaining))
+                .is_err()
+            {
+                // A successful wait still succeeds when the timeout is read-only.
+                // An interrupted wait must not restart with the original duration.
+                return result;
+            }
         }
     }
 

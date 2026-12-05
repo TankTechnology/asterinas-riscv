@@ -4,12 +4,15 @@ use core::time::Duration;
 
 use ostd::mm::VmIo;
 
-use super::{SyscallReturn, select::do_sys_select};
+use super::{
+    SyscallReturn,
+    select::{do_sys_select, with_poll_select_timeout},
+};
 use crate::{
     fs::file::file_table::RawFileDesc,
     prelude::*,
     process::{posix_thread::ContextPthreadAdminApi, signal::sig_mask::SigMask},
-    time::{clocks::MonotonicClock, timespec_t},
+    time::timespec_t,
 };
 
 pub fn sys_pselect6(
@@ -29,8 +32,6 @@ pub fn sys_pselect6(
     } else {
         None
     };
-    let clock = MonotonicClock::timer_manager().clock();
-    let started = timeout.map(|_| clock.read_time());
 
     if sigmask_addr != 0 {
         let sigmask_with_size = user_space.read_val::<SigMaskWithSize>(sigmask_addr)?;
@@ -44,39 +45,15 @@ pub fn sys_pselect6(
         }
     }
 
-    let result = do_sys_select(
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        timeout,
-        ctx,
-    );
-
-    // pselect6 replays its user arguments when stopped without a caught
-    // handler. Preserve time already spent waiting before that replay; libc
-    // hides this Linux ABI copyback by passing a private timeout copy.
-    // See Linux v6.12 fs/select.c: do_pselect and poll_select_finish.
-    if let Some(duration) = timeout
-        && !duration.is_zero()
-    {
-        let remaining = duration.saturating_sub(clock.read_time() - started.unwrap());
-        if user_space
-            .write_val(timespec_addr, &timespec_t::from(remaining))
-            .is_err()
-        {
-            // Failed copyback must not replace a successful result with
-            // EFAULT, but restarting with the old timeout is not allowed.
-            return result;
-        }
-    }
-
-    result.map_err(|err| {
-        if err.error() == Errno::EINTR {
-            Error::new(Errno::ERESTARTNOHAND)
-        } else {
-            err
-        }
+    with_poll_select_timeout::<timespec_t>(timeout, timespec_addr, ctx, || {
+        do_sys_select(
+            nfds,
+            readfds_addr,
+            writefds_addr,
+            exceptfds_addr,
+            timeout,
+            ctx,
+        )
     })
 }
 
