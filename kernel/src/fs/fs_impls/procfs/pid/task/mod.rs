@@ -207,6 +207,11 @@ impl TidDirOps {
 }
 
 impl ProcDirOps for TaskDirOps {
+    fn dynamic_subdir_count(&self) -> usize {
+        self.process()
+            .map_or(0, |process| process.tasks().lock().as_slice().len())
+    }
+
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.0.thread()
     }

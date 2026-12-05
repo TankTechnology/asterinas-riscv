@@ -20,6 +20,7 @@ set -e
 ./namespace/ipc_ns_sem
 ./namespace/mnt_ns
 ./namespace/proc_nsfs
+./namespace/task_nlink
 ./namespace/setns
 ./namespace/unshare
 ./namespace/user_ns_ids
