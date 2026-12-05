@@ -538,8 +538,12 @@ impl Path {
             .and_then(|parent| parent.upgrade())
             .ok_or(Error::new(Errno::EINVAL))?;
         let mounts = parent_mount.do_unmount(&mountpoint, mode, &mut topology_guard)?;
+        let changed = topology_guard.take_changed_masters();
         drop(topology_guard);
-        notify_mount_change(current_mnt_ns, mounts.iter().map(|mount| mount.mnt_ns()));
+        notify_mount_change(
+            current_mnt_ns,
+            mounts.iter().map(|mount| mount.mnt_ns()).chain(&changed),
+        );
 
         if mode != UnmountMode::Lazy {
             for mount in mounts {
@@ -801,8 +805,9 @@ impl Path {
         self.mount
             .set_propagation_deferred(prop, recursive, &mut pending)?;
         pending.commit(&mut topology_guard);
+        let changed = topology_guard.take_changed_masters();
         drop(topology_guard);
-        current_mnt_ns.notify_mount_change();
+        notify_mount_change(current_mnt_ns, changed.iter());
 
         Ok(())
     }

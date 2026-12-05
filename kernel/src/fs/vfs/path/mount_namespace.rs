@@ -411,6 +411,9 @@ impl Drop for MountNamespace {
                 worklist.push_back(child);
             }
         }
+        let changed = topology_guard.take_changed_masters();
+        drop(topology_guard);
+        super::notify_mount_change(self, changed.iter());
     }
 }
 

@@ -614,7 +614,7 @@ impl Mount {
             };
 
             let mount = source.clone_mount(dentry, new_ns, copy, propagation, is_root)?;
-            pending.add_register_op(mount.clone());
+            pending.add_register_op(mount.clone())?;
             Ok(mount)
         };
 

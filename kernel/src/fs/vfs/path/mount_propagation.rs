@@ -12,7 +12,7 @@ use hashbrown::HashSet;
 use ostd::sync::{RwMutexReadGuard, RwMutexWriteGuard};
 use sparse_id_alloc::SparseIdAlloc;
 
-use super::{dentry::Dentry, mount::Mount};
+use super::{dentry::Dentry, mount::Mount, mount_namespace::MountNamespace};
 
 type UniqueMountId = u64;
 use crate::prelude::*;
@@ -286,10 +286,12 @@ pub enum MountPropType {
 /// same global lock so event propagation observes one consistent topology.
 pub(in crate::fs) struct MountTopology {
     peer_groups: BTreeMap<PeerGroupId, PeerGroup>,
+    changed_masters: Vec<Weak<MountNamespace>>,
 }
 
 static MOUNT_TOPOLOGY: RwMutex<MountTopology> = RwMutex::new(MountTopology {
     peer_groups: BTreeMap::new(),
+    changed_masters: Vec::new(),
 });
 
 impl MountTopology {
@@ -301,6 +303,10 @@ impl MountTopology {
     /// Acquires the read side of the mount topology lock.
     pub(super) fn read_lock() -> RwMutexReadGuard<'static, Self> {
         MOUNT_TOPOLOGY.read()
+    }
+
+    pub(super) fn take_changed_masters(&mut self) -> Vec<Weak<MountNamespace>> {
+        core::mem::take(&mut self.changed_masters)
     }
 
     /// Collects every propagation receiver that can address `mountpoint`.
@@ -390,6 +396,7 @@ impl MountTopology {
             };
 
             slave_mount.set_propagation_master(upstream_master_id);
+            self.changed_masters.push(slave_mount.mnt_ns().clone());
             if let Some(upstream_master_id) = upstream_master_id {
                 let upstream_group = self
                     .peer_groups
@@ -544,6 +551,7 @@ impl MountTopology {
 #[derive(Default)]
 pub(super) struct PendingPropagationChanges {
     created_peer_groups: BTreeMap<UniqueMountId, PeerGroup>,
+    new_mounts: usize,
     propagation_ops: Vec<MountPropagationOp>,
 }
 
@@ -582,9 +590,18 @@ impl PendingPropagationChanges {
         });
     }
 
-    pub(super) fn add_register_op(&mut self, created_mount: Arc<Mount>) {
+    pub(super) fn add_register_op(&mut self, created_mount: Arc<Mount>) -> Result<()> {
+        const MAX_STAGED_MOUNTS: usize = 8192;
+        if self.new_mounts == MAX_STAGED_MOUNTS {
+            return_errno!(Errno::ENOSPC);
+        }
+        self.propagation_ops
+            .try_reserve(1)
+            .map_err(|_| Errno::ENOMEM)?;
         self.propagation_ops
             .push(MountPropagationOp::Register(created_mount));
+        self.new_mounts += 1;
+        Ok(())
     }
 
     /// Publishes all pending changes to the mount propagation topology.
