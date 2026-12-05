@@ -21,9 +21,8 @@ unset _shell_self_dir
 REPO_ROOT="$(repo_root)"
 KERNEL_DIR=${REPO_ROOT}/kernel
 # `osdk test` only runs the ktests of the crate it is invoked from, and its
-# crate whitelist is that crate alone. The ext2 and other filesystem ktests
-# live in `aster-core`, so the default `kernel/` directory silently selected
-# no tests there (passed=0, failed=0). Let the caller pick the crate.
+# crate whitelist is that crate alone. Select the owning crate when running
+# tests located outside the default kernel crate.
 KTEST_CRATE_DIR=${ASTERINAS_KTEST_CRATE_DIR:-${KERNEL_DIR}}
 OSDK_MAIN_BIN=${OSDK_MAIN_BIN:-/home/arch-anjie/.cargo/bin/osdk-by-repo/main}
 INITRAMFS=${ASTERINAS_KTEST_INITRAMFS:-${REPO_ROOT}/test/initramfs/build/initramfs.cpio.gz}
