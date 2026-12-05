@@ -6,9 +6,11 @@ use core::time::Duration;
 
 pub(in crate::fs) use dentry::Dentry;
 use inherit_methods_macro::inherit_methods;
-pub use mount::{MNT_UNIQUE_ID_MIN, Mount, MountPropType, PerMountFlags};
+pub use mount::{MNT_UNIQUE_ID_MIN, Mount, PerMountFlags};
 use mount::{MountTopology, MountTreeCopy};
 pub use mount_namespace::MountNamespace;
+pub use mount_propagation::MountPropType;
+use mount_propagation::PendingPropagationChanges;
 pub(crate) use resolver::SymlinkPolicy;
 pub use resolver::{
     AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, SplitPath,
@@ -38,6 +40,7 @@ use crate::{
 mod dentry;
 mod mount;
 mod mount_namespace;
+mod mount_propagation;
 mod mount_stat;
 pub(crate) use mount_stat::MountStat;
 mod resolver;
@@ -220,12 +223,16 @@ impl Path {
         self.get_top_path_for(MountLookup::Access)
     }
 
-    fn get_top_path_for(mut self, lookup: MountLookup) -> Self {
+    fn get_top_path_for(self, lookup: MountLookup) -> Self {
         if !self.dentry.is_mountpoint() {
             return self;
         }
         // Serialize taking a mount reference with ordinary unmount.
         let _topology = MountTopology::read_lock();
+        self.get_top_path_locked(lookup)
+    }
+
+    fn get_top_path_locked(mut self, lookup: MountLookup) -> Self {
         while self.dentry.is_mountpoint() {
             if let Some(child_mount) = self.mount.get(&self.dentry) {
                 if lookup == MountLookup::Access {
@@ -530,12 +537,14 @@ impl Path {
             .parent()
             .and_then(|parent| parent.upgrade())
             .ok_or(Error::new(Errno::EINVAL))?;
-        let child_mount = parent_mount.do_unmount(&mountpoint, mode, &mut topology_guard)?;
+        let mounts = parent_mount.do_unmount(&mountpoint, mode, &mut topology_guard)?;
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
 
         if mode != UnmountMode::Lazy {
-            child_mount.sync()?;
+            for mount in mounts {
+                mount.sync()?;
+            }
         }
         Ok(())
     }
@@ -625,14 +634,17 @@ impl Path {
 
         let mut topology_guard = MountTopology::write_lock();
         let current_mnt_ns_weak = Arc::downgrade(current_mnt_ns);
+        let mut pending = PendingPropagationChanges::default();
         let new_mount = self.mount.clone_mount_tree(
             &self.dentry,
             &current_mnt_ns_weak,
             recursive,
             MountTreeCopy::Bind,
-            &topology_guard,
+            &mut pending,
         )?;
-        new_mount.graft_mount_tree(dst_path, &mut topology_guard);
+        new_mount
+            .prepare_mount_tree_attachment(dst_path.clone(), pending, &topology_guard)?
+            .attach(&mut topology_guard);
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
         Ok(())
@@ -730,7 +742,29 @@ impl Path {
             );
         }
 
-        self.mount.graft_mount_tree(dst_path, &mut topology_guard);
+        if self
+            .mount
+            .parent()
+            .and_then(|parent| parent.upgrade())
+            .is_some_and(|parent| parent.is_shared())
+        {
+            return_errno!(Errno::EINVAL);
+        }
+        if dst_path.mount_node().is_shared() {
+            self.mount.try_walk_tree(|mount| {
+                if mount.is_unbindable() {
+                    return_errno!(Errno::EINVAL);
+                }
+                Ok(())
+            })?;
+        }
+        self.mount
+            .prepare_mount_tree_attachment(
+                dst_path.clone(),
+                PendingPropagationChanges::default(),
+                &topology_guard,
+            )?
+            .attach(&mut topology_guard);
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
 
@@ -756,8 +790,10 @@ impl Path {
         }
 
         let mut topology_guard = MountTopology::write_lock();
+        let mut pending = PendingPropagationChanges::default();
         self.mount
-            .set_propagation(prop, recursive, &mut topology_guard);
+            .set_propagation_deferred(prop, recursive, &mut pending)?;
+        pending.commit(&mut topology_guard);
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
 

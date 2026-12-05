@@ -3,11 +3,17 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
-use hashbrown::HashMap;
-use ostd::sync::{RwMutexReadGuard, RwMutexWriteGuard};
+use hashbrown::{HashMap, HashSet};
 use sparse_id_alloc::SparseIdAlloc;
 
-use super::{UnmountMode, try_get_mnt_ns_inode};
+pub(super) use super::mount_propagation::MountTopology;
+use super::{
+    UnmountMode,
+    mount_propagation::{
+        MountPropType, MountPropagation, PeerGroup, PeerGroupId, PendingPropagationChanges,
+    },
+    try_get_mnt_ns_inode,
+};
 use crate::{
     fs::{
         file::InodeType,
@@ -24,63 +30,13 @@ use crate::{
     prelude::*,
 };
 
-/// Provides synchronized access to mount topology.
-pub(super) struct MountTopology {
-    _private: (),
-}
-
-fn global_mount_topology() -> &'static RwMutex<MountTopology> {
-    static MOUNT_TOPOLOGY: RwMutex<MountTopology> = RwMutex::new(MountTopology { _private: () });
-    &MOUNT_TOPOLOGY
-}
-
-impl MountTopology {
-    /// Acquires the write side of the mount topology lock.
-    ///
-    /// Use this for operations that may change the mount topology,
-    /// including the parent-child links, mountpoints, mount propagation state,
-    /// or namespace-visible mount trees.
-    pub(super) fn write_lock() -> RwMutexWriteGuard<'static, Self> {
-        global_mount_topology().write()
-    }
-
-    /// Acquires the read side of the mount topology lock.
-    ///
-    /// Use this for operations that need a stable view of mount topology
-    /// without changing it.
-    pub(super) fn read_lock() -> RwMutexReadGuard<'static, Self> {
-        global_mount_topology().read()
-    }
-}
-
 /// Selects the mount-tree copy rules of the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MountTreeCopy {
-    /// Prunes unbindable subtrees but preserves mount-namespace files.
     Bind,
-    /// Includes unbindable mounts but omits mount-namespace files.
     Namespace { lock_inherited: bool },
-}
-
-/// Mount propagation types.
-///
-/// This type defines how mount and unmount events are propagated
-/// from this mount to other mounts.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum MountPropType {
-    /// A private type is the default mount type. Mount and unmount events
-    /// do not propagate to or from the private mounts.
-    #[default]
-    Private,
-    /// Mount and unmount events propagate to all mounts in the same peer
-    /// group.
-    Shared,
-    /// Mount and unmount events propagate *from* the master peer group *to*
-    /// this mount, but not the other way around.
-    Slave,
-    /// This mount is a private mount that cannot be bind-mounted; bind
-    /// attempts return `EINVAL`.
-    Unbindable,
+    SharedPropagation,
+    SlavePropagation,
 }
 
 /// 32-bit recyclable mount IDs.
@@ -275,7 +231,7 @@ pub struct Mount {
     /// The associated mount namespace.
     mnt_ns: Weak<MountNamespace>,
     /// Propagation type of this mount (e.g., private, shared).
-    propagation: RwLock<MountPropType>,
+    propagation: RwLock<MountPropagation>,
     /// An inherited overmount that a recursive bind must not prune.
     locked_against_pruning: bool,
     /// The flags of this mount.
@@ -371,7 +327,7 @@ impl Mount {
             parent: RwLock::new(parent_mount),
             children: RwLock::new(HashMap::new()),
             mnt_ns,
-            propagation: RwLock::new(MountPropType::default()),
+            propagation: RwLock::new(MountPropagation::default()),
             locked_against_pruning: false,
             flags: AtomicPerMountFlags::new(flags),
             sync_on_release: AtomicBool::new(false),
@@ -426,62 +382,112 @@ impl Mount {
         flags: PerMountFlags,
         mountpoint: &Arc<Dentry>,
         source: Option<String>,
-        _topology: &mut MountTopology,
+        topology: &mut MountTopology,
     ) -> Result<Arc<Self>> {
         if mountpoint.type_() != InodeType::Dir {
             return_errno!(Errno::ENOTDIR);
         }
 
-        let key = mountpoint.key();
-        let (fs, root_dentry) = fs_and_root.into_parts();
-        let child_mount = Self::new(
-            root_dentry,
-            fs,
-            flags,
-            Some(Arc::downgrade(self)),
-            self.mnt_ns.clone(),
-            source,
-        )?;
-        self.children.write().insert(key, child_mount.clone());
-        child_mount.set_mountpoint(mountpoint);
+        let child_mount = Self::new_detached(fs_and_root, flags, self.mnt_ns.clone(), source)?;
+        let target_path = Path::new(self.clone(), mountpoint.clone());
+        let pending_changes = PendingPropagationChanges::default();
+        let attachment =
+            child_mount.prepare_mount_tree_attachment(target_path, pending_changes, topology)?;
+        attachment.attach(topology);
 
         Ok(child_mount)
     }
 
-    /// Unmounts a child mount node from the mountpoint and returns it.
+    pub(super) fn clear_expiry_mark(&self) {
+        // The topology read lock excludes the writer which sets this mark.
+        if self.expiry_mark.load(Ordering::Relaxed) {
+            self.expiry_mark.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Unmounts the child at `mountpoint` and returns the requested child mount.
     ///
-    /// The mountpoint should belong to this mount node, or an error is returned.
+    /// If this mount is shared,
+    /// corresponding children below its propagation receivers are also unmounted.
+    ///
+    /// The operation is atomic: an error leaves the mount tree and propagation topology
+    /// unchanged.
+    /// The caller must hold the mount-topology write lock in `topology`.
     pub(super) fn do_unmount(
-        &self,
-        mountpoint: &Dentry,
+        self: &Arc<Self>,
+        mountpoint: &Arc<Dentry>,
         mode: UnmountMode,
         topology: &mut MountTopology,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Vec<Arc<Self>>> {
         let child_mount = self
             .get(mountpoint)
             .ok_or_else(|| Error::with_message(Errno::ENOENT, "can not find child mount"))?;
-        if mode == UnmountMode::Lazy {
-            let mut pending = VecDeque::from([child_mount.clone()]);
-            while let Some(mount) = pending.pop_front() {
-                mount.sync_on_release.store(true, Ordering::Relaxed);
-                pending.extend(mount.children.read().values().cloned());
+        // The parent map, the caller's Path, and this local variable are the
+        // three expected strong references. Children hold weak parent links.
+        if child_mount.locked_against_pruning {
+            return_errno!(Errno::EINVAL);
+        }
+        let lazy = mode == UnmountMode::Lazy;
+        if !lazy && (!child_mount.children.read().is_empty() || Arc::strong_count(&child_mount) > 3)
+        {
+            return_errno!(Errno::EBUSY);
+        }
+
+        if mode == UnmountMode::Expire && !child_mount.expiry_mark.swap(true, Ordering::Relaxed) {
+            return_errno!(Errno::EAGAIN);
+        }
+
+        let mut targets = vec![(child_mount, None)];
+        for receiver in topology.propagation_receivers(self, mountpoint) {
+            let Some(child) = receiver.get(mountpoint) else {
+                continue;
+            };
+            if child.locked_against_pruning {
+                continue;
             }
-        } else {
-            // The caller's Path, the parent map and this local variable
-            // account for three strong references.
-            if !child_mount.children.read().is_empty() || Arc::strong_count(&child_mount) > 3 {
-                return_errno!(Errno::EBUSY);
+            let mut cover = None;
+            if !lazy {
+                let children = child.children.read();
+                if !children.is_empty() {
+                    // An independent submount keeps this receiver attached.
+                    // A single mount covering its root is restored in place.
+                    if children.len() != 1 || !children.contains_key(&child.root_dentry().key()) {
+                        continue;
+                    }
+                    cover = children.get(&child.root_dentry().key()).cloned();
+                }
+                // The receiver's child map and this local reference.
+                if Arc::strong_count(&child) > 2 {
+                    return_errno!(Errno::EBUSY);
+                }
             }
-            if mode == UnmountMode::Expire && !child_mount.expiry_mark.swap(true, Ordering::Relaxed)
-            {
-                return_errno!(Errno::EAGAIN);
+            targets.push((child, cover));
+        }
+
+        for (target, cover) in &targets {
+            if let Some(cover) = cover {
+                cover.detach_from_parent(topology);
+            }
+            target.try_walk_tree(|mount| {
+                if lazy {
+                    mount.sync_on_release.store(true, Ordering::Relaxed);
+                }
+                mount.clear_propagation(topology);
+                Ok(())
+            })?;
+            let restore_at = cover.as_ref().map(|_| {
+                Path::new(
+                    target.parent().unwrap().upgrade().unwrap(),
+                    mountpoint.clone(),
+                )
+            });
+            target.detach_from_parent(topology);
+            if let Some((cover, path)) = cover.as_ref().zip(restore_at) {
+                cover.attach_to_path(&path, topology);
             }
         }
 
-        self.children.write().remove(&mountpoint.key());
-        child_mount.clear_topology_link(topology);
-
-        Ok(child_mount)
+        Ok(targets.into_iter().map(|(target, _)| target).collect())
     }
 
     /// Clones a mount node with the an root `Dentry`.
@@ -495,6 +501,7 @@ impl Mount {
         root_dentry: &Arc<Dentry>,
         new_ns: &Weak<MountNamespace>,
         copy: MountTreeCopy,
+        propagation: MountPropagation,
     ) -> Result<Arc<Self>> {
         let id = MountId::alloc()
             .ok_or_else(|| Error::with_message(Errno::ENOMEM, "mount ID space exhausted"))?;
@@ -514,7 +521,7 @@ impl Mount {
             parent: RwLock::new(None),
             children: RwLock::new(HashMap::new()),
             mnt_ns: new_ns.clone(),
-            propagation: RwLock::new(MountPropType::Private),
+            propagation: RwLock::new(propagation),
             locked_against_pruning: self.locked_against_pruning || lock_inherited,
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
             sync_on_release: AtomicBool::new(false),
@@ -546,7 +553,7 @@ impl Mount {
         new_ns: &Weak<MountNamespace>,
         recursive: bool,
         copy: MountTreeCopy,
-        _topology: &MountTopology,
+        pending: &mut PendingPropagationChanges,
     ) -> Result<Arc<Self>> {
         if copy == MountTreeCopy::Bind && self.is_unbindable() {
             return_errno_with_message!(Errno::EINVAL, "cannot bind an unbindable mount");
@@ -562,8 +569,37 @@ impl Mount {
         {
             return_errno_with_message!(Errno::EINVAL, "cannot omit a locked descendant mount");
         }
+        let mut clone_mount = |source: &Self, dentry: &Arc<Dentry>| -> Result<Arc<Self>> {
+            let original = source.propagation();
+            let propagation = match copy {
+                MountTreeCopy::Bind => original,
+                MountTreeCopy::Namespace { .. } if original.is_unbindable() => {
+                    MountPropagation::private()
+                }
+                MountTreeCopy::Namespace {
+                    lock_inherited: true,
+                } => original
+                    .peer_group_id()
+                    .map_or(original, MountPropagation::slave),
+                MountTreeCopy::Namespace {
+                    lock_inherited: false,
+                } => original,
+                MountTreeCopy::SharedPropagation => pending.make_shared_for_clone(source)?,
+                MountTreeCopy::SlavePropagation => {
+                    let master = pending
+                        .make_shared_for_clone(source)?
+                        .peer_group_id()
+                        .unwrap();
+                    MountPropagation::slave(master)
+                }
+            };
 
-        let new_root_mount = self.clone_mount(root_dentry, new_ns, copy)?;
+            let mount = source.clone_mount(dentry, new_ns, copy, propagation)?;
+            pending.add_register_op(mount.clone());
+            Ok(mount)
+        };
+
+        let new_root_mount = clone_mount(self, root_dentry)?;
         if !recursive {
             return Ok(new_root_mount);
         }
@@ -580,7 +616,9 @@ impl Mount {
                 }
                 let prune = match copy {
                     MountTreeCopy::Bind => old_child_mount.is_unbindable(),
-                    MountTreeCopy::Namespace { .. } => {
+                    MountTreeCopy::Namespace { .. }
+                    | MountTreeCopy::SharedPropagation
+                    | MountTreeCopy::SlavePropagation => {
                         try_get_mnt_ns_inode(old_child_mount.root_dentry()).is_some()
                     }
                 };
@@ -593,8 +631,7 @@ impl Mount {
                     }
                     continue;
                 }
-                let new_child_mount =
-                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns, copy)?;
+                let new_child_mount = clone_mount(old_child_mount, old_child_mount.root_dentry())?;
                 let key = mountpoint.key();
                 new_parent_mount
                     .children
@@ -610,31 +647,122 @@ impl Mount {
         Ok(new_root_mount)
     }
 
-    pub(super) fn propagation_type(&self) -> MountPropType {
+    /// Queues a propagation-policy change for this mount.
+    ///
+    /// If `recursive` is `true`,
+    /// the requested transition is queued independently for every mount in this subtree.
+    /// The changes become visible only when `pending_changes` is committed, either directly
+    /// or by transferring it to [`Self::prepare_mount_tree_attachment`].
+    pub(super) fn set_propagation_deferred(
+        self: &Arc<Self>,
+        prop: MountPropType,
+        recursive: bool,
+        pending_changes: &mut PendingPropagationChanges,
+    ) -> Result<()> {
+        let mut queue_transition_fn = |mount: Arc<Mount>| -> Result<()> {
+            let new_propagation = match prop {
+                MountPropType::Shared => {
+                    let old_propagation = mount.propagation();
+                    if old_propagation.is_shared() {
+                        return Ok(());
+                    } else {
+                        let peer_group = PeerGroup::new()?;
+                        let new_propagation = old_propagation.make_shared(peer_group.id());
+                        pending_changes.add_peer_group(mount.unique_id(), peer_group);
+                        new_propagation
+                    }
+                }
+                MountPropType::Slave => {
+                    pending_changes.add_make_slave_op(mount);
+                    return Ok(());
+                }
+                MountPropType::Private => MountPropagation::private(),
+                MountPropType::Unbindable => MountPropagation::unbindable(),
+            };
+            pending_changes.add_set_op(mount, new_propagation);
+            Ok(())
+        };
+        if recursive {
+            self.try_walk_tree(queue_transition_fn)?;
+        } else {
+            queue_transition_fn(self.this())?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the space-prefixed propagation fields for `/proc/PID/mountinfo`.
+    pub(in crate::fs) fn propagation_mountinfo_fields(&self) -> String {
+        let propagation = self.propagation.read();
+        let peer_group_id = propagation.peer_group_id();
+        let master_id = propagation.master_id();
+        match (peer_group_id, master_id) {
+            (Some(peer_group_id), Some(master_id)) => {
+                alloc::format!(" shared:{} master:{}", peer_group_id, master_id)
+            }
+            (Some(peer_group_id), None) => alloc::format!(" shared:{}", peer_group_id),
+            (None, Some(master_id)) => alloc::format!(" master:{}", master_id),
+            (None, None) if propagation.is_unbindable() => " unbindable".to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// Returns whether this mount cannot be bind-cloned.
+    pub(in crate::fs) fn is_unbindable(&self) -> bool {
+        self.propagation.read().is_unbindable()
+    }
+
+    /// Returns whether this mount belongs to a peer group.
+    pub(super) fn is_shared(&self) -> bool {
+        self.propagation.read().is_shared()
+    }
+
+    /// Returns a snapshot of this mount's propagation state.
+    pub(super) fn propagation(&self) -> MountPropagation {
         *self.propagation.read()
     }
 
-    pub(in crate::fs) fn is_unbindable(&self) -> bool {
-        self.propagation_type() == MountPropType::Unbindable
+    /// Changes the propagation master without changing other propagation state.
+    pub(super) fn set_propagation_master(&self, master_id: Option<PeerGroupId>) {
+        self.propagation.write().set_master_id(master_id);
     }
 
-    /// Sets the propagation type of this mount.
-    pub(super) fn set_propagation(
-        &self,
-        prop: MountPropType,
-        recursive: bool,
-        _topology: &mut MountTopology,
+    /// Publishes this mount's propagation state and updates the topology indexes.
+    ///
+    /// The referenced peer and master groups must already be published.
+    /// The caller must hold the mount-topology write lock in `topology`.
+    pub(super) fn publish_propagation(
+        self: &Arc<Self>,
+        propagation: MountPropagation,
+        topology: &mut MountTopology,
     ) {
-        *self.propagation.write() = prop;
-        if !recursive {
-            return;
+        let old_propagation = self.propagation();
+        let propagation = topology.replace_mount_propagation(self, old_propagation, propagation);
+        *self.propagation.write() = propagation;
+    }
+
+    /// Removes this mount from propagation topology and makes it private.
+    pub(super) fn clear_propagation(&self, topology: &mut MountTopology) {
+        let old_propagation = self.propagation();
+        topology.unregister_mount_propagation(self, old_propagation);
+        *self.propagation.write() = MountPropagation::default();
+    }
+
+    pub(super) fn try_walk_tree(
+        self: &Arc<Self>,
+        mut visit_fn: impl FnMut(Arc<Self>) -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = vec![self.clone()];
+
+        while let Some(mount) = pending.pop() {
+            let children = mount.children.read();
+            pending.extend(children.values().cloned());
+            drop(children);
+
+            visit_fn(mount)?;
         }
 
-        let mut worklist: VecDeque<Arc<Mount>> = self.children.read().values().cloned().collect();
-        while let Some(mount) = worklist.pop_front() {
-            *mount.propagation.write() = prop;
-            worklist.extend(mount.children.read().values().cloned());
-        }
+        Ok(())
     }
 
     /// Detaches the mount node from the parent mount node.
@@ -679,6 +807,104 @@ impl Mount {
     pub(super) fn graft_mount_tree(&self, target_path: &Path, topology: &mut MountTopology) {
         self.detach_from_parent(topology);
         self.attach_to_path(target_path, topology);
+    }
+
+    /// Prepares this mount tree's attachment and its propagation copies.
+    ///
+    /// If the destination parent is shared,
+    /// the tree is also cloned below every reachable peer and slave receiver.
+    /// A receiver participates only if the target dentry is at or below its root dentry;
+    /// a bind mount rooted elsewhere cannot address the event location.
+    /// Corresponding mounts below peer receivers join the same peer groups;
+    /// copies below slave receivers become slaves of the corresponding source mounts.
+    ///
+    /// This method takes ownership of any propagation-topology changes already prepared by
+    /// the enclosing operation without changing existing mount-tree links or publishing
+    /// propagation changes. The caller must retain the mount-topology write lock until
+    /// the returned attachment is attached or dropped.
+    pub(super) fn prepare_mount_tree_attachment(
+        self: &Arc<Self>,
+        target_path: Path,
+        mut pending_changes: PendingPropagationChanges,
+        topology: &MountTopology,
+    ) -> Result<PendingMountTreeAttachment> {
+        let mut copies = Vec::new();
+        let mut propagation_layers = Vec::new();
+        if let Some(peer_group_id) = target_path.mount_node().propagation().peer_group_id() {
+            propagation_layers.push((
+                target_path.mount_node().clone(),
+                self.clone(),
+                peer_group_id,
+            ));
+        }
+
+        while let Some((source_parent, source_mount, peer_group_id)) = propagation_layers.pop() {
+            let copies_before_layer = copies.len();
+
+            for receiver in topology.group_peers_of(peer_group_id) {
+                if receiver.unique_id() == source_parent.unique_id()
+                    || !target_path
+                        .dentry()
+                        .is_equal_or_descendant_of(receiver.root_dentry())
+                {
+                    continue;
+                }
+                let copy = source_mount.clone_mount_tree(
+                    source_mount.root_dentry(),
+                    receiver.mnt_ns(),
+                    true,
+                    MountTreeCopy::SharedPropagation,
+                    &mut pending_changes,
+                )?;
+                copies.push((receiver, copy));
+            }
+
+            let mut seen_slave_peer_groups = HashSet::new();
+            for receiver in topology.slave_mounts_of(peer_group_id) {
+                if !target_path
+                    .dentry()
+                    .is_equal_or_descendant_of(receiver.root_dentry())
+                {
+                    continue;
+                }
+                let receiver_peer_group_id = receiver.propagation().peer_group_id();
+                if receiver_peer_group_id
+                    .is_some_and(|peer_group_id| !seen_slave_peer_groups.insert(peer_group_id))
+                {
+                    continue;
+                }
+
+                let copy = source_mount.clone_mount_tree(
+                    source_mount.root_dentry(),
+                    receiver.mnt_ns(),
+                    true,
+                    MountTreeCopy::SlavePropagation,
+                    &mut pending_changes,
+                )?;
+                if let Some(peer_group_id) = receiver_peer_group_id {
+                    propagation_layers.push((receiver.clone(), copy.clone(), peer_group_id));
+                }
+                copies.push((receiver, copy));
+            }
+
+            // Each propagation layer has its own source tree. Cloning any receiver makes
+            // that tree shared as a side effect. If this layer has no eligible receiver,
+            // perform the transition explicitly; copies from earlier layers do not count.
+            if copies.len() == copies_before_layer {
+                source_mount.set_propagation_deferred(
+                    MountPropType::Shared,
+                    true,
+                    &mut pending_changes,
+                )?;
+            }
+        }
+
+        Ok(PendingMountTreeAttachment {
+            mount: self.clone(),
+            target_path,
+            copies,
+            pending_changes,
+        })
     }
 
     /// Gets a child mount node from the mountpoint if any.
@@ -840,7 +1066,7 @@ impl Mount {
         Some(target_mount)
     }
 
-    fn this(&self) -> Arc<Self> {
+    pub(super) fn this(&self) -> Arc<Self> {
         self.this.upgrade().unwrap()
     }
 }
@@ -868,5 +1094,42 @@ impl Drop for Mount {
             ns.deregister_mount(self.id.unique_id());
         }
         // The recyclable ID is returned to the pool by `MountId`'s `Drop`.
+    }
+}
+
+/// A prepared mount-tree attachment whose remaining steps cannot fail.
+///
+/// Dropping it leaves existing mount-tree links and propagation relationships unchanged.
+pub(super) struct PendingMountTreeAttachment {
+    mount: Arc<Mount>,
+    target_path: Path,
+    copies: Vec<(Arc<Mount>, Arc<Mount>)>,
+    pending_changes: PendingPropagationChanges,
+}
+
+impl PendingMountTreeAttachment {
+    /// Attaches the prepared trees and publishes their propagation changes.
+    ///
+    /// The caller must retain the mount-topology write lock from preparation through attachment.
+    pub(super) fn attach(self, topology: &mut MountTopology) {
+        self.mount.detach_from_parent(topology);
+
+        for (receiver, copy) in self.copies {
+            let mount_point = self.target_path.dentry.clone();
+            debug_assert!(Arc::ptr_eq(&receiver.fs, &mount_point.inode().fs()));
+            // Propagation stacks the new copy below an existing mount at this
+            // dentry. Preserve the existing mount so it can be uncovered again
+            // when the propagated copy is unmounted, as on Linux.
+            if let Some(existing_mount) = receiver.get(&mount_point) {
+                let copy_root = Path::new(copy.clone(), copy.root_dentry().clone())
+                    .get_top_path_locked(super::MountLookup::Access);
+                existing_mount.graft_mount_tree(&copy_root, topology);
+            }
+            let target_path = Path::new(receiver, mount_point);
+
+            copy.attach_to_path(&target_path, topology);
+        }
+        self.mount.attach_to_path(&self.target_path, topology);
+        self.pending_changes.commit(topology);
     }
 }

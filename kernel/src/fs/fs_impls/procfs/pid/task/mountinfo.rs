@@ -63,7 +63,7 @@ struct MountInfoEntry<'a> {
     mount_point: &'a str,
     /// Per-mount flags.
     mount_flags: PerMountFlags,
-    unbindable: bool,
+    propagation: String,
     /// The type of the filesystem in the form "type[.subtype]".
     fs_type: &'a str,
     /// Filesystem-specific information or "none".
@@ -84,7 +84,7 @@ impl core::fmt::Display for MountInfoEntry<'_> {
             self.root,
             self.mount_point,
             self.mount_flags,
-            if self.unbindable { " unbindable" } else { "" },
+            self.propagation,
             self.fs_type,
             self.source,
             self.fs_flags,
@@ -140,7 +140,7 @@ impl MountInfoFileOps {
                 root: &root,
                 mount_point: &mount_point,
                 mount_flags,
-                unbindable: mount.is_unbindable(),
+                propagation: mount.propagation_mountinfo_fields(),
                 fs_type,
                 source,
                 fs_flags,

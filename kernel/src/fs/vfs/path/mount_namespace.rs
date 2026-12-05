@@ -7,6 +7,7 @@ use spin::Once;
 
 use super::{
     mount::{MountTopology, MountTreeCopy},
+    mount_propagation::PendingPropagationChanges,
     try_get_mnt_ns_inode,
 };
 use crate::{
@@ -185,18 +186,20 @@ impl MountNamespace {
             CapSet::SYS_ADMIN,
         ))?;
 
-        let topology_guard = MountTopology::read_lock();
-
         let root_mount = self.root();
         let lock_inherited = !Arc::ptr_eq(&self.owner, &owner);
         Self::new_with_root(owner, |weak_ns| {
-            root_mount.clone_mount_tree(
+            let mut topology = MountTopology::write_lock();
+            let mut pending = PendingPropagationChanges::default();
+            let root = root_mount.clone_mount_tree(
                 root_mount.root_dentry(),
                 weak_ns,
                 true,
                 MountTreeCopy::Namespace { lock_inherited },
-                &topology_guard,
-            )
+                &mut pending,
+            )?;
+            pending.commit(&mut topology);
+            Ok(root)
         })
     }
 
@@ -400,8 +403,9 @@ impl Drop for MountNamespace {
         let mut worklist = VecDeque::new();
         worklist.push_back(root.clone());
         while let Some(current_mount) = worklist.pop_front() {
-            let mut children = current_mount.children.write();
-            for (_, child) in children.drain() {
+            current_mount.clear_propagation(&mut topology_guard);
+            let children = core::mem::take(&mut *current_mount.children.write());
+            for (_, child) in children {
                 child.clear_topology_link(&mut topology_guard);
                 worklist.push_back(child);
             }

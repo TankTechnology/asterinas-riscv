@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{
-    MountNamespace, MountPropType, Path, PathResolver, PerMountFlags, mount::MountTopology,
-};
+use super::{MountNamespace, Path, PathResolver, PerMountFlags, mount::MountTopology};
 use crate::{fs::vfs::file_system::FsFlags, prelude::*, process::posix_thread::PosixThread};
 
 /// The fixed part of Linux's statmount record. String offsets are relative
@@ -78,11 +76,15 @@ impl MountNamespace {
             stat.parent_id = parent.unique_id();
             stat.old_parent_id = parent.id();
             stat.attr = mount_attributes(mount.flags());
-            stat.propagation = match mount.propagation_type() {
-                MountPropType::Unbindable => 1 << 17,
-                MountPropType::Private => 1 << 18,
-                MountPropType::Slave => 1 << 19,
-                MountPropType::Shared => 1 << 20,
+            let propagation = mount.propagation();
+            stat.peer_group = propagation.peer_group_id().map_or(0, u64::from);
+            stat.master = propagation.master_id().map_or(0, u64::from);
+            stat.propagation = if propagation.is_unbindable() {
+                1 << 17
+            } else if stat.peer_group == 0 && stat.master == 0 {
+                1 << 18
+            } else {
+                u64::from(stat.master != 0) << 19 | u64::from(stat.peer_group != 0) << 20
             };
         }
         let mut strings = Vec::new();
