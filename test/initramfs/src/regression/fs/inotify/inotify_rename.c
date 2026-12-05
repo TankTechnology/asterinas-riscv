@@ -55,6 +55,17 @@ int main(void)
 	       self->cookie == 0 && self->len == 0);
 	assert(offset == (size_t)count);
 
+	/* Only one unread self notification is kept for consecutive identical moves. */
+	assert(inotify_rm_watch(queue, parent) == 0);
+	assert(read(queue, buffer, sizeof(buffer)) == sizeof(struct inotify_event));
+	assert(renameat(dirfd, "new", dirfd, "moved") == 0);
+	assert(renameat(dirfd, "moved", dirfd, "new") == 0);
+	assert(read(queue, buffer, sizeof(buffer)) == sizeof(struct inotify_event));
+	offset = 0;
+	self = next_event(buffer, sizeof(struct inotify_event), &offset);
+	assert(self->wd == watched && self->mask == IN_MOVE_SELF &&
+	       self->cookie == 0 && self->len == 0);
+
 	assert(close(queue) == 0);
 	assert(unlinkat(dirfd, "new", 0) == 0 && close(dirfd) == 0);
 	assert(rmdir(temp) == 0);
