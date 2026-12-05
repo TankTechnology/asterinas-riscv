@@ -18,6 +18,7 @@ use crate::{
         },
         pseudofs::AnonInodeFs,
         vfs::{
+            file_system::FileSystem,
             inode::{FallocMode, Inode},
             inode_ext::InodeExt,
             notify::{FsEventSubscriber, FsEvents},
@@ -31,8 +32,53 @@ use crate::{
 
 #[derive(Clone)]
 struct SubscriberEntry {
-    inode: Weak<dyn Inode>,
+    inode: Arc<dyn Inode>,
+    fs: Weak<dyn FileSystem>,
     subscriber: Weak<InotifySubscriber>,
+}
+
+impl SubscriberEntry {
+    fn detach(&self) -> bool {
+        let (Some(subscriber), Some(publisher)) =
+            (self.subscriber.upgrade(), self.inode.fs_event_publisher())
+        else {
+            return false;
+        };
+        let fs = self.fs.upgrade();
+        let removed = publisher.detach_subscriber(&(subscriber as _), fs.is_none());
+        if removed && let Some(fs) = fs {
+            fs.fs_event_subscriber_stats().remove_subscriber();
+            return true;
+        }
+        false
+    }
+}
+
+/// Indexes the watches owned by a filesystem without retaining that filesystem.
+#[derive(Debug)]
+pub(crate) struct InotifyWatchRegistry {
+    watches: SpinLock<HashMap<usize, Weak<InotifySubscriber>>>,
+}
+
+impl InotifyWatchRegistry {
+    pub(crate) fn new() -> Self {
+        Self {
+            watches: SpinLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn detach_all(&self) {
+        // The registry lock must be released before acquiring a publisher lock.
+        let watches = core::mem::take(&mut *self.watches.lock());
+        for watch in watches.into_values() {
+            if let Some(subscriber) = watch.upgrade()
+                && let Some(inode) = subscriber.inode.upgrade()
+                && let Some(publisher) = inode.fs_event_publisher()
+            {
+                publisher.detach_subscriber(&(subscriber as _), true);
+            }
+        }
+    }
 }
 
 /// A file-like object that provides inotify functionality.
@@ -44,6 +90,13 @@ pub struct InotifyFile {
     next_wd: AtomicU32,
     // A map from watch descriptors to subscriber entries.
     watch_map: SpinLock<HashMap<u32, SubscriberEntry>>,
+    queue: Arc<InotifyQueue>,
+    common: FileCommon,
+}
+
+// A publisher may enqueue while holding its subscriber lock. Holding the
+// queue must not keep the file alive because its destructor detaches watches.
+struct InotifyQueue {
     // A mutex to synchronize `read()` operations.
     read_mutex: Mutex<()>,
     // A bounded queue of inotify events.
@@ -52,10 +105,6 @@ pub struct InotifyFile {
     queue_capacity: usize,
     // A pollable object for this inotify file.
     pollee: Pollee,
-    // The common state for this inotify file.
-    common: FileCommon,
-    // A weak reference to this inotify file.
-    this: Weak<InotifyFile>,
 }
 
 impl Drop for InotifyFile {
@@ -66,19 +115,7 @@ impl Drop for InotifyFile {
         let watch_map = self.watch_map.get_mut();
 
         for (_, entry) in watch_map.drain() {
-            let (Some(inode), Some(subscriber)) =
-                (entry.inode.upgrade(), entry.subscriber.upgrade())
-            else {
-                continue;
-            };
-
-            if inode
-                .fs_event_publisher()
-                .unwrap()
-                .remove_subscriber(&(subscriber as _))
-            {
-                inode.fs().fs_event_subscriber_stats().remove_subscriber();
-            }
+            entry.detach();
         }
     }
 }
@@ -98,17 +135,18 @@ impl InotifyFile {
             StatusFlags::empty()
         };
 
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        Ok(Arc::new(Self {
             // Allocate watch descriptors from 1.
             // Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/notify/inotify/inotify_user.c#L402>
             next_wd: AtomicU32::new(1),
             watch_map: SpinLock::new(HashMap::new()),
-            read_mutex: Mutex::new(()),
-            event_queue: SpinLock::new(VecDeque::new()),
-            queue_capacity: DEFAULT_MAX_QUEUED_EVENTS,
-            pollee: Pollee::new(),
+            queue: Arc::new(InotifyQueue {
+                read_mutex: Mutex::new(()),
+                event_queue: SpinLock::new(VecDeque::new()),
+                queue_capacity: DEFAULT_MAX_QUEUED_EVENTS,
+                pollee: Pollee::new(),
+            }),
             common: FileCommon::new(pseudo_path, status_flags),
-            this: weak_self.clone(),
         }))
     }
 
@@ -138,15 +176,14 @@ impl InotifyFile {
         let mut watch_map = self.watch_map.lock();
 
         // Try to find and update the existing subscriber first.
-        let inode_weak = Arc::downgrade(path.inode());
+        let inode = path.inode();
         let mut watch_iter = watch_map.iter();
         while let Some((wd, entry)) = watch_iter.next() {
-            if !Weak::ptr_eq(&entry.inode, &inode_weak) {
+            if !Arc::ptr_eq(&entry.inode, inode) {
                 continue;
             }
 
-            // The subscriber is dead because it's a one-shot subscriber or the inode is dead.
-            // The watch is considered removed.
+            // One-shot events and unmounts may retire the subscriber.
             let Some(subscriber) = entry.subscriber.upgrade() else {
                 let wd = *wd;
                 watch_map.remove(&wd);
@@ -165,14 +202,18 @@ impl InotifyFile {
 
         // Create a new subscriber and register it.
 
-        let inotify_subscriber = InotifySubscriber::new(self.this(), interesting, options)?;
+        let fs = path.fs();
+        let stats = fs.fs_event_subscriber_stats();
+        let registry = stats.inotify_watches();
+        let inotify_subscriber = InotifySubscriber::new(self, interesting, options, inode, registry)?;
         let subscriber = inotify_subscriber.clone() as Arc<dyn FsEventSubscriber>;
 
-        let inode = path.inode();
+        stats.add_subscriber();
         if !inode
             .fs_event_publisher_or_init()
             .add_subscriber(subscriber)
         {
+            stats.remove_subscriber();
             // FIXME: This can be triggered by `unlink()` race conditions or
             // `inotify_add_watch("/proc/self/fd/[fd]")`, where `[fd]` is a file descriptor
             // pointing to a deleted file. Although Linux allows this, we don't support it, so an
@@ -182,11 +223,15 @@ impl InotifyFile {
                 "adding an inotify watch to a deleted inode is not supported yet"
             );
         }
-        inode.fs().fs_event_subscriber_stats().add_subscriber();
+        registry.watches.lock().insert(
+            Arc::as_ptr(&inotify_subscriber) as usize,
+            Arc::downgrade(&inotify_subscriber),
+        );
 
         let wd = inotify_subscriber.wd();
         let entry = SubscriberEntry {
-            inode: inode_weak,
+            inode: inode.clone(),
+            fs: Arc::downgrade(&fs),
             subscriber: Arc::downgrade(&inotify_subscriber),
         };
         watch_map.insert(wd, entry);
@@ -202,24 +247,15 @@ impl InotifyFile {
             return_errno_with_message!(Errno::EINVAL, "the inotify watch does not exist");
         };
 
-        let (inode, subscriber) = match (entry.inode.upgrade(), entry.subscriber.upgrade()) {
-            (Some(inode), Some(subscriber)) => (inode, subscriber),
-            // The subscriber is dead because it's a one-shot subscriber or the inode is dead.
-            // The watch is considered removed.
-            _ => return_errno_with_message!(Errno::EINVAL, "the inotify watch does not exist"),
-        };
-
-        if inode
-            .fs_event_publisher()
-            .unwrap()
-            .remove_subscriber(&(subscriber as _))
-        {
-            inode.fs().fs_event_subscriber_stats().remove_subscriber();
+        if !entry.detach() {
+            return_errno_with_message!(Errno::EINVAL, "the inotify watch does not exist");
         }
 
         Ok(())
     }
+}
 
+impl InotifyQueue {
     /// Sends an inotify event to the inotify file.
     ///
     /// The event will be queued and can be read by users.
@@ -315,24 +351,22 @@ impl InotifyFile {
         }
     }
 
-    fn this(&self) -> Arc<InotifyFile> {
-        self.this.upgrade().unwrap()
-    }
 }
 
 impl Pollable for InotifyFile {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
-        self.pollee
-            .poll_with(mask, poller, || self.check_io_events())
+        self.queue
+            .pollee
+            .poll_with(mask, poller, || self.queue.check_io_events())
     }
 }
 
 impl FileLike for InotifyFile {
     fn read(&self, writer: &mut VmWriter) -> Result<usize> {
         if self.common.is_nonblocking() {
-            self.try_read(writer)
+            self.queue.try_read(writer)
         } else {
-            self.wait_events(IoEvents::IN, None, || self.try_read(writer))
+            self.wait_events(IoEvents::IN, None, || self.queue.try_read(writer))
         }
     }
 
@@ -341,7 +375,7 @@ impl FileLike for InotifyFile {
 
         dispatch_ioctl!(match raw_ioctl {
             cmd @ GetNumBytesToRead => {
-                let size = self.get_all_event_size() as i32;
+                let size = self.queue.get_all_event_size() as i32;
 
                 cmd.write(&size)?;
                 Ok(0)
@@ -387,19 +421,19 @@ impl FileLike for InotifyFile {
                 writeln!(f, "ino:\t{}", AnonInodeFs::shared_inode().ino())?;
 
                 for (wd, entry) in self.inner.watch_map.lock().iter() {
-                    let Some(inode) = entry.inode.upgrade() else {
+                    let Some(fs) = entry.fs.upgrade() else {
                         continue;
                     };
                     let Some(subscriber) = entry.subscriber.upgrade() else {
                         continue;
                     };
                     let mask = subscriber.interesting_events().bits();
-                    let sdev = inode.fs().sb().fsid;
+                    let sdev = fs.sb().fsid;
                     writeln!(
                         f,
                         "inotify wd:{} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0",
                         wd,
-                        inode.ino(),
+                        entry.inode.ino(),
                         sdev,
                         mask
                     )?;
@@ -448,23 +482,28 @@ pub struct InotifySubscriber {
     is_dead: AtomicBool,
     // Watch descriptor.
     wd: u32,
-    // Reference to the owning inotify file.
-    inotify_file: Arc<InotifyFile>,
+    queue: Arc<InotifyQueue>,
+    inode: Weak<dyn Inode>,
+    registry: Weak<InotifyWatchRegistry>,
 }
 
 impl InotifySubscriber {
     /// Creates a new `InotifySubscriber` with initial interesting events and options.
-    pub fn new(
-        inotify_file: Arc<InotifyFile>,
+    fn new(
+        inotify_file: &InotifyFile,
         interesting: InotifyEvents,
         options: InotifyControls,
+        inode: &Arc<dyn Inode>,
+        registry: &Arc<InotifyWatchRegistry>,
     ) -> Result<Arc<Self>> {
         let wd = inotify_file.alloc_wd()?;
         let this = Arc::new(Self {
             interesting_and_controls: AtomicU64::new(0),
             is_dead: AtomicBool::new(false),
             wd,
-            inotify_file,
+            queue: inotify_file.queue.clone(),
+            inode: Arc::downgrade(inode),
+            registry: Arc::downgrade(registry),
         });
         // Initialize the `interesting_and_controls` field.
         this.update_interesting_and_controls(interesting.bits(), options.bits());
@@ -482,10 +521,6 @@ impl InotifySubscriber {
             InotifyEvents::from_bits_truncate((flags & 0xFFFFFFFF) as u32),
             InotifyControls::from_bits_truncate((flags >> 32) as u32),
         )
-    }
-
-    pub fn inotify_file(&self) -> &Arc<InotifyFile> {
-        &self.inotify_file
     }
 
     /// Updates the interesting events and options atomically.
@@ -518,11 +553,25 @@ impl InotifySubscriber {
     }
 }
 
+impl Drop for InotifySubscriber {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.watches.lock().remove(&(self as *const Self as usize));
+        }
+    }
+}
+
 impl FsEventSubscriber for InotifySubscriber {
     /// Sends FS events to the inotify file.
     fn deliver_event(&self, mut event: FsEvents, cookie: u32, name: Option<String>) -> bool {
         if event.intersects(FsEvents::MOVE_SELF | FsEvents::DELETE_SELF) {
             event.remove(FsEvents::ISDIR);
+        }
+        if event == FsEvents::UNMOUNT {
+            if !self.is_dead.load(Ordering::Relaxed) {
+                self.queue.receive_event(self.wd(), event, cookie, name);
+            }
+            return false;
         }
         let (interesting, options) = self.interesting_and_controls();
 
@@ -539,13 +588,12 @@ impl FsEventSubscriber for InotifySubscriber {
             return false;
         }
 
-        let inotify_file = self.inotify_file();
         let wd = self.wd();
 
-        inotify_file.receive_event(wd, event, cookie, name);
+        self.queue.receive_event(wd, event, cookie, name);
 
         if !event.contains(FsEvents::IN_IGNORED) && is_oneshot {
-            inotify_file.receive_event(wd, FsEvents::IN_IGNORED, 0, None);
+            self.queue.receive_event(wd, FsEvents::IN_IGNORED, 0, None);
         }
 
         is_oneshot

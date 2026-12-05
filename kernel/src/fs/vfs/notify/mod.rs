@@ -76,6 +76,10 @@ impl FsEventPublisher {
 
     /// Removes a subscriber from this publisher.
     pub fn remove_subscriber(&self, subscriber: &Arc<dyn FsEventSubscriber>) -> bool {
+        self.detach_subscriber(subscriber, false)
+    }
+
+    fn detach_subscriber(&self, subscriber: &Arc<dyn FsEventSubscriber>, unmounted: bool) -> bool {
         let mut subscribers = self.subscribers.write();
 
         let orig_len = subscribers.len();
@@ -83,6 +87,9 @@ impl FsEventPublisher {
 
         let removed = subscribers.len() != orig_len;
         if removed {
+            if unmounted {
+                subscriber.deliver_event(FsEvents::UNMOUNT, 0, None);
+            }
             subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None);
         }
 

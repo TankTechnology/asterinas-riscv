@@ -6,7 +6,7 @@ use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use device_id::DeviceId;
 
 use super::inode::Inode;
-use crate::prelude::*;
+use crate::{fs::vfs::notify::inotify::InotifyWatchRegistry, prelude::*};
 
 /// Tracks live filesystem instances without keeping an unmounted filesystem alive.
 struct LiveFileSystems {
@@ -310,13 +310,20 @@ define_atomic_version_of_integer_like_type!(FsFlags, {
 pub struct FsEventSubscriberStats {
     // The number of subscribers to this file system.
     num_subscribers: AtomicI64,
+    inotify: spin::Once<Arc<InotifyWatchRegistry>>,
 }
 
 impl FsEventSubscriberStats {
     pub fn new() -> Self {
         Self {
             num_subscribers: AtomicI64::new(0),
+            inotify: spin::Once::new(),
         }
+    }
+
+    pub(crate) fn inotify_watches(&self) -> &Arc<InotifyWatchRegistry> {
+        self.inotify
+            .call_once(|| Arc::new(InotifyWatchRegistry::new()))
     }
 
     pub fn add_subscriber(&self) {
@@ -346,5 +353,13 @@ impl FsEventSubscriberStats {
 
     pub fn has_any_subscribers(&self) -> bool {
         self.num_subscribers.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for FsEventSubscriberStats {
+    fn drop(&mut self) {
+        if let Some(watches) = self.inotify.get() {
+            watches.detach_all();
+        }
     }
 }
