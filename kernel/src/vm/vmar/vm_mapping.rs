@@ -24,7 +24,8 @@ use ostd::{
 };
 
 use super::{
-    Rmap, RssType, Vmar, interval_set::Interval, util::is_intersected, vmar_impls::RssDelta,
+    PageFaultInfo, Rmap, RssType, Vmar, interval_set::Interval, util::is_intersected,
+    vmar_impls::RssDelta,
 };
 use crate::{
     fs::vfs::{
