@@ -396,12 +396,6 @@ impl PathResolver {
             );
         }
 
-        // TODO: Check the following once we support `MS_SHARED`:
-        // "The propagation type of the parent mount of `new_root` and the
-        // parent mount of the current root directory must not be
-        // `MS_SHARED`; similarly, if `put_old` is an existing mount point,
-        // its propagation type must not be `MS_SHARED`."
-
         let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
         let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
         if !current_mnt_ns.owns(&new_root_path.mount) || !current_mnt_ns.owns(&put_old_path.mount) {
@@ -450,6 +444,21 @@ impl PathResolver {
         // Capture the old root's parent and mountpoint before grafting, since
         // `graft_mount_tree` mutates the parent link.
         let old_root_parent = self.root.mount.parent().and_then(|parent| parent.upgrade());
+        let new_root_parent = new_root_path
+            .mount
+            .parent()
+            .and_then(|parent| parent.upgrade());
+        if old_root_parent
+            .as_ref()
+            .is_some_and(|mount| mount.is_shared())
+            || new_root_parent
+                .as_ref()
+                .is_some_and(|mount| mount.is_shared())
+            || put_old_path.mount.is_shared()
+            || new_root_path.mount.is_locked_against_pruning()
+        {
+            return_errno!(Errno::EINVAL);
+        }
         let old_root_mountpoint = self.root.mount.mountpoint();
 
         self.root

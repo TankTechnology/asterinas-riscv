@@ -22,7 +22,7 @@ use crate::{
             path::{
                 Path,
                 dentry::{Dentry, DentryKey},
-                mount_namespace::MountNamespace,
+                mount_namespace::{MountNamespace, MountNamespaceRef},
             },
             registry::FsAndRoot,
         },
@@ -229,7 +229,7 @@ pub struct Mount {
     /// Child mount nodes which are mounted on one dentry of self.
     pub(super) children: RwLock<HashMap<DentryKey, Arc<Self>>>,
     /// The associated mount namespace.
-    mnt_ns: Weak<MountNamespace>,
+    mnt_ns: MountNamespaceRef,
     /// Propagation type of this mount (e.g., private, shared).
     propagation: RwLock<MountPropagation>,
     /// Identity shared only by corresponding copies of an attachment.
@@ -252,9 +252,9 @@ impl Mount {
     ///
     /// It is allowed to create a mount node even if the fs has been provided to another
     /// mount node. It is the fs's responsibility to ensure the data consistency.
-    pub(in crate::fs) fn new_root(
+    pub(super) fn new_root(
         fs: Arc<dyn FileSystem>,
-        mnt_ns: Weak<MountNamespace>,
+        mnt_ns: MountNamespaceRef,
     ) -> Result<Arc<Self>> {
         let source = fs.name().to_string();
         let root_dentry = Dentry::new_root(fs.root_inode());
@@ -279,7 +279,7 @@ impl Mount {
             fs,
             PerMountFlags::KERNMOUNT,
             None,
-            Weak::new(),
+            MountNamespaceRef::default(),
             None,
         )
     }
@@ -294,11 +294,11 @@ impl Mount {
     pub fn new_detached(
         fs_and_root: FsAndRoot,
         flags: PerMountFlags,
-        mnt_ns: Weak<MountNamespace>,
+        mnt_ns: &Arc<MountNamespace>,
         source: Option<String>,
     ) -> Result<Arc<Self>> {
         let (fs, root_dentry) = fs_and_root.into_parts();
-        Self::new(root_dentry, fs, flags, None, mnt_ns, source)
+        Self::new(root_dentry, fs, flags, None, mnt_ns.weak_ref(), source)
     }
 
     /// The internal constructor.
@@ -314,7 +314,7 @@ impl Mount {
         fs: Arc<dyn FileSystem>,
         flags: PerMountFlags,
         parent_mount: Option<Weak<Mount>>,
-        mnt_ns: Weak<MountNamespace>,
+        mnt_ns: MountNamespaceRef,
         source: Option<String>,
     ) -> Result<Arc<Self>> {
         let id = MountId::alloc()
@@ -337,13 +337,7 @@ impl Mount {
             expiry_mark: AtomicBool::new(false),
             this: weak_self.clone(),
         });
-        // `upgrade` returns `None` for pseudo mounts (no namespace) and for
-        // mounts still being built by `MountNamespace::new_with_root` (the
-        // namespace is a `UniqueArc` at that point). The latter are
-        // registered by `new_with_root` after the namespace is finalized.
-        if let Some(ns) = mount.mnt_ns.upgrade() {
-            ns.register_mount(&mount);
-        }
+        mount.mnt_ns.register_mount(&mount);
         register_live_file_system(mount.fs());
         Ok(mount)
     }
@@ -391,7 +385,8 @@ impl Mount {
             return_errno!(Errno::ENOTDIR);
         }
 
-        let child_mount = Self::new_detached(fs_and_root, flags, self.mnt_ns.clone(), source)?;
+        let (fs, root_dentry) = fs_and_root.into_parts();
+        let child_mount = Self::new(root_dentry, fs, flags, None, self.mnt_ns.clone(), source)?;
         let target_path = Path::new(self.clone(), mountpoint.clone());
         let pending_changes = PendingPropagationChanges::default();
         let attachment =
@@ -449,21 +444,20 @@ impl Mount {
             if child.locked_against_pruning || child.attachment_id != attachment_id {
                 continue;
             }
-            let mut cover = None;
-            if !lazy {
+            let cover = {
                 let children = child.children.read();
-                if !children.is_empty() {
-                    // An independent submount keeps this receiver attached.
-                    // A single mount covering its root is restored in place.
-                    if children.len() != 1 || !children.contains_key(&child.root_dentry().key()) {
-                        continue;
-                    }
-                    cover = children.get(&child.root_dentry().key()).cloned();
+                if children.is_empty() {
+                    None
+                } else if children.len() == 1 && children.contains_key(&child.root_dentry().key()) {
+                    children.get(&child.root_dentry().key()).cloned()
+                } else {
+                    // A local submount keeps the receiver attached, even
+                    // during propagated lazy unmount.
+                    continue;
                 }
-                // The receiver's child map and this local reference.
-                if Arc::strong_count(&child) > 2 {
-                    return_errno!(Errno::EBUSY);
-                }
+            };
+            if !lazy && Arc::strong_count(&child) > 2 {
+                return_errno!(Errno::EBUSY);
             }
             targets.push((child, cover));
         }
@@ -503,9 +497,10 @@ impl Mount {
     fn clone_mount(
         &self,
         root_dentry: &Arc<Dentry>,
-        new_ns: &Weak<MountNamespace>,
+        new_ns: &MountNamespaceRef,
         copy: MountTreeCopy,
         propagation: MountPropagation,
+        is_tree_root: bool,
     ) -> Result<Arc<Self>> {
         let id = MountId::alloc()
             .ok_or_else(|| Error::with_message(Errno::ENOMEM, "mount ID space exhausted"))?;
@@ -516,6 +511,8 @@ impl Mount {
                 lock_inherited: true
             }
         );
+        let carry_lock = self.locked_against_pruning
+            && !(is_tree_root && matches!(copy, MountTreeCopy::Bind { .. }));
         let mount = Arc::new_cyclic(|weak_self| Self {
             attachment_id: if matches!(copy, MountTreeCopy::Bind { .. }) {
                 id.unique_id()
@@ -531,15 +528,13 @@ impl Mount {
             children: RwLock::new(HashMap::new()),
             mnt_ns: new_ns.clone(),
             propagation: RwLock::new(propagation),
-            locked_against_pruning: self.locked_against_pruning || lock_inherited,
+            locked_against_pruning: carry_lock || lock_inherited,
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
             sync_on_release: AtomicBool::new(false),
             expiry_mark: AtomicBool::new(false),
             this: weak_self.clone(),
         });
-        if let Some(ns) = mount.mnt_ns.upgrade() {
-            ns.register_mount(&mount);
-        }
+        mount.mnt_ns.register_mount(&mount);
         Ok(mount)
     }
 
@@ -559,13 +554,20 @@ impl Mount {
     pub(super) fn clone_mount_tree(
         &self,
         root_dentry: &Arc<Dentry>,
-        new_ns: &Weak<MountNamespace>,
+        new_ns: &MountNamespaceRef,
         recursive: bool,
         copy: MountTreeCopy,
         pending: &mut PendingPropagationChanges,
     ) -> Result<Arc<Self>> {
         if matches!(copy, MountTreeCopy::Bind { .. }) && self.is_unbindable() {
             return_errno_with_message!(Errno::EINVAL, "cannot bind an unbindable mount");
+        }
+        if matches!(
+            copy,
+            MountTreeCopy::SharedPropagation | MountTreeCopy::SlavePropagation
+        ) && try_get_mnt_ns_inode(root_dentry).is_some()
+        {
+            return_errno_with_message!(Errno::EINVAL, "cannot propagate a mount namespace file");
         }
         if matches!(copy, MountTreeCopy::Bind { .. })
             && !recursive
@@ -578,7 +580,7 @@ impl Mount {
         {
             return_errno_with_message!(Errno::EINVAL, "cannot omit a locked descendant mount");
         }
-        let mut clone_mount = |source: &Self, dentry: &Arc<Dentry>| -> Result<Arc<Self>> {
+        let mut clone_mount = |source: &Self, dentry: &Arc<Dentry>, is_root| -> Result<Arc<Self>> {
             let original = source.propagation();
             let propagation = match copy {
                 MountTreeCopy::Bind {
@@ -611,12 +613,12 @@ impl Mount {
                 }
             };
 
-            let mount = source.clone_mount(dentry, new_ns, copy, propagation)?;
+            let mount = source.clone_mount(dentry, new_ns, copy, propagation, is_root)?;
             pending.add_register_op(mount.clone());
             Ok(mount)
         };
 
-        let new_root_mount = clone_mount(self, root_dentry)?;
+        let new_root_mount = clone_mount(self, root_dentry, true)?;
         if !recursive {
             return Ok(new_root_mount);
         }
@@ -650,7 +652,8 @@ impl Mount {
                     }
                     continue;
                 }
-                let new_child_mount = clone_mount(old_child_mount, old_child_mount.root_dentry())?;
+                let new_child_mount =
+                    clone_mount(old_child_mount, old_child_mount.root_dentry(), false)?;
                 let key = mountpoint.key();
                 new_parent_mount
                     .children
@@ -734,6 +737,10 @@ impl Mount {
     /// Returns whether this mount belongs to a peer group.
     pub(super) fn is_shared(&self) -> bool {
         self.propagation.read().is_shared()
+    }
+
+    pub(super) fn is_locked_against_pruning(&self) -> bool {
+        self.locked_against_pruning
     }
 
     /// Returns a snapshot of this mount's propagation state.
@@ -847,6 +854,13 @@ impl Mount {
         mut pending_changes: PendingPropagationChanges,
         topology: &MountTopology,
     ) -> Result<PendingMountTreeAttachment> {
+        let target_path = target_path.get_top_path_locked(super::MountLookup::Access);
+        if target_path
+            .mount_node()
+            .is_equal_or_descendant_of(self, topology)
+        {
+            return_errno!(Errno::ELOOP);
+        }
         let mut copies = Vec::new();
         let mut propagation_layers = Vec::new();
         if let Some(peer_group_id) = target_path.mount_node().propagation().peer_group_id() {
@@ -870,7 +884,7 @@ impl Mount {
                 }
                 let copy = source_mount.clone_mount_tree(
                     source_mount.root_dentry(),
-                    receiver.mnt_ns(),
+                    &receiver.mnt_ns,
                     true,
                     MountTreeCopy::SharedPropagation,
                     &mut pending_changes,
@@ -895,7 +909,7 @@ impl Mount {
 
                 let copy = source_mount.clone_mount_tree(
                     source_mount.root_dentry(),
-                    receiver.mnt_ns(),
+                    &receiver.mnt_ns,
                     true,
                     MountTreeCopy::SlavePropagation,
                     &mut pending_changes,
@@ -1028,7 +1042,7 @@ impl Mount {
 
     /// Gets the associated mount namespace.
     pub(super) fn mnt_ns(&self) -> &Weak<MountNamespace> {
-        &self.mnt_ns
+        &self.mnt_ns.namespace
     }
 
     /// Gets the associated FS.
@@ -1100,12 +1114,7 @@ impl Drop for Mount {
             schedule_detached_sync(self.fs.clone());
         }
         self.clear_mountpoint();
-        // `upgrade` returns `None` for pseudo mounts (no namespace) and for
-        // mounts whose namespace is itself being dropped (the `mounts` map
-        // will be freed in a moment).
-        if let Some(ns) = self.mnt_ns.upgrade() {
-            ns.deregister_mount(self.id.unique_id());
-        }
+        self.mnt_ns.deregister_mount(self.id.unique_id());
         // The recyclable ID is returned to the pool by `MountId`'s `Drop`.
     }
 }
@@ -1129,7 +1138,7 @@ impl PendingMountTreeAttachment {
 
         let mut copied_to = Vec::new();
         for (receiver, copy) in self.copies {
-            copied_to.push(receiver.mnt_ns.clone());
+            copied_to.push(receiver.mnt_ns().clone());
             let mount_point = self.target_path.dentry.clone();
             debug_assert!(Arc::ptr_eq(&receiver.fs, &mount_point.inode().fs()));
             // Propagation stacks the new copy below an existing mount at this

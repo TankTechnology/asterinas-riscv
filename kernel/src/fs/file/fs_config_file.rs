@@ -190,7 +190,7 @@ impl FsConfigFile {
     pub fn create_detached_mount(
         &self,
         flags: PerMountFlags,
-        mnt_ns: Weak<MountNamespace>,
+        mnt_ns: &Arc<MountNamespace>,
     ) -> Result<Arc<Mount>> {
         let mut config = self.config.lock();
         let fs_and_root = match &config.state {

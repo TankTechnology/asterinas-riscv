@@ -51,7 +51,7 @@ pub struct MountNamespace {
     /// The stashed dentry in nsfs.
     stashed_dentry: StashedDentry,
     /// Live mounts that belong to this namespace, keyed by [`Mount::unique_id`].
-    mounts: SpinLock<BTreeMap<u64, Weak<Mount>>>,
+    mounts: Arc<MountTable>,
     /// Sequence number and wait queue for `/proc/*/mountinfo` pollers.
     mount_event: AtomicU64,
     mount_pollee: Pollee,
@@ -81,6 +81,32 @@ impl Ord for MountNamespace {
 static MOUNT_NAMESPACES: SpinLock<BTreeMap<u64, Weak<MountNamespace>>> =
     SpinLock::new(BTreeMap::new());
 
+type MountTable = SpinLock<BTreeMap<u64, Weak<Mount>>>;
+
+/// Updating the lookup table cannot prolong the namespace's lifetime:
+/// dropping the last namespace reference takes the topology write lock.
+#[derive(Clone, Default)]
+pub(super) struct MountNamespaceRef {
+    pub(super) namespace: Weak<MountNamespace>,
+    table: Weak<MountTable>,
+}
+
+impl MountNamespaceRef {
+    pub(super) fn register_mount(&self, mount: &Arc<Mount>) {
+        if let Some(table) = self.table.upgrade() {
+            table
+                .lock()
+                .insert(mount.unique_id(), Arc::downgrade(mount));
+        }
+    }
+
+    pub(super) fn deregister_mount(&self, unique_id: u64) {
+        if let Some(table) = self.table.upgrade() {
+            table.lock().remove(&unique_id);
+        }
+    }
+}
+
 impl MountNamespace {
     pub(crate) fn lookup_stat_id(id: u64) -> Option<Arc<Self>> {
         MOUNT_NAMESPACES.lock().get(&id).and_then(Weak::upgrade)
@@ -105,7 +131,7 @@ impl MountNamespace {
     /// to allow mutable initialization while still providing `Weak` references.
     fn new_with_root<F>(owner: Arc<UserNamespace>, build_root_fn: F) -> Result<Arc<Self>>
     where
-        F: FnOnce(&Weak<Self>) -> Result<Arc<Mount>>,
+        F: FnOnce(&MountNamespaceRef) -> Result<Arc<Mount>>,
     {
         static NEXT_STAT_ID: AtomicU64 = AtomicU64::new(1);
         let mut new_ns = UniqueArc::new(Self {
@@ -115,17 +141,16 @@ impl MountNamespace {
             root: None,
             owner,
             stashed_dentry: StashedDentry::new(),
-            mounts: SpinLock::new(BTreeMap::new()),
+            mounts: Arc::new(SpinLock::new(BTreeMap::new())),
             mount_event: AtomicU64::new(0),
             mount_pollee: Pollee::new(),
         });
-        let root = build_root_fn(&UniqueArc::downgrade(&new_ns))?;
+        let root = build_root_fn(&MountNamespaceRef {
+            namespace: UniqueArc::downgrade(&new_ns),
+            table: Arc::downgrade(&new_ns.mounts),
+        })?;
         new_ns.root = Some(root);
         let ns = UniqueArc::into_arc(new_ns);
-        // Mounts created inside `build_root_fn` saw a `Weak` to a
-        // `UniqueArc`, whose `upgrade` returns `None`; they could not
-        // self-register at construction. Register the finished tree.
-        ns.register_existing_mount_tree();
         MOUNT_NAMESPACES
             .lock()
             .insert(ns.stat_id, Arc::downgrade(&ns));
@@ -203,16 +228,11 @@ impl MountNamespace {
         })
     }
 
-    /// Records that `mount` is now part of this namespace's mount tree.
-    pub(super) fn register_mount(&self, mount: &Arc<Mount>) {
-        self.mounts
-            .lock()
-            .insert(mount.unique_id(), Arc::downgrade(mount));
-    }
-
-    /// Removes `unique_id` from this namespace's lookup table.
-    pub(super) fn deregister_mount(&self, unique_id: u64) {
-        self.mounts.lock().remove(&unique_id);
+    pub(super) fn weak_ref(self: &Arc<Self>) -> MountNamespaceRef {
+        MountNamespaceRef {
+            namespace: Arc::downgrade(self),
+            table: Arc::downgrade(&self.mounts),
+        }
     }
 
     /// Returns the current mount-topology event sequence.
@@ -296,25 +316,6 @@ impl MountNamespace {
             .collect();
 
         descendants.into_iter()
-    }
-
-    /// Walks the in-place mount tree and registers every mount in
-    /// [`Self::mounts`] in a single locked update.
-    fn register_existing_mount_tree(self: &Arc<Self>) {
-        let mut entries = Vec::new();
-        let mut stack = vec![self.root().clone()];
-
-        while let Some(mount) = stack.pop() {
-            entries.push((mount.unique_id(), Arc::downgrade(&mount)));
-
-            let children: Vec<_> = mount.children.read().values().cloned().collect();
-            stack.extend(children);
-        }
-
-        let mut mounts = self.mounts.lock();
-        for (id, weak_mount) in entries {
-            mounts.insert(id, weak_mount);
-        }
     }
 
     /// Flushes all pending filesystem metadata and cached file data to the device

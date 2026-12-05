@@ -633,14 +633,14 @@ impl Path {
         }
 
         let mut topology_guard = MountTopology::write_lock();
-        let current_mnt_ns_weak = Arc::downgrade(current_mnt_ns);
+        let current_mnt_ns_ref = current_mnt_ns.weak_ref();
         let mut pending = PendingPropagationChanges::default();
         let new_mount = self.mount.clone_mount_tree(
             &self.dentry,
-            &current_mnt_ns_weak,
+            &current_mnt_ns_ref,
             recursive,
             MountTreeCopy::Bind {
-                preserve_propagation: self.mount.mnt_ns().ptr_eq(&current_mnt_ns_weak),
+                preserve_propagation: self.mount.mnt_ns().ptr_eq(&current_mnt_ns_ref.namespace),
             },
             &mut pending,
         )?;
@@ -674,6 +674,10 @@ impl Path {
 
         let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
         let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_mount_admin(ctx.posix_thread)?;
+        if self.mount.is_locked_against_pruning() {
+            return_errno!(Errno::EINVAL);
+        }
         if self.mount.id() == current_mnt_ns.root().id() {
             return_errno_with_message!(Errno::EINVAL, "the root mount can not be moved");
         }
