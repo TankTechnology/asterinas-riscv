@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/kcmp.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -58,8 +59,8 @@ FN_TEST(file_description_identity)
 
 	TEST_RES(kcmp_call(self, self, KCMP_FILE, fd, fd), _ret == 0);
 	TEST_RES(kcmp_call(self, self, KCMP_FILE, fd, duplicate), _ret == 0);
-	/* 3 means unequal with no address-order information available. */
-	TEST_RES(kcmp_call(self, self, KCMP_FILE, fd, distinct), _ret == 3);
+	/* Nonzero means distinct, whether or not the kernel reports an ordering. */
+	TEST_RES(kcmp_call(self, self, KCMP_FILE, fd, distinct), _ret >= 1 && _ret <= 3);
 
 	TEST_SUCC(close(distinct));
 	TEST_SUCC(close(duplicate));
@@ -88,7 +89,10 @@ FN_TEST(fork_shares_file_description_not_table)
 	char byte;
 	TEST_RES(read(ready[0], &byte, 1), _ret == 1);
 	TEST_RES(kcmp_call(self, child, KCMP_FILE, fd, fd), _ret == 0);
-	TEST_RES(kcmp_call(self, child, KCMP_FILES, 0, 0), _ret == 3);
+	TEST_RES(kcmp_call(self, child, KCMP_FILES, 0, 0), _ret >= 1 && _ret <= 3);
+	TEST_RES(kcmp_call(self, child, KCMP_VM, 0, 0), _ret > 0);
+	TEST_RES(kcmp_call(self, child, KCMP_FS, 0, 0), _ret > 0);
+	TEST_RES(kcmp_call(self, child, KCMP_SIGHAND, 0, 0), _ret > 0);
 	TEST_RES(write(release[1], &byte, 1), _ret == 1);
 
 	int status = 0;
@@ -136,6 +140,52 @@ FN_TEST(clone_files_shares_table)
 }
 END_TEST()
 
+FN_TEST(clone_shares_requested_resources)
+{
+	int ready[2], release[2], status;
+	char byte;
+	TEST_SUCC(pipe(ready));
+	TEST_SUCC(pipe(release));
+	struct clone_sync sync = { ready[1], release[0] };
+	pid_t self = getpid();
+	pid_t child = TEST_SUCC(clone(clone_files_child,
+				      child_stack + sizeof(child_stack),
+				      CLONE_VM | CLONE_FS | CLONE_SIGHAND | SIGCHLD,
+				      &sync));
+	TEST_RES(read(ready[0], &byte, 1), _ret == 1);
+	TEST_RES(kcmp_call(self, child, KCMP_VM, 0, 0), _ret == 0);
+	TEST_RES(kcmp_call(self, child, KCMP_FS, 0, 0), _ret == 0);
+	TEST_RES(kcmp_call(self, child, KCMP_SIGHAND, 0, 0), _ret == 0);
+	TEST_RES(kcmp_call(self, child, KCMP_FILES, 0, 0), _ret > 0);
+	TEST_RES(write(release[1], &byte, 1), _ret == 1);
+	TEST_RES(waitpid(child, &status, 0),
+		 _ret == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	TEST_SUCC(close(ready[0]));
+	TEST_SUCC(close(ready[1]));
+	TEST_SUCC(close(release[0]));
+	TEST_SUCC(close(release[1]));
+}
+END_TEST()
+
+static void *thread_comparisons(void *unused)
+{
+	pid_t leader = getpid(), tid = gettid();
+	int types[] = { KCMP_VM, KCMP_FS, KCMP_FILES, KCMP_SIGHAND };
+	int errors = tid == leader;
+	for (unsigned int i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+		errors += kcmp_call(leader, tid, types[i], 0, 0) != 0;
+	return errors ? (void *)1 : NULL;
+}
+
+FN_TEST(compare_nonleader_tid)
+{
+	pthread_t thread;
+	void *result;
+	TEST_RES(pthread_create(&thread, NULL, thread_comparisons, NULL), _ret == 0);
+	TEST_RES(pthread_join(thread, &result), _ret == 0 && result == NULL);
+}
+END_TEST()
+
 FN_TEST(error_contract)
 {
 	pid_t self = getpid();
@@ -144,7 +194,7 @@ FN_TEST(error_contract)
 	TEST_ERRNO(kcmp_call(0, self, KCMP_FILES, 0, 0), ESRCH);
 	TEST_ERRNO(kcmp_call(self, self, KCMP_FILE, (unsigned long)-1, fd),
 		   EBADF);
-	TEST_ERRNO(kcmp_call(self, self, KCMP_VM, 0, 0), EOPNOTSUPP);
+	TEST_RES(kcmp_call(self, self, KCMP_VM, 0, 0), _ret == 0);
 	TEST_ERRNO(kcmp_call(self, self, 8, 0, 0), EINVAL);
 
 	TEST_SUCC(close(fd));

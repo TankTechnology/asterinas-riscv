@@ -123,5 +123,6 @@ fi
 ./pidfd
 ./pidfd_getfd
 ./kcmp
+./io_context
 ./rseq
 ./wait4

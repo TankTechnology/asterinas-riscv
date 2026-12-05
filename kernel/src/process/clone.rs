@@ -381,6 +381,7 @@ impl CloneFlags {
     fn check_unsupported_flags(&self) -> Result<()> {
         let supported_flags = CloneFlags::CLONE_VM
             | CloneFlags::CLONE_FS
+            | CloneFlags::CLONE_IO
             | CloneFlags::CLONE_FILES
             | CloneFlags::CLONE_SIGHAND
             | CloneFlags::CLONE_PIDFD
@@ -601,6 +602,11 @@ fn clone_child_task(
                 .sem_undo()
                 .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
         )
+        .io_context(
+            posix_thread
+                .io_context()
+                .fork(clone_flags.contains(CloneFlags::CLONE_IO)),
+        )
         .default_timer_slack_ns(default_timer_slack_ns);
         #[cfg(target_arch = "x86_64")]
         {
@@ -778,6 +784,11 @@ fn clone_child_process(
                 posix_thread
                     .sem_undo()
                     .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
+            )
+            .io_context(
+                posix_thread
+                    .io_context()
+                    .fork(clone_flags.contains(CloneFlags::CLONE_IO)),
             )
             .default_timer_slack_ns(default_timer_slack_ns)
             .seccomp_mode(child_seccomp_mode)

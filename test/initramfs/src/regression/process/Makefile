@@ -28,4 +28,4 @@ endif
 
 include ../common/Makefile
 
-$(OBJ_OUTPUT_DIR)/rseq: EXTRA_C_FLAGS += -pthread
+$(OBJ_OUTPUT_DIR)/rseq $(OBJ_OUTPUT_DIR)/io_context: EXTRA_C_FLAGS += -pthread

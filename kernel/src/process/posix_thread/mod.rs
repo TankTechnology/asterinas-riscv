@@ -44,6 +44,7 @@ mod builder;
 mod cpu_sync;
 mod exit;
 pub mod futex;
+mod io_context;
 mod name;
 mod personality;
 mod posix_thread_ext;
@@ -54,6 +55,7 @@ mod thread_local;
 pub use builder::PosixThreadBuilder;
 pub(super) use exit::sigkill_other_threads;
 pub use exit::{do_exit, do_exit_group};
+pub(crate) use io_context::IoContext;
 pub use name::{MAX_THREAD_NAME_LEN, ThreadName};
 pub use personality::Personality;
 pub use posix_thread_ext::AsPosixThread;
@@ -185,7 +187,7 @@ pub struct PosixThread {
     prof_timer_manager: Arc<TimerManager>,
 
     /// I/O Scheduling priority value
-    io_priority: AtomicU32,
+    io_context: IoContext,
 
     /// The namespaces that the thread belongs to.
     ns_proxy: Mutex<Option<Arc<NsProxy>>>,
@@ -532,8 +534,8 @@ impl PosixThread {
     }
 
     /// Returns the I/O priority value of the thread.
-    pub fn io_priority(&self) -> &AtomicU32 {
-        &self.io_priority
+    pub(crate) fn io_context(&self) -> &IoContext {
+        &self.io_context
     }
 
     /// Returns the namespaces which the thread belongs to.

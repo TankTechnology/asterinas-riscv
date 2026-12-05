@@ -12,7 +12,7 @@ use ostd::{
 };
 use spin::Once;
 
-use super::{PosixThread, SeccompFilter, ThreadLocal};
+use super::{IoContext, PosixThread, SeccompFilter, ThreadLocal};
 use crate::{
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
     ipc::semaphore::system_v::undo::SemUndo,
@@ -53,6 +53,7 @@ pub struct PosixThreadBuilder {
     ns_proxy: Option<Arc<NsProxy>>,
     personality: u32,
     sem_undo: SemUndo,
+    io_context: IoContext,
     default_timer_slack_ns: u64,
     seccomp_mode: u32,
     seccomp_filter: Option<Arc<SeccompFilter>>,
@@ -86,6 +87,7 @@ impl PosixThreadBuilder {
             ns_proxy: None,
             personality: 0,
             sem_undo: SemUndo::default(),
+            io_context: IoContext::default(),
             default_timer_slack_ns: 50_000, // 50 usec default slack
             seccomp_mode: 0,
             seccomp_filter: None,
@@ -94,6 +96,11 @@ impl PosixThreadBuilder {
 
     pub fn process(mut self, process: Weak<Process>) -> Self {
         self.process = process;
+        self
+    }
+
+    pub(crate) fn io_context(mut self, io_context: IoContext) -> Self {
+        self.io_context = io_context;
         self
     }
 
@@ -211,6 +218,7 @@ impl PosixThreadBuilder {
             ns_proxy,
             personality,
             sem_undo,
+            io_context,
             default_timer_slack_ns,
             seccomp_mode,
             seccomp_filter,
@@ -249,7 +257,7 @@ impl PosixThreadBuilder {
                     syscall_diagnostics: Default::default(),
                     virtual_timer_manager,
                     prof_timer_manager,
-                    io_priority: AtomicU32::new(0),
+                    io_context,
                     ns_proxy: Mutex::new(Some(ns_proxy.clone())),
                     timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
                     default_timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
