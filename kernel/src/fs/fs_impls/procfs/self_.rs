@@ -7,20 +7,22 @@ use crate::{
         vfs::inode::{Inode, SymbolicLink},
     },
     prelude::*,
+    process::PidNamespace,
 };
 
 /// Represents the inode at `/proc/self`.
-pub struct SelfSymOps;
+pub(super) struct SelfSymOps(Arc<PidNamespace>);
 
 impl SelfSymOps {
-    pub fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+    pub(super) fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/self.c#L50>
-        ProcSym::new(Self, parent, mkmod!(a+rwx))
+        ProcSym::new(Self(super::mount_pid_ns(&parent)), parent, mkmod!(a+rwx))
     }
 }
 
 impl ProcSymOps for SelfSymOps {
     fn read_link(&self) -> Result<SymbolicLink> {
-        Ok(SymbolicLink::Plain(current!().pid().to_string()))
+        let pid = current!().pid_in_ns(&self.0).ok_or(Errno::ENOENT)?;
+        Ok(SymbolicLink::Plain(pid.to_string()))
     }
 }

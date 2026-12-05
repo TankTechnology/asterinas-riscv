@@ -37,9 +37,8 @@ use crate::{
     },
     prelude::*,
     process::{
-        Pid, PidNamespace,
-        pid_table::{self, PidEntryType},
-        posix_thread::AsPosixThread,
+        Pid, PidNamespace, Process,
+        pid_table::{self, PidEntry, PidEntryType},
     },
 };
 
@@ -83,6 +82,7 @@ const BLOCK_SIZE: usize = 1024;
 
 struct ProcFs {
     _anon_device_id: AnonDeviceId,
+    pid_ns: Arc<PidNamespace>,
     sb: SuperBlock,
     root: Arc<dyn Inode>,
     inode_allocator: AtomicU64,
@@ -93,10 +93,16 @@ impl ProcFs {
     pub(self) fn new() -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for procfs");
         let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
+        // An inherited procfs mount continues to expose its original PID namespace.
+        let pid_ns = Process::current().map_or_else(
+            || PidNamespace::get_init_singleton().clone(),
+            |process| process.pid_ns().clone(),
+        );
         Arc::new_cyclic(|weak_fs| Self {
             _anon_device_id: anon_device_id,
+            pid_ns: pid_ns.clone(),
             sb: sb.clone(),
-            root: RootDirOps::new_inode(weak_fs.clone(), &sb),
+            root: RootDirOps::new_inode(weak_fs.clone(), &sb, pid_ns),
             inode_allocator: AtomicU64::new(PROC_ROOT_INO + 1),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
         })
@@ -152,13 +158,26 @@ impl FsType for ProcFsType {
 }
 
 /// Represents the inode at `/proc`.
-struct RootDirOps;
+struct RootDirOps(Arc<PidNamespace>);
+
+fn mount_pid_ns(parent: &Weak<dyn Inode>) -> Arc<PidNamespace> {
+    let fs = parent.upgrade().unwrap().fs();
+    fs.downcast_ref::<ProcFs>().unwrap().pid_ns.clone()
+}
 
 impl RootDirOps {
-    pub fn new_inode(fs: Weak<ProcFs>, sb: &SuperBlock) -> Arc<dyn Inode> {
+    fn new_inode(fs: Weak<ProcFs>, sb: &SuperBlock, pid_ns: Arc<PidNamespace>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/root.c#L368>
         let fs: Weak<dyn FileSystem> = fs;
-        ProcDir::new_root(Self, fs, PROC_ROOT_INO, sb, mkmod!(a+rx))
+        ProcDir::new_root(Self(pid_ns), fs, PROC_ROOT_INO, sb, mkmod!(a+rx))
+    }
+
+    fn pid_entry(&self, vpid: Pid) -> Option<Arc<PidEntry>> {
+        if self.0.is_init() {
+            return pid_table::pid_table_mut().get_entry(vpid);
+        }
+        let process = self.0.process_of_vpid(vpid)?;
+        pid_table::pid_table_mut().get_entry(process.pid())
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
@@ -198,21 +217,8 @@ impl RootDirOps {
 
 impl ProcDirOps for RootDirOps {
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        if let Ok(vpid) = name.parse::<u32>() {
-            // The PID directory name is interpreted in the reading process's
-            // PID namespace.
-            let pid_entry = {
-                let reader_ns = reader_pid_ns();
-                let pid_table = pid_table::pid_table_mut();
-                if reader_ns.is_init() {
-                    pid_table.get_entry(vpid)
-                } else {
-                    reader_ns
-                        .process_of_vpid(vpid)
-                        .and_then(|process| pid_table.get_entry(process.pid()))
-                }
-            };
-            if let Some(pid_entry) = pid_entry
+        if let Ok(vpid) = name.parse::<Pid>() {
+            if let Some(pid_entry) = self.pid_entry(vpid)
                 && let Some(type_) = pid_entry.type_()
             {
                 return Ok(match type_ {
@@ -246,17 +252,17 @@ impl ProcDirOps for RootDirOps {
         )?;
 
         // Collect PIDs before visiting entries, as `visit_fn` may copy data to user memory.
-        //
-        // Only processes visible in the reading process's PID namespace are
-        // listed, under their virtual PIDs in that namespace.
-        let process_pids = {
-            let reader_ns = reader_pid_ns();
+        let process_pids = if self.0.is_init() {
             let pid_table = pid_table::pid_table_mut();
             pid_table
                 .iter_processes()
-                .filter_map(|process| process.pid_in_ns(&reader_ns))
-                .map(usize::try_from)
-                .filter_map(Result::ok)
+                .map(|process| process.pid() as usize)
+                .collect::<Vec<_>>()
+        } else {
+            self.0
+                .vpids_snapshot()
+                .into_iter()
+                .map(|(pid, _)| pid as usize)
                 .collect::<Vec<_>>()
         };
 
@@ -299,35 +305,13 @@ impl ProcDirOps for RootDirOps {
     }
 
     fn revalidate_absent(&self, name: &str) -> bool {
-        let Ok(vpid) = name.parse::<u32>() else {
+        let Ok(vpid) = name.parse::<Pid>() else {
             return true;
         };
 
-        let pid_entry = {
-            let reader_ns = reader_pid_ns();
-            let pid_table = pid_table::pid_table_mut();
-            if reader_ns.is_init() {
-                pid_table.get_entry(vpid)
-            } else {
-                reader_ns
-                    .process_of_vpid(vpid)
-                    .and_then(|process| pid_table.get_entry(process.pid()))
-            }
-        };
-
-        pid_entry.is_none_or(|pid_entry| pid_entry.type_().is_none())
+        self.pid_entry(vpid)
+            .is_none_or(|pid_entry| pid_entry.type_().is_none())
     }
-}
-
-/// Returns the PID namespace of the process reading procfs, used to filter
-/// and translate the PID entries under `/proc`.
-fn reader_pid_ns() -> Arc<PidNamespace> {
-    current_thread!()
-        .as_posix_thread()
-        .unwrap()
-        .process()
-        .pid_ns()
-        .clone()
 }
 
 type StaticEntry = StaticDirEntry<fn(Weak<dyn Inode>) -> Arc<dyn Inode>>;

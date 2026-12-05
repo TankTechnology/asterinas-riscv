@@ -19,6 +19,7 @@ set -e
 ./namespace/cgroup_ns
 ./namespace/ipc_ns_sem
 ./namespace/mnt_ns
+./namespace/procfs_pid_mount
 ./namespace/proc_nsfs
 ./namespace/task_nlink
 ./namespace/setns
