@@ -4,7 +4,7 @@ use core::{hint::spin_loop, ops::Range, sync::atomic::Ordering};
 
 use fdt::{Fdt, node::FdtNode};
 use ostd::{
-    arch::boot::DEVICE_TREE,
+    arch::{boot::DEVICE_TREE, read_tsc, tsc_freq},
     io::IoMem,
     mm::{
         HasPaddr, HasSize, PAGE_SIZE,
@@ -41,6 +41,7 @@ const CLOCK_CORE_ENABLE: u32 = 1 << 16;
 const CLOCK_CORE_DIVISOR_MASK: u32 = 0x0fff << 4;
 const CLOCK_CORE_SELECT_416MHZ: u32 = 1;
 const POLL_BUDGET: usize = 1_000_000;
+const SDMA_ATTEMPTS: usize = 4;
 const DMA_DEVICE_START: usize = 0x2000_0000;
 const DMA_CPU_START: usize = 0xc000_0000;
 const DMA_WINDOW_SIZE: usize = 0x4000_0000;
@@ -580,6 +581,38 @@ impl MmioHost {
             .checked_add(length)
             .ok_or(HostError::Unsupported)?;
         let transfer = SdmaTransfer::new(command, device_start..device_end)?;
+        let timeout_ticks = tsc_freq().saturating_mul(sdma_timeout_seconds(length));
+        for attempt in 1..=SDMA_ATTEMPTS {
+            match self.run_sdma(command, &transfer, timeout_ticks) {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt < SDMA_ATTEMPTS && retryable_sdma_error(error) => {
+                    // The host remains exclusively owned and retries the same
+                    // sectors with the same DMA buffer, including for writes.
+                    self.reset_data_line();
+                    ostd::warn!(
+                        "[mmc] retrying SDMA: argument={:#x} bytes={} attempt={} error={:?}",
+                        command.argument,
+                        length,
+                        attempt + 1,
+                        error
+                    );
+                    let start = read_tsc();
+                    while read_tsc().wrapping_sub(start) < (tsc_freq() / 500).max(1) {
+                        spin_loop();
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the last SDMA attempt always returns");
+    }
+
+    fn run_sdma(
+        &mut self,
+        command: Command,
+        transfer: &SdmaTransfer,
+        timeout_ticks: u64,
+    ) -> Result<(), HostError> {
         self.wait_clear(
             Register::PresentState.offset(),
             PRESENT_COMMAND_INHIBIT | PRESENT_DATA_INHIBIT,
@@ -597,11 +630,13 @@ impl MmioHost {
         self.write32(Register::Argument.offset(), command.argument)?;
         self.write16(Register::Command.offset(), command.command_bits())?;
         self.wait_command_complete(command.index)?;
-        self.wait_sdma(transfer.system_address as u64)
+        self.wait_sdma(transfer.system_address as u64, timeout_ticks)
     }
 
-    fn wait_sdma(&self, mut system_address: u64) -> Result<(), HostError> {
-        for _ in 0..POLL_BUDGET {
+    fn wait_sdma(&self, mut system_address: u64, timeout_ticks: u64) -> Result<(), HostError> {
+        // The hardware counter advances even if interrupts are masked.
+        let start = read_tsc();
+        loop {
             let status = self.read32(Register::InterruptStatus.offset())?;
             match classify_sdma_interrupt(status) {
                 Ok(SdmaInterrupt::Pending) => spin_loop(),
@@ -628,8 +663,10 @@ impl MmioHost {
                     return Err(error);
                 }
             }
+            if read_tsc().wrapping_sub(start) >= timeout_ticks {
+                return Err(HostError::Timeout);
+            }
         }
-        Err(HostError::Timeout)
     }
 
     fn write_sdma_address(&self, address: u64) -> Result<(), HostError> {
@@ -894,11 +931,37 @@ impl HostController for MmioHost {
     }
 }
 
+fn sdma_timeout_seconds(bytes: usize) -> u64 {
+    (bytes.div_ceil(64 * 1024) as u64).clamp(1, 30)
+}
+
+fn retryable_sdma_error(error: HostError) -> bool {
+    matches!(
+        error,
+        HostError::Timeout
+            | HostError::AutoCommand
+            | HostError::CommandCrc
+            | HostError::DataCrc
+            | HostError::DataEndBit
+    )
+}
+
 #[cfg(ktest)]
 mod tests {
     use ostd::prelude::ktest;
 
     use super::*;
+
+    #[ktest]
+    fn sdma_wait_scales_with_transfer_and_stays_bounded() {
+        assert_eq!(sdma_timeout_seconds(512), 1);
+        assert_eq!(sdma_timeout_seconds(128 * 1024 + 1), 3);
+        assert_eq!(sdma_timeout_seconds(512 * 1024), 8);
+        assert_eq!(sdma_timeout_seconds(8 * 1024 * 1024), 30);
+        assert!(retryable_sdma_error(HostError::AutoCommand));
+        assert!(!retryable_sdma_error(HostError::Unsupported));
+        assert!(!retryable_sdma_error(HostError::Dma));
+    }
 
     fn valid_fields() -> ConfigFields {
         ConfigFields {

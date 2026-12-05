@@ -352,6 +352,8 @@ pub const fn decode_interrupt_error(status: u32) -> Option<HostError> {
         Some(HostError::CommandCrc)
     } else if status & (1 << 19) != 0 {
         Some(HostError::CommandIndex)
+    } else if status & (1 << 20) != 0 {
+        Some(HostError::Timeout)
     } else if status & (1 << 21) != 0 {
         Some(HostError::DataCrc)
     } else if status & (1 << 22) != 0 {
@@ -605,6 +607,10 @@ mod tests {
     fn megrez_sdma_interrupts_distinguish_progress_completion_and_failure() {
         assert_eq!(classify_sdma_interrupt(0), Ok(SdmaInterrupt::Pending));
         assert_eq!(classify_sdma_interrupt(1 << 3), Ok(SdmaInterrupt::Boundary));
+        assert_eq!(
+            classify_sdma_interrupt((1 << 15) | (1 << 20)),
+            Err(HostError::Timeout)
+        );
         assert_eq!(
             classify_sdma_interrupt((1 << 3) | (1 << 1)),
             Ok(SdmaInterrupt::Complete)
