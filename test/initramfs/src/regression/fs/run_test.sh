@@ -8,6 +8,7 @@ set -e
 # their result remains visible even when a later integration test fails.
 ./quotactl/quotactl
 ./readahead/readahead
+./fadvise/fadvise
 
 check_file_size() {
     local file_name="$1"

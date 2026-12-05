@@ -2,7 +2,10 @@
 
 use super::SyscallReturn;
 use crate::{
-    fs::file::file_table::{RawFileDesc, get_file_fast},
+    fs::file::{
+        InodeType, StatusFlags,
+        file_table::{RawFileDesc, get_file_fast},
+    },
     prelude::*,
 };
 
@@ -19,21 +22,30 @@ enum FadviseBehavior {
 
 pub fn sys_fadvise64(
     raw_fd: RawFileDesc,
-    offset: usize,
-    len: usize,
+    offset: i64,
+    len: i64,
     advice: i32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    let mut file_table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno_with_message!(Errno::EBADF, "path descriptors cannot receive file advice");
+    }
+    if file.path().inode().type_() == InodeType::NamedPipe {
+        return_errno_with_message!(Errno::ESPIPE, "file advice requires a range on a file");
+    }
+    if offset < 0 || len < 0 {
+        return_errno_with_message!(Errno::EINVAL, "the file advice range is negative");
+    }
+
     let behavior = FadviseBehavior::try_from(advice)
-        .map_err(|_| Error::with_message(Errno::EINVAL, "invalid fadvise behavior:"))?;
+        .map_err(|_| Error::with_message(Errno::EINVAL, "invalid file advice"))?;
 
     debug!(
         "raw_fd={}, offset={}, len={}, behavior={:?}",
         raw_fd, offset, len, behavior
     );
-
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let _file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
 
     match behavior {
         FadviseBehavior::Normal => {
