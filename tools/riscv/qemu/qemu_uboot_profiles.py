@@ -544,6 +544,13 @@ DRM_FIRMWARE_DIRECT_COPY_GATE = replace(
     bootargs="console=ttyS0 loglevel=info init=/init asterinas.drm_direct_copy=1",
 )
 
+DRM_FIRMWARE_SHADOW_GATE = replace(
+    DRM_FIRMWARE_GATE,
+    name="asterinas-drm-firmware-shadow",
+    bootargs=DRM_FIRMWARE_GATE.bootargs
+    + " asterinas.scanout_diff=1 asterinas.drm_phase_profile=1 asterinas.vt_framebuffer=0",
+)
+
 DRM_RENDER_NODE_READY_LINE = b"ASTERINAS_DRM_RENDER_R1_READY"
 DRM_RENDER_NODE_GATE = ValidationScenario(
     name="asterinas-drm-render-node-r1",
@@ -913,6 +920,12 @@ MEGREZ_SV48_SVADE_DRM_FIRMWARE_DIRECT_COPY = QemuUbootProfile(
     validation=DRM_FIRMWARE_DIRECT_COPY_GATE,
 )
 
+MEGREZ_SV48_SVADE_DRM_FIRMWARE_SHADOW = replace(
+    MEGREZ_SV48_SVADE_DRM_FIRMWARE,
+    name="megrez-sv48-svade-drm-firmware-shadow",
+    validation=DRM_FIRMWARE_SHADOW_GATE,
+)
+
 MEGREZ_SV48_SVADE_FAST = QemuUbootProfile(
     name="megrez-sv48-svade-fast",
     machine=MEGREZ_SVADE_FAST_MACHINE,
@@ -1036,6 +1049,7 @@ _PROFILES: Mapping[str, QemuUbootProfile] = MappingProxyType(
             GENERIC_SV39_DRM_VIRGL_SMP4,
             MEGREZ_SV48_SVADE_DRM_FIRMWARE,
             MEGREZ_SV48_SVADE_DRM_FIRMWARE_DIRECT_COPY,
+            MEGREZ_SV48_SVADE_DRM_FIRMWARE_SHADOW,
             MEGREZ_SV48_SVADE_FAST,
             MEGREZ_SV48_SVADU_FAST,
             MEGREZ_SV48_SLOW,

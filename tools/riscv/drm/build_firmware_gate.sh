@@ -69,8 +69,13 @@ done
 printf 'firmware gate geometry: %sx%s stride %s\n' \
     "$mode_width" "$mode_height" "$mode_stride"
 
+gate_flags=()
+if [[ "${FIRMWARE_SHADOW_GATE:-0}" == 1 ]]; then
+    gate_flags+=(-DFIRMWARE_SHADOW_GATE)
+fi
+
 "$COMPILER" -std=c11 -O2 -static -no-pie -Wall -Wextra -Werror \
-    -march=rv64gc -mabi=lp64d \
+    -march=rv64gc -mabi=lp64d "${gate_flags[@]}" \
     -DMODE_WIDTH="${mode_width}U" \
     -DMODE_HEIGHT="${mode_height}U" \
     -DMODE_STRIDE="${mode_stride}U" \
