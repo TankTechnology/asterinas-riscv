@@ -12,7 +12,8 @@ use crate::{
     process::{
         posix_thread::AsPosixThread,
         signal::{
-            constants::SIGALRM,
+            constants::{SIGALRM, SIGPROF, SIGVTALRM},
+            sig_num::SigNum,
             signals::{kernel::KernelSignal, timer::TimerSignalState},
         },
     },
@@ -153,10 +154,11 @@ struct PosixTimerEntry {
 
 fn create_process_timer_callback(
     process_ref: &Weak<Process>,
+    signum: SigNum,
 ) -> impl Fn(TimerGuard) + Clone + 'static {
     let current_process = process_ref.clone();
     let sent_signal = move || {
-        let signal = KernelSignal::new(SIGALRM);
+        let signal = KernelSignal::new(signum);
         if let Some(process) = current_process.upgrade() {
             process.enqueue_signal(Box::new(signal));
         }
@@ -177,13 +179,12 @@ impl PosixTimerManager {
     pub(super) fn new(prof_clock: &Arc<ProfClock>, process_ref: &Weak<Process>) -> Self {
         const MAX_NUM_OF_POSIX_TIMERS: usize = 10000;
 
-        let callback = create_process_timer_callback(process_ref);
-
-        let alarm_timer = RealTimeClock::timer_manager().create_timer(callback.clone());
-
-        let virtual_timer =
-            TimerManager::new(prof_clock.user_clock().clone()).create_timer(callback.clone());
-        let prof_timer = TimerManager::new(prof_clock.clone()).create_timer(callback);
+        let alarm_timer = RealTimeClock::timer_manager()
+            .create_timer(create_process_timer_callback(process_ref, SIGALRM));
+        let virtual_timer = TimerManager::new(prof_clock.user_clock().clone())
+            .create_timer(create_process_timer_callback(process_ref, SIGVTALRM));
+        let prof_timer = TimerManager::new(prof_clock.clone())
+            .create_timer(create_process_timer_callback(process_ref, SIGPROF));
 
         Self {
             alarm_timer,
