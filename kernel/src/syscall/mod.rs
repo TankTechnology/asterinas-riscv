@@ -659,6 +659,7 @@ impl SyscallArgument {
 
 pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     let syscall_frame = SyscallArgument::new_from_context(user_ctx);
+    crate::trace::syscall_enter(ctx, syscall_frame.syscall_number);
     diagnostics::enter(ctx, syscall_frame.syscall_number, syscall_frame.args);
     let profile_start = syscall_profile_begin(syscall_frame.syscall_number, ctx);
     syscall_profile_log_process_boundary(syscall_frame.syscall_number, &syscall_frame.args, ctx);
@@ -680,7 +681,11 @@ pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
                     0,
                 )));
             user_ctx.set_syscall_ret(-(Errno::ENOSYS as i32) as usize);
-            diagnostics::complete(ctx, diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)));
+            complete_syscall(
+                ctx,
+                syscall_frame.syscall_number,
+                diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)),
+            );
             syscall_profile_end(profile_start);
             return;
         }
@@ -697,14 +702,22 @@ pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
             user_ctx.set_syscall_ret(-(Errno::ENOSYS as i32) as usize);
             ctx.thread_local.set_orig_syscall_ret(None);
             ctx.thread_local.restart_block().take();
-            diagnostics::complete(ctx, diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)));
+            complete_syscall(
+                ctx,
+                syscall_frame.syscall_number,
+                diagnostics::Outcome::Error(-(Errno::ENOSYS as isize)),
+            );
             syscall_profile_end(profile_start);
             crate::process::signal::deliver_seccomp_trap(ctx, user_ctx, signal.to_info());
             return;
         }
         seccomp::SeccompDecision::Errno(errno) => {
             user_ctx.set_syscall_ret((-errno) as usize);
-            diagnostics::complete(ctx, diagnostics::Outcome::Error(-errno as isize));
+            complete_syscall(
+                ctx,
+                syscall_frame.syscall_number,
+                diagnostics::Outcome::Error(-errno as isize),
+            );
             syscall_profile_end(profile_start);
             return;
         }
@@ -721,24 +734,41 @@ pub fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         Ok(return_value) => {
             if let SyscallReturn::Return(return_value) = return_value {
                 user_ctx.set_syscall_ret(return_value as usize);
-                diagnostics::complete(ctx, diagnostics::Outcome::Return(return_value));
+                complete_syscall(
+                    ctx,
+                    syscall_frame.syscall_number,
+                    diagnostics::Outcome::Return(return_value),
+                );
             } else {
                 // exec and sigreturn install a context, not a syscall result.
                 // Never reinterpret a restored user-controlled register as an
                 // internal restart code from this kernel entry.
                 ctx.thread_local.set_orig_syscall_ret(None);
                 ctx.thread_local.restart_block().take();
-                diagnostics::complete(ctx, diagnostics::Outcome::NoReturn);
+                complete_syscall(
+                    ctx,
+                    syscall_frame.syscall_number,
+                    diagnostics::Outcome::NoReturn,
+                );
             }
         }
         Err(err) => {
             debug!("syscall return error: {:?}", err);
             let errno = err.error() as i32;
             user_ctx.set_syscall_ret((-errno) as usize);
-            diagnostics::complete(ctx, diagnostics::Outcome::Error(-errno as isize));
+            complete_syscall(
+                ctx,
+                syscall_frame.syscall_number,
+                diagnostics::Outcome::Error(-errno as isize),
+            );
         }
     }
     syscall_profile_end(profile_start);
+}
+
+fn complete_syscall(ctx: &Context, number: u64, outcome: diagnostics::Outcome) {
+    crate::trace::syscall_exit(ctx, number, outcome);
+    diagnostics::complete(ctx, outcome);
 }
 
 macro_rules! log_syscall_entry {

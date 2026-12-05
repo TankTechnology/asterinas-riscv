@@ -151,6 +151,7 @@ echo "All mount bind file test passed."
 ./procfs/proc_status_sandbox
 ./procfs/proc_sys_kernel
 ./procfs/schedstat
+./procfs/syscall_trace
 ./procfs/tid
 
 ./pseudofs/fallocate

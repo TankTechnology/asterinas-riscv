@@ -58,6 +58,7 @@ mod sysrq;
 mod sysvipc;
 mod template;
 mod thread_self;
+mod trace;
 mod uptime;
 mod version;
 
@@ -207,6 +208,7 @@ impl RootDirOps {
             InodeType::SymLink,
             ThreadSelfSymOps::new_inode,
         ),
+        ("trace", InodeType::Dir, trace::TraceDir::new_inode),
         ("uptime", InodeType::File, UptimeFileOps::new_inode),
         (
             "sysrq-trigger",

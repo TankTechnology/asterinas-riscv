@@ -70,6 +70,7 @@ mod security;
 mod syscall;
 mod thread;
 mod time;
+mod trace;
 mod util;
 // TODO: Add vDSO support for other architectures.
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
