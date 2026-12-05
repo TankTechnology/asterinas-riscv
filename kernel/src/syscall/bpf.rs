@@ -7,6 +7,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use ostd::cpu::num_cpus;
+
 use super::SyscallReturn;
 use crate::{
     events::IoEvents,
@@ -34,6 +36,8 @@ const MAP_GET_NEXT_KEY: u64 = 4;
 
 const MAP_HASH: u32 = 1;
 const MAP_ARRAY: u32 = 2;
+const MAP_PERCPU_HASH: u32 = 5;
+const MAP_PERCPU_ARRAY: u32 = 6;
 const ANY: u64 = 0;
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
@@ -101,12 +105,12 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
     }
     match cmd {
         MAP_LOOKUP_ELEM => {
-            let mut value = allocate_zeroed(map.value_size)?;
+            let mut value = allocate_zeroed(map.entry_size)?;
             map.lookup(key, &mut value)?;
             write_user(ctx, value_address, &value)?;
         }
         MAP_UPDATE_ELEM => {
-            let mut value = allocate_zeroed(map.value_size)?;
+            let mut value = allocate_zeroed(map.entry_size)?;
             read_user(ctx, value_address, &mut value)?;
             map.update(key, &value, flags)?;
         }
@@ -211,6 +215,7 @@ struct MapFile {
     kind: u32,
     key_size: usize,
     value_size: usize,
+    entry_size: usize,
     max_entries: usize,
     /// A hash slot holds an occupancy byte followed by its key and value.
     storage: Mutex<Vec<u8>>,
@@ -220,20 +225,30 @@ struct MapFile {
 impl MapFile {
     fn new(kind: u32, key_size: usize, value_size: usize, max_entries: usize) -> Result<Self> {
         match kind {
-            MAP_ARRAY if key_size == size_of::<u32>() => (),
-            MAP_HASH if (1..=MAX_KEY_BYTES).contains(&key_size) => (),
+            MAP_ARRAY | MAP_PERCPU_ARRAY if key_size == size_of::<u32>() => (),
+            MAP_HASH | MAP_PERCPU_HASH if (1..=MAX_KEY_BYTES).contains(&key_size) => (),
             _ => return_errno_with_message!(Errno::EINVAL, "unsupported bpf map type or key size"),
         }
         if !(1..=MAX_VALUE_BYTES).contains(&value_size) || !(1..=MAX_ENTRIES).contains(&max_entries)
         {
             return_errno_with_message!(Errno::EINVAL, "unsupported bpf map dimensions");
         }
-        let slot_size = if kind == MAP_ARRAY {
+        // Commands transfer the possible CPUs' values in ascending CPU order,
+        // with each value occupying an eight-byte-aligned slot.
+        let entry_size = if matches!(kind, MAP_PERCPU_ARRAY | MAP_PERCPU_HASH) {
             value_size
+                .next_multiple_of(8)
+                .checked_mul(num_cpus())
+                .ok_or(Errno::E2BIG)?
         } else {
-            1 + key_size + value_size
+            value_size
         };
-        let bytes = slot_size * max_entries;
+        let slot_size = if matches!(kind, MAP_ARRAY | MAP_PERCPU_ARRAY) {
+            entry_size
+        } else {
+            entry_size.checked_add(1 + key_size).ok_or(Errno::E2BIG)?
+        };
+        let bytes = slot_size.checked_mul(max_entries).ok_or(Errno::E2BIG)?;
         if bytes > MAX_MAP_BYTES {
             return_errno_with_message!(Errno::E2BIG, "bpf map exceeds the per-map limit");
         }
@@ -247,6 +262,7 @@ impl MapFile {
             kind,
             key_size,
             value_size,
+            entry_size,
             max_entries,
             storage: Mutex::new(storage),
             _charge: charge,
@@ -254,7 +270,7 @@ impl MapFile {
     }
 
     fn hash_slot_size(&self) -> usize {
-        1 + self.key_size + self.value_size
+        1 + self.key_size + self.entry_size
     }
 
     /// Finds a matching key and the first slot where a missing key can go.
@@ -282,9 +298,9 @@ impl MapFile {
 
     fn lookup(&self, key: &[u8], value: &mut [u8]) -> Result<()> {
         let storage = self.storage.lock();
-        let found = if self.kind == MAP_ARRAY {
+        let found = if matches!(self.kind, MAP_ARRAY | MAP_PERCPU_ARRAY) {
             storage
-                .chunks_exact(self.value_size)
+                .chunks_exact(self.entry_size)
                 .nth(u32_at(key, 0) as usize)
         } else {
             self.probe_hash(&storage, key).0.map(|position| {
@@ -301,9 +317,9 @@ impl MapFile {
             return_errno_with_message!(Errno::EINVAL, "unsupported bpf update flags");
         }
         let mut storage = self.storage.lock();
-        if self.kind == MAP_ARRAY {
+        if matches!(self.kind, MAP_ARRAY | MAP_PERCPU_ARRAY) {
             let entry = storage
-                .chunks_exact_mut(self.value_size)
+                .chunks_exact_mut(self.entry_size)
                 .nth(u32_at(key, 0) as usize)
                 .ok_or(Errno::E2BIG)?;
             if flags == NOEXIST {
@@ -334,7 +350,7 @@ impl MapFile {
     }
 
     fn delete(&self, key: &[u8]) -> Result<()> {
-        if self.kind == MAP_ARRAY {
+        if matches!(self.kind, MAP_ARRAY | MAP_PERCPU_ARRAY) {
             return Err(Errno::EINVAL.into());
         }
         let mut storage = self.storage.lock();
@@ -344,7 +360,7 @@ impl MapFile {
     }
 
     fn next_key(&self, key: Option<&[u8]>, next: &mut [u8]) -> Result<()> {
-        if self.kind == MAP_ARRAY {
+        if matches!(self.kind, MAP_ARRAY | MAP_PERCPU_ARRAY) {
             let index = key.map(|key| u32_at(key, 0) as usize);
             let next_index = index.filter(|&i| i < self.max_entries).map_or(0, |i| i + 1);
             if next_index == self.max_entries {

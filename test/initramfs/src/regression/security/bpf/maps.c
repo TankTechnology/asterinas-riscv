@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -18,16 +19,21 @@ static int call_bpf(enum bpf_cmd cmd, union bpf_attr *attr)
 	return syscall(SYS_bpf, cmd, attr, sizeof(*attr));
 }
 
-static int create_map(enum bpf_map_type type)
+static int create_map_with_value_size(enum bpf_map_type type, size_t value_size)
 {
 	union bpf_attr attr;
 	memset(&attr, 0, sizeof(attr));
 	attr.map_type = type;
 	attr.key_size = sizeof(uint32_t);
-	attr.value_size = sizeof(uint64_t);
+	attr.value_size = value_size;
 	attr.max_entries = 2;
 	strcpy(attr.map_name, "map_regression");
 	return call_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int create_map(enum bpf_map_type type)
+{
+	return create_map_with_value_size(type, sizeof(uint64_t));
 }
 
 static int elem(enum bpf_cmd cmd, int fd, const uint32_t *key,
@@ -103,10 +109,37 @@ static void test_hash(void)
 	assert(close(fd) == 0);
 }
 
+static void test_percpu(enum bpf_map_type kind)
+{
+	const long cpus = sysconf(_SC_NPROCESSORS_CONF);
+	assert(cpus > 0);
+	const size_t stride = 8;
+	const size_t size = cpus * stride;
+	uint8_t *value = calloc(1, size);
+	uint8_t *output = calloc(1, size);
+	assert(value && output);
+	uint32_t key = 0;
+	int fd = create_map_with_value_size(kind, 3);
+	assert(fd >= 0);
+	for (long cpu = 0; cpu < cpus; cpu++) {
+		value[cpu * stride] = (uint8_t)cpu;
+		value[cpu * stride + 1] = (uint8_t)(cpu >> 8);
+		value[cpu * stride + 2] = 0xa7;
+	}
+	assert(elem(BPF_MAP_UPDATE_ELEM, fd, &key, value, BPF_ANY) == 0);
+	assert(elem(BPF_MAP_LOOKUP_ELEM, fd, &key, output, 0) == 0);
+	assert(memcmp(value, output, size) == 0);
+	assert(close(fd) == 0);
+	free(value);
+	free(output);
+}
+
 int main(void)
 {
 	test_array();
 	test_hash();
+	test_percpu(BPF_MAP_TYPE_PERCPU_ARRAY);
+	test_percpu(BPF_MAP_TYPE_PERCPU_HASH);
 
 #ifdef __asterinas__
 	/* A process without system capabilities cannot create global maps. */
