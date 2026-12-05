@@ -33,6 +33,7 @@ mod asterinas_reboot_watchdog;
 mod cap_last_cap;
 mod core_pattern;
 mod dmesg_restrict;
+mod msg;
 mod pid_max;
 mod random;
 mod tainted;
@@ -78,6 +79,26 @@ impl KernelDirOps {
         ),
         ("domainname", InodeType::File, DomainnameFileOps::new_inode),
         ("hostname", InodeType::File, HostnameFileOps::new_inode),
+        (
+            "msgmax",
+            InodeType::File,
+            msg::MessageLimitFileOps::max_inode,
+        ),
+        (
+            "msgmnb",
+            InodeType::File,
+            msg::MessageLimitFileOps::capacity_inode,
+        ),
+        (
+            "msgmni",
+            InodeType::File,
+            msg::MessageLimitFileOps::count_inode,
+        ),
+        (
+            "msg_next_id",
+            InodeType::File,
+            msg::MessageLimitFileOps::next_id_inode,
+        ),
         ("osrelease", InodeType::File, OsReleaseFileOps::new_inode),
         ("pid_max", InodeType::File, PidMaxFileOps::new_inode),
         ("random", InodeType::Dir, RandomDirOps::new_inode),

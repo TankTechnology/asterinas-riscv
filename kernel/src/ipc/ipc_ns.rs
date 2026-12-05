@@ -12,8 +12,9 @@ use aster_rights::ReadOp;
 use spin::Once;
 
 use super::{
-    IPC_PRIVATE, IpcFlags, IpcId, IpcKey,
+    IPC_PRIVATE, IpcFlags, IpcId, IpcKey, SavedPid,
     ipc_ids::IpcIds,
+    message_queue::MessageQueues,
     posix_queue::QueueNames,
     semaphore::system_v::{
         PermissionMode,
@@ -29,7 +30,7 @@ use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
     process::{
-        Credentials, Pid, UserNamespace,
+        Credentials, Pid, Process, UserNamespace,
         credentials::capabilities::CapSet,
         posix_thread::{AsPosixThread, PosixThread},
     },
@@ -57,6 +58,7 @@ pub struct IpcNamespace {
     /// Attachments of shared memory segments, keyed by `(pid, address)`.
     shm_attachments: RwMutex<BTreeMap<(Pid, Vaddr), IpcId>>,
     posix_queues: QueueNames,
+    message_queues: Arc<MessageQueues>,
     /// Owner user namespace.
     owner: Arc<UserNamespace>,
     /// Stashed dentry for nsfs.
@@ -95,6 +97,7 @@ impl IpcNamespace {
             shm_keys: RwMutex::new(BTreeMap::new()),
             shm_attachments: RwMutex::new(BTreeMap::new()),
             posix_queues: QueueNames::new(),
+            message_queues: MessageQueues::new(owner.clone()),
             owner,
             stashed_dentry,
         })
@@ -104,6 +107,10 @@ impl IpcNamespace {
         self.owner
             .make_kuid(0)
             .unwrap_or(crate::process::Uid::new_root())
+    }
+
+    pub(crate) fn message_queues(&self) -> &Arc<MessageQueues> {
+        &self.message_queues
     }
 
     pub(crate) fn posix_queues(&self) -> &QueueNames {
@@ -167,13 +174,7 @@ impl IpcNamespace {
         })?
     }
 
-    pub(super) fn apply_sem_undo(
-        &self,
-        id: IpcId,
-        identity: &Weak<()>,
-        owner: u64,
-        pid: crate::process::Pid,
-    ) {
+    pub(super) fn apply_sem_undo(&self, id: IpcId, identity: &Weak<()>, owner: u64, pid: SavedPid) {
         let _ = self.sem_ids.with(id, |set| {
             if Weak::ptr_eq(identity, &Arc::downgrade(&set.identity)) {
                 set.apply_undo(owner, pid);
@@ -335,11 +336,11 @@ impl IpcNamespace {
         size: usize,
         flags: IpcFlags,
         mode: u16,
-        pid: Pid,
+        creator: &Process,
         credentials: Credentials<ReadOp>,
     ) -> Result<IpcId> {
         if key == IPC_PRIVATE {
-            return self.create_shm_set(size, mode, pid, credentials);
+            return self.create_shm_set(size, mode, creator, credentials);
         }
 
         let mut shm_keys = self.shm_keys.write();
@@ -367,7 +368,7 @@ impl IpcNamespace {
 
         let shmid = self
             .shm_ids
-            .insert_auto(|_| ShmSet::new(key, size, mode, pid, &credentials))?;
+            .insert_auto(|_| ShmSet::new(key, size, mode, creator, &credentials))?;
         let previous = shm_keys.insert(key, shmid);
         debug_assert!(previous.is_none());
         Ok(shmid)
@@ -409,11 +410,11 @@ impl IpcNamespace {
         &self,
         size: usize,
         mode: u16,
-        pid: Pid,
+        creator: &Process,
         credentials: Credentials<ReadOp>,
     ) -> Result<IpcId> {
         self.shm_ids
-            .insert_auto(|_| ShmSet::new(IPC_PRIVATE, size, mode, pid, &credentials))
+            .insert_auto(|_| ShmSet::new(IPC_PRIVATE, size, mode, creator, &credentials))
     }
 
     /// Records an attachment of `shmid` at `addr` by the process `pid`.
@@ -429,9 +430,9 @@ impl IpcNamespace {
 
     /// Releases an attachment and destroys a removed segment after its last
     /// attachment is gone.
-    pub fn release_shm_attachment(&self, shmid: IpcId, pid: Pid) -> Result<()> {
+    pub fn release_shm_attachment(&self, shmid: IpcId, process: &Process) -> Result<()> {
         self.shm_ids.remove_if(shmid, |shm_set| {
-            let is_last = shm_set.detach(pid);
+            let is_last = shm_set.detach(process);
             Ok(is_last && shm_set.is_marked_for_removal())
         })?;
         Ok(())

@@ -8,6 +8,7 @@ use crate::process::signal::{c_types::siginfo_t, sig_num::SigNum, signals::Signa
 #[derive(Clone, Copy)]
 pub struct RawSignal {
     info: siginfo_t,
+    forced: bool,
 }
 
 impl Debug for RawSignal {
@@ -25,13 +26,28 @@ impl RawSignal {
     ///
     /// The caller must ensure that the `info.si_signo` is a valid signal number.
     pub fn new(info: siginfo_t) -> Self {
-        Self { info }
+        Self {
+            info,
+            forced: false,
+        }
     }
 }
 
 impl Signal for RawSignal {
     fn num(&self) -> SigNum {
         SigNum::from_u8(self.info.si_signo as u8)
+    }
+
+    fn set_sender_for(
+        &mut self,
+        sender: &crate::process::Process,
+        receiver: &crate::process::Process,
+    ) {
+        self.forced = super::ancestor_forces_init(self.num(), sender, receiver);
+    }
+
+    fn forces_namespace_init(&self) -> bool {
+        self.forced
     }
 
     fn to_info(&self) -> siginfo_t {

@@ -90,6 +90,7 @@ use super::{
     mprotect::sys_mprotect,
     mq::{sys_mq_getsetattr, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink},
     mremap::sys_mremap,
+    msg_queue::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd},
     msync::sys_msync,
     munmap::sys_munmap,
     nanosleep::{sys_clock_nanosleep, sys_nanosleep},
@@ -271,6 +272,10 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_WAIT4 = 61             => sys_wait4(args[..4]);
     SYS_KILL = 62              => sys_kill(args[..2]);
     SYS_UNAME = 63             => sys_uname(args[..1]);
+    SYS_MSGGET = 68                 => sys_msgget(args[..2]);
+    SYS_MSGSND = 69                 => sys_msgsnd(args[..4]);
+    SYS_MSGRCV = 70                 => sys_msgrcv(args[..5]);
+    SYS_MSGCTL = 71                 => sys_msgctl(args[..3]);
     SYS_SEMGET = 64            => sys_semget(args[..3]);
     SYS_SEMOP = 65             => sys_semop(args[..3]);
     SYS_SEMCTL = 66            => sys_semctl(args[..4]);

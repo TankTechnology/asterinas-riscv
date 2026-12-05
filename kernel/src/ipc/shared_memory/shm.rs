@@ -46,7 +46,7 @@ pub fn shm_attach(
         // Reserve the attachment while the ID-table read lock is held. This
         // prevents a concurrent IPC_RMID from destroying the segment while
         // the address-space mapping is being built.
-        shm_set.attach(pid);
+        shm_set.attach(&ctx.process);
         Ok((shm_set.vmo().clone(), shm_set.size()))
     })?;
     let size = size.align_up(PAGE_SIZE);
@@ -87,7 +87,7 @@ pub fn shm_attach(
     let map_addr = match map_result {
         Ok(addr) => addr,
         Err(error) => {
-            ipc_ns.release_shm_attachment(shmid, pid)?;
+            ipc_ns.release_shm_attachment(shmid, &ctx.process)?;
             return Err(error);
         }
     };
@@ -126,7 +126,7 @@ pub fn shm_detach(shmaddr: Vaddr, ipc_ns: &Arc<IpcNamespace>, ctx: &Context) -> 
         ipc_ns.record_shm_attachment(pid, shmaddr, shmid);
         return Err(error);
     }
-    ipc_ns.release_shm_attachment(shmid, pid)?;
+    ipc_ns.release_shm_attachment(shmid, &ctx.process)?;
 
     Ok(())
 }

@@ -18,6 +18,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct UserSignal {
     num: SigNum,
+    forced: bool,
     pid: Pid,
     uid: Uid,
     kind: UserSignalKind,
@@ -34,6 +35,7 @@ impl UserSignal {
     pub fn new(num: SigNum, kind: UserSignalKind, pid: Pid, uid: Uid) -> Self {
         Self {
             num,
+            forced: false,
             pid,
             uid,
             kind,
@@ -43,6 +45,7 @@ impl UserSignal {
     pub fn new_kill(num: SigNum, ctx: &Context) -> Self {
         Self {
             num,
+            forced: false,
             pid: ctx.process.pid(),
             uid: ctx.posix_thread.credentials().ruid(),
             kind: UserSignalKind::Kill,
@@ -61,6 +64,19 @@ impl UserSignal {
 impl Signal for UserSignal {
     fn num(&self) -> SigNum {
         self.num
+    }
+
+    fn set_sender_for(
+        &mut self,
+        sender: &crate::process::Process,
+        receiver: &crate::process::Process,
+    ) {
+        self.forced = super::ancestor_forces_init(self.num(), sender, receiver);
+        self.pid = sender.pid_in_ns(receiver.pid_ns()).unwrap_or(0);
+    }
+
+    fn forces_namespace_init(&self) -> bool {
+        self.forced
     }
 
     fn to_info(&self) -> siginfo_t {

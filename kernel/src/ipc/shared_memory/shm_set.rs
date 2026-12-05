@@ -5,9 +5,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use aster_rights::ReadOp;
 
 use crate::{
-    ipc::{IpcKey, IpcPerm, IpcPermission},
+    ipc::{IpcKey, IpcPerm, IpcPermission, SavedPid},
     prelude::*,
-    process::{Credentials, Pid},
+    process::{Credentials, PidNamespace, Process},
     time::clocks::RealTimeCoarseClock,
     vm::page_cache::{Vmo, VmoOptions},
 };
@@ -41,9 +41,9 @@ pub struct ShmSet {
     /// Last detach (`shmdt`) time.
     shm_dtime: AtomicU64,
     /// PID of the creator.
-    shm_cpid: Pid,
+    shm_cpid: SavedPid,
     /// PID of the last process to attach or detach.
-    shm_lpid: AtomicU32,
+    shm_lpid: Mutex<SavedPid>,
     /// Number of current attaches.
     nattch: AtomicU32,
     /// Whether `IPC_RMID` has marked the segment for deferred destruction.
@@ -105,17 +105,17 @@ impl ShmSet {
     }
 
     /// Records an attach.
-    pub fn attach(&self, pid: Pid) {
+    pub fn attach(&self, process: &Process) {
         self.nattch.fetch_add(1, Ordering::AcqRel);
-        self.shm_lpid.store(pid, Ordering::Relaxed);
+        *self.shm_lpid.lock() = SavedPid::new(process);
         self.update_atime();
     }
 
     /// Records a detach and returns whether it was the last attachment.
-    pub fn detach(&self, pid: Pid) -> bool {
+    pub fn detach(&self, process: &Process) -> bool {
         let previous_nattch = self.nattch.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous_nattch > 0);
-        self.shm_lpid.store(pid, Ordering::Relaxed);
+        *self.shm_lpid.lock() = SavedPid::new(process);
         self.update_dtime();
         previous_nattch == 1
     }
@@ -145,7 +145,7 @@ impl ShmSet {
         );
     }
 
-    pub fn shmid_ds(&self) -> ShmidDs {
+    pub fn shmid_ds(&self, namespace: &Arc<PidNamespace>) -> ShmidDs {
         let ipc_perm = IpcPerm {
             key: self.permission.key().cast_unsigned(),
             uid: self.permission.uid().into(),
@@ -167,8 +167,8 @@ impl ShmSet {
             shm_atime: self.shm_atime.load(Ordering::Relaxed),
             shm_dtime: self.shm_dtime.load(Ordering::Relaxed),
             shm_ctime: self.shm_ctime.load(Ordering::Relaxed),
-            shm_cpid: self.shm_cpid,
-            shm_lpid: self.shm_lpid.load(Ordering::Relaxed),
+            shm_cpid: self.shm_cpid.in_namespace(namespace),
+            shm_lpid: self.shm_lpid.lock().in_namespace(namespace),
             shm_nattch: self.nattch.load(Ordering::Relaxed) as u64,
             ..ShmidDs::default()
         }
@@ -178,7 +178,7 @@ impl ShmSet {
         key: IpcKey,
         size: usize,
         mode: u16,
-        pid: Pid,
+        creator: &Process,
         credentials: &Credentials<ReadOp>,
     ) -> Result<Self> {
         if !(SHMMIN..=SHMMAX).contains(&size) {
@@ -196,8 +196,8 @@ impl ShmSet {
             shm_ctime: AtomicU64::new(RealTimeCoarseClock::get().read_time().as_secs()),
             shm_atime: AtomicU64::new(0),
             shm_dtime: AtomicU64::new(0),
-            shm_cpid: pid,
-            shm_lpid: AtomicU32::new(0),
+            shm_cpid: SavedPid::new(creator),
+            shm_lpid: Mutex::new(SavedPid::default()),
             nattch: AtomicU32::new(0),
             marked_for_removal: AtomicBool::new(false),
         })

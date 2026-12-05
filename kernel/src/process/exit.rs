@@ -75,7 +75,7 @@ fn kill_pid_ns_members(ns_init: &Process) {
             ns_init.main_thread().as_posix_thread().unwrap(),
             &process,
         );
-        process.enqueue_signal(Box::new(KernelSignal::new(SIGKILL)));
+        process.enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
     }
 }
 

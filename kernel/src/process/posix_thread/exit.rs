@@ -64,7 +64,7 @@ fn exit_internal(
     let posix_process = posix_thread.process();
 
     // Apply the final shared adjustment before another thread can report group exit.
-    posix_thread.sem_undo().detach(posix_process.pid());
+    posix_thread.sem_undo().detach(posix_process.as_ref());
 
     let (is_last_thread, completed_stop) = {
         let mut tasks = posix_process.tasks().lock();
@@ -169,7 +169,7 @@ pub(in crate::process) fn sigkill_other_threads(
         let sender = current_task.as_posix_thread().unwrap();
         let target = task.as_posix_thread().unwrap();
         trace_kernel_thread_enqueue(reason, sender, target);
-        target.enqueue_signal(Box::new(KernelSignal::new(SIGKILL)));
+        target.enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
     }
 }
 

@@ -105,7 +105,7 @@ pub fn do_execve(
     } else {
         trace_kernel_thread_enqueue("execve-fatal-failure", ctx.posix_thread, ctx.posix_thread);
         ctx.posix_thread
-            .enqueue_signal(Box::new(KernelSignal::new(SIGKILL)));
+            .enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
     }
 
     ctx.process.tasks().lock().finish_execve();

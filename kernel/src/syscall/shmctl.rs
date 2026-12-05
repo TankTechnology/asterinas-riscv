@@ -49,7 +49,7 @@ pub fn sys_shmctl(shmid: i32, op: i32, arg: Vaddr, ctx: &Context) -> Result<Sysc
         }
         IpcControlCmd::IPC_STAT => {
             ipc_ns.with_shm_set(shmid, PermissionMode::READ, |shm_set| {
-                let shmid_ds = shm_set.shmid_ds();
+                let shmid_ds = shm_set.shmid_ds(ctx.process.pid_ns());
                 Ok(ctx.user_space().write_val(arg, &shmid_ds)?)
             })?;
         }

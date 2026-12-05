@@ -8,6 +8,7 @@ set -e
 
 ./mqueue/lifetime
 ./mqueue/handoff
+./mqueue/sysv_messages
 
 ./pipe/pipe_err
 ./pipe/process_pipe_available

@@ -9,9 +9,9 @@ use super::sem::{
     PendingBlocker, PendingOp, Semaphore, Status, update_pending_alter, wake_const_ops,
 };
 use crate::{
-    ipc::{IpcKey, IpcPerm, IpcPermission},
+    ipc::{IpcKey, IpcPerm, IpcPermission, SavedPid},
     prelude::*,
-    process::{Credentials, Pid, UserNamespace},
+    process::{Credentials, UserNamespace},
     time::clocks::RealTimeCoarseClock,
 };
 
@@ -145,7 +145,7 @@ impl SemaphoreSet {
         self.num_sems
     }
 
-    pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: Pid) -> Result<()> {
+    pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: SavedPid) -> Result<()> {
         if !(0..=SEMVMX).contains(&val) {
             return_errno_with_message!(Errno::ERANGE, "the semaphore value exceeds SEMVMX");
         }
@@ -172,7 +172,7 @@ impl SemaphoreSet {
         Ok(values)
     }
 
-    pub(crate) fn setall(&self, values: &[u16], pid: Pid) -> Result<()> {
+    pub(crate) fn setall(&self, values: &[u16], pid: SavedPid) -> Result<()> {
         debug_assert_eq!(values.len(), self.num_sems);
         if values.iter().any(|&value| i32::from(value) > SEMVMX) {
             return_errno_with_message!(Errno::ERANGE, "a semaphore value exceeds SEMVMX");
@@ -181,18 +181,18 @@ impl SemaphoreSet {
         let mut inner = self.inner();
         for (sem, &value) in inner.sems.iter_mut().zip(values) {
             sem.set_val(i32::from(value));
-            sem.set_latest_modified_pid(pid);
+            sem.set_latest_modified_pid(pid.clone());
         }
         self.update_ctime();
         self.finish_set(&mut inner, values.contains(&0));
         Ok(())
     }
 
-    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: Pid) {
+    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: SavedPid) {
         let mut inner = self.inner();
         let mut applied = false;
         for sem in &mut inner.sems {
-            applied |= sem.apply_undo(owner, pid);
+            applied |= sem.apply_undo(owner, pid.clone());
         }
         if applied {
             self.finish_set(&mut inner, true);
@@ -221,7 +221,7 @@ impl SemaphoreSet {
         }
     }
 
-    pub fn get<T>(&self, sem_num: usize, func: fn(&Semaphore) -> T) -> Result<T> {
+    pub fn get<T>(&self, sem_num: usize, func: impl FnOnce(&Semaphore) -> T) -> Result<T> {
         let inner = self.inner();
         let Some(sem) = inner.sems.get(sem_num) else {
             return_errno_with_message!(Errno::EINVAL, "the semaphore number is out of bounds");

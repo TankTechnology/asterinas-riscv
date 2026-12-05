@@ -16,8 +16,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32, ctx: &Context) -> Result<S
     let ipc_ns = ns_proxy.unwrap().ipc_ns();
 
     let credentials = ctx.posix_thread.credentials();
-    let pid = ctx.process.pid();
-    let shmid = ipc_ns.get_or_create_shm_set(key, size, flags, mode, pid, credentials)?;
+    let shmid = ipc_ns.get_or_create_shm_set(key, size, flags, mode, &ctx.process, credentials)?;
 
     Ok(SyscallReturn::Return(shmid.get() as isize))
 }

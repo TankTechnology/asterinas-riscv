@@ -11,7 +11,7 @@ use crate::{
     events::{IoEvents, Observer},
     prelude::*,
     process::{
-        Process, ProcessGroup, Uid, check_sigpending_limit, pid_table,
+        PidNamespace, Process, ProcessGroup, Uid, check_sigpending_limit, pid_table,
         posix_thread::AsPosixThread,
         signal::{
             PollAdaptor,
@@ -42,11 +42,23 @@ enum Target {
 }
 
 impl Target {
-    fn exists(&self) -> bool {
+    fn id_in(&self, namespace: &Arc<PidNamespace>) -> Option<u32> {
         match self {
-            Self::Thread(t) => t.upgrade().is_some(),
-            Self::Process(p) => p.upgrade().is_some(),
-            Self::Group(g) => g.upgrade().is_some(),
+            Self::Thread(thread) => {
+                let thread = thread.upgrade()?;
+                let thread = thread.as_posix_thread()?;
+                let process = thread.weak_process().upgrade()?;
+                thread.proc_tid_in(&process, namespace)
+            }
+            Self::Process(process) => process.upgrade()?.pid_in_ns(namespace),
+            Self::Group(group) => {
+                let group = group.upgrade()?;
+                if namespace.is_init() {
+                    return Some(group.pgid());
+                }
+                let leader = pid_table::pid_table_mut().get_process(group.pgid())?;
+                leader.pid_in_ns(namespace)
+            }
         }
     }
 }
@@ -63,7 +75,6 @@ pub(crate) struct FileOwner {
 
 struct Owner {
     kind: FileOwnerKind,
-    pid: u32,
     target: Option<Target>,
     sender: Sender,
     poller: Option<PollAdaptor<OwnerObserver>>,
@@ -91,7 +102,6 @@ impl FileOwner {
         Self {
             inner: Mutex::new(Owner {
                 kind: FileOwnerKind::Thread,
-                pid: 0,
                 target: None,
                 sender: Sender {
                     uid: Uid::INVALID,
@@ -104,18 +114,14 @@ impl FileOwner {
     }
 
     pub(crate) fn get(&self) -> (FileOwnerKind, u32) {
-        let (kind, pid, target) = {
+        let (kind, target) = {
             let owner = self.inner.lock();
-            (owner.kind, owner.pid, owner.target.clone())
+            (owner.kind, owner.target.clone())
         };
-        (
-            kind,
-            if target.is_some_and(|target| target.exists()) {
-                pid
-            } else {
-                0
-            },
-        )
+        let pid = target
+            .and_then(|target| target.id_in(current!().pid_ns()))
+            .unwrap_or(0);
+        (kind, pid)
     }
 
     pub(crate) fn set(
@@ -128,22 +134,46 @@ impl FileOwner {
         let target = if pid == 0 {
             None
         } else {
-            let table = pid_table::pid_table_mut();
+            let namespace = ctx.process.pid_ns();
             Some(match kind {
                 FileOwnerKind::Thread => {
-                    Target::Thread(Arc::downgrade(&table.get_thread(pid).ok_or_else(|| {
-                        Error::with_message(Errno::ESRCH, "the owner thread does not exist")
-                    })?))
+                    let thread = if namespace.is_init() {
+                        pid_table::pid_table_mut().get_thread(pid)
+                    } else if let Some(process) = namespace.process_of_vpid(pid) {
+                        Some(process.main_thread())
+                    } else {
+                        let thread = pid_table::pid_table_mut().get_thread(pid);
+                        thread.filter(|thread| {
+                            let Some(thread) = thread.as_posix_thread() else {
+                                return false;
+                            };
+                            thread.weak_process().upgrade().is_some_and(|process| {
+                                thread.proc_tid_in(&process, namespace) == Some(pid)
+                            })
+                        })
+                    }
+                    .ok_or(Errno::ESRCH)?;
+                    Target::Thread(Arc::downgrade(&thread))
                 }
                 FileOwnerKind::Process => {
-                    Target::Process(Arc::downgrade(&table.get_process(pid).ok_or_else(
-                        || Error::with_message(Errno::ESRCH, "the owner process does not exist"),
-                    )?))
+                    let process = if namespace.is_init() {
+                        pid_table::pid_table_mut().get_process(pid)
+                    } else {
+                        namespace.process_of_vpid(pid)
+                    }
+                    .ok_or(Errno::ESRCH)?;
+                    Target::Process(Arc::downgrade(&process))
                 }
                 FileOwnerKind::Group => {
-                    Target::Group(Arc::downgrade(&table.get_process_group(&pid).ok_or_else(
-                        || Error::with_message(Errno::ESRCH, "the owner group does not exist"),
-                    )?))
+                    let pgid = if namespace.is_init() {
+                        pid
+                    } else {
+                        namespace.process_of_vpid(pid).ok_or(Errno::ESRCH)?.pid()
+                    };
+                    let group = pid_table::pid_table_mut()
+                        .get_process_group(&pgid)
+                        .ok_or(Errno::ESRCH)?;
+                    Target::Group(Arc::downgrade(&group))
                 }
             })
         };
@@ -154,7 +184,6 @@ impl FileOwner {
         let mut owner = self.inner.lock();
         owner.poller = None;
         owner.kind = kind;
-        owner.pid = pid;
         owner.target = target;
         owner.sender = sender;
         if file.status_flags().contains(StatusFlags::O_ASYNC) {
@@ -215,7 +244,6 @@ impl FileOwner {
         update()?;
         if owner.target.is_none() {
             owner.kind = FileOwnerKind::Process;
-            owner.pid = ctx.process.pid();
             owner.target = Some(Target::Process(Arc::downgrade(&ctx.process)));
             owner.sender = sender;
             if file.status_flags().contains(StatusFlags::O_ASYNC) {

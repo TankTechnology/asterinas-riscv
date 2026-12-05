@@ -9,6 +9,7 @@ use crate::{
 
 mod ipc_ids;
 mod ipc_ns;
+pub(crate) mod message_queue;
 pub(crate) mod posix_queue;
 pub mod semaphore;
 pub mod shared_memory;
@@ -21,6 +22,41 @@ pub use ipc_ns::IpcNamespace;
 /// This key is specified by and can be looked up in userspace. Do not confuse it with the
 /// identifier [`IpcId`], which is specified by the kernel and returned to userspace upon lookup.
 pub type IpcKey = i32;
+
+/// Records namespace-relative process IDs for IPC metadata after that process exits.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SavedPid {
+    global: u32,
+    levels: Option<Arc<[(Weak<crate::process::PidNamespace>, u32)]>>,
+}
+
+impl SavedPid {
+    pub(crate) fn new(process: &crate::process::Process) -> Self {
+        let levels = (!process.pid_ns().is_init()).then(|| {
+            process
+                .ns_vpids()
+                .iter()
+                .map(|(namespace, pid)| (Arc::downgrade(namespace), *pid))
+                .collect()
+        });
+        Self {
+            global: process.pid(),
+            levels,
+        }
+    }
+
+    pub(crate) fn in_namespace(&self, namespace: &Arc<crate::process::PidNamespace>) -> u32 {
+        if namespace.is_init() {
+            return self.global;
+        }
+        self.levels
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find_map(|(level, pid)| (level.as_ptr() == Arc::as_ptr(namespace)).then_some(*pid))
+            .unwrap_or(0)
+    }
+}
 
 /// A private IPC key.
 ///

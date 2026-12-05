@@ -411,6 +411,7 @@ mod sched_setscheduler;
 mod sched_yield;
 mod seccomp;
 pub use seccomp::SockFilter;
+mod msg_queue;
 mod select;
 mod semctl;
 mod semget;

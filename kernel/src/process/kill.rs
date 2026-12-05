@@ -158,7 +158,8 @@ pub fn tgkill(
         return Ok(());
     }
 
-    if let Some(signal) = signal {
+    if let Some(mut signal) = signal {
+        signal.set_sender_for(&ctx.process, &target_posix_thread.process());
         check_sigpending_limit(target_posix_thread, signal.as_ref())?;
         // We've checked the permission issues above.
         // FIXME: We should take some lock while checking the permission to avoid race conditions.
@@ -224,7 +225,8 @@ fn kill_process(
     let target_main_thread = process.main_thread();
     check_signal_perm(target_main_thread.as_posix_thread().unwrap(), ctx, signum)?;
 
-    if let Some(signal) = signal {
+    if let Some(mut signal) = signal {
+        signal.set_sender_for(&ctx.process, process);
         trace_user_process_enqueue(signal.as_ref(), "kill-or-pidfd", route, ctx, process);
         process.enqueue_signal(signal);
     }

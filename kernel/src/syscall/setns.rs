@@ -51,7 +51,7 @@ pub fn sys_setns(fd: RawFileDesc, flags: u32, ctx: &Context) -> Result<SyscallRe
 
     // Even reinstalling the current IPC namespace detaches this task's list.
     if installed_ipc {
-        ctx.posix_thread.sem_undo().detach(ctx.process.pid());
+        ctx.posix_thread.sem_undo().detach(&ctx.process);
     }
     // Install the newly created `NsProxy`.
     ctx.set_ns_proxy(Arc::new(new_ns_proxy));

@@ -20,6 +20,8 @@ set -e
 ./namespace/ipc_ns_sem
 ./namespace/mnt_ns
 ./namespace/procfs_pid_mount
+./namespace/sysv_pid_view
+./namespace/pid_init_signals
 ./namespace/proc_nsfs
 ./namespace/task_nlink
 ./namespace/setns
