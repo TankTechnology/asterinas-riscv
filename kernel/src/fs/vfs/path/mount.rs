@@ -232,6 +232,8 @@ pub struct Mount {
     mnt_ns: Weak<MountNamespace>,
     /// Propagation type of this mount (e.g., private, shared).
     propagation: RwLock<MountPropagation>,
+    /// Identity shared only by corresponding copies of an attachment.
+    attachment_id: u64,
     /// An inherited overmount that a recursive bind must not prune.
     locked_against_pruning: bool,
     /// The flags of this mount.
@@ -319,6 +321,7 @@ impl Mount {
             .ok_or_else(|| Error::with_message(Errno::ENOMEM, "mount ID space exhausted"))?;
 
         let mount = Arc::new_cyclic(|weak_self| Self {
+            attachment_id: id.unique_id(),
             id,
             root_dentry,
             mountpoint: RwLock::new(None),
@@ -383,7 +386,7 @@ impl Mount {
         mountpoint: &Arc<Dentry>,
         source: Option<String>,
         topology: &mut MountTopology,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<(Arc<Self>, Vec<Weak<MountNamespace>>)> {
         if mountpoint.type_() != InodeType::Dir {
             return_errno!(Errno::ENOTDIR);
         }
@@ -393,9 +396,9 @@ impl Mount {
         let pending_changes = PendingPropagationChanges::default();
         let attachment =
             child_mount.prepare_mount_tree_attachment(target_path, pending_changes, topology)?;
-        attachment.attach(topology);
+        let copied_to = attachment.attach(topology);
 
-        Ok(child_mount)
+        Ok((child_mount, copied_to))
     }
 
     pub(super) fn clear_expiry_mark(&self) {
@@ -437,12 +440,13 @@ impl Mount {
             return_errno!(Errno::EAGAIN);
         }
 
+        let attachment_id = child_mount.attachment_id;
         let mut targets = vec![(child_mount, None)];
         for receiver in topology.propagation_receivers(self, mountpoint) {
             let Some(child) = receiver.get(mountpoint) else {
                 continue;
             };
-            if child.locked_against_pruning {
+            if child.locked_against_pruning || child.attachment_id != attachment_id {
                 continue;
             }
             let mut cover = None;
@@ -513,6 +517,11 @@ impl Mount {
             }
         );
         let mount = Arc::new_cyclic(|weak_self| Self {
+            attachment_id: if copy == MountTreeCopy::Bind {
+                id.unique_id()
+            } else {
+                self.attachment_id
+            },
             id,
             root_dentry: root_dentry.clone(),
             mountpoint: RwLock::new(None),
@@ -912,12 +921,6 @@ impl Mount {
         self.children.read().get(&mountpoint.key()).cloned()
     }
 
-    pub(super) fn clear_expiry_mark(&self) {
-        if self.expiry_mark.load(Ordering::Relaxed) {
-            self.expiry_mark.store(false, Ordering::Relaxed);
-        }
-    }
-
     /// Gets the root `Dentry` of this mount node.
     pub(in crate::fs) fn root_dentry(&self) -> &Arc<Dentry> {
         &self.root_dentry
@@ -1111,10 +1114,12 @@ impl PendingMountTreeAttachment {
     /// Attaches the prepared trees and publishes their propagation changes.
     ///
     /// The caller must retain the mount-topology write lock from preparation through attachment.
-    pub(super) fn attach(self, topology: &mut MountTopology) {
+    pub(super) fn attach(self, topology: &mut MountTopology) -> Vec<Weak<MountNamespace>> {
         self.mount.detach_from_parent(topology);
 
+        let mut copied_to = Vec::new();
         for (receiver, copy) in self.copies {
+            copied_to.push(receiver.mnt_ns.clone());
             let mount_point = self.target_path.dentry.clone();
             debug_assert!(Arc::ptr_eq(&receiver.fs, &mount_point.inode().fs()));
             // Propagation stacks the new copy below an existing mount at this
@@ -1131,5 +1136,6 @@ impl PendingMountTreeAttachment {
         }
         self.mount.attach_to_path(&self.target_path, topology);
         self.pending_changes.commit(topology);
+        copied_to
     }
 }

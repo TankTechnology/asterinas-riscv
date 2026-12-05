@@ -475,7 +475,7 @@ impl Path {
         }
 
         let mut topology_guard = MountTopology::write_lock();
-        let child_mount = self.mount.do_mount(
+        let (child_mount, copied_to) = self.mount.do_mount(
             fs_and_root,
             flags,
             &self.dentry,
@@ -483,7 +483,7 @@ impl Path {
             &mut topology_guard,
         )?;
         drop(topology_guard);
-        current_mnt_ns.notify_mount_change();
+        notify_mount_change(current_mnt_ns, copied_to.iter());
 
         Ok(child_mount)
     }
@@ -539,7 +539,7 @@ impl Path {
             .ok_or(Error::new(Errno::EINVAL))?;
         let mounts = parent_mount.do_unmount(&mountpoint, mode, &mut topology_guard)?;
         drop(topology_guard);
-        current_mnt_ns.notify_mount_change();
+        notify_mount_change(current_mnt_ns, mounts.iter().map(|mount| mount.mnt_ns()));
 
         if mode != UnmountMode::Lazy {
             for mount in mounts {
@@ -642,11 +642,11 @@ impl Path {
             MountTreeCopy::Bind,
             &mut pending,
         )?;
-        new_mount
+        let copied_to = new_mount
             .prepare_mount_tree_attachment(dst_path.clone(), pending, &topology_guard)?
             .attach(&mut topology_guard);
         drop(topology_guard);
-        current_mnt_ns.notify_mount_change();
+        notify_mount_change(current_mnt_ns, copied_to.iter());
         Ok(())
     }
 
@@ -758,7 +758,8 @@ impl Path {
                 Ok(())
             })?;
         }
-        self.mount
+        let copied_to = self
+            .mount
             .prepare_mount_tree_attachment(
                 dst_path.clone(),
                 PendingPropagationChanges::default(),
@@ -766,7 +767,7 @@ impl Path {
             )?
             .attach(&mut topology_guard);
         drop(topology_guard);
-        current_mnt_ns.notify_mount_change();
+        notify_mount_change(current_mnt_ns, copied_to.iter());
 
         Ok(())
     }
@@ -798,6 +799,20 @@ impl Path {
         current_mnt_ns.notify_mount_change();
 
         Ok(())
+    }
+}
+
+fn notify_mount_change<'a>(
+    current: &MountNamespace,
+    receivers: impl Iterator<Item = &'a Weak<MountNamespace>>,
+) {
+    current.notify_mount_change();
+    let mut notified = hashbrown::HashSet::new();
+    notified.insert(current.stat_id());
+    for receiver in receivers.filter_map(Weak::upgrade) {
+        if notified.insert(receiver.stat_id()) {
+            receiver.notify_mount_change();
+        }
     }
 }
 
