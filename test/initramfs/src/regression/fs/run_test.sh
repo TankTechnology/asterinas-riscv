@@ -135,6 +135,7 @@ echo "All mount bind file test passed."
 ./mount/listmount
 ./mount/statmount
 ./mount/mount_api
+./mount/unbindable
 ./mount/mountinfo_poll
 ./mount/mount_move
 

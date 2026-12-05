@@ -7,7 +7,7 @@ use core::time::Duration;
 pub(in crate::fs) use dentry::Dentry;
 use inherit_methods_macro::inherit_methods;
 pub use mount::{MNT_UNIQUE_ID_MIN, Mount, MountPropType, PerMountFlags};
-use mount::{MountNsFileCopying, MountTopology};
+use mount::{MountTopology, MountTreeCopy};
 pub use mount_namespace::MountNamespace;
 pub(crate) use resolver::SymlinkPolicy;
 pub use resolver::{
@@ -579,6 +579,7 @@ impl Path {
     ///
     /// Creates a new mount tree that mirrors either the root mount (non-recursive)
     /// or the entire mount subtree (recursive), and attaches it to the destination path.
+    /// Recursive binds omit unbindable descendants.
     ///
     /// # Errors
     ///
@@ -588,7 +589,12 @@ impl Path {
     /// Returns `EINVAL` if any of the following holds:
     /// - The destination path is not in the current mount namespace.
     /// - The source path is a mount namespace file that would create a namespace loop.
+    /// - The source mount is unbindable.
     pub fn bind_mount_to(&self, dst_path: &Self, recursive: bool, ctx: &Context) -> Result<()> {
+        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
+        let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_mount_admin(ctx.posix_thread)?;
+
         let can_bind = {
             let src_is_dir = self.type_() == InodeType::Dir;
             let dst_is_dir = dst_path.type_() == InodeType::Dir;
@@ -600,9 +606,6 @@ impl Path {
                 "the source and destination must both be directories or both be non-directories"
             );
         }
-
-        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
-        let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
 
         // Linux does not require the source path to belong to the current
         // mount namespace, but still rejects source mount namespace files that
@@ -626,7 +629,7 @@ impl Path {
             &self.dentry,
             &current_mnt_ns_weak,
             recursive,
-            MountNsFileCopying::Copy,
+            MountTreeCopy::Bind,
             &topology_guard,
         )?;
         new_mount.graft_mount_tree(dst_path, &mut topology_guard);
@@ -747,6 +750,7 @@ impl Path {
 
         let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
         let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_mount_admin(ctx.posix_thread)?;
         if !current_mnt_ns.owns(&self.mount) {
             return_errno_with_message!(Errno::EINVAL, "the path is not in this mount namespace");
         }

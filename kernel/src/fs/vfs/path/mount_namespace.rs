@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
 
 use super::{
-    mount::{MountNsFileCopying, MountTopology},
+    mount::{MountTopology, MountTreeCopy},
     try_get_mnt_ns_inode,
 };
 use crate::{
@@ -150,6 +150,14 @@ impl MountNamespace {
         self.root.as_ref().unwrap()
     }
 
+    pub(super) fn check_mount_admin(&self, posix_thread: &PosixThread) -> Result<()> {
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self.owner.as_ref(),
+            posix_thread,
+            CapSet::SYS_ADMIN,
+        ))
+    }
+
     /// Creates a new filesystem resolver for this namespace.
     ///
     /// The resolver is initialized with the root and current working directory
@@ -180,12 +188,13 @@ impl MountNamespace {
         let topology_guard = MountTopology::read_lock();
 
         let root_mount = self.root();
+        let lock_inherited = !Arc::ptr_eq(&self.owner, &owner);
         Self::new_with_root(owner, |weak_ns| {
             root_mount.clone_mount_tree(
                 root_mount.root_dentry(),
                 weak_ns,
                 true,
-                MountNsFileCopying::Skip,
+                MountTreeCopy::Namespace { lock_inherited },
                 &topology_guard,
             )
         })

@@ -53,13 +53,13 @@ impl MountTopology {
     }
 }
 
-/// Controls how recursive mount-tree cloning handles mount-namespace files.
+/// Selects the mount-tree copy rules of the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum MountNsFileCopying {
-    /// Preserves mount-namespace files, matching bind-mount semantics.
-    Copy,
-    /// Omits mount-namespace files, matching mount-namespace cloning semantics.
-    Skip,
+pub(super) enum MountTreeCopy {
+    /// Prunes unbindable subtrees but preserves mount-namespace files.
+    Bind,
+    /// Includes unbindable mounts but omits mount-namespace files.
+    Namespace { lock_inherited: bool },
 }
 
 /// Mount propagation types.
@@ -276,6 +276,8 @@ pub struct Mount {
     mnt_ns: Weak<MountNamespace>,
     /// Propagation type of this mount (e.g., private, shared).
     propagation: RwLock<MountPropType>,
+    /// An inherited overmount that a recursive bind must not prune.
+    locked_against_pruning: bool,
     /// The flags of this mount.
     flags: AtomicPerMountFlags,
     sync_on_release: AtomicBool,
@@ -370,6 +372,7 @@ impl Mount {
             children: RwLock::new(HashMap::new()),
             mnt_ns,
             propagation: RwLock::new(MountPropType::default()),
+            locked_against_pruning: false,
             flags: AtomicPerMountFlags::new(flags),
             sync_on_release: AtomicBool::new(false),
             expiry_mark: AtomicBool::new(false),
@@ -491,10 +494,17 @@ impl Mount {
         &self,
         root_dentry: &Arc<Dentry>,
         new_ns: &Weak<MountNamespace>,
+        copy: MountTreeCopy,
     ) -> Result<Arc<Self>> {
         let id = MountId::alloc()
             .ok_or_else(|| Error::with_message(Errno::ENOMEM, "mount ID space exhausted"))?;
 
+        let lock_inherited = matches!(
+            copy,
+            MountTreeCopy::Namespace {
+                lock_inherited: true
+            }
+        );
         let mount = Arc::new_cyclic(|weak_self| Self {
             id,
             root_dentry: root_dentry.clone(),
@@ -504,7 +514,8 @@ impl Mount {
             parent: RwLock::new(None),
             children: RwLock::new(HashMap::new()),
             mnt_ns: new_ns.clone(),
-            propagation: RwLock::new(MountPropType::default()),
+            propagation: RwLock::new(MountPropType::Private),
+            locked_against_pruning: self.locked_against_pruning || lock_inherited,
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
             sync_on_release: AtomicBool::new(false),
             expiry_mark: AtomicBool::new(false),
@@ -525,8 +536,8 @@ impl Mount {
     /// If `recursive` is set to `true`, the entire tree will be copied.
     /// Otherwise, only the root mount node will be copied.
     ///
-    /// If `mnt_ns_file_copying` is [`MountNsFileCopying::Skip`], mount namespace
-    /// file mounts are skipped while copying recursive subtrees.
+    /// A bind rejects an unbindable source and prunes unbindable descendants.
+    /// Namespace cloning omits mounts of mount-namespace files.
     ///
     /// The new mount tree will belong to the given mount namespace.
     pub(super) fn clone_mount_tree(
@@ -534,10 +545,25 @@ impl Mount {
         root_dentry: &Arc<Dentry>,
         new_ns: &Weak<MountNamespace>,
         recursive: bool,
-        mnt_ns_file_copying: MountNsFileCopying,
+        copy: MountTreeCopy,
         _topology: &MountTopology,
     ) -> Result<Arc<Self>> {
-        let new_root_mount = self.clone_mount(root_dentry, new_ns)?;
+        if copy == MountTreeCopy::Bind && self.is_unbindable() {
+            return_errno_with_message!(Errno::EINVAL, "cannot bind an unbindable mount");
+        }
+        if copy == MountTreeCopy::Bind
+            && !recursive
+            && self.children.read().values().any(|child| {
+                child.locked_against_pruning
+                    && child
+                        .mountpoint()
+                        .is_some_and(|point| point.is_equal_or_descendant_of(root_dentry))
+            })
+        {
+            return_errno_with_message!(Errno::EINVAL, "cannot omit a locked descendant mount");
+        }
+
+        let new_root_mount = self.clone_mount(root_dentry, new_ns, copy)?;
         if !recursive {
             return Ok(new_root_mount);
         }
@@ -548,18 +574,27 @@ impl Mount {
             let new_parent_mount = new_stack.pop().unwrap();
             let old_children = old_mount.children.read();
             for old_child_mount in old_children.values() {
-                if mnt_ns_file_copying == MountNsFileCopying::Skip
-                    && try_get_mnt_ns_inode(old_child_mount.root_dentry()).is_some()
-                {
-                    continue;
-                }
-
                 let mountpoint = old_child_mount.mountpoint().unwrap();
                 if !mountpoint.is_equal_or_descendant_of(new_parent_mount.root_dentry()) {
                     continue;
                 }
+                let prune = match copy {
+                    MountTreeCopy::Bind => old_child_mount.is_unbindable(),
+                    MountTreeCopy::Namespace { .. } => {
+                        try_get_mnt_ns_inode(old_child_mount.root_dentry()).is_some()
+                    }
+                };
+                if prune {
+                    if copy == MountTreeCopy::Bind && old_child_mount.locked_against_pruning {
+                        return_errno_with_message!(
+                            Errno::EPERM,
+                            "cannot prune a locked mount from a cloned tree"
+                        );
+                    }
+                    continue;
+                }
                 let new_child_mount =
-                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns)?;
+                    old_child_mount.clone_mount(old_child_mount.root_dentry(), new_ns, copy)?;
                 let key = mountpoint.key();
                 new_parent_mount
                     .children
@@ -577,6 +612,10 @@ impl Mount {
 
     pub(super) fn propagation_type(&self) -> MountPropType {
         *self.propagation.read()
+    }
+
+    pub(in crate::fs) fn is_unbindable(&self) -> bool {
+        self.propagation_type() == MountPropType::Unbindable
     }
 
     /// Sets the propagation type of this mount.
