@@ -552,6 +552,10 @@ impl Mount {
         Ok(new_root_mount)
     }
 
+    pub(super) fn propagation_type(&self) -> MountPropType {
+        *self.propagation.read()
+    }
+
     /// Sets the propagation type of this mount.
     pub(super) fn set_propagation(
         &self,

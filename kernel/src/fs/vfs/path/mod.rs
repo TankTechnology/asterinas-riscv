@@ -38,6 +38,8 @@ use crate::{
 mod dentry;
 mod mount;
 mod mount_namespace;
+mod mount_stat;
+pub(crate) use mount_stat::MountStat;
 mod resolver;
 
 /// A `Path` is used to represent an exact location in the VFS tree.

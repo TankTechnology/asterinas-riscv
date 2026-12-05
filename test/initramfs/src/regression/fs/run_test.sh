@@ -133,6 +133,7 @@ echo "All mount bind file test passed."
 ./isolation/pivot_root
 
 ./mount/listmount
+./mount/statmount
 ./mount/mount_api
 ./mount/mountinfo_poll
 ./mount/mount_move

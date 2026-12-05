@@ -453,6 +453,7 @@ mod socket;
 mod socketpair;
 mod stat;
 mod statfs;
+mod statmount;
 mod statx;
 mod symlink;
 mod sync;

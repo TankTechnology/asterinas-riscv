@@ -46,6 +46,7 @@ pub struct MountNamespace {
     root: Option<Arc<Mount>>,
     /// The user namespace that owns this mount namespace.
     owner: Arc<UserNamespace>,
+    stat_id: u64,
     /// The stashed dentry in nsfs.
     stashed_dentry: StashedDentry,
     /// Live mounts that belong to this namespace, keyed by [`Mount::unique_id`].
@@ -75,7 +76,27 @@ impl Ord for MountNamespace {
     }
 }
 
+// The index must not keep mount namespaces or their mounts alive.
+static MOUNT_NAMESPACES: SpinLock<BTreeMap<u64, Weak<MountNamespace>>> =
+    SpinLock::new(BTreeMap::new());
+
 impl MountNamespace {
+    pub(crate) fn lookup_stat_id(id: u64) -> Option<Arc<Self>> {
+        MOUNT_NAMESPACES.lock().get(&id).and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn stat_id(&self) -> u64 {
+        self.stat_id
+    }
+
+    pub(crate) fn check_admin(&self, caller: &PosixThread) -> Result<()> {
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            &self.owner,
+            caller,
+            CapSet::SYS_ADMIN,
+        ))
+    }
+
     /// Creates a new `MountNamespace` whose root mount is built by `build_root_fn`.
     ///
     /// The closure receives a `Weak<Self>` so that mounts in the new tree can
@@ -85,7 +106,11 @@ impl MountNamespace {
     where
         F: FnOnce(&Weak<Self>) -> Result<Arc<Mount>>,
     {
+        static NEXT_STAT_ID: AtomicU64 = AtomicU64::new(1);
         let mut new_ns = UniqueArc::new(Self {
+            stat_id: NEXT_STAT_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| Error::new(Errno::ENOSPC))?,
             root: None,
             owner,
             stashed_dentry: StashedDentry::new(),
@@ -100,6 +125,9 @@ impl MountNamespace {
         // `UniqueArc`, whose `upgrade` returns `None`; they could not
         // self-register at construction. Register the finished tree.
         ns.register_existing_mount_tree();
+        MOUNT_NAMESPACES
+            .lock()
+            .insert(ns.stat_id, Arc::downgrade(&ns));
         Ok(ns)
     }
 
@@ -216,14 +244,17 @@ impl MountNamespace {
     /// No recyclable-`id` counterpart exists: the 32-bit ID space is reused
     /// on drop, so a keyed lookup would race the next allocation.
     pub fn lookup_by_unique_id(&self, unique_id: u64) -> Option<Arc<Mount>> {
-        let mount = {
-            let mounts = self.mounts.lock();
-            mounts.get(&unique_id).and_then(Weak::upgrade)?
-        };
+        self.lookup_live_mount(unique_id, &MountTopology::read_lock())
+    }
 
-        let topology_guard = MountTopology::read_lock();
+    pub(super) fn lookup_live_mount(
+        &self,
+        id: u64,
+        topology: &MountTopology,
+    ) -> Option<Arc<Mount>> {
+        let mount = self.mounts.lock().get(&id).and_then(Weak::upgrade)?;
         mount
-            .is_equal_or_descendant_of(self.root(), &topology_guard)
+            .is_equal_or_descendant_of(self.root(), topology)
             .then_some(mount)
     }
 
@@ -348,6 +379,7 @@ impl MountNamespace {
 // detached from their parents and cleared of their mountpoints.
 impl Drop for MountNamespace {
     fn drop(&mut self) {
+        MOUNT_NAMESPACES.lock().remove(&self.stat_id);
         let Some(root) = self.root.as_ref() else {
             // The constructor must be incomplete
             // and thus the subsequent cleanup logic can be skipped.
