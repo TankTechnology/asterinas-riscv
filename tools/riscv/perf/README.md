@@ -46,6 +46,13 @@ client does not guarantee that its guest QEMU has stopped. Before another run,
 verify that no prior guest remains. This collector does not replace the input
 manifest, kernel/rootfs retention, or fixed-configuration checks.
 
+On Megrez kernels where `times(2)` and `PERF_SAMPLE_TIME` use the same tick
+counter, run `collect_samples.py clock capture SECONDS > anchors.json` alongside
+the recording. From the same boot and recording, feed
+`perf script --ns -F tid,time,ip` into `collect_samples.py clock align anchors.json`.
+Each result gives the monotonic nanosecond bounds from adjacent clock ticks when
+the recording contains suitable anchors.
+
 Before calling the matrix complete, run:
 
 ```sh

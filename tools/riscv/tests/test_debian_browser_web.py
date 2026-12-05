@@ -1170,6 +1170,8 @@ class BrowserWebContractTests(unittest.TestCase):
             "asterinas-files.desktop",
             "asterinas-terminal.desktop",
             "browser_web_open_firefox.sh",
+            "desktop_motion.py",
+            "asterinas-desktop-motion.desktop",
             "desktop_m5_network_evidence.sh",
             "desktop_m5_network_gate.py",
             "browser_web_firefox.sh",
