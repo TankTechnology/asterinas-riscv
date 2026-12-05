@@ -514,19 +514,16 @@ static void dirty_rect(int fd, struct buffer *buffer)
         for (uint32_t x = DAMAGE_X1; x < DAMAGE_X2; ++x)
             buffer->pixels[(size_t)y * pitch_pixels + x] = pattern_b(x, y);
 
-    /* 3. Say that only that rectangle moved, and give the driver words it
-     *    cannot act on to be sure it is the rectangles doing the work: a
-     *    kernel that ignored the list would copy everything. */
-    struct drm_clip_rect clip = {
-        .x1 = DAMAGE_X1,
-        .y1 = DAMAGE_Y1,
-        .x2 = DAMAGE_X2,
-        .y2 = DAMAGE_Y2,
+    /* 3. Submit unsorted, overlapping clips whose union is the rectangle. */
+    struct drm_clip_rect clips[] = {
+        {DAMAGE_X1 + 240U, DAMAGE_Y1, DAMAGE_X2, DAMAGE_Y2},
+        {DAMAGE_X1, DAMAGE_Y1, DAMAGE_X1 + 272U, DAMAGE_Y2},
+        {DAMAGE_X1 + 172U, DAMAGE_Y1 + 16U, DAMAGE_X1 + 310U, DAMAGE_Y2 - 16U},
     };
     struct drm_mode_fb_dirty_cmd dirty = {
         .fb_id = buffer->fb_id,
-        .num_clips = 1,
-        .clips_ptr = (uint64_t)(uintptr_t)&clip,
+        .num_clips = sizeof(clips) / sizeof(clips[0]),
+        .clips_ptr = (uint64_t)(uintptr_t)clips,
     };
     if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0)
         fail_and_hold("dirtyfb");
