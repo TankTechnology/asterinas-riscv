@@ -52,11 +52,24 @@ impl FileOps for Ext2Inode {
         reader: &mut VmReader,
         status_flags: StatusFlags,
     ) -> Result<usize> {
-        if status_flags.contains(StatusFlags::O_DIRECT) {
-            self.write_direct_at(offset, reader)
-        } else {
-            self.write_at(offset, reader)
+        let write = |reader: &mut VmReader| {
+            if status_flags.contains(StatusFlags::O_DIRECT) {
+                self.write_direct_at(offset, reader)
+            } else {
+                self.write_at(offset, reader)
+            }
+        };
+        let remaining = reader.remain();
+        let result = write(reader);
+        if remaining == reader.remain()
+            && result
+                .as_ref()
+                .is_err_and(|err| err.error() == Errno::ENOSPC)
+            && self.fs()?.reclaim_deferred_space()?
+        {
+            return write(reader);
         }
+        result
     }
 
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
@@ -70,7 +83,7 @@ impl Inode for Ext2Inode {
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {
-        self.resize(new_size)
+        self.retry_allocation(|| self.resize(new_size))
     }
 
     fn metadata(&self) -> Result<Metadata> {
@@ -172,7 +185,7 @@ impl Inode for Ext2Inode {
     }
 
     fn create(&self, name: &str, type_: InodeType, mode: InodeMode) -> Result<Arc<dyn Inode>> {
-        Ok(self.create(name, type_, mode.into())?)
+        Ok(self.retry_allocation(|| self.create(name, type_, mode.into()))?)
     }
 
     fn mknod(&self, name: &str, mode: InodeMode, type_: MknodType) -> Result<Arc<dyn Inode>> {
@@ -243,7 +256,10 @@ impl Inode for Ext2Inode {
         self.sync_all()?;
         let block_group = fs.block_group(self.block_group_idx());
         if !fs.has_journal() {
-            block_group.sync_inode_table()?;
+            if self.inode_type().is_directory() && fs.reclaim_deferred_space()? {
+                return Ok(());
+            }
+            return fs.sync_ordered_inode_table(block_group);
         }
         fs.sync_allocation_metadata()?;
         if fs.block_device().sync()? != BioStatus::Complete {
@@ -260,7 +276,7 @@ impl Inode for Ext2Inode {
         self.sync_data()?;
         let block_group = fs.block_group(self.block_group_idx());
         if !fs.has_journal() {
-            block_group.sync_inode_table()?;
+            return fs.sync_ordered_inode_table(block_group);
         }
         fs.sync_allocation_metadata()?;
         if fs.block_device().sync()? != BioStatus::Complete {
@@ -270,7 +286,7 @@ impl Inode for Ext2Inode {
     }
 
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
-        self.fallocate(mode, offset, len)
+        self.retry_allocation(|| self.fallocate(mode, offset, len))
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
@@ -305,6 +321,20 @@ impl Inode for Ext2Inode {
     fn remove_xattr(&self, name: XattrName) -> Result<()> {
         self.check_permission(Permission::MAY_WRITE)?;
         self.remove_xattr(name)
+    }
+}
+
+impl Ext2Inode {
+    fn retry_allocation<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        let result = operation();
+        if result
+            .as_ref()
+            .is_err_and(|err| err.error() == Errno::ENOSPC)
+            && self.fs()?.reclaim_deferred_space()?
+        {
+            return operation();
+        }
+        result
     }
 }
 

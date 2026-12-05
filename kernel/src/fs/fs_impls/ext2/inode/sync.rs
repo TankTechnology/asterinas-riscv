@@ -29,40 +29,26 @@ impl Inode {
     /// Writes xattrs, data pages, and indirect blocks back before staging dirty
     /// inode metadata in the block group's inode-table page cache.
     pub(in crate::fs::fs_impls::ext2) fn sync_all(&self) -> Result<()> {
-        // Step 1: flush the xattr.
+        let fs = self.fs()?;
+        let mut inner = self.inner.write();
+        self.sync_locked_inode(&fs, &mut inner)
+    }
+
+    // fdatasync can publish the same inode-table record as fsync, including a
+    // new EA pointer. Serialize the pointer and the corresponding EA flush.
+    fn sync_locked_inode(&self, fs: &Ext2, inner: &mut InodeInner) -> Result<()> {
         if let Some(xattr) = &self.xattr {
             xattr.flush()?;
         }
-
-        // Step 2: flush dirty data pages.
-        let fs = self.fs()?;
-        let mut inner = self.inner.write();
-        inner.sync_data_pages(&fs)?;
-
-        // Step 3: flush inode-local indirect metadata before inode-table state.
+        fs.sync_new_allocations()?;
+        inner.sync_data_pages(fs)?;
         inner.sync_indirect_blocks()?;
-
-        // Step 4: persist inode metadata to the inode-table page cache.
-        inner.write_back_inode_desc(&fs, self.ino)
+        inner.write_back_inode_desc(fs, self.ino)
     }
 
     /// Flushes dirty file data and the metadata required to retrieve it.
-    ///
-    /// Writes data pages and indirect blocks back before staging dirty inode
-    /// metadata in the block group's inode-table page cache. This does not flush
-    /// xattrs.
     pub(in crate::fs::fs_impls::ext2) fn sync_data(&self) -> Result<()> {
-        let fs = self.fs()?;
-        let mut inner = self.inner.write();
-
-        // Step 1: flush dirty data pages.
-        inner.sync_data_pages(&fs)?;
-
-        // Step 2: flush inode-local indirect metadata before inode-table state.
-        inner.sync_indirect_blocks()?;
-
-        // Step 3: persist inode metadata to the inode-table page cache.
-        inner.write_back_inode_desc(&fs, self.ino)
+        self.sync_all()
     }
 
     /// Attempts final reclaim for a deleted inode.
@@ -78,12 +64,26 @@ impl Inode {
         {
             return Ok(false);
         }
+        // An unlinked inode is absent from the inode-cache sweep. Its block
+        // releases can join a sync only after the cleared inode is staged.
+        let _reclaim_guard = (!fs.has_journal()).then(|| fs.reclaim_capture_lock.lock());
         let group = fs.block_group(self.block_group_idx);
         if !group.is_inode_allocated(self.ino) {
             return Ok(false);
         }
 
         let mut inner = self.inner.write();
+        if let Some(xattr) = self.xattr.as_ref() {
+            xattr.ensure_private_block()?;
+        }
+        let result = self.reclaim_inode_storage(&fs, &mut inner);
+        if result.is_err() && _reclaim_guard.is_some() {
+            fs.mark_ordered_reclaim_failed();
+        }
+        result.map(|()| true)
+    }
+
+    fn reclaim_inode_storage(&self, fs: &Ext2, inner: &mut InodeInner) -> Result<()> {
         let old_size = inner.file_size();
         let block_manager = inner.block_manager().ok().cloned();
         if block_manager.is_some() {
@@ -98,10 +98,8 @@ impl Inode {
         inner.set_dtime(utils::now());
         inner.set_file_size(0);
         inner.set_file_acl(0)?;
-        inner.write_back_inode_desc(&fs, self.ino)?;
-
-        fs.free_inode(self.ino, self.type_)?;
-        Ok(true)
+        inner.write_back_inode_desc(fs, self.ino)?;
+        fs.free_inode(self.ino, self.type_)
     }
 }
 

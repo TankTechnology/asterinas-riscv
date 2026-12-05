@@ -27,7 +27,7 @@
 //! - `inode_cache` — protects the per-group live inode map. Uses
 //!   double-checked locking (read then promote to write on miss).
 
-use core::fmt;
+use core::{fmt, mem};
 
 use aster_block::bio::BioCompleteFn;
 use ostd::const_assert;
@@ -36,7 +36,7 @@ use super::{
     fs::Ext2,
     inode::{Inode, InodeDesc, RawInode},
     prelude::*,
-    super_block::{FeatureInCompatSet, SuperBlock},
+    super_block::{FeatureCompatSet, FeatureInCompatSet, SuperBlock},
 };
 use crate::fs::utils::IdBitmap;
 
@@ -50,6 +50,7 @@ pub(super) struct BlockGroup {
     group_idx: usize,
     /// Group descriptor and bitmaps, protected by a single lock.
     metadata: RwMutex<BlockGroupMetadata>,
+    ordered_writeback: bool,
     /// Backing block device (shared with `Ext2` and other groups).
     block_device: Arc<dyn BlockDevice>,
     /// Cached geometry: first filesystem-wide block number of this group.
@@ -155,7 +156,12 @@ impl BlockGroup {
                 desc: Dirty::new(group_desc),
                 block_bitmap: Dirty::new(block_bitmap),
                 inode_bitmap: Dirty::new(inode_bitmap),
+                block_frees: DeferredFrees::default(),
+                inode_frees: DeferredFrees::default(),
+                directory_frees: DeferredFrees::default(),
+                new_allocations: false,
             }),
+            ordered_writeback: !sb.feature_compat().contains(FeatureCompatSet::HAS_JOURNAL),
             block_device,
             first_block: first_block_no,
             last_block: last_block_no,
@@ -208,6 +214,10 @@ impl BlockGroup {
             metadata.desc = Dirty::new(group_desc);
             metadata.block_bitmap = Dirty::new(block_bitmap);
             metadata.inode_bitmap = Dirty::new(inode_bitmap);
+            metadata.block_frees = DeferredFrees::default();
+            metadata.inode_frees = DeferredFrees::default();
+            metadata.directory_frees = DeferredFrees::default();
+            metadata.new_allocations = false;
         }
         self.inode_table_cache
             .invalidate_range(0..self.nr_inodes_per_group as usize * self.inode_size)?;
@@ -261,13 +271,6 @@ impl BlockGroup {
         self.inode_cache.write().remove(&inode_idx)
     }
 
-    /// Syncs per-group inode state and bitmap metadata.
-    /// Returns whether the group descriptor was staged for device writeback.
-    pub(super) fn sync_all(&self, group_descs: &USegment) -> Result<bool> {
-        self.sync_inodes()?;
-        self.sync_metadata(group_descs)
-    }
-
     pub(super) fn sync_inodes_without_table(&self) -> Result<()> {
         // Inodes whose metadata is clean contribute no descriptor and no
         // allocation to the pending transaction, so writing their data back
@@ -281,22 +284,6 @@ impl BlockGroup {
             }
         }
         Ok(())
-    }
-
-    /// Syncs cached inodes.
-    fn sync_inodes(&self) -> Result<()> {
-        // Clone the `Arc` handles under the read lock, then drop the lock before
-        // calling `sync_all()`.  Otherwise `sync_all()` acquires `inner.write()` while
-        // we still hold `inode_cache.read()`, creating a lock-order inversion with
-        // `create`/`unlink`/`rmdir`/`rename` which take `inner.write()` first, then
-        // `inode_cache.write()`.
-        let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
-        for inode in inodes {
-            if inode.has_pending_metadata() {
-                inode.sync_all()?;
-            }
-        }
-        self.sync_inode_table()
     }
 
     /// Syncs the dirty part of the inode table back to disk.
@@ -382,7 +369,17 @@ impl BlockGroup {
         // first free block directly instead of retrying with smaller counts).
         let mut allocated_range = None;
         while requested_count > 0 {
-            let candidate_range = metadata.block_bitmap.alloc_consecutive(requested_count);
+            let BlockGroupMetadata {
+                block_bitmap,
+                block_frees,
+                ..
+            } = &mut *metadata;
+            let candidate_range = if block_frees.is_empty() {
+                block_bitmap.alloc_consecutive(requested_count)
+            } else {
+                block_bitmap
+                    .alloc_consecutive_excluding(requested_count, |id| block_frees.contains(id))
+            };
             if candidate_range.is_some() {
                 allocated_range = candidate_range;
                 break;
@@ -391,7 +388,7 @@ impl BlockGroup {
         }
 
         let Some(range) = allocated_range else {
-            if metadata.desc.free_blocks_count > 0 {
+            if metadata.desc.free_blocks_count > 0 && metadata.block_frees.is_empty() {
                 return_errno_with_message!(Errno::EIO, "block bitmap corruption detected");
             }
             return Ok(0..0);
@@ -413,6 +410,7 @@ impl BlockGroup {
         let alloc_count = alloc_count as u16;
         debug_assert!(metadata.desc.free_blocks_count >= alloc_count);
         metadata.desc.free_blocks_count -= alloc_count;
+        metadata.new_allocations |= self.ordered_writeback;
 
         let range_start_block = self.first_block + range.start as u32;
         let range_end_block = self.first_block + range.end as u32;
@@ -430,7 +428,12 @@ impl BlockGroup {
             metadata.block_bitmap.free(block_bit);
         }
 
-        // Persistent in-memory bitmap cache; writeback is deferred to sync_metadata.
+        if self.ordered_writeback {
+            metadata
+                .block_frees
+                .record(bit_range.start as u16..bit_range.end as u16);
+        }
+        // The logical bitmap and free count change before their disk copies.
         metadata.desc.free_blocks_count = new_free_count;
         Ok(bit_range.len() as u32)
     }
@@ -496,10 +499,22 @@ impl BlockGroup {
         if metadata.inode_bitmap.is_full() {
             return_errno_with_message!(Errno::EIO, "inode bitmap disagrees with free inode count");
         }
-        let inode_idx = metadata
-            .inode_bitmap
-            .alloc()
-            .ok_or_else(|| Error::with_message(Errno::EIO, "inode bitmap allocation failed"))?;
+        let BlockGroupMetadata {
+            inode_bitmap,
+            inode_frees,
+            ..
+        } = &mut *metadata;
+        let inode_idx = if inode_frees.is_empty() {
+            inode_bitmap.alloc()
+        } else {
+            inode_bitmap
+                .alloc_consecutive_excluding(1, |id| inode_frees.contains(id))
+                .map(|range| range.start)
+        };
+        let Some(inode_idx) = inode_idx else {
+            return Ok(None);
+        };
+        metadata.new_allocations |= self.ordered_writeback;
 
         metadata.desc.free_inodes_count = metadata
             .desc
@@ -546,6 +561,12 @@ impl BlockGroup {
         };
 
         metadata.inode_bitmap.free(inode_idx);
+        if self.ordered_writeback {
+            metadata.inode_frees.record(inode_idx..inode_idx + 1);
+            if inode_type.is_directory() {
+                metadata.directory_frees.record(inode_idx..inode_idx + 1);
+            }
+        }
         metadata.desc.free_inodes_count = free_inodes_count;
         if let Some(used_dirs_count) = used_dirs_count {
             metadata.desc.used_dirs_count = used_dirs_count;
@@ -598,61 +619,6 @@ impl BlockGroup {
         self.inode_size
     }
 
-    /// Writes dirty bitmaps and stages the group descriptor under a single lock.
-    ///
-    /// Dirty bitmaps are written to disk here. If the group descriptor is dirty,
-    /// this method updates the caller-provided descriptor table segment; the
-    /// caller is responsible for writing that segment to disk. The return value
-    /// reports whether that descriptor needs writing.
-    pub(super) fn sync_metadata(&self, group_descs: &USegment) -> Result<bool> {
-        let mut metadata = self.metadata.write();
-
-        // Sync block bitmap.
-        if metadata.block_bitmap.is_dirty() {
-            let block_bitmap_bid = metadata.desc.block_bitmap_bid;
-            if self
-                .block_device
-                .write_bytes(
-                    Bid::new(block_bitmap_bid as u64).to_offset(),
-                    metadata.block_bitmap.as_bytes(),
-                )
-                .is_err()
-            {
-                // Keep dirty bit set on writeback failure for retry.
-                return_errno_with_message!(Errno::EIO, "failed to write block bitmap");
-            }
-            metadata.block_bitmap.clear_dirty();
-        }
-
-        // Sync inode bitmap.
-        if metadata.inode_bitmap.is_dirty() {
-            let inode_bitmap_bid = metadata.desc.inode_bitmap_bid;
-            if self
-                .block_device
-                .write_bytes(
-                    Bid::new(inode_bitmap_bid as u64).to_offset(),
-                    metadata.inode_bitmap.as_bytes(),
-                )
-                .is_err()
-            {
-                // Keep dirty bit set on writeback failure for retry.
-                return_errno_with_message!(Errno::EIO, "failed to write inode bitmap");
-            }
-            metadata.inode_bitmap.clear_dirty();
-        }
-
-        // Sync group descriptor.
-        let desc_dirty = metadata.desc.is_dirty();
-        if desc_dirty {
-            let raw_group = RawBlockGroup::from(*metadata.desc);
-            let offset = self.group_idx * self.group_desc_size;
-            group_descs.write_val(offset, &raw_group)?;
-            metadata.desc.clear_dirty();
-        }
-
-        Ok(desc_dirty)
-    }
-
     pub(super) fn stage_descriptor(&self, group_descs: &USegment) -> Result<bool> {
         let mut metadata = self.metadata.write();
         let desc_dirty = metadata.desc.is_dirty();
@@ -663,6 +629,116 @@ impl BlockGroup {
             metadata.desc.clear_dirty();
         }
         Ok(desc_dirty)
+    }
+
+    /// Captures frees that preceded the upcoming inode sweep. New frees may
+    /// race with the sweep and therefore still need to be held on disk.
+    pub(super) fn capture_frees(&self) {
+        let mut metadata = self.metadata.write();
+        metadata.block_frees.capture();
+        metadata.inode_frees.capture();
+        metadata.directory_frees.capture();
+    }
+
+    pub(super) fn has_deferred_frees(&self) -> bool {
+        let metadata = self.metadata.read();
+        !metadata.block_frees.is_empty() || !metadata.inode_frees.is_empty()
+    }
+
+    pub(super) fn publish_new_allocations(&self, group_descs: &USegment) -> Result<bool> {
+        let metadata = self.metadata.read();
+        if !metadata.new_allocations {
+            return Ok(false);
+        }
+        self.write_ordered_bitmaps(&metadata, true)?;
+        self.stage_ordered_descriptor(group_descs, &metadata, true)?;
+        Ok(true)
+    }
+
+    pub(super) fn allocations_are_durable(&self) {
+        self.metadata.write().new_allocations = false;
+    }
+
+    fn write_ordered_bitmaps(
+        &self,
+        metadata: &BlockGroupMetadata,
+        hold_captured: bool,
+    ) -> Result<()> {
+        for (bid, bitmap, frees) in [
+            (
+                metadata.desc.block_bitmap_bid,
+                &metadata.block_bitmap,
+                &metadata.block_frees,
+            ),
+            (
+                metadata.desc.inode_bitmap_bid,
+                &metadata.inode_bitmap,
+                &metadata.inode_frees,
+            ),
+        ] {
+            if bitmap.is_dirty() || !frees.is_empty() {
+                let mut bytes = bitmap.as_bytes().to_vec();
+                frees.hold(&mut bytes, hold_captured);
+                self.block_device
+                    .write_bytes(Bid::new(bid as u64).to_offset(), &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_captured_frees(&self, group_descs: &USegment) -> Result<bool> {
+        let metadata = self.metadata.read();
+        if !metadata.desc.is_dirty()
+            && metadata.block_frees.is_empty()
+            && metadata.inode_frees.is_empty()
+        {
+            return Ok(false);
+        }
+        self.write_ordered_bitmaps(&metadata, false)?;
+        self.stage_ordered_descriptor(group_descs, &metadata, false)?;
+        Ok(true)
+    }
+
+    fn stage_ordered_descriptor(
+        &self,
+        group_descs: &USegment,
+        metadata: &BlockGroupMetadata,
+        hold_captured: bool,
+    ) -> Result<()> {
+        let mut descriptor = RawBlockGroup::from(*metadata.desc);
+        descriptor.free_blocks_count -= metadata.block_frees.held_count(hold_captured);
+        descriptor.free_inodes_count -= metadata.inode_frees.held_count(hold_captured);
+        descriptor.used_dirs_count = descriptor
+            .used_dirs_count
+            .checked_add(metadata.directory_frees.held_count(hold_captured))
+            .filter(|&count| u32::from(count) <= self.nr_inodes_in_group)
+            .ok_or_else(|| Error::with_message(Errno::EUCLEAN, "invalid group directory count"))?;
+        group_descs.write_val(self.group_idx * self.group_desc_size, &descriptor)?;
+        Ok(())
+    }
+
+    pub(super) fn ordered_free_counts(&self, hold_captured: bool) -> (u16, u16) {
+        let metadata = self.metadata.read();
+        (
+            metadata.desc.free_blocks_count - metadata.block_frees.held_count(hold_captured),
+            metadata.desc.free_inodes_count - metadata.inode_frees.held_count(hold_captured),
+        )
+    }
+
+    pub(super) fn frees_are_durable(&self) {
+        let mut metadata = self.metadata.write();
+        metadata.block_frees.captured.clear();
+        metadata.inode_frees.captured.clear();
+        metadata.directory_frees.captured.clear();
+        if metadata.block_frees.is_empty() {
+            metadata.block_bitmap.clear_dirty();
+        }
+        if metadata.inode_frees.is_empty() {
+            metadata.inode_bitmap.clear_dirty();
+        }
+        if metadata.block_frees.is_empty() && metadata.inode_frees.is_empty() {
+            metadata.desc.clear_dirty();
+        }
     }
 
     /// Snapshots dirty allocation bitmaps without clearing their dirty state.
@@ -823,6 +899,70 @@ pub(super) struct BlockGroupMetadata {
     pub block_bitmap: Dirty<IdBitmap>,
     /// Inode bitmap cached in memory.
     pub inode_bitmap: Dirty<IdBitmap>,
+    block_frees: DeferredFrees,
+    inode_frees: DeferredFrees,
+    directory_frees: DeferredFrees,
+    new_allocations: bool,
+}
+
+#[derive(Debug, Default)]
+struct DeferredFrees {
+    pending: Vec<Range<u16>>,
+    captured: Vec<Range<u16>>,
+}
+
+impl DeferredFrees {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.captured.is_empty()
+    }
+
+    fn contains(&self, id: u16) -> bool {
+        self.pending
+            .iter()
+            .chain(&self.captured)
+            .any(|range| range.contains(&id))
+    }
+
+    fn record(&mut self, range: Range<u16>) {
+        if let Some(last) = self.pending.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            self.pending.push(range);
+        }
+    }
+
+    fn capture(&mut self) {
+        if self.captured.is_empty() {
+            self.captured = mem::take(&mut self.pending);
+        } else {
+            self.captured.append(&mut self.pending);
+        }
+    }
+
+    fn held_count(&self, hold_captured: bool) -> u16 {
+        self.held_ranges(hold_captured)
+            .map(|range| range.end - range.start)
+            .sum()
+    }
+
+    fn held_ranges(&self, hold_captured: bool) -> impl Iterator<Item = &Range<u16>> {
+        let captured = if hold_captured {
+            self.captured.as_slice()
+        } else {
+            &[]
+        };
+        self.pending.iter().chain(captured)
+    }
+
+    fn hold(&self, bytes: &mut [u8], hold_captured: bool) {
+        for range in self.held_ranges(hold_captured) {
+            for id in range.clone() {
+                bytes[id as usize / 8] |= 1 << (id % 8);
+            }
+        }
+    }
 }
 
 impl Debug for BlockGroupMetadata {
@@ -887,6 +1027,12 @@ impl BlockGroupDesc {
             return_errno_with_message!(
                 Errno::EINVAL,
                 "group free inodes count exceeds group inodes count"
+            );
+        }
+        if u32::from(self.used_dirs_count) > nr_inodes_in_group {
+            return_errno_with_message!(
+                Errno::EUCLEAN,
+                "group directory count exceeds inode capacity"
             );
         }
 

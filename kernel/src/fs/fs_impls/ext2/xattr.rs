@@ -194,6 +194,11 @@ impl Xattr {
         self.cache.write().free_and_invalidate()
     }
 
+    /// Prevents a shared EA from being changed or freed through one owner.
+    pub(super) fn ensure_private_block(&self) -> Result<()> {
+        self.cache.write().ensure_private_block()
+    }
+
     /// Writes the dirty xattr block back to disk.
     pub(super) fn flush(&self) -> Result<()> {
         self.cache.write().flush()
@@ -257,7 +262,7 @@ impl XattrCache {
         value: Vec<u8>,
         flags: XattrSetFlags,
     ) -> Result<()> {
-        self.load()?;
+        self.ensure_private_block()?;
 
         let (found_idx, insert_at) =
             Self::find_entry_position(&self.entries, target_index, &target_name);
@@ -316,7 +321,7 @@ impl XattrCache {
     }
 
     fn remove_entry(&mut self, target_index: XattrNameIndex, target_name: &[u8]) -> Result<()> {
-        self.load()?;
+        self.ensure_private_block()?;
 
         let (found_idx, _) = Self::find_entry_position(&self.entries, target_index, target_name);
         let Some(found_idx) = found_idx else {
@@ -452,6 +457,7 @@ impl XattrCache {
 
     /// Frees the EA block (if allocated) and invalidates the cache.
     fn free_and_invalidate(&mut self) -> Result<()> {
+        self.ensure_private_block()?;
         if self.bid != 0 {
             let fs = self.fs()?;
             fs.free_blocks(self.bid, 1)?;
@@ -460,6 +466,19 @@ impl XattrCache {
         self.block_buf = None;
         self.entries = Vec::new();
         self.dirty = false;
+        Ok(())
+    }
+
+    fn ensure_private_block(&mut self) -> Result<()> {
+        self.load()?;
+        if let Some(block) = &self.block_buf
+            && block.read_val::<XattrHeader>(0)?.ref_count > 1
+        {
+            return_errno_with_message!(
+                Errno::EOPNOTSUPP,
+                "shared ext2 xattr mutation is unsupported"
+            );
+        }
         Ok(())
     }
 
@@ -564,7 +583,10 @@ impl XattrCache {
 
     fn validate_header(block_buf: &USegment) -> Result<()> {
         let header = block_buf.read_val::<XattrHeader>(0)?;
-        if header.magic != XATTR_MAGIC || header.nblocks != XATTR_NBLOCKS as u32 {
+        if header.magic != XATTR_MAGIC
+            || header.nblocks != XATTR_NBLOCKS as u32
+            || header.ref_count == 0
+        {
             return_errno_with_message!(Errno::EIO, "invalid xattr header");
         }
         Ok(())

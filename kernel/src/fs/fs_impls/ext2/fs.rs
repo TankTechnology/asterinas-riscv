@@ -19,7 +19,7 @@
 //! no two writers touch the same bytes. `next_generation` is an `AtomicU32`
 //! incremented once per newly allocated inode.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use aster_block::bio::BioCompleteFn;
 use device_id::DeviceId;
@@ -103,6 +103,12 @@ pub struct Ext2 {
     /// inode fsyncs. The journal publication lock alone is too narrow because
     /// staging and pending-metadata extraction happen before publication.
     metadata_sync_lock: Mutex<()>,
+    /// Serializes the capture and release of pending frees on ext2 volumes.
+    ordered_sync_lock: Mutex<()>,
+    /// Excludes final inode reclaim while ext2 captures frees for a sweep.
+    pub(super) reclaim_capture_lock: Mutex<()>,
+    /// An interrupted orphan reclaim can leave uncaptured frees with disk pointers.
+    ordered_reclaim_failed: AtomicBool,
     /// Metadata blocks staged by inode/extent writeback until filesystem sync.
     pending_metadata: Mutex<Vec<(Ext2Bid, Vec<u8>)>>,
     /// Weak self reference for inode back-pointers.
@@ -266,6 +272,9 @@ impl Ext2 {
             journal_write_lock: Mutex::new(()),
             inode_table_write_lock: Mutex::new(()),
             metadata_sync_lock: Mutex::new(()),
+            ordered_sync_lock: Mutex::new(()),
+            reclaim_capture_lock: Mutex::new(()),
+            ordered_reclaim_failed: AtomicBool::new(false),
             pending_metadata: Mutex::new(Vec::new()),
             self_ref: weak_self.clone(),
         });
@@ -388,7 +397,7 @@ impl Ext2 {
         let mut reader = VmReader::from(block.as_slice()).to_fallible();
         journal_inode.write_at(0, &mut reader)?;
         journal_inode.sync_all()?;
-        self.flush_journal_device()?;
+        self.flush_device()?;
         self.super_block.write().clear_journal_recovery();
         self.sync_recovery_superblock()?;
         let sb = **self.super_block.read();
@@ -405,7 +414,7 @@ impl Ext2 {
         for group in &self.block_groups {
             group.refresh_after_recovery(&sb)?;
         }
-        self.flush_journal_device()?;
+        self.flush_device()?;
         Ok(())
     }
 
@@ -491,7 +500,7 @@ impl Ext2 {
             }
         }
         inode.sync_all()?;
-        self.flush_journal_device()?;
+        self.flush_device()?;
         inject_journal_fault(FAULT_AFTER_DESCRIPTOR);
 
         let mut published = superblock;
@@ -504,7 +513,7 @@ impl Ext2 {
             return_errno_with_message!(Errno::EIO, "short ext4 journal superblock write");
         }
         inode.sync_all()?;
-        self.flush_journal_device()?;
+        self.flush_device()?;
         inject_journal_fault(FAULT_AFTER_COMMIT);
         Ok(())
     }
@@ -523,6 +532,7 @@ impl Ext2 {
             .feature_compat()
             .contains(FeatureCompatSet::HAS_JOURNAL)
         {
+            self.sync_new_allocations()?;
             return self.write_metadata_blocks(&[(bid, payload)]);
         }
         self.stage_metadata_block(bid, payload);
@@ -605,15 +615,15 @@ impl Ext2 {
                 })?;
         }
         inject_journal_fault(FAULT_BEFORE_HOME_FLUSH);
-        self.flush_journal_device()?;
+        self.flush_device()?;
         inject_journal_fault(FAULT_BEFORE_CHECKPOINT);
         self.checkpoint_journal(sequence)
     }
 
-    /// Checks completion as well as submission of a journal durability barrier.
-    fn flush_journal_device(&self) -> Result<()> {
+    /// Checks completion as well as submission of the durability barrier.
+    fn flush_device(&self) -> Result<()> {
         if self.block_device.sync()? != BioStatus::Complete {
-            return_errno_with_message!(Errno::EIO, "failed to flush journal block device");
+            return_errno_with_message!(Errno::EIO, "failed to flush ext2 block device");
         }
         Ok(())
     }
@@ -639,7 +649,7 @@ impl Ext2 {
             return_errno_with_message!(Errno::EIO, "short ext4 journal checkpoint write");
         }
         inode.sync_all()?;
-        self.flush_journal_device()?;
+        self.flush_device()?;
         Ok(())
     }
 
@@ -1016,10 +1026,7 @@ impl Ext2 {
         // in the inode-table cache instead; the filesystem sync path flushes
         // the inode, directory, and allocation metadata as one writeback unit.
         if let Err(err) = self.stage_inode_desc(ino, &raw_inode) {
-            if block_group.free_inode(ino, inode_type).is_ok() {
-                let _ = self.super_block.write().inc_free_inodes();
-            }
-
+            let _ = self.free_inode(ino, inode_type);
             return Err(err);
         }
 
@@ -1039,6 +1046,7 @@ impl Ext2 {
 
     /// Frees an inode by number.
     pub(super) fn free_inode(&self, ino: Ext2Ino, inode_type: InodeType) -> Result<()> {
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut sb = self.super_block.write();
         let total_inodes = sb.total_inodes();
         let first_ino = sb.first_ino();
@@ -1121,44 +1129,105 @@ impl Ext2 {
 
     /// Syncs cached inodes and block-group-local metadata in all groups.
     pub(super) fn sync_all(&self) -> Result<()> {
-        // `group_descriptors_segment` is updated without a filesystem-wide lock,
-        // but each group writes only its own descriptor slice under its
-        // `metadata.write()` guard.  Because groups are synced sequentially and
-        // their descriptor offsets are disjoint, no two writers touch the same
-        // bytes, so the segment is always consistent.
-        let mut group_desc_dirty = false;
-        for group in &self.block_groups {
-            if self.has_journal() {
+        if self.has_journal() {
+            for group in &self.block_groups {
                 group.sync_inodes_without_table()?;
-            } else {
-                group_desc_dirty |= group.sync_all(&self.group_descriptors_segment)?;
+            }
+            return self.sync_allocation_metadata();
+        }
+
+        let _ordered_sync_guard = self.ordered_sync_lock.lock();
+        {
+            let _reclaim_guard = self.reclaim_capture_lock.lock();
+            if self.ordered_reclaim_failed.load(Ordering::Relaxed) {
+                return_errno_with_message!(Errno::EIO, "ext2 orphan reclaim failed");
+            }
+            let _metadata_sync_guard = self.metadata_sync_lock.lock();
+            for group in &self.block_groups {
+                group.capture_frees();
             }
         }
-        if self.has_journal() {
-            self.sync_allocation_metadata()
-        } else {
-            self.sync_metadata(group_desc_dirty)
+        // Inode writeback takes inode locks before the allocator lock. Sweep
+        // outside the allocator lock and retain frees that raced with it.
+        for group in &self.block_groups {
+            group.sync_inodes_without_table()?;
         }
+
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
+        self.publish_new_allocations()?;
+        for group in &self.block_groups {
+            group.sync_inode_table()?;
+        }
+        self.flush_device()?;
+        let mut group_desc_dirty = false;
+        for group in &self.block_groups {
+            group_desc_dirty |= group.publish_captured_frees(&self.group_descriptors_segment)?;
+        }
+        self.sync_metadata(group_desc_dirty, false)?;
+        self.flush_device()?;
+        for group in &self.block_groups {
+            group.frees_are_durable();
+        }
+        Ok(())
+    }
+
+    /// Persist allocation before a directory or indirect block may publish a
+    /// new inode or block reference.
+    pub(super) fn sync_new_allocations(&self) -> Result<()> {
+        if self.has_journal() {
+            return Ok(());
+        }
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
+        self.publish_new_allocations()
+    }
+
+    fn publish_new_allocations(&self) -> Result<()> {
+        let mut wrote_allocations = false;
+        for group in &self.block_groups {
+            wrote_allocations |= group.publish_new_allocations(&self.group_descriptors_segment)?;
+        }
+        if wrote_allocations {
+            self.sync_metadata(true, true)?;
+            self.flush_device()?;
+            for group in &self.block_groups {
+                group.allocations_are_durable();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_ordered_inode_table(&self, group: &BlockGroup) -> Result<()> {
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
+        self.publish_new_allocations()?;
+        group.sync_inode_table()?;
+        self.flush_device()
+    }
+
+    pub(super) fn reclaim_deferred_space(&self) -> Result<bool> {
+        if self.has_journal() || !self.block_groups.iter().any(BlockGroup::has_deferred_frees) {
+            return Ok(false);
+        }
+        self.sync_all()?;
+        Ok(true)
+    }
+
+    pub(super) fn mark_ordered_reclaim_failed(&self) {
+        self.ordered_reclaim_failed.store(true, Ordering::Relaxed);
     }
 
     /// Persists allocation bitmaps, group descriptors, and the superblock
     /// before an inode-level fsync reports that its block flush completed.
     pub(super) fn sync_allocation_metadata(&self) -> Result<()> {
+        debug_assert!(self.has_journal());
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut bitmap_payloads = Vec::new();
         let mut group_desc_dirty = false;
         for group in &self.block_groups {
             bitmap_payloads.extend(group.allocation_bitmap_snapshots());
-            if self.has_journal() {
-                group_desc_dirty |= group.stage_descriptor(&self.group_descriptors_segment)?;
-            }
+            group_desc_dirty |= group.stage_descriptor(&self.group_descriptors_segment)?;
         }
-        if self.has_journal() {
-            // Stage superblock and descriptor blocks before taking the pending
-            // snapshot so every filesystem metadata class is published by the
-            // same journal transaction.
-            self.sync_metadata(group_desc_dirty)?;
-        }
+        // Stage the superblock and descriptors in the same journal transaction.
+        self.sync_metadata(group_desc_dirty, false)?;
         let pending = core::mem::take(&mut *self.pending_metadata.lock());
         let pending_for_restore = pending.clone();
         if !pending.is_empty() || !bitmap_payloads.is_empty() {
@@ -1176,20 +1245,12 @@ impl Ext2 {
                 group.clear_allocation_bitmap_dirty();
             }
         }
-        for group in &self.block_groups {
-            if !self.has_journal() {
-                group_desc_dirty |= group.sync_metadata(&self.group_descriptors_segment)?;
-            }
-        }
-        if self.has_journal() {
-            Ok(())
-        } else {
-            self.sync_metadata(group_desc_dirty)
-        }
+        Ok(())
     }
 
     /// Allocates a new inode number.
     fn alloc_ino(&self, parent_ino: Ext2Ino, inode_type: InodeType) -> Result<Ext2Ino> {
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut sb = self.super_block.write();
         let nr_block_groups = sb.nr_block_groups() as usize;
         let nr_inodes_per_group = sb.nr_inodes_per_group();
@@ -1279,7 +1340,7 @@ impl Ext2 {
     }
 
     /// Flushes the superblock and all dirty group descriptors to the device.
-    fn sync_metadata(&self, group_desc_dirty: bool) -> Result<()> {
+    fn sync_metadata(&self, group_desc_dirty: bool, hold_captured: bool) -> Result<()> {
         let mut sb_guard = self.super_block.write();
 
         if !sb_guard.is_dirty() && !group_desc_dirty {
@@ -1290,16 +1351,28 @@ impl Ext2 {
 
         let mut total_free_blocks: u32 = 0;
         let mut total_free_inodes: u32 = 0;
+        let has_journal = sb_guard
+            .feature_compat()
+            .contains(FeatureCompatSet::HAS_JOURNAL);
         for group in &self.block_groups {
-            total_free_blocks += group.free_blocks_count() as u32;
-            total_free_inodes += group.free_inodes_count() as u32;
+            let (blocks, inodes) = if has_journal {
+                (group.free_blocks_count(), group.free_inodes_count())
+            } else {
+                group.ordered_free_counts(hold_captured)
+            };
+            total_free_blocks += blocks as u32;
+            total_free_inodes += inodes as u32;
         }
-        sb_guard.set_free_blocks_count(total_free_blocks);
-        sb_guard.set_free_inodes_count(total_free_inodes);
+        if has_journal {
+            sb_guard.set_free_blocks_count(total_free_blocks);
+            sb_guard.set_free_inodes_count(total_free_inodes);
+        }
         sb_guard.set_wtime(utils::now());
 
         let mut writes = Vec::new();
-        let raw_sb = RawSuperBlock::from(&**sb_guard);
+        let mut raw_sb = RawSuperBlock::from(&**sb_guard);
+        raw_sb.free_blocks_count = total_free_blocks;
+        raw_sb.free_inodes_count = total_free_inodes;
         writes.push((
             raw_sb,
             SUPER_BLOCK_OFFSET,
@@ -1422,11 +1495,11 @@ mod test {
     #[ktest]
     fn journal_barrier_propagates_completion_failure() {
         let fixture = Ext2FixtureBuilder::new(1, 128).build().unwrap();
-        fixture.ext2.flush_journal_device().unwrap();
+        fixture.ext2.flush_device().unwrap();
         fixture.disk.set_fail_flush(true);
-        assert_errno!(fixture.ext2.flush_journal_device(), Errno::EIO);
+        assert_errno!(fixture.ext2.flush_device(), Errno::EIO);
         fixture.disk.set_fail_flush(false);
-        fixture.ext2.flush_journal_device().unwrap();
+        fixture.ext2.flush_device().unwrap();
     }
 
     #[ktest]
