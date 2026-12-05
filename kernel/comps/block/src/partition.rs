@@ -18,6 +18,14 @@ pub enum PartitionInfo {
 }
 
 impl PartitionInfo {
+    /// Returns the half-open sector range and verifies that the entry is GPT.
+    pub fn gpt_sector_range(&self) -> Option<core::ops::Range<u64>> {
+        let Self::Gpt(entry) = self else {
+            return None;
+        };
+        (entry.start_lba <= entry.end_lba).then_some(entry.start_lba..entry.end_lba.checked_add(1)?)
+    }
+
     pub fn start_sector(&self) -> u64 {
         match self {
             PartitionInfo::Mbr(entry) => entry.start_sector as u64,

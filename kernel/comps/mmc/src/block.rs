@@ -8,6 +8,7 @@ use alloc::{
 };
 use core::{
     fmt,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -19,7 +20,7 @@ use device_id::{DeviceId, MinorId};
 use ostd::sync::{Mutex, SpinLock};
 
 use crate::{
-    MMC_BLOCK_MAJOR_ID, MMC_WRITE_PARTITION2,
+    MMC_BLOCK_MAJOR_ID, MMC_LAYOUT_32G, MMC_WRITE_PARTITION2, MMC_WRITE_PARTITION3,
     arch::MmioHost,
     card::{CacheState, Card},
     sdhci::HostError,
@@ -34,6 +35,15 @@ const P2_START_LBA: u64 = 0x000f_a022;
 const P2_NR_SECTORS: u64 = 0x0080_0000;
 const P2_END_LBA: u64 = P2_START_LBA + P2_NR_SECTORS;
 
+const MIGRATED_P2_END_LBA: u64 = P2_START_LBA + (32 << 30) / SECTOR_SIZE as u64;
+const MIGRATED_P3_END_LBA: u64 = P2_END_LBA + 0x0e53_0fbd;
+const MIGRATED_DISK_NR_SECTORS: u64 = MIGRATED_P3_END_LBA + 33;
+const MIGRATED_GPT_LAYOUT: [Range<u64>; 3] = [
+    34..P2_START_LBA,
+    P2_START_LBA..MIGRATED_P2_END_LBA,
+    MIGRATED_P2_END_LBA..MIGRATED_P3_END_LBA,
+];
+
 fn physical_lba(logical_lba: u64, sid_offset: u64, upper_bound: u64) -> Option<u64> {
     let physical = sid_offset.checked_add(logical_lba)?;
     (physical < upper_bound).then_some(physical)
@@ -43,21 +53,30 @@ fn partition2_geometry_matches(start_lba: u64, nr_sectors: u64) -> bool {
     start_lba == P2_START_LBA && nr_sectors == P2_NR_SECTORS
 }
 
+fn migrated_layout_matches(
+    card_sectors: u64,
+    entries: impl Iterator<Item = (usize, Option<Range<u64>>)>,
+) -> bool {
+    card_sectors == MIGRATED_DISK_NR_SECTORS
+        && entries.eq(MIGRATED_GPT_LAYOUT.into_iter().map(Some).enumerate())
+}
+
 fn partition_write_allowed(
     armed: bool,
     geometry_matches: bool,
+    window: Range<u64>,
     sid_offset: u64,
     first_lba: u64,
     nr_sectors: u64,
 ) -> bool {
     armed
         && geometry_matches
-        && sid_offset == P2_START_LBA
+        && sid_offset == window.start
         && nr_sectors != 0
         && sid_offset
             .checked_add(first_lba)
             .and_then(|start| start.checked_add(nr_sectors))
-            .is_some_and(|end| end <= P2_END_LBA)
+            .is_some_and(|end| end <= window.end)
 }
 
 fn pio_transfer_buffer_len(segment_len: usize) -> usize {
@@ -77,19 +96,29 @@ fn pio_transfer_buffer(bio: &SubmittedBio) -> Vec<u8> {
 pub(super) fn register(host: MmioHost, card: Card) -> Result<(), ()> {
     let id = DeviceId::new(MMC_BLOCK_MAJOR_ID.get().unwrap().get(), MinorId::new(0));
     let partition2_write_armed = MMC_WRITE_PARTITION2.load(Ordering::Relaxed);
+    let migrated_layout = MMC_LAYOUT_32G.load(Ordering::Relaxed);
+    let partition3_write_armed = migrated_layout && MMC_WRITE_PARTITION3.load(Ordering::Relaxed);
+    let card_sectors = card.nr_sectors();
     let device = Arc::new_cyclic(|weak_self| MegrezMmcBlock {
         state: Mutex::new((host, card, None)),
         id,
         partitions: SpinLock::new(None),
         weak_self: weak_self.clone(),
         partition2_write_armed,
-        partition2_geometry_matches: AtomicBool::new(false),
+        partition3_write_armed,
+        migrated_layout,
+        card_sectors,
+        geometry_matches: AtomicBool::new(false),
     });
     aster_block::register(device).map_err(|_| ())?;
     bio_segment_pool_init();
     if partition2_write_armed {
         ostd::warn!("[mmc] mmcblk0 registered with partition-2 writes armed");
-    } else {
+    }
+    if partition3_write_armed {
+        ostd::warn!("[mmc] mmcblk0 registered with partition-3 writes armed");
+    }
+    if !partition2_write_armed && !partition3_write_armed {
         ostd::info!("[mmc] mmcblk0 registered read-only");
     }
     Ok(())
@@ -101,7 +130,10 @@ struct MegrezMmcBlock {
     partitions: SpinLock<Option<Vec<Arc<PartitionNode>>>>,
     weak_self: Weak<Self>,
     partition2_write_armed: bool,
-    partition2_geometry_matches: AtomicBool,
+    partition3_write_armed: bool,
+    migrated_layout: bool,
+    card_sectors: u64,
+    geometry_matches: AtomicBool,
 }
 
 impl fmt::Debug for MegrezMmcBlock {
@@ -141,17 +173,21 @@ impl aster_block::BlockDevice for MegrezMmcBlock {
     }
 
     fn set_partitions(&self, infos: Vec<Option<PartitionInfo>>) {
-        let geometry_matches = infos.get(1).and_then(Option::as_ref).is_some_and(|info| {
-            partition2_geometry_matches(info.start_sector(), info.total_sectors())
-        });
-        self.partition2_geometry_matches
+        let geometry_matches = if self.migrated_layout {
+            let entries = infos
+                .iter()
+                .enumerate()
+                .filter_map(|(index, info)| Some((index, info.as_ref()?.gpt_sector_range())));
+            migrated_layout_matches(self.card_sectors, entries)
+        } else {
+            infos.get(1).and_then(Option::as_ref).is_some_and(|info| {
+                partition2_geometry_matches(info.start_sector(), info.total_sectors())
+            })
+        };
+        self.geometry_matches
             .store(geometry_matches, Ordering::Relaxed);
-        if self.partition2_write_armed {
-            if geometry_matches {
-                ostd::warn!("[mmc] exact partition-2 write gate enabled");
-            } else {
-                ostd::error!("[mmc] partition-2 geometry mismatch; writes remain disabled");
-            }
+        if (self.partition2_write_armed || self.partition3_write_armed) && !geometry_matches {
+            ostd::error!("[mmc] partition geometry mismatch; writes remain disabled");
         }
         let mut partitions = self.partitions.lock();
         if let Some(old) = partitions.take() {
@@ -252,13 +288,29 @@ impl MegrezMmcBlock {
     fn write_bio(&self, bio: &SubmittedBio) -> BioStatus {
         let first_lba = bio.sid_range().start.to_raw();
         let nr_sectors = bio.sid_range().end.to_raw().saturating_sub(first_lba);
-        if !partition_write_allowed(
+        let geometry_matches = self.geometry_matches.load(Ordering::Relaxed);
+        let boundary = if self.migrated_layout {
+            MIGRATED_P2_END_LBA
+        } else {
+            P2_END_LBA
+        };
+        let p2_allowed = partition_write_allowed(
             self.partition2_write_armed,
-            self.partition2_geometry_matches.load(Ordering::Relaxed),
+            geometry_matches,
+            P2_START_LBA..boundary,
             bio.sid_offset(),
             first_lba,
             nr_sectors,
-        ) {
+        );
+        let p3_allowed = partition_write_allowed(
+            self.partition3_write_armed,
+            geometry_matches,
+            MIGRATED_P2_END_LBA..MIGRATED_P3_END_LBA,
+            bio.sid_offset(),
+            first_lba,
+            nr_sectors,
+        );
+        if !p2_allowed && !p3_allowed {
             return BioStatus::NotSupported;
         }
 
@@ -314,16 +366,20 @@ mod tests {
 
     #[ktest]
     fn arms_writes_only_for_the_frozen_partition_two_range() {
-        assert!(!partition_write_allowed(false, true, P2_START_LBA, 0, 1));
-        assert!(!partition_write_allowed(true, false, P2_START_LBA, 0, 1));
-        assert!(partition_write_allowed(true, true, P2_START_LBA, 0, 1));
-        assert!(partition_write_allowed(
-            true,
-            true,
-            P2_START_LBA,
-            P2_NR_SECTORS - 1,
-            1
-        ));
+        let allowed = |armed, geometry, offset, first, count| {
+            partition_write_allowed(
+                armed,
+                geometry,
+                P2_START_LBA..P2_END_LBA,
+                offset,
+                first,
+                count,
+            )
+        };
+        assert!(!allowed(false, true, P2_START_LBA, 0, 1));
+        assert!(!allowed(true, false, P2_START_LBA, 0, 1));
+        assert!(allowed(true, true, P2_START_LBA, 0, 1));
+        assert!(allowed(true, true, P2_START_LBA, P2_NR_SECTORS - 1, 1));
 
         for (offset, first, count) in [
             (0, P2_START_LBA, 1),
@@ -333,8 +389,72 @@ mod tests {
             (P2_START_LBA, P2_NR_SECTORS - 1, 2),
             (P2_START_LBA, u64::MAX, 2),
         ] {
-            assert!(!partition_write_allowed(true, true, offset, first, count));
+            assert!(!allowed(true, true, offset, first, count));
         }
+    }
+
+    #[ktest]
+    fn requires_the_entire_migrated_disk_layout() {
+        let valid_entries = || MIGRATED_GPT_LAYOUT.into_iter().map(Some).enumerate();
+        assert!(migrated_layout_matches(
+            MIGRATED_DISK_NR_SECTORS,
+            valid_entries()
+        ));
+        assert!(!migrated_layout_matches(
+            MIGRATED_DISK_NR_SECTORS - 1,
+            valid_entries()
+        ));
+        assert!(!migrated_layout_matches(
+            MIGRATED_DISK_NR_SECTORS,
+            valid_entries().skip(1)
+        ));
+        let wrong_entries = valid_entries().map(|(index, range)| {
+            if index == 2 {
+                (index, None)
+            } else {
+                (index, range)
+            }
+        });
+        assert!(!migrated_layout_matches(
+            MIGRATED_DISK_NR_SECTORS,
+            wrong_entries
+        ));
+        assert!(!migrated_layout_matches(
+            MIGRATED_DISK_NR_SECTORS,
+            valid_entries().chain([(3, Some(1..2))]),
+        ));
+    }
+
+    #[ktest]
+    fn keeps_migrated_partition_writes_between_their_boundaries() {
+        let end_of_p2 = MIGRATED_P2_END_LBA - P2_START_LBA;
+        let p2 = |offset, first, count| {
+            partition_write_allowed(
+                true,
+                true,
+                P2_START_LBA..MIGRATED_P2_END_LBA,
+                offset,
+                first,
+                count,
+            )
+        };
+        let p3 = |offset, first, count| {
+            partition_write_allowed(
+                true,
+                true,
+                MIGRATED_P2_END_LBA..MIGRATED_P3_END_LBA,
+                offset,
+                first,
+                count,
+            )
+        };
+        assert!(p2(P2_START_LBA, end_of_p2 - 1, 1));
+        assert!(!p2(P2_START_LBA, end_of_p2 - 1, 2));
+        assert!(!p2(MIGRATED_P2_END_LBA, 0, 1));
+        assert!(p3(MIGRATED_P2_END_LBA, 0, 1));
+        assert!(!p3(P2_END_LBA, 0, 1));
+        assert!(!p3(MIGRATED_P2_END_LBA, 0, 0));
+        assert!(!p3(MIGRATED_P2_END_LBA, u64::MAX, 1));
     }
 
     #[ktest]
