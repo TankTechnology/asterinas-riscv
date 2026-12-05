@@ -130,6 +130,14 @@ pub enum EmptyPathStr {
     Allow,
 }
 
+/// Restrictions on links followed during a single path walk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SymlinkPolicy {
+    Follow,
+    NoMagicLinks,
+    NoSymlinks,
+}
+
 /// A resolver for [`Path`]s.
 ///
 /// `PathResolver` provides a context for resolving paths, defined by a root directory
@@ -607,7 +615,7 @@ impl PathResolver {
     ///
     /// Symlinks are always followed.
     pub fn lookup_unresolved(&self, fs_path: &FsPath) -> Result<LookupResult> {
-        self.lookup_inner(fs_path, true)
+        self.lookup_with_policy(fs_path, true, SymlinkPolicy::Follow)
     }
 
     /// Lookups the target `Path` according to the `fs_path` and leaves
@@ -619,16 +627,25 @@ impl PathResolver {
     ///
     /// If the last component is a symlink, it will not be followed.
     pub fn lookup_unresolved_no_follow(&self, fs_path: &FsPath) -> Result<LookupResult> {
-        self.lookup_inner(fs_path, false)
+        self.lookup_with_policy(fs_path, false, SymlinkPolicy::Follow)
     }
 
-    fn lookup_inner(&self, fs_path: &FsPath, follow_tail_link: bool) -> Result<LookupResult> {
+    /// Walks the path once, applying the link policy at every component.
+    pub(crate) fn lookup_with_policy(
+        &self,
+        fs_path: &FsPath,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+    ) -> Result<LookupResult> {
         let lookup_res = match fs_path.inner {
-            FsPathInner::Absolute(path) => {
-                self.lookup_from_parent(&self.root, path.trim_start_matches('/'), follow_tail_link)?
-            }
+            FsPathInner::Absolute(path) => self.lookup_from_parent(
+                &self.root,
+                path.trim_start_matches('/'),
+                follow_tail_link,
+                policy,
+            )?,
             FsPathInner::CwdRelative(path) => {
-                self.lookup_from_parent(&self.cwd, path, follow_tail_link)?
+                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy)?
             }
             FsPathInner::Cwd => LookupResult::Resolved(self.cwd.clone()),
             FsPathInner::FdRelative(fd, path) => {
@@ -638,7 +655,7 @@ impl PathResolver {
                     let file = get_file_fast!(&mut file_table, fd);
                     file.path().clone()
                 };
-                self.lookup_from_parent(&parent, path, follow_tail_link)?
+                self.lookup_from_parent(&parent, path, follow_tail_link, policy)?
             }
             FsPathInner::Fd(fd) => {
                 let task = Task::current().unwrap();
@@ -661,13 +678,14 @@ impl PathResolver {
     ///
     /// If `follow_tail_link` is true and the trailing component is a symlink,
     /// it will be followed.
-    /// Symlinks in earlier components of the path will always be followed.
+    /// The link policy applies whenever following a symlink is required.
     #[expect(clippy::redundant_closure)]
     fn lookup_from_parent(
         &self,
         parent: &Path,
         relative_path: &str,
         follow_tail_link: bool,
+        policy: SymlinkPolicy,
     ) -> Result<LookupResult> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -718,6 +736,9 @@ impl PathResolver {
                     // resolved even when `follow_tail_link` is false.
                     || target_is_dir)
             {
+                if policy == SymlinkPolicy::NoSymlinks {
+                    return_errno_with_message!(Errno::ELOOP, "symlink traversal is disabled");
+                }
                 if follows >= SYMLINKS_MAX {
                     return_errno_with_message!(Errno::ELOOP, "there are too many symlinks");
                 }
@@ -751,6 +772,12 @@ impl PathResolver {
                         follows += 1;
                     }
                     SymbolicLink::Path(path) => {
+                        if policy == SymlinkPolicy::NoMagicLinks {
+                            return_errno_with_message!(
+                                Errno::ELOOP,
+                                "magic link traversal is disabled"
+                            );
+                        }
                         current_path = path;
                         relative_path = path_remain;
                         follows += 1;
@@ -779,7 +806,7 @@ pub enum LookupResult {
 }
 
 impl LookupResult {
-    fn into_path(self) -> Result<Path> {
+    pub(crate) fn into_path(self) -> Result<Path> {
         match self {
             LookupResult::Resolved(target) => Ok(target),
             LookupResult::AtParent(_) => Err(Error::with_message(

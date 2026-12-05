@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{SyscallReturn, open::sys_openat};
+use super::{SyscallReturn, open::openat_with_policy};
 use crate::{
-    fs::file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
+    fs::{
+        file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
+        vfs::path::SymlinkPolicy,
+    },
     prelude::*,
     util::CopyCompat,
 };
@@ -36,15 +39,7 @@ const RESOLVE_KNOWN: u64 = RESOLVE_NO_XDEV
     | RESOLVE_IN_ROOT
     | RESOLVE_CACHED;
 
-/// The subset of `RESOLVE_*` bits this implementation actually honours.
-///
-/// `RESOLVE_NO_SYMLINKS` is approximated by `O_NOFOLLOW`, which forbids
-/// following the *final* component of the path if it is a symlink; the
-/// stronger all-components semantics is left as a follow-up. The remaining
-/// bits (`NO_XDEV`, `NO_MAGICLINKS`, `BENEATH`, `IN_ROOT`, `CACHED`) require
-/// resolution-context tracking that Asterinas does not yet implement, so they
-/// are rejected with `EINVAL` (programs then fall back to `openat`).
-const RESOLVE_SUPPORTED: u64 = RESOLVE_NO_SYMLINKS;
+const RESOLVE_SUPPORTED: u64 = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
 
 pub fn sys_openat2(
     dirfd: RawFileDesc,
@@ -67,7 +62,7 @@ pub fn sys_openat2(
     if how.flags & !u64::from(VALID_FLAGS) != 0 {
         return_errno_with_message!(Errno::EINVAL, "unknown open flag");
     }
-    let mut flags = how.flags as u32;
+    let flags = how.flags as u32;
     let creation = CreationFlags::from_bits_truncate(flags);
     if how.mode & !0o7777 != 0
         || (how.mode != 0
@@ -90,9 +85,12 @@ pub fn sys_openat2(
         return_errno_with_message!(Errno::EINVAL, "RESOLVE flag is not yet supported");
     }
 
-    if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
-        flags |= CreationFlags::O_NOFOLLOW.bits();
-    }
-
-    sys_openat(dirfd, path_addr, flags, how.mode as u16, ctx)
+    let policy = if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
+        SymlinkPolicy::NoSymlinks
+    } else if how.resolve & RESOLVE_NO_MAGICLINKS != 0 {
+        SymlinkPolicy::NoMagicLinks
+    } else {
+        SymlinkPolicy::Follow
+    };
+    openat_with_policy(dirfd, path_addr, flags, how.mode as u16, policy, ctx)
 }

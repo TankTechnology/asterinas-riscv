@@ -9,6 +9,7 @@ use inherit_methods_macro::inherit_methods;
 pub use mount::{MNT_UNIQUE_ID_MIN, Mount, MountPropType, PerMountFlags};
 use mount::{MountNsFileCopying, MountTopology};
 pub use mount_namespace::MountNamespace;
+pub(crate) use resolver::SymlinkPolicy;
 pub use resolver::{
     AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, SplitPath,
     SplitPathError,

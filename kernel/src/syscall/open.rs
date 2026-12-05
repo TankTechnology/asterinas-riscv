@@ -11,7 +11,9 @@ use crate::{
         },
         vfs::{
             inode::HardLinkability,
-            path::{AT_FDCWD, EmptyPathStr, FsPath, LookupResult, PathResolver},
+            path::{
+                AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver, SymlinkPolicy,
+            },
         },
     },
     prelude::*,
@@ -23,6 +25,17 @@ pub fn sys_openat(
     path_addr: Vaddr,
     flags: u32,
     mode: u16,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    openat_with_policy(dirfd, path_addr, flags, mode, SymlinkPolicy::Follow, ctx)
+}
+
+pub(super) fn openat_with_policy(
+    dirfd: RawFileDesc,
+    path_addr: Vaddr,
+    flags: u32,
+    mode: u16,
+    policy: SymlinkPolicy,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
@@ -44,6 +57,7 @@ pub fn sys_openat(
             &fs_path,
             flags,
             InodeMode::from_bits_truncate(mask_mode),
+            policy,
         )
         .map_err(|err| match err.error() {
             Errno::EINTR => Error::new(Errno::ERESTARTSYS),
@@ -82,18 +96,15 @@ fn do_open(
     fs_path: &FsPath,
     flags: u32,
     mode: InodeMode,
+    policy: SymlinkPolicy,
 ) -> Result<Arc<dyn FileLike>> {
     let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
 
+    let lookup_res =
+        path_resolver.lookup_with_policy(fs_path, open_args.follow_tail_link(), policy)?;
     if open_args.is_tmpfile() {
-        return do_open_tmpfile(path_resolver, fs_path, &open_args);
+        return do_open_tmpfile(lookup_res.into_path()?, &open_args);
     }
-
-    let lookup_res = if open_args.follow_tail_link() {
-        path_resolver.lookup_unresolved(fs_path)?
-    } else {
-        path_resolver.lookup_unresolved_no_follow(fs_path)?
-    };
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
         LookupResult::Resolved(path) => Arc::new(path.open(open_args)?),
@@ -127,17 +138,7 @@ fn do_open(
     Ok(file_handle)
 }
 
-fn do_open_tmpfile(
-    path_resolver: &PathResolver,
-    fs_path: &FsPath,
-    open_args: &OpenArgs,
-) -> Result<Arc<dyn FileLike>> {
-    let dir_path = if open_args.follow_tail_link() {
-        path_resolver.lookup(fs_path)?
-    } else {
-        path_resolver.lookup_no_follow(fs_path)?
-    };
-
+fn do_open_tmpfile(dir_path: Path, open_args: &OpenArgs) -> Result<Arc<dyn FileLike>> {
     // `O_EXCL` with `O_TMPFILE` is allowed by Linux, but it prevents the tmpfile
     // from being linked later by `linkat(..., AT_EMPTY_PATH)`.
     // Reference: <https://man7.org/linux/man-pages/man2/open.2.html>.
