@@ -51,8 +51,13 @@ class LtpGuestRunnerTests(unittest.TestCase):
                 binaries / "broken-exec",
                 "#!/missing/interpreter\n",
             )
+            write_executable(
+                binaries / "partial",
+                "#!/bin/sh\necho 'TPASS: exercised'\necho 'TCONF: skipped'\n",
+            )
             manifest.write_text(
                 "mixed01 mixed\nempty01 empty\nbroken_exec01 broken-exec\n"
+                "partial01 partial\n"
             )
             subprocess.run(
                 [
@@ -72,19 +77,29 @@ class LtpGuestRunnerTests(unittest.TestCase):
                 text=True,
             )
 
+            retained_logs = directory / "retained"
+            environment = {**os.environ, "LTP_LOG_DIR": str(retained_logs)}
             result = subprocess.run(
                 [str(runner), str(manifest)],
                 check=True,
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env=environment,
             )
+            self.assertEqual(
+                (retained_logs / "partial01.log").read_text(),
+                "TPASS: exercised\nTCONF: skipped\n",
+            )
+            self.assertFalse(logs.exists())
 
         self.assertIn("[FAIL] mixed01", result.stdout)
         self.assertIn("[FAIL] empty01", result.stdout)
         self.assertIn("[FAIL] broken_exec01", result.stdout)
+        self.assertIn("[CONF] partial01", result.stdout)
+        self.assertIn("TCONF: skipped", result.stdout)
         self.assertIn(
-            "[summary] total=3 pass=0 fail=3 conf=0 crash=0 timeout=0",
+            "[summary] total=4 pass=0 fail=3 conf=1 crash=0 timeout=0",
             result.stdout,
         )
 

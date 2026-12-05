@@ -256,3 +256,9 @@ Historical results from another branch are provenance for the test selection,
 not the current baseline.
 Never copy their verdict counts into the tracked report;
 derive every reported number from the current run's `result.json`.
+
+
+The guest runner writes one log per test under `/tmp/ltp_logs`.
+Set `LTP_LOG_DIR` to an absolute path in the guest to retain the logs on
+mounted storage. A result with both `TPASS` and `TCONF` is counted as
+`CONF`. Errors and warnings keep failure precedence.

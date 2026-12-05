@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,49 +51,51 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int log_has_result(const char *path, const char *token) {
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    char buf[1024];
-    int found = 0;
-    while (fgets(buf, sizeof(buf), f)) {
-        char *cursor = buf;
-        while ((cursor = strstr(cursor, token))) {
-            char *after = cursor + strlen(token);
-            if ((cursor == buf || isspace((unsigned char)cursor[-1]))) {
-                while (isspace((unsigned char)*after))
-                    after++;
-                if (*after == ':') {
-                    found = 1;
-                    break;
-                }
-            }
-            cursor++;
+static int line_has_result(const char *line, const char *token) {
+    const char *cursor = line;
+    while ((cursor = strstr(cursor, token))) {
+        const char *after = cursor + strlen(token);
+        if (cursor == line || isspace((unsigned char)cursor[-1])) {
+            while (isspace((unsigned char)*after))
+                after++;
+            if (*after == ':')
+                return 1;
         }
-        if (found)
-            break;
+        cursor++;
     }
-    fclose(f);
-    return found;
+    return 0;
 }
 
 static int classify(const char *log_path, int status, int timed_out) {
+    FILE *log = fopen(log_path, "r");
+    if (!log)
+        return -1;
+
+    int failed = 0, passed = 0, skipped = 0;
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, log) >= 0) {
+        failed |= line_has_result(line, "TFAIL") || line_has_result(line, "TBROK") ||
+                  line_has_result(line, "TWARN");
+        passed |= line_has_result(line, "TPASS");
+        skipped |= line_has_result(line, "TCONF");
+    }
+    free(line);
+    int complete = feof(log) && !ferror(log);
+    fclose(log);
+    if (!complete)
+        return -1;
     if (timed_out)
         return R_TIMEOUT;
     if (WIFSIGNALED(status))
         return R_CRASH;
-    if (log_has_result(log_path, "TFAIL") ||
-        log_has_result(log_path, "TBROK") ||
-        log_has_result(log_path, "TWARN"))
-        return R_FAIL;
-    if (!WIFEXITED(status))
+    if (failed || !WIFEXITED(status))
         return R_FAIL;
     if (WEXITSTATUS(status) != 0)
-        return WEXITSTATUS(status) == 32 && log_has_result(log_path, "TCONF")
-                   ? R_CONF
-                   : R_FAIL;
-    return log_has_result(log_path, "TPASS") ? R_PASS : R_FAIL;
+        return WEXITSTATUS(status) == 32 && skipped ? R_CONF : R_FAIL;
+    if (skipped)
+        return R_CONF;
+    return passed ? R_PASS : R_FAIL;
 }
 
 static const char *verdict_name(int r) {
@@ -124,7 +127,13 @@ int main(int argc, char **argv) {
         snprintf(timeout_mul_buf, sizeof(timeout_mul_buf), "%s", mul);
     }
 
-    (void)mkdir(LOG_DIR, 0777);
+    const char *log_dir = getenv("LTP_LOG_DIR");
+    if (!log_dir || !*log_dir)
+        log_dir = LOG_DIR;
+    if (*log_dir != '/' || (mkdir(log_dir, 0700) < 0 && errno != EEXIST)) {
+        fprintf(stderr, "[BROK] cannot use log directory %s\n", log_dir);
+        return 2;
+    }
 
     FILE *f = fopen(manifest, "r");
     if (!f) {
@@ -157,13 +166,21 @@ int main(int argc, char **argv) {
         char binpath[256];
         snprintf(binpath, sizeof(binpath), "%s/%s", BIN_DIR, bin);
 
-        char log_path[256];
-        snprintf(log_path, sizeof(log_path), "%s/%s.log", LOG_DIR, tag);
+        char log_path[PATH_MAX];
+        int length = snprintf(log_path, sizeof(log_path), "%s/%s.log", log_dir, tag);
+        if (length < 0 || (size_t)length >= sizeof(log_path) || strchr(tag, '/')) {
+            fprintf(stderr, "[BROK] invalid case log path for %s\n", tag);
+            fclose(f);
+            return 2;
+        }
         printf("[RUN] %d %s\n", total + 1, tag);
         fflush(stdout);
         int logfd = open(log_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-        if (logfd < 0)
-            logfd = open("/dev/null", O_WRONLY);
+        if (logfd < 0) {
+            fprintf(stderr, "[BROK] cannot create %s: %s\n", log_path, strerror(errno));
+            fclose(f);
+            return 2;
+        }
 
         pid_t pid = fork();
         if (pid == 0) {
@@ -172,12 +189,10 @@ int main(int argc, char **argv) {
             (void)setpgid(0, 0);
             pid_t test = fork();
             if (test == 0) {
-                if (logfd >= 0) {
-                    (void)dup2(logfd, 1);
-                    (void)dup2(logfd, 2);
-                    if (logfd > 2)
-                        (void)close(logfd);
-                }
+                if (dup2(logfd, STDOUT_FILENO) < 0 || dup2(logfd, STDERR_FILENO) < 0)
+                    _exit(125);
+                if (logfd > STDERR_FILENO)
+                    (void)close(logfd);
                 char env_path[512];
                 snprintf(env_path, sizeof(env_path), "%s:%s", BIN_DIR,
                          "/usr/bin:/bin");
@@ -239,10 +254,14 @@ int main(int argc, char **argv) {
         // They remain in the supervisor's process group, so close that group
         // on every completion path before the next manifest entry starts.
         kill_test_group(pid);
-        if (logfd >= 0)
-            close(logfd);
+        close(logfd);
 
         int r = classify(log_path, status, timed_out);
+        if (r < 0) {
+            fprintf(stderr, "[BROK] cannot read complete log %s\n", log_path);
+            fclose(f);
+            return 2;
+        }
         total++;
         switch (r) {
         case R_PASS: pass++; break;
