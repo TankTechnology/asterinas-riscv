@@ -109,6 +109,7 @@ enum RootInitMode {
 struct RootInitConfig {
     enum RootInitMode mode;
     int root_filesystem_ext4;
+    int move_root;
     int debug_root_console;
     int debug_console_isolated;
     int volatile_home;
@@ -207,6 +208,7 @@ static int parse_root_init(int argc, char **argv,
 {
     config->mode = ROOT_INIT_INTERACTIVE;
     config->root_filesystem_ext4 = 0;
+    config->move_root = 0;
     config->debug_root_console = 0;
     config->debug_console_isolated = 0;
     config->volatile_home = 0;
@@ -224,6 +226,11 @@ static int parse_root_init(int argc, char **argv,
             selected_mode = ROOT_INIT_BASIC;
         } else if (strcmp(argv[index], "--root-init=probe-auto") == 0) {
             selected_mode = ROOT_INIT_PROBE_AUTO;
+        } else if (strcmp(argv[index], "--move-debian-root") == 0) {
+            if (config->move_root)
+                return -1;
+            config->move_root = 1;
+            continue;
         } else if (strcmp(argv[index], "--root-fs=ext4") == 0) {
             if (config->root_filesystem_ext4) {
                 return -1;
@@ -256,7 +263,7 @@ static int parse_root_init(int argc, char **argv,
         selector_seen = 1;
         config->mode = selected_mode;
     }
-    return (config->debug_root_console || config->volatile_home) &&
+    return (config->debug_root_console || config->volatile_home || config->move_root) &&
                    config->mode != ROOT_INIT_SYSTEMD
                ? -1
                : 0;
@@ -773,6 +780,17 @@ static int run_root_init_self_test(const char *case_name)
             config.debug_root_console) {
             return fail_self_test(case_name,
                                   "explicit interactive mode was rejected");
+        }
+    } else if (strcmp(case_name, "root-init-move-root") == 0) {
+        char *selected[] = { "init", "--root-init=systemd", "--move-debian-root" };
+        char *duplicate[] = { "init", "--move-debian-root", "--root-init=systemd",
+                              "--move-debian-root" };
+        char *interactive[] = { "init", "--move-debian-root" };
+        if (parse_root_init(2, systemd_argv, &config) != 0 || config.move_root ||
+            parse_root_init(3, selected, &config) != 0 || !config.move_root ||
+            parse_root_init(4, duplicate, &config) == 0 ||
+            parse_root_init(2, interactive, &config) == 0) {
+            return fail_self_test(case_name, "root move selection was incorrect");
         }
     } else if (strcmp(case_name, "root-init-systemd") == 0) {
         if (parse_root_init(2, systemd_argv, &config) != 0 ||
@@ -1298,7 +1316,14 @@ static int production_perform_handoff(void *context, enum HandoffStep step,
         result = ensure_directory("/newroot/sys/fs/cgroup");
         break;
     case HANDOFF_CHROOT:
-        result = chroot("/newroot");
+        if (production_context->root_init.move_root) {
+            if (chdir("/newroot") != 0 || mount(".", "/", NULL, MS_MOVE, NULL) != 0) {
+                return -1;
+            }
+            result = chroot(".");
+        } else {
+            result = chroot("/newroot");
+        }
         break;
     case HANDOFF_CHDIR:
         result = chdir("/");

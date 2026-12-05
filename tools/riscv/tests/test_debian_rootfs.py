@@ -1027,6 +1027,7 @@ class DebianStage1Tests(unittest.TestCase):
             "root-init-default-interactive",
             "root-init-explicit-interactive",
             "root-init-systemd",
+            "root-init-move-root",
             "root-init-systemd-debug-root",
             "root-init-systemd-debug-isolated-root",
             "root-init-probe",
