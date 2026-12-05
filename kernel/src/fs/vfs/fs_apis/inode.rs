@@ -539,6 +539,11 @@ pub trait Inode: Any + FileOps + Send + Sync {
         true
     }
 
+    /// Returns the next data or hole offset at or after `offset`.
+    fn seek_sparse(&self, _offset: usize, _data: bool) -> Result<usize> {
+        return_errno_with_message!(Errno::EINVAL, "sparse seeking is not supported");
+    }
+
     /// Returns the end position for [`SeekFrom::End`].
     ///
     /// [`SeekFrom::End`]: crate::fs::file::SeekFrom::End

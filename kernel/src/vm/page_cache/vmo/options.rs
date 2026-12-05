@@ -8,7 +8,7 @@ use align_ext::AlignExt;
 use ostd::mm::{FrameAllocOptions, Paddr, Segment};
 use xarray::XArray;
 
-use super::{Vmo, VmoFlags, WritableMappingStatus};
+use super::{TmpfsPagePool, TmpfsPages, Vmo, VmoFlags, WritableMappingStatus};
 use crate::{
     prelude::*,
     vm::{
@@ -103,6 +103,12 @@ impl VmoOptions {
         Ok(Arc::new(vmo))
     }
 
+    pub(in crate::vm::page_cache) fn alloc_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<Arc<Vmo>> {
+        let mut vmo = alloc_vmo(0, VmoFlags::RESIZABLE, None, None)?;
+        vmo.tmpfs = Some(TmpfsPages::new(pool));
+        Ok(Arc::new(vmo))
+    }
+
     /// Allocates a physically contiguous VMO wholly inside `paddr_range`.
     ///
     /// This is for devices whose DMA address registers cannot reach all RAM.
@@ -138,6 +144,7 @@ fn alloc_vmo(
         size: AtomicUsize::new(size),
         writable_mapping_status,
         rmap: Mutex::new(Rmap::new()),
+        tmpfs: None,
     })
 }
 

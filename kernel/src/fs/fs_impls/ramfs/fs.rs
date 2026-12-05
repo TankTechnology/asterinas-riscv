@@ -39,7 +39,7 @@ use crate::{
     process::{Gid, Uid, posix_thread::AsPosixThread},
     thread::Thread,
     time::clocks::RealTimeCoarseClock,
-    vm::page_cache::PageCache,
+    vm::page_cache::{PageCache, TmpfsPagePool},
 };
 
 /// A volatile file system whose data and metadata exists only in memory.
@@ -54,6 +54,8 @@ pub struct RamFs {
     inode_allocator: AtomicU64,
     /// FS event subscriber stats for this file system
     fs_event_subscriber_stats: FsEventSubscriberStats,
+    /// Shared memory quota of a mounted tmpfs instance.
+    tmpfs_pages: Option<Arc<TmpfsPagePool>>,
 }
 
 impl RamFs {
@@ -65,36 +67,63 @@ impl RamFs {
         Self::new_internal("rootfs")
     }
 
-    // TODO: Remove this tmpfs-specific constructor once `TmpFs` no longer
-    // aliases `RamFs`.
     pub fn new_tmpfs() -> Arc<Self> {
-        let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for tmpfs");
-        let sb = {
-            let mut super_block =
-                SuperBlock::new(TMPFS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
-            let max_blocks = tmpfs::default_max_blocks();
-            let max_inodes = tmpfs::default_max_inodes();
-            super_block.blocks = max_blocks;
-            super_block.bfree = max_blocks;
-            super_block.bavail = max_blocks;
-            super_block.files = max_inodes;
-            super_block.ffree = max_inodes;
-            super_block
-        };
-        // tmpfs defaults to a world-writable sticky root (Linux: 01777), so
-        // unprivileged users can create entries under it (e.g. `/tmp`).
-        Self::new_internal_with_sb(
-            "tmpfs",
-            anon_device_id,
-            sb,
+        Self::new_tmpfs_mount(
+            tmpfs::default_max_blocks(),
             mkmod!(a+rwx) | InodeMode::S_ISVTX,
+            (Uid::new_root(), Gid::new_root()),
         )
+    }
+
+    pub(in crate::fs) fn new_tmpfs_mount(
+        max_blocks: usize,
+        mode: InodeMode,
+        owner: (Uid, Gid),
+    ) -> Arc<Self> {
+        Self::new_tmpfs_with_limit(
+            max_blocks,
+            mode,
+            owner,
+            Some(TmpfsPagePool::new(max_blocks)),
+        )
+    }
+
+    pub(super) fn new_memfd_fs() -> Arc<Self> {
+        Self::new_tmpfs_with_limit(
+            0,
+            mkmod!(a+rwx) | InodeMode::S_ISVTX,
+            (Uid::new_root(), Gid::new_root()),
+            None,
+        )
+    }
+
+    fn new_tmpfs_with_limit(
+        max_blocks: usize,
+        mode: InodeMode,
+        owner: (Uid, Gid),
+        page_pool: Option<Arc<TmpfsPagePool>>,
+    ) -> Arc<Self> {
+        let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for tmpfs");
+        let mut sb = SuperBlock::new(TMPFS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
+        sb.blocks = max_blocks;
+        sb.bfree = max_blocks;
+        sb.bavail = max_blocks;
+        sb.files = tmpfs::default_max_inodes();
+        sb.ffree = sb.files;
+        Self::new_internal_with_sb("tmpfs", anon_device_id, sb, mode, owner, page_pool)
     }
 
     fn new_internal(name: &'static str) -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for ramfs");
         let sb = SuperBlock::new(RAMFS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
-        Self::new_internal_with_sb(name, anon_device_id, sb, mkmod!(a+rx, u+w))
+        Self::new_internal_with_sb(
+            name,
+            anon_device_id,
+            sb,
+            mkmod!(a+rx, u+w),
+            (Uid::new_root(), Gid::new_root()),
+            None,
+        )
     }
 
     fn new_internal_with_sb(
@@ -102,6 +131,8 @@ impl RamFs {
         anon_device_id: AnonDeviceId,
         sb: SuperBlock,
         root_mode: InodeMode,
+        owner: (Uid, Gid),
+        tmpfs_pages: Option<Arc<TmpfsPagePool>>,
     ) -> Arc<Self> {
         let root_dev_id = anon_device_id.id();
         Arc::new_cyclic(move |weak_fs| Self {
@@ -110,11 +141,7 @@ impl RamFs {
             sb,
             root: Arc::new_cyclic(|weak_root| RamInode {
                 inner: Inner::new_dir(weak_root.clone(), weak_root.clone()),
-                metadata: SpinLock::new(InodeMeta::new_dir(
-                    root_mode,
-                    Uid::new_root(),
-                    Gid::new_root(),
-                )),
+                metadata: SpinLock::new(InodeMeta::new_dir(root_mode, owner.0, owner.1)),
                 ino: ROOT_INO,
                 typ: InodeType::Dir,
                 this: weak_root.clone(),
@@ -126,6 +153,7 @@ impl RamFs {
             }),
             inode_allocator: AtomicU64::new(ROOT_INO + 1),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
+            tmpfs_pages,
         })
     }
 
@@ -149,7 +177,13 @@ impl FileSystem for RamFs {
     }
 
     fn sb(&self) -> SuperBlock {
-        self.sb.clone()
+        let mut sb = self.sb.clone();
+        if let Some(pages) = &self.tmpfs_pages {
+            let free = pages.free_pages();
+            sb.bfree = free;
+            sb.bavail = free;
+        }
+        sb
     }
 
     fn fs_event_subscriber_stats(&self) -> &FsEventSubscriberStats {
@@ -201,8 +235,12 @@ impl Inner {
         Self::Dir(RwLock::new(DirEntry::new(this, parent)))
     }
 
-    pub(self) fn new_file() -> Self {
-        Self::File(Mutex::new(PageCache::new_anon(0).unwrap()))
+    fn new_file(pool: Option<&Arc<TmpfsPagePool>>) -> Self {
+        let cache = match pool {
+            Some(pool) => PageCache::new_tmpfs(pool.clone()),
+            None => PageCache::new_anon(0),
+        };
+        Self::File(Mutex::new(cache.unwrap()))
     }
 
     pub(self) fn new_symlink() -> Self {
@@ -566,7 +604,7 @@ impl RamInode {
 
     fn new_file(fs: &Arc<RamFs>, mode: InodeMode, uid: Uid, gid: Gid) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: SpinLock::new(InodeMeta::new(mode, uid, gid)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -587,7 +625,7 @@ impl RamInode {
         hard_linkability: HardLinkability,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: SpinLock::new(InodeMeta::new_tmpfile(mode, uid, gid)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -727,14 +765,20 @@ impl FileOps for RamInode {
     ) -> Result<usize> {
         let read_len = match &self.inner {
             Inner::File(page_cache) => {
-                let (offset, read_len) = {
-                    let file_size = self.size();
-                    let start = file_size.min(offset);
-                    let end = file_size.min(offset + writer.avail());
-                    (start, end - start)
-                };
-                page_cache.lock().read(offset, writer)?;
-                read_len
+                let cache = page_cache.lock();
+                let read_len = self.size().saturating_sub(offset).min(writer.avail());
+                if read_len == 0 {
+                    return Ok(0);
+                }
+                let mut bounded_writer = writer.clone_exclusive();
+                bounded_writer.limit(read_len);
+                let result = cache.read(offset, &mut bounded_writer);
+                let copied = read_len - bounded_writer.avail();
+                writer.skip(copied);
+                if copied == 0 || cache.tmpfs_pages().is_none() {
+                    result?;
+                }
+                copied
             }
             _ => return_errno_with_message!(Errno::EISDIR, "read is not supported"),
         };
@@ -761,6 +805,24 @@ impl FileOps for RamInode {
                 let mut inode_meta = self.metadata.lock();
                 let file_size = inode_meta.size;
                 let write_len = reader.remain();
+                if write_len == 0 {
+                    return Ok(0);
+                }
+                if page_cache.tmpfs_pages().is_some() {
+                    checked_tmpfs_end(offset, write_len)?;
+                    drop(inode_meta);
+                    let written = page_cache.write_tmpfs(offset, reader)?;
+                    let mut inode_meta = self.metadata.lock();
+                    inode_meta.set_mtime(now);
+                    inode_meta.set_ctime(now);
+                    if written != 0 && offset + written > file_size {
+                        let end = offset + written;
+                        inode_meta.size = end;
+                        drop(inode_meta);
+                        page_cache.resize(end, file_size)?;
+                    }
+                    return Ok(written);
+                }
                 let new_size = offset + write_len;
                 let should_expand_size = new_size > file_size;
                 let new_size_aligned = new_size.align_up(BLOCK_SIZE);
@@ -824,7 +886,14 @@ impl Inode for RamInode {
         let page_cache = self.inner.as_file().unwrap().lock();
         let mut inode_meta = self.metadata.lock();
         let file_size = inode_meta.size;
+        if page_cache.tmpfs_pages().is_some() {
+            checked_tmpfs_end(new_size, 0)?;
+        }
         if file_size == new_size {
+            drop(inode_meta);
+            if page_cache.tmpfs_pages().is_some_and(|pages| pages != 0) {
+                page_cache.resize(new_size, file_size)?;
+            }
             return Ok(());
         }
         let now = now();
@@ -1298,12 +1367,19 @@ impl Inode for RamInode {
 
     fn metadata(&self) -> Result<Metadata> {
         let rdev = self.inner.device_id().unwrap_or(0);
+        let tmpfs_blocks = self
+            .inner
+            .as_file()
+            .and_then(|cache| cache.lock().tmpfs_pages());
         let inode_metadata = self.metadata.lock();
         Ok(Metadata {
             ino: self.ino as _,
             size: inode_metadata.size,
             optimal_block_size: BLOCK_SIZE,
-            nr_sectors_allocated: inode_metadata.nr_sectors_allocated(),
+            nr_sectors_allocated: tmpfs_blocks.map_or_else(
+                || inode_metadata.nr_sectors_allocated(),
+                |pages| pages * (PAGE_SIZE / SECTOR_SIZE),
+            ),
             last_access_at: inode_metadata.atime,
             last_modify_at: inode_metadata.mtime,
             last_meta_change_at: inode_metadata.ctime,
@@ -1327,6 +1403,39 @@ impl Inode for RamInode {
     }
 
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
+        if let Some(cache) = self.inner.as_file() {
+            let mut cache = cache.lock();
+            if cache.tmpfs_pages().is_some() {
+                let end = checked_tmpfs_end(offset, len)?;
+                match mode {
+                    FallocMode::Allocate | FallocMode::AllocateKeepSize => {
+                        cache.reserve_tmpfs(offset..end)?;
+                        let mut meta = self.metadata.lock();
+                        let old_size = meta.size;
+                        meta.set_ctime(now());
+                        if mode == FallocMode::Allocate && end > old_size {
+                            meta.size = end;
+                            meta.set_mtime(now());
+                            drop(meta);
+                            cache.resize(end, old_size)?;
+                        }
+                    }
+                    FallocMode::PunchHoleKeepSize => {
+                        cache.punch_tmpfs(offset..end);
+                        let mut meta = self.metadata.lock();
+                        let now = now();
+                        meta.set_ctime(now);
+                        meta.set_mtime(now);
+                    }
+                    _ => return_errno_with_message!(
+                        Errno::EOPNOTSUPP,
+                        "fallocate with the specified flags is not supported"
+                    ),
+                }
+                return Ok(());
+            }
+        }
+
         // The support for flags is consistent with Linux
         match mode {
             FallocMode::Allocate => {
@@ -1356,6 +1465,16 @@ impl Inode for RamInode {
                 );
             }
         }
+    }
+
+    fn seek_sparse(&self, offset: usize, data: bool) -> Result<usize> {
+        if let Some(cache) = self.inner.as_file() {
+            let cache = cache.lock();
+            if cache.tmpfs_pages().is_some() {
+                return cache.seek_tmpfs(offset, self.size(), data);
+            }
+        }
+        return_errno_with_message!(Errno::EINVAL, "sparse seeks are not supported");
     }
 
     fn extension(&self) -> &Extension {
@@ -1395,6 +1514,13 @@ impl Inode for RamInode {
         self.check_permission(Permission::MAY_WRITE)?;
         self.xattr.remove(name)
     }
+}
+
+fn checked_tmpfs_end(offset: usize, len: usize) -> Result<usize> {
+    offset
+        .checked_add(len)
+        .filter(|&end| end <= isize::MAX as usize)
+        .ok_or_else(|| Error::with_message(Errno::EFBIG, "the tmpfs file size is too large"))
 }
 
 /// Describes how a single entry slot of a directory changed during a rename,

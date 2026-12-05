@@ -329,6 +329,15 @@ impl<'a> VmarMapOptions<'a> {
             mappable => (mappable, path, vmo_offset),
         };
 
+        // Inspect the inode before taking the VMAR lock. A buffered
+        // user copy can hold the inode's cache lock while faulting here.
+        if let Some(Mappable::Vmo(vmo)) = &mappable
+            && let Some(ref path) = path
+            && let Some(page_cache) = path.inode().page_cache()
+        {
+            debug_assert!(Arc::ptr_eq(vmo, page_cache.as_vmo()));
+        }
+
         let mut inner = parent.inner.write();
 
         let new_mapping_lock_limit = inner.new_mapping_lock_limit(explicit_lock_limit);
@@ -414,16 +423,6 @@ impl<'a> VmarMapOptions<'a> {
         // Parse the `Mappable` and prepare the `MappedMemory`.
         let (mapped_mem, io_mem) = match mappable {
             Some(Mappable::Vmo(vmo)) => {
-                // For inode-backed files the mapped VMO must be the inode's page
-                // cache. Special files (e.g. the DRM char device) may map a
-                // standalone VMO that is not attached to any page cache, in which
-                // case the invariant does not apply.
-                if let Some(ref path) = path
-                    && let Some(page_cache) = path.inode().page_cache()
-                {
-                    debug_assert!(Arc::ptr_eq(&vmo, page_cache.as_vmo()));
-                }
-
                 let is_writable_tracked = if let Some(ref path) = path
                     && let Some(memfd_inode) = path.inode().downcast_ref::<MemfdInode>()
                     && is_shared

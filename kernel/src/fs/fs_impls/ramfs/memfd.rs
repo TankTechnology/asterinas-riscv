@@ -14,7 +14,7 @@ use super::fs::RamInode;
 use crate::{
     fs::{
         file::{AccessMode, InodeHandle, InodeMode, InodeType, StatusFlags, mkmod},
-        tmpfs::TmpFs,
+        ramfs::RamFs,
         vfs::{
             file_system::FileSystem,
             inode::{Extension, FallocMode, FileOps, Inode, Metadata},
@@ -322,10 +322,10 @@ struct MemfdTmpFs {
 
 impl MemfdTmpFs {
     // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/mm/shmem.c#L3828-L3850>
-    pub(self) fn singleton() -> &'static Arc<TmpFs> {
-        static MEMFD_TMPFS: Once<Arc<TmpFs>> = Once::new();
+    pub(self) fn singleton() -> &'static Arc<RamFs> {
+        static MEMFD_TMPFS: Once<Arc<RamFs>> = Once::new();
 
-        MEMFD_TMPFS.call_once(TmpFs::new_tmpfs)
+        MEMFD_TMPFS.call_once(|| RamFs::new_memfd_fs())
     }
 
     pub(self) fn new_path(memfd_inode: Arc<MemfdInode>) -> Path {

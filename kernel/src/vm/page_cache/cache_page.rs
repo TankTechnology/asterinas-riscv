@@ -186,6 +186,22 @@ pub trait CachePageExt: Sized {
         Ok(page)
     }
 
+    /// Allocates a zeroed tmpfs reservation that still counts as a sparse hole.
+    fn alloc_tmpfs_reservation() -> Result<CachePage> {
+        Ok(FrameAllocOptions::new()
+            .zeroed(true)
+            .alloc_frame_with(CachePageMeta::default())?)
+    }
+
+    /// Publishes a tmpfs reservation after it is written or mapped.
+    fn materialize_tmpfs_reservation(&self) {
+        if self.is_uninit() {
+            self.metadata()
+                .state
+                .store(PageState::UpToDate, Ordering::Release);
+        }
+    }
+
     /// Checks if the page is uninitialized.
     fn is_uninit(&self) -> bool {
         matches!(

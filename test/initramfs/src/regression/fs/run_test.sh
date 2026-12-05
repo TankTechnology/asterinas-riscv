@@ -167,6 +167,17 @@ echo "All mount bind file test passed."
 
 ./sync/sync
 
+test_tmpfs_capacity() (
+    mountpoint=$(mktemp -d /tmp/tmpfs-capacity.XXXXXX)
+    mounted=false
+    trap 'if "$mounted"; then umount "$mountpoint"; fi; rmdir "$mountpoint"' EXIT
+    mount -t tmpfs -o size=64k tmpfs "$mountpoint"
+    mounted=true
+    ./tmpfs/capacity "$mountpoint"
+)
+
+test_tmpfs_capacity
+
 ./tmpfile/tmpfile
 
 ./utimensat/utimensat

@@ -221,24 +221,14 @@ impl VmMapping {
         }
     }
 
-    /// Returns a reference to the VMO for reserve mappings.
-    ///
-    /// This method will return `Some(_)` if this mapping is shared and
-    /// VMO-backed.
-    //
-    // FIXME: According to Linux behavior, private mappings and COWed pages
-    // are also affected by file operations (e.g., truncation). So reverse
-    // mappings should also include them. We don't do this for now, as the
-    // man pages say that private mappings have unspecified behavior if the
-    // file content changes later on.
+    /// Returns the VMO whose reverse mappings are used by mounted tmpfs.
     pub(super) fn vmo_for_rmap(&self) -> Option<&Arc<Vmo>> {
-        match &self.mapped_mem {
-            MappedMemory::Vmo(vmo) if self.is_shared => Some(vmo.vmo()),
-            _ => None,
-        }
+        self.vmo()
+            .map(MappedVmo::vmo)
+            .filter(|vmo| vmo.is_mounted_tmpfs())
     }
 
-    /// Locks reserve mappings of [`Self::vmo_for_rmap`].
+    /// Locks the reverse mappings of [`Self::vmo_for_rmap`].
     pub(super) fn lock_rmap(&self) -> Option<MutexGuard<'_, Rmap>> {
         self.vmo_for_rmap().map(|vmo| vmo.rmap().lock())
     }
@@ -462,6 +452,7 @@ impl VmMapping {
         if !is_write
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
+            && self.vmo().is_none_or(|vmo| !vmo.vmo().is_mounted_tmpfs())
         {
             let res = self.handle_page_faults_around(
                 vm_space,
@@ -629,7 +620,17 @@ impl VmMapping {
                             let index = err.pending_index()?;
                             drop(cursor);
                             drop(preempt_guard);
-                            self.vmo().unwrap().commit_on(index)?;
+                            let vmo = self.vmo().unwrap();
+                            vmo.commit_on(index).map_err(|err| {
+                                if err.error() == Errno::ENOSPC && vmo.vmo().is_mounted_tmpfs() {
+                                    Error::with_message(
+                                        Errno::ENXIO,
+                                        "the tmpfs page limit is reached",
+                                    )
+                                } else {
+                                    err
+                                }
+                            })?;
                             continue 'retry;
                         }
                     };
@@ -677,12 +678,10 @@ impl VmMapping {
         };
 
         let page_offset = page_aligned_addr - self.map_to_addr;
-        if self.is_shared && page_offset >= vmo.valid_size() {
-            // Linux delivers SIGBUS when a shared file mapping accesses a page
-            // wholly beyond the backing object's current end.
+        if (self.is_shared || vmo.vmo().is_mounted_tmpfs()) && page_offset >= vmo.valid_size() {
             return Err(VmoCommitError::Err(Error::with_message(
                 Errno::ENXIO,
-                "the shared mapping page is beyond the backing object",
+                "the mapped page is beyond the backing object",
             )));
         }
         if !self.is_shared && page_offset >= vmo.valid_size() {

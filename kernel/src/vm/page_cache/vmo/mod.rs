@@ -40,8 +40,11 @@ use crate::{
 };
 
 mod options;
+mod tmpfs;
 
 pub use options::VmoOptions;
+pub(crate) use tmpfs::TmpfsPagePool;
+use tmpfs::TmpfsPages;
 
 static PAGECACHE_PROFILE: AtomicBool = AtomicBool::new(false);
 static PAGECACHE_READ_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -214,8 +217,10 @@ pub struct Vmo {
     // not have the knowledge to determine if they belong to memfd. We may want to enhance
     // `VmoOptions` to make VMOs aware of whether its writable mappings should be tracked.
     pub(super) writable_mapping_status: WritableMappingStatus,
-    /// Reserve mappings.
+    /// Reverse mappings.
     pub(super) rmap: Mutex<Rmap>,
+    /// Page charges for a mounted tmpfs file.
+    tmpfs: Option<TmpfsPages>,
 }
 
 impl Debug for Vmo {
@@ -336,6 +341,7 @@ impl Vmo {
     }
 
     fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
+        let _allocation = self.tmpfs.as_ref().map(TmpfsPages::lock_allocation);
         let mut locked_pages = self.pages.lock();
         if page_idx >= self.size().div_ceil(PAGE_SIZE) {
             return_errno_with_message!(Errno::EINVAL, "the offset is outside the VMO");
@@ -343,10 +349,16 @@ impl Vmo {
 
         let mut cursor = locked_pages.cursor_mut(page_idx as u64);
         if let Some(page) = cursor.load() {
+            if self.tmpfs.is_some() {
+                page.materialize_tmpfs_reservation();
+            }
             return Ok(page.clone());
         }
 
-        let new_page = CachePage::alloc_zero()?;
+        let new_page = match &self.tmpfs {
+            Some(pages) => pages.allocate()?,
+            None => CachePage::alloc_zero()?,
+        };
         cursor.store(new_page.clone());
         Ok(new_page)
     }
@@ -379,12 +391,18 @@ impl Vmo {
             return backed_vmo.try_commit_with_cursor(cursor, commit_mode);
         } else if let Some(page) = cursor.load() {
             let index = cursor.index() as usize;
+            if self.tmpfs.is_some() {
+                page.materialize_tmpfs_reservation();
+            }
             return Ok((index, page.clone()));
         }
 
-        // Need to commit. Only Anonymous VMOs can reach here, because VMOs
-        // with a backend will return `Err` if the page is not loaded.
         let index = cursor.index() as usize;
+        if self.tmpfs.is_some() {
+            // The caller must release its page-table cursor before a
+            // potentially sleeping allocation, just as for backend I/O.
+            return Err(VmoCommitError::NeedIo { index });
+        }
         let page = self.commit_on_anonymous(index)?;
         Ok((index, page))
     }
@@ -531,6 +549,9 @@ impl Vmo {
         let read_len = writer.avail().min(self.size().saturating_sub(offset));
         if read_len == 0 {
             return Ok(());
+        }
+        if self.tmpfs.is_some() {
+            return self.read_tmpfs(offset, read_len, writer);
         }
         let read_end = offset + read_len;
 

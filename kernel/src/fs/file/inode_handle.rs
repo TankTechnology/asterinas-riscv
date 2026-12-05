@@ -526,6 +526,15 @@ impl FileLike for InodeHandle {
         if !inode.type_().is_seekable() {
             return_errno_with_message!(Errno::ESPIPE, "seek is not supported");
         }
+        if let SeekFrom::Data(position) | SeekFrom::Hole(position) = pos {
+            let position = usize::try_from(position).map_err(|_| {
+                Error::with_message(Errno::EINVAL, "the file offset cannot be negative")
+            })?;
+            let mut offset = self.offset.lock();
+            let found = inode.seek_sparse(position, matches!(pos, SeekFrom::Data(_)))?;
+            *offset = found;
+            return Ok(found);
+        }
         do_seek_util(&self.offset, pos, inode.seek_end())
     }
 

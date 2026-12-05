@@ -13,6 +13,7 @@ SUBDIRS := \
 	quotactl \
 	readahead \
 	statx \
+	tmpfs \
 	symlink \
 	sync \
 	tmpfile \

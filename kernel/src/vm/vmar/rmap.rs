@@ -5,7 +5,7 @@ use core::ops::Range;
 
 use keyable_arc::KeyableWeak;
 use ostd::{
-    mm::{PAGE_SIZE, PageFlags, Vaddr, tlb::TlbFlushOp},
+    mm::{HasPaddr, PAGE_SIZE, Paddr, PageFlags, Vaddr, tlb::TlbFlushOp, vm_space::VmQueriedItem},
     task::disable_preempt,
 };
 
@@ -67,6 +67,49 @@ impl Rmap {
         if entries.is_empty() {
             map_entry.remove();
         }
+    }
+
+    /// Unmaps only the selected cache frames, preserving private COW copies.
+    ///
+    /// `pages` contains sorted byte offsets and physical addresses. Each VMAR
+    /// range retains the frames until its TLB flush completes.
+    pub(crate) fn unmap_evicted_pages(&mut self, pages: &[(usize, Paddr)]) {
+        if pages.is_empty() {
+            return;
+        }
+        self.entries.retain(|vmar, entries| {
+            let Some(vmar) = vmar.upgrade() else {
+                return false;
+            };
+            let mut rss_delta = RssDelta::new(&vmar);
+            for entry in entries {
+                let start = pages.partition_point(|(offset, _)| *offset < entry.offset);
+                let end = pages.partition_point(|(offset, _)| *offset < entry.offset + entry.size);
+                let pages = &pages[start..end];
+                let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+                    continue;
+                };
+                let addr_range = (entry.vaddr + (first.0 - entry.offset))
+                    ..(entry.vaddr + (last.0 - entry.offset) + PAGE_SIZE);
+                let guard = disable_preempt();
+                let mut cursor = vmar.vm_space().cursor_mut(&guard, &addr_range).unwrap();
+                let mut unmapped = 0;
+                for &(offset, paddr) in pages {
+                    cursor.jump(entry.vaddr + (offset - entry.offset)).unwrap();
+                    if matches!(cursor.query().unwrap().1,
+                        Some(VmQueriedItem::MappedRam { frame, .. }) if frame.paddr() == paddr)
+                    {
+                        unmapped += cursor.unmap(PAGE_SIZE);
+                    }
+                }
+                if unmapped != 0 {
+                    rss_delta.add(RssType::File, -(unmapped as isize));
+                    cursor.flusher().dispatch_tlb_flush();
+                    cursor.flusher().sync_tlb_flush();
+                }
+            }
+            true
+        });
     }
 
     /// Iterates over all reverse mappings and unmaps the given offset range.

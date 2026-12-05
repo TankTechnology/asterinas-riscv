@@ -96,6 +96,7 @@ mod tests;
 mod vmo;
 
 pub use cache_page::{CachePage, CachePageExt, CachePageMeta, LockedCachePage};
+pub(crate) use vmo::TmpfsPagePool;
 pub use vmo::{Vmo, VmoCommitError, VmoFlags, VmoOptions, WritableMappingStatus};
 
 /// The page cache for a file-like object.
@@ -141,6 +142,31 @@ impl PageCache {
     /// bytes.
     pub fn new_anon(size: usize) -> Result<Self> {
         Ok(Self::from(VmoOptions::new_anon(size).alloc()?))
+    }
+
+    pub(crate) fn new_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<Self> {
+        Ok(Self(VmoOptions::alloc_tmpfs(pool)?))
+    }
+
+    /// Returns the actual number of data pages for a mounted tmpfs file.
+    pub(crate) fn tmpfs_pages(&self) -> Option<usize> {
+        self.0.tmpfs_page_count()
+    }
+
+    pub(crate) fn write_tmpfs(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+        self.0.write_tmpfs(offset, reader)
+    }
+
+    pub(crate) fn reserve_tmpfs(&self, range: Range<usize>) -> Result<()> {
+        self.0.reserve_tmpfs(range)
+    }
+
+    pub(crate) fn punch_tmpfs(&self, range: Range<usize>) {
+        self.0.punch_tmpfs(range)
+    }
+
+    pub(crate) fn seek_tmpfs(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.0.seek_tmpfs(offset, eof, data)
     }
 
     /// Returns the wrapped [`Vmo`].
@@ -225,6 +251,10 @@ impl PageCache {
     pub fn resize(&self, new_file_size: usize, old_file_size: usize) -> Result<()> {
         let vmo = &self.0;
         assert!(vmo.flags.contains(VmoFlags::RESIZABLE));
+
+        if vmo.tmpfs_page_count().is_some() {
+            return vmo.resize_tmpfs(new_file_size, old_file_size);
+        }
 
         if new_file_size < old_file_size && !new_file_size.is_multiple_of(PAGE_SIZE) {
             let fill_zero_end = old_file_size.min(new_file_size.align_up(PAGE_SIZE));
