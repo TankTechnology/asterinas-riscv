@@ -88,6 +88,7 @@ use super::{
     mount_setattr::sys_mount_setattr,
     move_mount::sys_move_mount,
     mprotect::sys_mprotect,
+    mq::{sys_mq_getsetattr, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink},
     mremap::sys_mremap,
     msync::sys_msync,
     munmap::sys_munmap,
@@ -401,6 +402,11 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_EPOLL_CTL = 233        => sys_epoll_ctl(args[..4]);
     SYS_TGKILL = 234           => sys_tgkill(args[..3]);
     SYS_UTIMES = 235           => sys_utimes(args[..2]);
+    SYS_MQ_OPEN = 240 => sys_mq_open(args[..4]);
+    SYS_MQ_UNLINK = 241 => sys_mq_unlink(args[..1]);
+    SYS_MQ_TIMEDSEND = 242 => sys_mq_timedsend(args[..5]);
+    SYS_MQ_TIMEDRECEIVE = 243 => sys_mq_timedreceive(args[..5]);
+    SYS_MQ_GETSETATTR = 245 => sys_mq_getsetattr(args[..3]);
     SYS_WAITID = 247           => sys_waitid(args[..5]);
     SYS_IOPRIO_SET = 251       => sys_ioprio_set(args[..3]);
     SYS_IOPRIO_GET = 252       => sys_ioprio_get(args[..2]);

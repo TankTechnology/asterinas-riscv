@@ -3,8 +3,7 @@
 //! Defines the IPC namespace abstraction.
 //!
 //! An IPC namespace isolates System V IPC resources from other namespaces.
-//! It currently manages semaphore sets and shared memory, while message queues
-//! remain to be added.
+//! It manages semaphore sets, shared memory and named POSIX message queues.
 //!
 //! Each namespace stores its semaphore sets in a per-namespace map keyed by
 //! IPC key and uses a dedicated ID allocator to assign semaphore identifiers.
@@ -15,6 +14,7 @@ use spin::Once;
 use super::{
     IPC_PRIVATE, IpcFlags, IpcId, IpcKey,
     ipc_ids::IpcIds,
+    posix_queue::QueueNames,
     semaphore::system_v::{
         PermissionMode,
         sem_set::{SEMMNI, SemaphoreSet, SemidDs},
@@ -56,6 +56,7 @@ pub struct IpcNamespace {
     shm_keys: RwMutex<BTreeMap<IpcKey, IpcId>>,
     /// Attachments of shared memory segments, keyed by `(pid, address)`.
     shm_attachments: RwMutex<BTreeMap<(Pid, Vaddr), IpcId>>,
+    posix_queues: QueueNames,
     /// Owner user namespace.
     owner: Arc<UserNamespace>,
     /// Stashed dentry for nsfs.
@@ -93,9 +94,20 @@ impl IpcNamespace {
             shm_ids,
             shm_keys: RwMutex::new(BTreeMap::new()),
             shm_attachments: RwMutex::new(BTreeMap::new()),
+            posix_queues: QueueNames::new(),
             owner,
             stashed_dentry,
         })
+    }
+
+    pub(crate) fn sysctl_owner(&self) -> crate::process::Uid {
+        self.owner
+            .make_kuid(0)
+            .unwrap_or(crate::process::Uid::new_root())
+    }
+
+    pub(crate) fn posix_queues(&self) -> &QueueNames {
+        &self.posix_queues
     }
 
     /// Clones a new IPC namespace from `self`.

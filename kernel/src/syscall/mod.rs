@@ -351,6 +351,7 @@ mod mount;
 mod mount_setattr;
 mod move_mount;
 mod mprotect;
+mod mq;
 mod mremap;
 mod msync;
 mod munmap;

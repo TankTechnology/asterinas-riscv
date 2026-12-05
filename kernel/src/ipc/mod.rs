@@ -9,6 +9,7 @@ use crate::{
 
 mod ipc_ids;
 mod ipc_ns;
+pub(crate) mod posix_queue;
 pub mod semaphore;
 pub mod shared_memory;
 
