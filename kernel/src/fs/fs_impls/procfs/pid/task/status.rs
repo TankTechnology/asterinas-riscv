@@ -10,7 +10,10 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    process::posix_thread::{AsPosixThread, SleepingState},
+    process::{
+        PidNamespace,
+        posix_thread::{AsPosixThread, SleepingState},
+    },
     thread::Thread,
     vm::vmar::RssType,
 };
@@ -62,24 +65,31 @@ use crate::{
 /// - Mems_allowed_list: List of memory nodes allowed for this process.
 /// - voluntary_ctxt_switches: Number of voluntary context switches.
 /// - nonvoluntary_ctxt_switches: Number of nonvoluntary context switches.
-pub struct StatusFileOps(TidDirOps);
+pub struct StatusFileOps {
+    task: TidDirOps,
+    pid_ns: Arc<PidNamespace>,
+}
 
 impl StatusFileOps {
     pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3326>
-        ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r))
+        let this = Self {
+            task: dir.clone(),
+            pid_ns: crate::fs::procfs::mount_pid_ns(&parent),
+        };
+        ProcFile::new(this, parent, mkmod!(a+r))
     }
 }
 
 impl ProcFileOps for StatusFileOps {
     fn owner_thread(&self) -> Option<Arc<Thread>> {
-        self.0.thread()
+        self.task.thread()
     }
 
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
 
-        let Some((thread, process)) = self.0.thread_and_process() else {
+        let Some((thread, process)) = self.task.thread_and_process() else {
             return_errno_with_message!(Errno::ESRCH, "the thread or the process does not exist");
         };
         let posix_thread = thread.as_posix_thread().unwrap();
@@ -111,26 +121,16 @@ impl ProcFileOps for StatusFileOps {
         };
         writeln!(printer, "State:\t{}", state)?;
 
-        // PID-related fields are reported in the reading process's PID
-        // namespace, as in Linux.
-        let reader_ns = current_thread!()
-            .as_posix_thread()
-            .unwrap()
-            .process()
-            .pid_ns()
-            .clone();
+        // The proc mount determines the namespace of its reported IDs.
         let vpid_of =
-            |process: &Arc<crate::process::Process>| process.pid_in_ns(&reader_ns).unwrap_or(0);
-
+            |process: &Arc<crate::process::Process>| process.pid_in_ns(&self.pid_ns).unwrap_or(0);
         writeln!(printer, "Tgid:\t{}", vpid_of(&process))?;
         writeln!(
             printer,
             "Pid:\t{}",
-            if posix_thread.tid() == process.pid() {
-                vpid_of(&process)
-            } else {
-                posix_thread.tid()
-            }
+            posix_thread
+                .proc_tid_in(&process, &self.pid_ns)
+                .unwrap_or(0)
         )?;
         writeln!(
             printer,
@@ -148,26 +148,33 @@ impl ProcFileOps for StatusFileOps {
             "TracerPid:\t{}",
             posix_thread
                 .tracer()
-                .map(|tracer| tracer.as_posix_thread().unwrap().tid())
+                .and_then(|tracer| {
+                    let tracer = tracer.as_posix_thread().unwrap();
+                    tracer
+                        .weak_process()
+                        .upgrade()
+                        .and_then(|process| tracer.proc_tid_in(&process, &self.pid_ns))
+                })
                 .unwrap_or(0)
         )?;
-
-        // `NSpid` lists the process's virtual PID in every PID namespace
-        // from the outermost ancestor (that is visible to the reader) down
-        // to the process's own namespace, as in Linux.
-        let mut ns_pids: Vec<u32> = process
-            .ns_vpids()
-            .iter()
-            .filter(|(ns, _)| ns.is_same_or_descendant_of(&reader_ns))
-            .map(|(_, vpid)| *vpid)
-            .collect();
-        ns_pids.reverse();
-        let ns_pids_str = ns_pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join("\t");
-        writeln!(printer, "NSpid:\t{}", ns_pids_str)?;
+        let levels = || {
+            process
+                .ns_vpids()
+                .iter()
+                .rev()
+                .filter(|(ns, _)| ns.is_same_or_descendant_of(&self.pid_ns))
+        };
+        write!(printer, "NStgid:")?;
+        for (_, vpid) in levels() {
+            write!(printer, "\t{vpid}")?;
+        }
+        writeln!(printer)?;
+        write!(printer, "NSpid:")?;
+        for (namespace, _) in levels() {
+            let tid = posix_thread.proc_tid_in(&process, namespace).unwrap_or(0);
+            write!(printer, "\t{tid}")?;
+        }
+        writeln!(printer)?;
 
         writeln!(
             printer,

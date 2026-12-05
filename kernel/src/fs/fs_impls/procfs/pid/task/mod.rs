@@ -26,7 +26,7 @@ use crate::{
         vfs::inode::{Inode, RevalidationPolicy},
     },
     prelude::*,
-    process::{Process, pid_table, pid_table::PidEntry, posix_thread::AsPosixThread},
+    process::{PidNamespace, Process, pid_table, pid_table::PidEntry, posix_thread::AsPosixThread},
     thread::{Thread, Tid},
 };
 
@@ -56,16 +56,23 @@ mod timens_offsets;
 mod uid_map;
 
 /// Represents the inode at `/proc/[pid]/task`.
-pub struct TaskDirOps(Arc<PidEntry>);
+pub struct TaskDirOps {
+    pid_entry: Arc<PidEntry>,
+    pid_ns: Arc<PidNamespace>,
+}
 
 impl TaskDirOps {
     pub fn new_inode(dir: &PidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3316>
-        ProcDir::new(Self(dir.pid_entry().clone()), parent, mkmod!(a+rx))
+        let this = Self {
+            pid_entry: dir.pid_entry().clone(),
+            pid_ns: crate::fs::procfs::mount_pid_ns(&parent),
+        };
+        ProcDir::new(this, parent, mkmod!(a+rx))
     }
 
     fn process(&self) -> Option<Arc<Process>> {
-        self.0.process_of_thread()
+        self.pid_entry.process_of_thread()
     }
 }
 
@@ -213,11 +220,11 @@ impl ProcDirOps for TaskDirOps {
     }
 
     fn owner_thread(&self) -> Option<Arc<Thread>> {
-        self.0.thread()
+        self.pid_entry.thread()
     }
 
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        let Ok(tid) = name.parse::<Tid>() else {
+        let Ok(visible_tid) = name.parse::<Tid>() else {
             return_errno_with_message!(Errno::ENOENT, "the name is not a valid TID");
         };
 
@@ -239,17 +246,19 @@ impl ProcDirOps for TaskDirOps {
 
         let pid_table = pid_table::pid_table_mut();
 
-        let contains_tid = process
-            .tasks()
-            .lock()
-            .as_slice()
-            .iter()
-            .any(|task| task.as_posix_thread().unwrap().tid() == tid);
-        if !contains_tid {
-            return_errno_with_message!(Errno::ENOENT, "the thread does not exist");
-        }
-
-        let Some(pid_entry) = pid_table.get_entry(tid) else {
+        let tid = if process.pid_in_ns(&self.pid_ns) == Some(visible_tid) {
+            Some(process.pid())
+        } else {
+            process
+                .tasks()
+                .lock()
+                .as_slice()
+                .iter()
+                .map(|task| task.as_posix_thread().unwrap())
+                .find(|thread| thread.proc_tid_in(&process, &self.pid_ns) == Some(visible_tid))
+                .map(|thread| thread.tid())
+        };
+        let Some(pid_entry) = tid.and_then(|tid| pid_table.get_entry(tid)) else {
             return_errno_with_message!(Errno::ENOENT, "the thread does not exist");
         };
 
@@ -273,7 +282,12 @@ impl ProcDirOps for TaskDirOps {
             .lock()
             .as_slice()
             .iter()
-            .filter_map(|task| usize::try_from(task.as_posix_thread().unwrap().tid()).ok())
+            .filter_map(|task| {
+                task.as_posix_thread()
+                    .unwrap()
+                    .proc_tid_in(&process, &self.pid_ns)
+                    .map(|tid| tid as usize)
+            })
             .collect::<Vec<_>>();
 
         visit_readdir_entries(
@@ -313,11 +327,11 @@ impl ProcDirOps for TaskDirOps {
             return true;
         };
 
-        process
-            .tasks()
-            .lock()
-            .as_slice()
-            .iter()
-            .all(|task| task.as_posix_thread().unwrap().tid() != tid)
+        process.tasks().lock().as_slice().iter().all(|task| {
+            task.as_posix_thread()
+                .unwrap()
+                .proc_tid_in(&process, &self.pid_ns)
+                != Some(tid)
+        })
     }
 }

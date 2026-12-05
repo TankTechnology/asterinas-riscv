@@ -12,7 +12,7 @@ use crate::{
     process::{PidNamespace, posix_thread::AsPosixThread},
 };
 
-/// Represents the inode at `/proc/self-thread`.
+/// Represents the inode at `/proc/thread-self`.
 pub(super) struct ThreadSelfSymOps(Arc<PidNamespace>);
 
 impl ThreadSelfSymOps {
@@ -24,8 +24,13 @@ impl ThreadSelfSymOps {
 
 impl ProcSymOps for ThreadSelfSymOps {
     fn read_link(&self) -> Result<SymbolicLink> {
-        let pid = current!().pid_in_ns(&self.0).ok_or(Errno::ENOENT)?;
-        let tid = current_thread!().as_posix_thread().unwrap().tid();
+        let process = current!();
+        let pid = process.pid_in_ns(&self.0).ok_or(Errno::ENOENT)?;
+        let tid = current_thread!()
+            .as_posix_thread()
+            .unwrap()
+            .proc_tid_in(&process, &self.0)
+            .ok_or(Errno::ENOENT)?;
         Ok(SymbolicLink::Plain(format!("{}/task/{}", pid, tid)))
     }
 }

@@ -233,6 +233,22 @@ impl PosixThread {
         self.process.upgrade().unwrap()
     }
 
+    /// Returns the task ID exposed by the specified procfs PID namespace.
+    pub(crate) fn proc_tid_in(
+        &self,
+        process: &Process,
+        namespace: &Arc<crate::process::PidNamespace>,
+    ) -> Option<Tid> {
+        let vpid = process.pid_in_ns(namespace)?;
+        // Thread group leaders use the process's namespace-local ID.
+        // Nonleaders still use the kernel TID until that allocator is virtualized.
+        Some(if self.tid() == process.pid() {
+            vpid
+        } else {
+            self.tid()
+        })
+    }
+
     pub fn weak_process(&self) -> &Weak<Process> {
         &self.process
     }
