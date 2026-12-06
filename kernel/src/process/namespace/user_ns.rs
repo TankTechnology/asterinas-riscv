@@ -267,6 +267,12 @@ impl UserNamespace {
         *self.setgroups_denied.lock()
     }
 
+    /// Whether supplementary groups may be changed in this namespace.
+    pub fn may_setgroups(&self) -> bool {
+        let map = self.gid_map.lock();
+        map.is_written() && !self.is_setgroups_denied()
+    }
+
     /// Denies `setgroups` in this namespace.
     ///
     /// Fails with `EPERM` if the GID map has already been written, matching

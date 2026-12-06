@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The userspace control plane for a bounded subset of eBPF maps.
+//! The userspace control plane for a bounded subset of eBPF.
+
+mod program;
+pub(crate) use program::run as run_programs;
 
 use core::{
     fmt::Display,
@@ -53,9 +56,12 @@ const MAX_TOTAL_MAP_BYTES: usize = 32 << 20;
 static MAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallReturn> {
+    use program::{PROG_LOAD, RAW_TRACEPOINT_OPEN};
+
     if !matches!(
         cmd,
         MAP_CREATE | MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY
+            | PROG_LOAD | RAW_TRACEPOINT_OPEN
     ) {
         return_errno_with_message!(Errno::ENOSYS, "unsupported bpf command");
     }
@@ -64,6 +70,9 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
         ctx.posix_thread,
         CapSet::SYS_ADMIN,
     ))?;
+    if matches!(cmd, PROG_LOAD | RAW_TRACEPOINT_OPEN) {
+        return program::command(cmd, attr, size, ctx).map(SyscallReturn::Return);
+    }
     if cmd == MAP_CREATE {
         let attr = read_attr::<MAP_CREATE, 20>(ctx, attr, size)?;
         if u32_at(&attr, 16) != 0 {

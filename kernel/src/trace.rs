@@ -112,10 +112,14 @@ fn init_rings() -> Result<()> {
 }
 
 pub(crate) fn syscall_enter(ctx: &Context, number: u64) {
+    crate::syscall::run_trace_programs(SyscallEvent::Enter, number, ctx);
     record(SyscallEvent::Enter, ctx, number, None);
 }
 
 pub(crate) fn syscall_exit(ctx: &Context, number: u64, outcome: Outcome) {
+    if let Some(result) = outcome.result() {
+        crate::syscall::run_trace_programs(SyscallEvent::Exit, result as u64, ctx);
+    }
     record(SyscallEvent::Exit, ctx, number, Some(outcome));
 }
 
