@@ -144,7 +144,7 @@ fn do_sys_mmap(
             {
                 return_errno_with_message!(Errno::EACCES, "the file is not opened readable");
             }
-            if option.typ() == MMapType::Shared && !access_mode.is_writable() {
+            if option.typ().is_shared() && !access_mode.is_writable() {
                 if vm_perms.contains(VmPerms::WRITE) {
                     return_errno_with_message!(Errno::EACCES, "the file is not opened writable");
                 }

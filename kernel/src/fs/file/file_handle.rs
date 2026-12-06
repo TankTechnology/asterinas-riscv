@@ -440,6 +440,8 @@ pub enum Mappable {
     Vmo(Arc<Vmo>),
     /// An MMIO region.
     IoMem(IoMem),
+    /// Firmware framebuffer with independently writable scanout aliases.
+    Framebuffer(Arc<aster_framebuffer::framebuffer::FrameBuffer>),
     /// Anonymous zero-filled memory.
     ///
     /// Private mappings use normal anonymous copy-on-write memory. Each shared

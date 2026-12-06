@@ -237,13 +237,13 @@ impl VmMapping {
     pub fn rss_type(&self) -> RssType {
         match &self.mapped_mem {
             MappedMemory::Anonymous => RssType::Anon,
-            MappedMemory::Vmo(_) | MappedMemory::Device => RssType::File,
+            MappedMemory::Vmo(_) | MappedMemory::Device(_) => RssType::File,
         }
     }
 
     /// Returns whether this mapping is backed by device I/O memory.
     pub fn is_device(&self) -> bool {
-        matches!(&self.mapped_mem, MappedMemory::Device)
+        matches!(&self.mapped_mem, MappedMemory::Device(_))
     }
 
     /// Returns the shared futex backing identity for the address if available.
@@ -255,7 +255,7 @@ impl VmMapping {
         let mapped_vmo = match &self.mapped_mem {
             MappedMemory::Vmo(mapped_vmo) => mapped_vmo,
             MappedMemory::Anonymous => return Ok(None),
-            MappedMemory::Device => {
+            MappedMemory::Device(_) => {
                 return_errno_with_message!(
                     Errno::EFAULT,
                     "shared futexes on device mappings are not supported"
@@ -273,7 +273,7 @@ impl VmMapping {
     /// Device mappings cannot be expanded as they represent fixed-size MMIO
     /// regions.
     pub(super) fn can_expand(&self) -> bool {
-        !matches!(self.mapped_mem, MappedMemory::Device)
+        !matches!(self.mapped_mem, MappedMemory::Device(_))
     }
 
     /// Returns whether this anonymous mapping may grow towards lower addresses.
@@ -291,7 +291,7 @@ impl VmMapping {
     /// In debug builds, this method panics if the mapping is not a device
     /// memory mapping.
     pub(super) fn populate_device(&self, vm_space: &VmSpace, io_mem: IoMem, vmo_offset: usize) {
-        debug_assert!(matches!(self.mapped_mem, MappedMemory::Device));
+        debug_assert!(matches!(self.mapped_mem, MappedMemory::Device(_)));
 
         let preempt_guard = disable_preempt();
         let map_range = self.map_to_addr..self.map_to_addr + self.map_size.get();
@@ -668,7 +668,7 @@ impl VmMapping {
                 // Anonymous mapping. Allocate a new frame.
                 return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
             }
-            MappedMemory::Device => {
+            MappedMemory::Device(_) => {
                 // Device memory is populated when the memory mapping is created.
                 return Err(VmoCommitError::Err(Error::with_message(
                     Errno::EFAULT,
@@ -1124,7 +1124,7 @@ pub(super) enum MappedMemory {
     ///
     /// These pages are associated with special files (typically device memory). They are populated
     /// when the memory mapping is created via mmap, instead of occurring at page faults.
-    Device,
+    Device(Option<Arc<aster_framebuffer::framebuffer::FramebufferWriter>>),
 }
 
 impl MappedMemory {
@@ -1133,7 +1133,7 @@ impl MappedMemory {
         match self {
             MappedMemory::Anonymous => MappedMemory::Anonymous,
             MappedMemory::Vmo(v) => MappedMemory::Vmo(v.dup()),
-            MappedMemory::Device => MappedMemory::Device,
+            MappedMemory::Device(writer) => MappedMemory::Device(writer.clone()),
         }
     }
 
@@ -1153,7 +1153,7 @@ impl MappedMemory {
                     .expect("mapped VMO offset should not overflow");
                 MappedMemory::Vmo(vmo.dup_at_offset(new_offset))
             }
-            MappedMemory::Device => MappedMemory::Device,
+            MappedMemory::Device(writer) => MappedMemory::Device(writer.clone()),
         }
     }
 }

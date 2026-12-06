@@ -504,9 +504,7 @@ impl PerOpenFileOps for FbHandle {
     }
 
     fn mappable(&self) -> Result<Mappable> {
-        self.framebuffer.disable_scanout_history_for_mapping();
-        let iomem = self.framebuffer.io_mem();
-        Ok(Mappable::IoMem(iomem.clone()))
+        Ok(Mappable::Framebuffer(self.framebuffer.clone()))
     }
 
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {

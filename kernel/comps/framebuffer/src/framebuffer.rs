@@ -32,20 +32,20 @@ pub struct FrameBuffer {
     line_size: usize,
     pixel_format: PixelFormat,
     cmap: Mutex<FbCmap>,
-    scanout_access: Option<SpinLock<ScanoutAccess>>,
+    scanout_access: Option<Arc<SpinLock<ScanoutAccess>>>,
 }
 
 #[derive(Debug, Default)]
 struct ScanoutAccess {
     generation: u64,
     writers: usize,
-    untracked_mapping: bool,
 }
 
 /// Records a framebuffer write outside DRM scanout.
-pub struct FramebufferWriter<'a>(&'a SpinLock<ScanoutAccess>);
+#[derive(Debug)]
+pub struct FramebufferWriter(Arc<SpinLock<ScanoutAccess>>);
 
-impl Drop for FramebufferWriter<'_> {
+impl Drop for FramebufferWriter {
     fn drop(&mut self) {
         self.0.disable_irq().lock().writers -= 1;
     }
@@ -168,7 +168,7 @@ pub(crate) fn init() {
                 .split_whitespace()
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "asterinas.scanout_diff=1")
-                .then(|| SpinLock::new(ScanoutAccess::default())),
+                .then(|| Arc::new(SpinLock::new(ScanoutAccess::default()))),
         }
     };
 
@@ -215,25 +215,18 @@ impl FrameBuffer {
     }
 
     /// Starts a console or fbdev write that can invalidate DRM's pixel history.
-    pub fn external_writer(&self) -> Option<FramebufferWriter<'_>> {
+    pub fn external_writer(&self) -> Option<FramebufferWriter> {
         let access = self.scanout_access.as_ref()?;
         let mut state = access.disable_irq().lock();
         state.generation = state.generation.wrapping_add(1);
         state.writers += 1;
-        Some(FramebufferWriter(access))
-    }
-
-    /// Disables pixel comparison when raw fbdev mappings can outlive the fd.
-    pub fn disable_scanout_history_for_mapping(&self) {
-        if let Some(access) = &self.scanout_access {
-            access.disable_irq().lock().untracked_mapping = true;
-        }
+        Some(FramebufferWriter(access.clone()))
     }
 
     /// Returns the current pixel history generation, if scanout can track it.
     pub fn scanout_generation(&self) -> Option<u64> {
         let state = self.scanout_access.as_ref()?.disable_irq().lock();
-        (!state.untracked_mapping && state.writers == 0).then_some(state.generation)
+        (state.writers == 0).then_some(state.generation)
     }
 
     /// Returns the pixel format of the framebuffer.
