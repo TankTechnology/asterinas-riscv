@@ -9,9 +9,8 @@ use aster_systree::{
 };
 use aster_util::printer::VmPrinter;
 use inherit_methods_macro::inherit_methods;
-use ostd::cpu::num_cpus;
 
-use super::tty;
+use super::{cpu_sysfs, tty};
 use crate::prelude::*;
 
 const FRAMEBUFFER_SUBSYSTEM_TARGET: &str = "../../../../bus/platform";
@@ -40,7 +39,7 @@ pub(super) fn init_in_first_process() -> Result<()> {
     root.add_child(bus_node as Arc<dyn SysObj>)?;
     let devices_node = AttrLessSysNode::new("devices");
     let system_node = AttrLessSysNode::new("system");
-    system_node.add_child(CpuSysNode::new() as Arc<dyn SysObj>)?;
+    system_node.add_child(cpu_sysfs::build()?)?;
     devices_node.add_child(system_node as Arc<dyn SysObj>)?;
     root.add_child(devices_node as Arc<dyn SysObj>)?;
     let drm_device = DrmSysDevice {
@@ -282,48 +281,6 @@ inherit_sys_branch_node!(DevSysNode, fields, {
 
         let mut printer = VmPrinter::new_skip(writer, offset);
         write!(printer, "{}", self.uevent)?;
-        Ok(printer.bytes_written())
-    }
-
-    fn perms(&self) -> SysPerms {
-        SysPerms::DEFAULT_RO_PERMS
-    }
-});
-
-#[derive(Debug)]
-struct CpuSysNode {
-    fields: NormalNodeFields<Self>,
-}
-
-impl CpuSysNode {
-    fn new() -> Arc<Self> {
-        let mut builder = SysAttrSetBuilder::new();
-        builder.add(SysStr::from("possible"), SysPerms::DEFAULT_RO_ATTR_PERMS);
-        let attrs = builder
-            .build()
-            .expect("failed to build CPU sysfs attributes");
-        Arc::new_cyclic(|weak_self| Self {
-            fields: NormalNodeFields::new(SysStr::from("cpu"), attrs, weak_self.clone()),
-        })
-    }
-}
-
-inherit_sys_leaf_node!(CpuSysNode, fields, {
-    fn read_attr_at(
-        &self,
-        name: &str,
-        offset: usize,
-        writer: &mut VmWriter,
-    ) -> SysTreeResult<usize> {
-        if name != "possible" {
-            return Err(SysTreeError::AttributeError);
-        }
-        // OSTD creates a dense logical ID range at boot.
-        let mut printer = VmPrinter::new_skip(writer, offset);
-        match num_cpus() {
-            1 => writeln!(printer, "0")?,
-            cpus => writeln!(printer, "0-{}", cpus - 1)?,
-        }
         Ok(printer.bytes_written())
     }
 

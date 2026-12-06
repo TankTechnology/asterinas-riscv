@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod cpu_sysfs;
 mod dri;
 mod evdev;
 mod fb;
