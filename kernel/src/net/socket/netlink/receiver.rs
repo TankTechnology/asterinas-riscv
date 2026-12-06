@@ -112,8 +112,8 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
         let length = *length;
         let (should_pop, result) = f(message, length)?;
         if should_pop {
-            self.messages.pop_front().unwrap();
-            self.total_length -= length;
+            let (message, _) = self.messages.pop_front().unwrap();
+            self.total_length -= message.total_len();
         }
 
         Ok(result)
@@ -122,10 +122,12 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
     /// Tries to enqueue a new message. Returns `false` if the buffer is full.
     #[must_use]
     fn enqueue(&mut self, message: Message, length: usize) -> bool {
+        // A filtered packet retains its backing storage until dequeue.
+        let charged_length = message.total_len();
         // Currently, we don't support sending netlink messages between user spaces, so only the
         // kernel can enqueue new messages. If the kernel fails to enqueue a new message, `ENOBUFS`
         // will be returned when userspace calls `recv`.
-        if NETLINK_DEFAULT_BUF_SIZE - self.total_length < length {
+        if NETLINK_DEFAULT_BUF_SIZE - self.total_length < charged_length {
             self.error = Some(Error::with_message(
                 Errno::ENOBUFS,
                 "the receive buffer is full",
@@ -134,7 +136,7 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
         }
 
         self.messages.push_back((message, length));
-        self.total_length += length;
+        self.total_length += charged_length;
 
         true
     }
