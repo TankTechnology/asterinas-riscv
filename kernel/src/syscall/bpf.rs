@@ -9,7 +9,7 @@ use core::{
 };
 
 use ostd::cpu::num_cpus;
-pub(crate) use program::run as run_programs;
+pub(crate) use program::{Program, run as run_programs, socket_filter_from_fd};
 
 use super::SyscallReturn;
 use crate::{
@@ -55,7 +55,7 @@ const MAX_TOTAL_MAP_BYTES: usize = 32 << 20;
 static MAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallReturn> {
-    use program::{PROG_LOAD, RAW_TRACEPOINT_OPEN};
+    use program::{PROG_LOAD, PROG_TEST_RUN, RAW_TRACEPOINT_OPEN};
 
     if !matches!(
         cmd,
@@ -66,6 +66,7 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
             | MAP_GET_NEXT_KEY
             | PROG_LOAD
             | RAW_TRACEPOINT_OPEN
+            | PROG_TEST_RUN
     ) {
         return_errno_with_message!(Errno::ENOSYS, "unsupported bpf command");
     }
@@ -74,7 +75,7 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
         ctx.posix_thread,
         CapSet::SYS_ADMIN,
     ))?;
-    if matches!(cmd, PROG_LOAD | RAW_TRACEPOINT_OPEN) {
+    if matches!(cmd, PROG_LOAD | PROG_TEST_RUN | RAW_TRACEPOINT_OPEN) {
         return program::command(cmd, attr, size, ctx).map(SyscallReturn::Return);
     }
     if cmd == MAP_CREATE {

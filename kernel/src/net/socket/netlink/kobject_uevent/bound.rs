@@ -71,13 +71,14 @@ impl datagram_common::Bound for BoundNetlinkUevent {
         // continue with the next one. Linux applies the filter at enqueue
         // time; applying it at receive time is observably equivalent here.
         loop {
-            let result = receive_queue.dequeue_if(|response, response_len| {
-                if !self.filter_allows(response.as_bytes()) {
+            let result = receive_queue.dequeue_if(|response, _| {
+                let response_len = self.filter_len(response.as_bytes());
+                if response_len == 0 {
                     return Ok((true, None));
                 }
 
                 let copied_len = response_len.min(writer.sum_lens());
-                response.write_to(writer)?;
+                response.write_to(writer, response_len)?;
 
                 let remote = *response.src_addr();
 

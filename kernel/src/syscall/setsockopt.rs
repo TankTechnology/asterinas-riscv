@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::SyscallReturn;
+use ostd::mm::VmIo;
+
+use super::{SyscallReturn, bpf::socket_filter_from_fd};
 use crate::{
     fs::file::file_table::{RawFileDesc, get_file_fast},
+    net::socket::options::AttachBpf,
     prelude::*,
     util::net::{CSocketOptionLevel, new_raw_socket_option},
 };
+
+const SO_ATTACH_BPF: i32 = 50;
 
 pub fn sys_setsockopt(
     sockfd: RawFileDesc,
@@ -34,6 +39,23 @@ pub fn sys_setsockopt(
     // empty one with EINVAL before dispatching on the option name.
     if level == CSocketOptionLevel::SOL_SOCKET && optlen == 0 {
         return_errno_with_message!(Errno::EINVAL, "the option length is zero");
+    }
+
+    if level == CSocketOptionLevel::SOL_SOCKET && optname == SO_ATTACH_BPF {
+        let file = {
+            let mut table = ctx.thread_local.borrow_file_table_mut();
+            get_file_fast!(&mut table, sockfd.try_into()?).into_owned()
+        };
+        let socket = file.as_socket_or_err()?;
+        if optlen != size_of::<i32>() as u32 {
+            return_errno!(Errno::EINVAL);
+        }
+        let fd = ctx.user_space().read_val::<i32>(optval)?;
+        let program = socket_filter_from_fd(ctx, fd)?;
+        let mut option = AttachBpf::new();
+        option.set(program);
+        socket.set_option(&option)?;
+        return Ok(SyscallReturn::Return(0));
     }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();

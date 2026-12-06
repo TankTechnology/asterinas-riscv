@@ -8,7 +8,9 @@ use crate::{
         net_ns::NetNamespace,
         socket::{
             netlink::{
-                GroupIdSet, NetlinkSocketAddr, common::bound::BoundNetlink, receiver::MessageQueue,
+                GroupIdSet, NetlinkSocketAddr,
+                common::bound::{BoundNetlink, SocketFilter},
+                receiver::MessageQueue,
                 table::SupportedNetlinkProtocol,
             },
             util::datagram_common,
@@ -16,14 +18,13 @@ use crate::{
     },
     prelude::*,
     process::signal::Pollee,
-    util::bpf::SockFilter,
 };
 
 pub(super) struct UnboundNetlink<P: SupportedNetlinkProtocol> {
     net_ns: Arc<NetNamespace>,
     opener_can_admin: bool,
     groups: GroupIdSet,
-    filter: Option<Arc<Vec<SockFilter>>>,
+    filter: Option<SocketFilter>,
     phantom: PhantomData<BoundNetlink<P::Message>>,
 }
 
@@ -50,7 +51,7 @@ impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
         self.groups.drop_groups(groups);
     }
 
-    pub(super) fn set_filter(&mut self, filter: Option<Arc<Vec<SockFilter>>>) {
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
         self.filter = filter;
     }
 

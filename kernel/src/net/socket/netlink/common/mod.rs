@@ -16,11 +16,12 @@ use crate::{
             Socket,
             netlink::{
                 AddMembership, DropMembership, ExtAck, GetStrictChk, ListMemberships,
-                NetlinkControlMessage, PktInfo, table::SupportedNetlinkProtocol,
+                NetlinkControlMessage, PktInfo,
+                table::{StandardNetlinkProtocol, SupportedNetlinkProtocol},
             },
             options::{
-                AttachFilter, DetachFilter, Error as SocketError, SockDomain, SockProtocol,
-                SocketOption,
+                AttachBpf, AttachFilter, DetachFilter, Error as SocketError, SockDomain,
+                SockProtocol, SocketOption,
                 macros::{sock_option_mut, sock_option_ref},
             },
             private::SocketPrivate,
@@ -37,7 +38,6 @@ use crate::{
     process::signal::{PollHandle, Pollable, Pollee},
     util::{
         MultiRead, MultiWrite,
-        bpf::SockFilter,
         net::{CSocketAddrFamily, SockType},
     },
 };
@@ -412,7 +412,7 @@ impl<P: SupportedNetlinkProtocol> Inner<UnboundNetlink<P>, BoundNetlink<P::Messa
         }
     }
 
-    fn set_filter(&mut self, filter: Option<Arc<Vec<SockFilter>>>) {
+    fn set_filter(&mut self, filter: Option<bound::SocketFilter>) {
         match self {
             Inner::Unbound(unbound_socket) => unbound_socket.set_filter(filter),
             Inner::Bound(bound_socket) => bound_socket.set_filter(filter),
@@ -435,7 +435,14 @@ fn do_netlink_setsockopt<P: SupportedNetlinkProtocol>(
         }
         attach_filter @ AttachFilter => {
             let filter = attach_filter.get().unwrap().clone();
-            inner.set_filter(Some(filter));
+            inner.set_filter(Some(bound::SocketFilter::Classic(filter)));
+        }
+        attach_bpf @ AttachBpf => {
+            if P::protocol_id() != StandardNetlinkProtocol::KOBJECT_UEVENT as u32 {
+                return_errno!(Errno::ENOPROTOOPT);
+            }
+            let filter = attach_bpf.get().unwrap().clone();
+            inner.set_filter(Some(bound::SocketFilter::Extended(filter)));
         }
         _detach_filter @ DetachFilter => {
             inner.set_filter(None);

@@ -271,7 +271,7 @@ mod alarm;
 mod arch_prctl;
 mod bind;
 mod bpf;
-pub(crate) use bpf::run_programs as run_trace_programs;
+pub(crate) use bpf::{Program as SocketFilterProgram, run_programs as run_trace_programs};
 mod brk;
 mod capget;
 mod capset;

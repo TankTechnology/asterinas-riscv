@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Verified scalar programs for the syscall raw tracepoints.
+//! Verified scalar programs for syscall raw tracepoints and netlink filters.
 
 use core::{
     fmt::Display,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use super::{MapCharge, allocate_zeroed, read_attr, read_user, u32_at, u64_at};
+use super::{MapCharge, allocate_zeroed, read_attr, read_user, u32_at, u64_at, write_user};
 use crate::{
     events::IoEvents,
     fs::{
@@ -20,8 +20,10 @@ use crate::{
 };
 
 pub(super) const PROG_LOAD: u64 = 5;
+pub(super) const PROG_TEST_RUN: u64 = 10;
 pub(super) const RAW_TRACEPOINT_OPEN: u64 = 17;
 
+const SOCKET_FILTER: u32 = 1;
 const RAW_TRACEPOINT: u32 = 17;
 const MAX_INSNS: usize = 128;
 const REGISTERS: usize = 10;
@@ -32,8 +34,11 @@ static LINKS: [SpinLock<[Option<Arc<Program>>; MAX_LINKS]>; 2] =
 static ACTIVE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 pub(super) fn command(cmd: u64, address: u64, size: u64, ctx: &Context) -> Result<isize> {
-    if cmd == RAW_TRACEPOINT_OPEN {
-        return Link::open(address, size, ctx);
+    match cmd {
+        RAW_TRACEPOINT_OPEN => return Link::open(address, size, ctx),
+        PROG_TEST_RUN => return test_run(address, size, ctx),
+        PROG_LOAD => (),
+        _ => return_errno!(Errno::ENOSYS),
     }
     let file = Program::load(address, size, ctx)?;
     let file_table = ctx.thread_local.borrow_file_table();
@@ -51,14 +56,15 @@ pub(crate) fn run(event: SyscallEvent, value: u64, ctx: &Context) {
     // Retain each program independently of a concurrent close of its link.
     let programs = LINKS[index].lock().clone();
     for program in programs.iter().flatten() {
-        let result = program.execute(value, pid_tgid);
+        let result = program.execute(value, pid_tgid, &[]);
         program.last_result.store(result, Ordering::Relaxed);
         program.run_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-struct Program {
+pub(crate) struct Program {
     common: FileCommon,
+    kind: u32,
     code: Vec<Instruction>,
     run_count: AtomicU64,
     last_result: AtomicU64,
@@ -68,7 +74,8 @@ struct Program {
 impl Program {
     fn load(address: u64, size: u64, ctx: &Context) -> Result<Arc<Self>> {
         let attr = read_attr::<PROG_LOAD, 24>(ctx, address, size)?;
-        if u32_at(&attr, 0) != RAW_TRACEPOINT {
+        let kind = u32_at(&attr, 0);
+        if !matches!(kind, RAW_TRACEPOINT | SOCKET_FILTER) {
             return_errno!(Errno::EOPNOTSUPP);
         }
         let len = u32_at(&attr, 4) as usize;
@@ -86,14 +93,20 @@ impl Program {
                 AnonInodeFs::new_path(|_| "anon_inode:bpf-prog".to_string()),
                 StatusFlags::empty(),
             ),
-            code: verify(&bytes)?,
+            kind,
+            code: verify(&bytes, kind)?,
             run_count: AtomicU64::new(0),
             last_result: AtomicU64::new(0),
             _charge: charge,
         }))
     }
 
-    fn execute(&self, event_value: u64, pid_tgid: u64) -> u64 {
+    /// Executes an attached socket filter against a kernel packet buffer.
+    pub(crate) fn filter_packet(&self, packet: &[u8]) -> u32 {
+        self.execute(packet.len() as u64, 0, packet) as u32
+    }
+
+    fn execute(&self, event_value: u64, pid_tgid: u64, packet: &[u8]) -> u64 {
         let mut regs = [0u64; REGISTERS];
         let mut pc = 0;
         while let Some(instruction) = self.code.get(pc) {
@@ -103,6 +116,14 @@ impl Program {
                 Instruction::MovReg(dst, src) => regs[dst] = regs[src],
                 Instruction::AddImm(dst, imm) => regs[dst] = regs[dst].wrapping_add(imm),
                 Instruction::LoadContext(dst) => regs[dst] = event_value,
+                Instruction::LoadPacket(offset, width) => {
+                    let Some(bytes) = packet.get(offset..offset + width) else {
+                        return 0;
+                    };
+                    regs[0] = bytes
+                        .iter()
+                        .fold(0, |value, &byte| (value << 8) | u64::from(byte));
+                }
                 Instruction::CurrentPidTgid => {
                     regs[0] = pid_tgid;
                     regs[2..=5].fill(0);
@@ -124,13 +145,14 @@ enum Instruction {
     MovReg(usize, usize),
     AddImm(usize, u64),
     LoadContext(usize),
+    LoadPacket(usize, usize),
     CurrentPidTgid,
     JumpEq(usize, u64, usize),
     JumpNe(usize, u64, usize),
     Exit,
 }
 
-fn verify(bytes: &[u8]) -> Result<Vec<Instruction>> {
+fn verify(bytes: &[u8], kind: u32) -> Result<Vec<Instruction>> {
     let len = bytes.len() / 8;
     let invalid = || Error::with_message(Errno::EINVAL, "unsupported bpf instruction or encoding");
     let mut code = Vec::new();
@@ -153,8 +175,23 @@ fn verify(bytes: &[u8]) -> Result<Vec<Instruction>> {
             (0xb7, dst, 0, 0, imm) if dst != 1 => Instruction::MovImm(dst, imm),
             (0xbf, dst, src, 0, 0) if dst != 1 && src != 1 => Instruction::MovReg(dst, src),
             (0x07, dst, 0, 0, imm) if dst != 1 => Instruction::AddImm(dst, imm),
-            (0x79, dst, 1, 8, 0) if dst != 1 => Instruction::LoadContext(dst),
-            (0x85, 0, 0, 0, 14) => Instruction::CurrentPidTgid,
+            (0x79, dst, 1, 8, 0) if kind == RAW_TRACEPOINT && dst != 1 => {
+                Instruction::LoadContext(dst)
+            }
+            (0x61, dst, 1, 0, 0) if kind == SOCKET_FILTER && dst != 1 => {
+                Instruction::LoadContext(dst)
+            }
+            (op @ (0x20 | 0x28 | 0x30), 0, 0, 0, imm)
+                if kind == SOCKET_FILTER && imm <= i32::MAX as u64 =>
+            {
+                let width = match op {
+                    0x20 => 4,
+                    0x28 => 2,
+                    _ => 1,
+                };
+                Instruction::LoadPacket(imm as usize, width)
+            }
+            (0x85, 0, 0, 0, 14) if kind == RAW_TRACEPOINT => Instruction::CurrentPidTgid,
             (0x15, dst, 0, off, imm) if dst != 1 && off > 0 => {
                 Instruction::JumpEq(dst, imm, off as usize)
             }
@@ -183,7 +220,7 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
             | Instruction::JumpEq(src, ..)
             | Instruction::JumpNe(src, ..) => 1 << src,
             Instruction::Exit => 1,
-            Instruction::LoadContext(_) => 1 << 1,
+            Instruction::LoadContext(_) | Instruction::LoadPacket(..) => 1 << 1,
             _ => 0,
         };
         if initialized & required != required {
@@ -196,6 +233,7 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
             | Instruction::LoadContext(dst) => {
                 initialized |= 1 << dst;
             }
+            Instruction::LoadPacket(..) => initialized |= 1,
             Instruction::CurrentPidTgid => {
                 initialized &= !0b0011_1110;
                 initialized |= 1;
@@ -219,6 +257,47 @@ fn merge(states: &mut [Option<u16>], pc: usize, initialized: u16) -> Result<()> 
     Ok(())
 }
 
+impl Debug for Program {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BpfProgram")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+fn program_from_fd(ctx: &Context, fd: super::RawFileDesc) -> Result<Arc<Program>> {
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        super::get_file_fast!(&mut table, fd.try_into()?).into_owned()
+    };
+    let file: Arc<dyn Any + Send + Sync> = file;
+    file.downcast::<Program>().map_err(|_| Errno::EINVAL.into())
+}
+
+pub(crate) fn socket_filter_from_fd(ctx: &Context, fd: super::RawFileDesc) -> Result<Arc<Program>> {
+    let program = program_from_fd(ctx, fd)?;
+    if program.kind != SOCKET_FILTER {
+        return_errno!(Errno::EINVAL);
+    }
+    Ok(program)
+}
+
+fn test_run(address: u64, size: u64, ctx: &Context) -> Result<isize> {
+    let attr = read_attr::<PROG_TEST_RUN, 40>(ctx, address, size)?;
+    let program = socket_filter_from_fd(ctx, u32_at(&attr, 0) as super::RawFileDesc)?;
+    let len = u32_at(&attr, 8) as usize;
+    if len > PAGE_SIZE || u32_at(&attr, 32) > 1 || u64_at(&attr, 24) != 0 || u32_at(&attr, 12) != 0
+    {
+        return_errno!(Errno::EOPNOTSUPP);
+    }
+    let mut packet = allocate_zeroed(len)?;
+    read_user(ctx, u64_at(&attr, 16), &mut packet)?;
+    let result = program.filter_packet(&packet);
+    let retval = address.checked_add(4).ok_or(Errno::EFAULT)?;
+    write_user(ctx, retval, &result.to_ne_bytes())?;
+    Ok(0)
+}
+
 struct Link {
     common: FileCommon,
     event: usize,
@@ -239,14 +318,10 @@ impl Link {
             b"sys_exit" => 1,
             _ => return_errno!(Errno::ENOENT),
         };
-        let fd = (u32_at(&attr, 8) as super::RawFileDesc).try_into()?;
-        let file = {
-            let mut table = ctx.thread_local.borrow_file_table_mut();
-            let file = super::get_file_fast!(&mut table, fd);
-            file.into_owned()
-        };
-        let file: Arc<dyn Any + Send + Sync> = file;
-        let program = file.downcast::<Program>().map_err(|_| Errno::EINVAL)?;
+        let program = program_from_fd(ctx, u32_at(&attr, 8) as super::RawFileDesc)?;
+        if program.kind != RAW_TRACEPOINT {
+            return_errno!(Errno::EINVAL);
+        }
         let common = FileCommon::new(
             AnonInodeFs::new_path(|_| "anon_inode:bpf-link".to_string()),
             StatusFlags::empty(),
@@ -304,7 +379,8 @@ impl FileLike for Program {
 
     fn dump_proc_fdinfo(self: Arc<Self>, _: FdFlags) -> Box<dyn Display> {
         Box::new(alloc::format!(
-            "prog_type:\t{RAW_TRACEPOINT}\nrun_cnt:\t{}\nlast_result:\t{}\n",
+            "prog_type:\t{}\nrun_cnt:\t{}\nlast_result:\t{}\n",
+            self.kind,
             self.run_count.load(Ordering::Relaxed),
             self.last_result.load(Ordering::Relaxed),
         ))

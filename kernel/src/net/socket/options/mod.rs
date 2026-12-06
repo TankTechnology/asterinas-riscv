@@ -7,6 +7,7 @@ use crate::{
     net::socket::unix::CUserCred,
     prelude::*,
     process::Gid,
+    syscall::SocketFilterProgram,
     util::{bpf::SockFilter, net::SockType},
 };
 
@@ -34,6 +35,7 @@ impl_socket_options!(
     pub struct ReusePort(bool);
     pub struct PassCred(bool);
     pub struct AttachFilter(Arc<Vec<SockFilter>>);
+    pub(crate) struct AttachBpf(Arc<SocketFilterProgram>);
     pub struct DetachFilter(i32);
     pub struct PeerCred(CUserCred);
     pub struct AcceptConn(bool);

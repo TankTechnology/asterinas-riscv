@@ -47,8 +47,8 @@ impl UeventMessage {
     }
 
     /// Writes the uevent to the given `writer`.
-    pub(super) fn write_to(&self, writer: &mut dyn MultiWrite) -> Result<()> {
-        let _nbytes = writer.write(&mut VmReader::from(self.uevent.as_bytes()))?;
+    pub(super) fn write_to(&self, writer: &mut dyn MultiWrite, limit: usize) -> Result<()> {
+        let _nbytes = writer.write(&mut VmReader::from(&self.as_bytes()[..limit]))?;
         // `_nbytes` may be smaller than the message size. We ignore it to truncate the message.
 
         Ok(())

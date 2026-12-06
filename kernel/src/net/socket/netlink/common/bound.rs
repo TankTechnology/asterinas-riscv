@@ -9,14 +9,20 @@ use crate::{
         },
     },
     prelude::*,
+    syscall::SocketFilterProgram,
     util::bpf::{self, SockFilter},
 };
+
+pub(super) enum SocketFilter {
+    Classic(Arc<Vec<SockFilter>>),
+    Extended(Arc<SocketFilterProgram>),
+}
 
 pub struct BoundNetlink<Message: 'static> {
     pub(in crate::net::socket::netlink) handle: BoundHandle<Message>,
     pub(in crate::net::socket::netlink) remote_addr: NetlinkSocketAddr,
     pub(in crate::net::socket::netlink) receive_queue: Arc<Mutex<MessageQueue<Message>>>,
-    pub(in crate::net::socket::netlink) filter: Option<Arc<Vec<SockFilter>>>,
+    filter: Option<SocketFilter>,
     pub(in crate::net::socket::netlink) net_ns: Arc<NetNamespace>,
     pub(in crate::net::socket::netlink) opener_can_admin: bool,
 }
@@ -25,7 +31,7 @@ impl<Message: 'static> BoundNetlink<Message> {
     pub(super) fn new(
         handle: BoundHandle<Message>,
         message_queue: Arc<Mutex<MessageQueue<Message>>>,
-        filter: Option<Arc<Vec<SockFilter>>>,
+        filter: Option<SocketFilter>,
         net_ns: Arc<NetNamespace>,
         opener_can_admin: bool,
     ) -> Self {
@@ -39,18 +45,25 @@ impl<Message: 'static> BoundNetlink<Message> {
         }
     }
 
-    pub(super) fn set_filter(&mut self, filter: Option<Arc<Vec<SockFilter>>>) {
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
         self.filter = filter;
     }
 
-    /// Returns whether a message passes the attached classic-BPF socket filter
-    /// (`SO_ATTACH_FILTER`). Messages are dropped when the filter returns 0 or
-    /// when the filter program is malformed.
-    pub(in crate::net::socket::netlink) fn filter_allows(&self, message_bytes: &[u8]) -> bool {
-        let Some(filter) = &self.filter else {
-            return true;
-        };
-        matches!(bpf::run_filter(filter, message_bytes, true), Some(verdict) if verdict != 0)
+    /// Returns the number of bytes the attached filter keeps.
+    pub(in crate::net::socket::netlink) fn filter_len(&self, message: &[u8]) -> usize {
+        match &self.filter {
+            None => message.len(),
+            Some(SocketFilter::Classic(filter)) => {
+                if matches!(bpf::run_filter(filter, message, true), Some(verdict) if verdict != 0) {
+                    message.len()
+                } else {
+                    0
+                }
+            }
+            Some(SocketFilter::Extended(filter)) => {
+                message.len().min(filter.filter_packet(message) as usize)
+            }
+        }
     }
 
     pub(in crate::net::socket::netlink) fn bind_common(
