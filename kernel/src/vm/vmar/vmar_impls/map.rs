@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::num::NonZeroUsize;
+
 use ostd::mm::HasSize;
 
 use super::{MappedMemory, MappedVmo, RssDelta, VmMapping, Vmar};
@@ -443,8 +444,7 @@ impl<'a> VmarMapOptions<'a> {
             Some(Mappable::Framebuffer(framebuffer)) => {
                 let io_mem = framebuffer.io_mem();
                 // Until the last alias is gone, mprotect can re-enable writes.
-                let writer = if may_perms.contains(VmPerms::MAY_WRITE)
-                    && vmo_offset < io_mem.size()
+                let writer = if may_perms.contains(VmPerms::MAY_WRITE) && vmo_offset < io_mem.size()
                 {
                     framebuffer.external_writer().map(Arc::new)
                 } else {
