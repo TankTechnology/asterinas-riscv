@@ -884,6 +884,11 @@ impl VmWriter<'_, Fallible> {
             return Ok(0);
         }
 
+        #[cfg(target_arch = "riscv64")]
+        if len_to_set >= 256 && self.cursor.addr() < MAX_USERSPACE_VADDR {
+            return self.fill_zeros_by_page(len_to_set);
+        }
+
         // SAFETY: The destination is a subset of the memory range specified by
         // the current writer, so it is either valid for writing or in user space.
         let set_len = unsafe { memset::<Fallible>(self.cursor, 0u8, len_to_set) };
@@ -894,6 +899,26 @@ impl VmWriter<'_, Fallible> {
         } else {
             Ok(len_to_set)
         }
+    }
+    #[cfg(target_arch = "riscv64")]
+    fn fill_zeros_by_page(&mut self, len: usize) -> Result<usize, (Error, usize)> {
+        use crate::mm::{PAGE_SIZE, vm_space::try_clear_user_ram};
+
+        let mut filled = 0;
+        while filled < len {
+            let addr = self.cursor.addr();
+            let chunk = (PAGE_SIZE - addr % PAGE_SIZE).min(len - filled);
+            let written = try_clear_user_ram(addr, chunk).unwrap_or_else(|| {
+                // SAFETY: The chunk is within the writer's validated user range.
+                unsafe { memset::<Fallible>(self.cursor, 0, chunk) }
+            });
+            filled += written;
+            self.cursor = self.cursor.wrapping_add(written);
+            if written < chunk {
+                return Err((Error::PageFault, filled));
+            }
+        }
+        Ok(filled)
     }
 }
 

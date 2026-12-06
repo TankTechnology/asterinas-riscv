@@ -619,6 +619,39 @@ cpu_local_cell! {
     static ACTIVATED_VM_SPACE: *const VmSpace = core::ptr::null();
 }
 
+/// Clears a window in one normal RAM page of the active user address space.
+#[cfg(target_arch = "riscv64")]
+pub(super) fn try_clear_user_ram(vaddr: Vaddr, len: usize) -> Option<usize> {
+    let page = vaddr & !(PAGE_SIZE - 1);
+    let offset = vaddr - page;
+    debug_assert!(vaddr < MAX_USERSPACE_VADDR && len <= PAGE_SIZE - offset);
+
+    let guard = disable_preempt();
+    let active = ACTIVATED_VM_SPACE.load();
+    // SAFETY: The current CPU owns an Arc to the activated space. With
+    // preemption disabled it cannot switch tasks and drop that reference.
+    let vm_space = unsafe { active.as_ref() }?;
+    if current_page_table_paddr() != vm_space.pt.root_paddr() {
+        return None;
+    }
+    let mut cursor = vm_space.cursor(&guard, &(page..page + PAGE_SIZE)).ok()?;
+    let (_, Some(VmQueriedItem::MappedRam { frame, prop })) = cursor.query().ok()? else {
+        return None;
+    };
+    if !prop.priv_flags.contains(PrivilegedPageFlags::USER)
+        || !prop
+            .flags
+            .contains(PageFlags::W | PageFlags::ACCESSED | PageFlags::DIRTY)
+        || prop.cache != CachePolicy::Writeback
+    {
+        // Leave permission, COW and A/D faults to the ordinary user access.
+        return None;
+    }
+    // The cursor keeps the translation stable. Its frame is ordinary RAM,
+    // so clearing through the direct-map alias requires no user access fault.
+    frame.fill_zeros_aligned(offset, len).ok()
+}
+
 #[cfg(ktest)]
 pub(super) fn get_activated_vm_space() -> *const VmSpace {
     ACTIVATED_VM_SPACE.load()
