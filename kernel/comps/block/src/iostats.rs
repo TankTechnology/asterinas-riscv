@@ -34,7 +34,7 @@ impl fmt::Display for IoStatsSnapshot {
         // Merges and timings are unavailable. Reserve their standard columns.
         write!(
             f,
-            "{} 0 {} 0 {} 0 {} 0 {} 0 0 0 0 0",
+            "{} 0 {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0",
             self.reads, self.read_sectors, self.writes, self.write_sectors, self.in_flight,
         )
     }
