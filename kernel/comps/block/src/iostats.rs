@@ -2,7 +2,10 @@
 
 //! Per-device I/O counters behind `/proc/diskstats` and `/sys/block/*/stat`.
 //!
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::bio::BioType;
 
@@ -24,6 +27,17 @@ pub struct IoStatsSnapshot {
     pub writes: u64,
     pub write_sectors: u64,
     pub in_flight: u64,
+}
+
+impl fmt::Display for IoStatsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Merges and timings are unavailable. Reserve their standard columns.
+        write!(
+            f,
+            "{} 0 {} 0 {} 0 {} 0 {} 0 0 0 0 0",
+            self.reads, self.read_sectors, self.writes, self.write_sectors, self.in_flight,
+        )
+    }
 }
 
 impl IoStats {

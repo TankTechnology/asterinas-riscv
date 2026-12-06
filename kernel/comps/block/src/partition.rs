@@ -262,7 +262,8 @@ pub struct PartitionNode {
 }
 
 impl PartitionNode {
-    pub(super) fn backing_device(&self) -> &dyn BlockDevice {
+    /// Returns the device on which this partition is stored.
+    pub fn backing_device(&self) -> &dyn BlockDevice {
         self.device.as_ref()
     }
 }

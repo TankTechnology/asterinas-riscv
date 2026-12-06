@@ -35,7 +35,7 @@ pub(super) fn init_in_first_process() -> Result<()> {
     bus_node.add_child(AttrLessSysNode::new("platform") as Arc<dyn SysObj>)?;
 
     let root = crate::fs::sysfs::systree_singleton().root();
-    root.add_child(class_node as Arc<dyn SysObj>)?;
+    root.add_child(class_node.clone() as Arc<dyn SysObj>)?;
     root.add_child(bus_node as Arc<dyn SysObj>)?;
     let devices_node = AttrLessSysNode::new("devices");
     let system_node = AttrLessSysNode::new("system");
@@ -47,9 +47,9 @@ pub(super) fn init_in_first_process() -> Result<()> {
         driver: super::dri::driver_name(),
         modalias: VIRTIO_GPU_MODALIAS,
     };
-    if let Some(dev_node) = build_dev_node(&[drm_device])? {
-        root.add_child(dev_node as Arc<dyn SysObj>)?;
-    }
+    let dev_node = build_dev_node(&[drm_device])?;
+    install_block_links(&class_node, &dev_node)?;
+    root.add_child(dev_node)?;
     Ok(())
 }
 
@@ -67,11 +67,7 @@ pub(super) fn init_in_first_process() -> Result<()> {
 /// `/sys/dev` is the one part of the device model that is keyed by the
 /// character device's own major:minor rather than by a bus or class, which is
 /// why it is built here and not from a class node.
-fn build_dev_node(devices: &[DrmSysDevice<'_>]) -> SysTreeResult<Option<Arc<AttrLessSysNode>>> {
-    if devices.iter().all(|device| device.nodes.is_empty()) {
-        return Ok(None);
-    }
-
+fn build_dev_node(devices: &[DrmSysDevice<'_>]) -> SysTreeResult<Arc<AttrLessSysNode>> {
     let dev_node = AttrLessSysNode::new("dev");
     let char_node = AttrLessSysNode::new("char");
 
@@ -126,7 +122,23 @@ fn build_dev_node(devices: &[DrmSysDevice<'_>]) -> SysTreeResult<Option<Arc<Attr
     }
 
     dev_node.add_child(char_node as Arc<dyn SysObj>)?;
-    Ok(Some(dev_node))
+    Ok(dev_node)
+}
+
+fn install_block_links(class: &AttrLessSysNode, dev: &AttrLessSysNode) -> SysTreeResult<()> {
+    let class_block = AttrLessSysNode::new("block");
+    let dev_block = AttrLessSysNode::new("block");
+    let paths = super::r#loop::publish_registered_block_devices()?;
+    for (device, path) in paths {
+        let target = alloc::format!("../../block/{path}");
+        class_block.add_child(SysfsSymlink::new(device.name(), &target))?;
+        let id = device.id();
+        let id_name = alloc::format!("{}:{}", id.major().get(), id.minor().get());
+        dev_block.add_child(SysfsSymlink::new(&id_name, &target))?;
+    }
+    class.add_child(class_block)?;
+    dev.add_child(dev_block)?;
+    Ok(())
 }
 
 /// The `uevent` contents of one DRM device.

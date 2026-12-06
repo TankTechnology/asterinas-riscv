@@ -24,18 +24,12 @@ impl ProcFileOps for DiskStatsFileOps {
             let Some(stats) = aster_block::io_stats(id) else {
                 continue;
             };
-            // Report completed BIOs and logical sectors. Merge and timing fields are unavailable.
             writeln!(
                 printer,
-                "{} {} {} {} 0 {} 0 {} 0 {} 0 {} 0 0 0",
+                "{} {} {} {stats}",
                 id.major().get(),
                 id.minor().get(),
                 device.name(),
-                stats.reads,
-                stats.read_sectors,
-                stats.writes,
-                stats.write_sectors,
-                stats.in_flight,
             )?;
         }
         Ok(printer.bytes_written())

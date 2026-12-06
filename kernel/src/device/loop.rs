@@ -773,6 +773,136 @@ inherit_sys_branch_node!(BlockSysNode, fields, {
     }
 });
 
+type BlockSysPath = (Arc<dyn BlockDevice>, String);
+
+/// Adds the boot-time block devices to the tree already created by loop init.
+pub(super) fn publish_registered_block_devices() -> SysTreeResult<Vec<BlockSysPath>> {
+    let block = BLOCK_SYS_NODE.get().unwrap();
+    let devices = aster_block::collect_all();
+    let mut paths = Vec::with_capacity(devices.len());
+    let mut parents = BTreeMap::new();
+    for device in &devices {
+        if device
+            .downcast_ref::<aster_block::PartitionNode>()
+            .is_some()
+        {
+            continue;
+        }
+        if device.downcast_ref::<LoopDevice>().is_none() {
+            let node = RegisteredBlockSysNode::new(device.clone(), None);
+            block.add_child(node.clone())?;
+            parents.insert(device.name(), node);
+        }
+        paths.push((device.clone(), device.name().to_string()));
+    }
+    for device in &devices {
+        let Some(partition) = device.downcast_ref::<aster_block::PartitionNode>() else {
+            continue;
+        };
+        let parent = partition.backing_device().name();
+        let Some(parent_node) = parents.get(parent) else {
+            continue;
+        };
+        let index = device
+            .name()
+            .strip_prefix(parent)
+            .and_then(|suffix| suffix.trim_start_matches('p').parse::<u32>().ok());
+        parent_node.add_child(RegisteredBlockSysNode::new(device.clone(), index))?;
+        paths.push((device.clone(), alloc::format!("{parent}/{}", device.name())));
+    }
+    Ok(paths)
+}
+
+#[derive(Debug)]
+struct RegisteredBlockSysNode {
+    fields: BranchNodeFields<dyn SysObj, Self>,
+    device: Arc<dyn BlockDevice>,
+    partition: Option<u32>,
+}
+
+#[inherit_methods(from = "self.fields")]
+impl RegisteredBlockSysNode {
+    fn new(device: Arc<dyn BlockDevice>, partition: Option<u32>) -> Arc<Self> {
+        let mut builder = SysAttrSetBuilder::new();
+        for name in ["dev", "size", "stat", "uevent"] {
+            builder.add(SysStr::from(name), SysPerms::DEFAULT_RO_ATTR_PERMS);
+        }
+        if partition.is_some() {
+            builder.add(SysStr::from("partition"), SysPerms::DEFAULT_RO_ATTR_PERMS);
+        }
+        let attrs = builder.build().expect("failed to build block attributes");
+        Arc::new_cyclic(|weak_self| Self {
+            fields: BranchNodeFields::new(
+                device.name().to_string().into(),
+                attrs,
+                weak_self.clone(),
+            ),
+            device,
+            partition,
+        })
+    }
+
+    fn add_child(&self, child: Arc<dyn SysObj>) -> SysTreeResult<()>;
+}
+
+inherit_sys_branch_node!(RegisteredBlockSysNode, fields, {
+    fn read_attr_at(
+        &self,
+        name: &str,
+        offset: usize,
+        writer: &mut VmWriter,
+    ) -> SysTreeResult<usize> {
+        let mut printer = VmPrinter::new_skip(writer, offset);
+        match name {
+            "partition" => writeln!(
+                printer,
+                "{}",
+                self.partition.ok_or(SysTreeError::AttributeError)?
+            )?,
+            _ => print_block_attr(
+                self.device.as_ref(),
+                self.partition.is_some(),
+                name,
+                &mut printer,
+            )?,
+        }
+        Ok(printer.bytes_written())
+    }
+
+    fn perms(&self) -> SysPerms {
+        SysPerms::DEFAULT_RO_PERMS
+    }
+});
+
+fn print_block_attr(
+    device: &dyn BlockDevice,
+    partition: bool,
+    name: &str,
+    printer: &mut VmPrinter,
+) -> SysTreeResult<()> {
+    let id = device.id();
+    match name {
+        "dev" => writeln!(printer, "{}:{}", id.major().get(), id.minor().get())?,
+        "size" => writeln!(printer, "{}", device.metadata().nr_sectors)?,
+        "stat" => {
+            let stats = aster_block::io_stats(id).ok_or(SysTreeError::AttributeError)?;
+            writeln!(printer, "{stats}")?;
+        }
+        "uevent" => {
+            let kind = if partition { "partition" } else { "disk" };
+            writeln!(
+                printer,
+                "MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE={kind}",
+                id.major().get(),
+                id.minor().get(),
+                device.name(),
+            )?;
+        }
+        _ => return Err(SysTreeError::AttributeError),
+    }
+    Ok(())
+}
+
 /// A `/sys/block/loopN` branch node exposing the generic block attributes
 /// (`ro`, `size`) and the `loop/` subdirectory.
 #[derive(Debug)]
@@ -786,7 +916,9 @@ impl LoopSysNode {
     fn new(device: Arc<LoopDevice>) -> Arc<Self> {
         let mut builder = SysAttrSetBuilder::new();
         builder.add(SysStr::from("ro"), SysPerms::DEFAULT_RO_ATTR_PERMS);
-        builder.add(SysStr::from("size"), SysPerms::DEFAULT_RO_ATTR_PERMS);
+        for name in ["dev", "size", "stat", "uevent"] {
+            builder.add(SysStr::from(name), SysPerms::DEFAULT_RO_ATTR_PERMS);
+        }
         let attrs = builder
             .build()
             .expect("failed to build the loop device attribute set");
@@ -819,7 +951,7 @@ inherit_sys_branch_node!(LoopSysNode, fields, {
         match name {
             "ro" => writeln!(printer, "{}", self.device.is_read_only() as u32)?,
             "size" => writeln!(printer, "{}", self.device.size_bytes() / SECTOR_SIZE)?,
-            _ => return Err(SysTreeError::AttributeError),
+            _ => print_block_attr(self.device.as_ref(), false, name, &mut printer)?,
         }
         Ok(printer.bytes_written())
     }
