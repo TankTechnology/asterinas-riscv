@@ -656,6 +656,7 @@ static void dirty_rect(int fd, struct buffer *buffer)
         fail_with("shadow-reseed", "history-not-reseeded");
     if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0 || dirty_bytes() != 4 * first)
         fail_with("shadow-recovery", "repeated-copy-after-unmap");
+    require_samples_outside_damage(pattern_a, "shadow-recovery");
     if (munmap(readonly, length) < 0)
         fail_and_hold("shadow-readonly-unmap");
     printf("DRM_SHADOW_REGRESSION_PASS first=%llu repeated=0 fallback=%llu\n", first, first);

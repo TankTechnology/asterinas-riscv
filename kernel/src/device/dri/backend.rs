@@ -543,6 +543,8 @@ struct FirmwareScratch {
     row: Vec<u8>,
     history: Vec<u8>,
     generation: Option<u64>,
+    /// None covers the entire frame. A list covers only the last repainted clips.
+    history_damage: Option<Vec<DamageRect>>,
 }
 
 static FIRMWARE_BACKEND: Once<Arc<FirmwareFramebufferBackend>> = Once::new();
@@ -586,6 +588,7 @@ impl FirmwareFramebufferBackend {
                 row: vec![0; row_bytes],
                 history: Vec::new(),
                 generation: None,
+                history_damage: None,
             }),
             stats: Mutex::new(FirmwareBackendStats::default()),
         })
@@ -888,19 +891,13 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             row: scratch_row,
             history,
             generation,
+            history_damage,
         } = &mut *scratch;
         *generation = None;
+        *history_damage = None;
         let scanout_generation = self.framebuffer.scanout_generation();
         let history_size = self.row_bytes * height as usize;
-        if scanout_generation.is_some()
-            && history.len() < history_size
-            && history
-                .try_reserve_exact(history_size - history.len())
-                .is_ok()
-        {
-            history.resize(history_size, 0);
-        }
-        let capture = scanout_generation.is_some() && history.len() == history_size;
+        let capture = scanout_generation.is_some() && prepare_history(history, history_size);
         let profile = PHASE_PROFILE.load(Ordering::Relaxed);
         let mut phase = PhaseStats::default();
         for row in 0..height as usize {
@@ -981,24 +978,44 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             row,
             history,
             generation,
+            history_damage,
         } = &mut *scratch;
         let scanout_generation = self.framebuffer.scanout_generation();
         let previous_generation = generation.take();
-        let compare = scanout_generation.is_some() && previous_generation == scanout_generation;
+        let compare = scanout_generation.is_some()
+            && previous_generation == scanout_generation
+            && history_damage
+                .as_deref()
+                .is_none_or(|clips| clips == damage);
+
+        // Only a full present certifies the complete frame. After an external
+        // writer, record the clips actually painted so repeated DIRTYFB calls
+        // can recover without repainting unrelated pixels.
+        const MAX_TRACKED_DIRTY_CLIPS: usize = 32;
+        let mut new_damage = Vec::new();
+        let capture_new = !compare
+            && scanout_generation.is_some()
+            && damage.len() <= MAX_TRACKED_DIRTY_CLIPS
+            && prepare_history(history, self.row_bytes * buffer.height as usize)
+            && new_damage.try_reserve_exact(damage.len()).is_ok();
+
         let profile = PHASE_PROFILE.load(Ordering::Relaxed);
         let (mut copied_bytes, mut phase) = self.copy_damage(
             &buffer,
             damage,
             row,
-            compare.then_some(&mut *history),
+            (compare || capture_new).then_some((&mut *history, compare)),
             profile,
         )?;
-        if compare {
+        if compare || capture_new {
             if scanout_generation == self.framebuffer.scanout_generation() {
+                if capture_new {
+                    new_damage.extend_from_slice(damage);
+                    *history_damage = Some(new_damage);
+                }
                 *generation = scanout_generation;
-            } else {
-                // A writer appeared during comparison. Repaint all original
-                // clips before using damage information from the next frame.
+            } else if compare {
+                // A writer appeared during comparison. Repaint all original clips.
                 let (repainted, repaint_phase) =
                     self.copy_damage(&buffer, damage, row, None, profile)?;
                 copied_bytes = copied_bytes.saturating_add(repainted);
@@ -1024,13 +1041,20 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
     }
 }
 
+fn prepare_history(history: &mut Vec<u8>, size: usize) -> bool {
+    if history.len() < size && history.try_reserve_exact(size - history.len()).is_ok() {
+        history.resize(size, 0);
+    }
+    history.len() == size
+}
+
 impl FirmwareFramebufferBackend {
     fn copy_damage(
         &self,
         buffer: &ScanoutBuffer,
         damage: &[DamageRect],
         scratch_row: &mut [u8],
-        mut history: Option<&mut [u8]>,
+        mut history: Option<(&mut [u8], bool)>,
         profile: bool,
     ) -> Result<(u64, PhaseStats)> {
         let mut copied_bytes = 0u64;
@@ -1068,7 +1092,7 @@ impl FirmwareFramebufferBackend {
                         || row == (rect.y1 as usize + rect.y2 as usize) / 2
                         || row + 1 == rect.y2 as usize);
                 let scratch = &mut scratch_row[..span_bytes];
-                let copied = if let Some(history) = history.as_deref_mut() {
+                let copied = if let Some((history, compare)) = history.as_mut() {
                     let start = row * self.row_bytes + x_offset;
                     self.copy_history_span(
                         source,
@@ -1076,7 +1100,7 @@ impl FirmwareFramebufferBackend {
                         destination_offset,
                         scratch,
                         &mut history[start..start + span_bytes],
-                        true,
+                        *compare,
                         sample.then_some(&mut phase),
                     )?
                 } else {
