@@ -12,19 +12,26 @@ pub fn sys_getgroups(size: i32, group_list_addr: Vaddr, ctx: &Context) -> Result
         return_errno_with_message!(Errno::EINVAL, "size cannot be negative");
     }
 
-    let credentials = ctx.posix_thread.credentials();
-    let groups = credentials.groups();
+    let groups = {
+        let credentials = ctx.posix_thread.credentials();
+        let groups = credentials.groups();
 
-    if size == 0 {
-        return Ok(SyscallReturn::Return(groups.len() as _));
-    }
-
-    if groups.len() > size as usize {
-        return_errno_with_message!(
-            Errno::EINVAL,
-            "size is less than the number of supplementary group IDs"
-        );
-    }
+        if size == 0 {
+            return Ok(SyscallReturn::Return(groups.len() as _));
+        }
+        if groups.len() > size as usize {
+            return_errno_with_message!(
+                Errno::EINVAL,
+                "size is less than the number of supplementary group IDs"
+            );
+        }
+        let mut snapshot = Vec::new();
+        snapshot
+            .try_reserve_exact(groups.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        snapshot.extend(groups.iter().copied());
+        snapshot
+    };
 
     let user_ns = ctx.thread_local.borrow_user_ns().clone();
     let user_space = ctx.user_space();

@@ -32,11 +32,10 @@ static LINKS: [SpinLock<[Option<Arc<Program>>; MAX_LINKS]>; 2] =
 static ACTIVE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 pub(super) fn command(cmd: u64, address: u64, size: u64, ctx: &Context) -> Result<isize> {
-    let file: Arc<dyn FileLike> = match cmd {
-        PROG_LOAD => Program::load(address, size, ctx)?,
-        RAW_TRACEPOINT_OPEN => Link::open(address, size, ctx)?,
-        _ => return_errno!(Errno::ENOSYS),
-    };
+    if cmd == RAW_TRACEPOINT_OPEN {
+        return Link::open(address, size, ctx);
+    }
+    let file = Program::load(address, size, ctx)?;
     let file_table = ctx.thread_local.borrow_file_table();
     let fd = file_table.unwrap().write().insert(file, FdFlags::CLOEXEC)?;
     Ok(fd.into())
@@ -223,11 +222,11 @@ fn merge(states: &mut [Option<u16>], pc: usize, initialized: u16) -> Result<()> 
 struct Link {
     common: FileCommon,
     event: usize,
-    slot: usize,
+    slot: AtomicUsize,
 }
 
 impl Link {
-    fn open(address: u64, size: u64, ctx: &Context) -> Result<Arc<Self>> {
+    fn open(address: u64, size: u64, ctx: &Context) -> Result<isize> {
         let attr = read_attr::<RAW_TRACEPOINT_OPEN, 16>(ctx, address, size)?;
         if u32_at(&attr, 12) != 0 {
             return_errno!(Errno::EINVAL);
@@ -252,30 +251,37 @@ impl Link {
             AnonInodeFs::new_path(|_| "anon_inode:bpf-link".to_string()),
             StatusFlags::empty(),
         );
-        let slot = {
-            let mut slots = LINKS[event].lock();
-            let slot = slots
-                .iter()
-                .position(Option::is_none)
-                .ok_or(Errno::ENOSPC)?;
-            slots[slot] = Some(program);
-            ACTIVE[event].fetch_add(1, Ordering::Release);
-            slot
-        };
-        Ok(Arc::new(Self {
+        let link = Arc::new(Self {
             common,
             event,
-            slot,
-        }))
+            slot: AtomicUsize::new(MAX_LINKS),
+        });
+        let table_ref = ctx.thread_local.borrow_file_table();
+        let mut table = table_ref.unwrap().write();
+        let mut slots = LINKS[event].lock();
+        let slot = slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Errno::ENOSPC)?;
+        // No program can run on behalf of this link until the FD is installed.
+        let fd = table.insert(link.clone(), FdFlags::CLOEXEC)?;
+        link.slot.store(slot, Ordering::Relaxed);
+        slots[slot] = Some(program);
+        ACTIVE[event].fetch_add(1, Ordering::Release);
+        Ok(fd.into())
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        let slot = *self.slot.get_mut();
+        if slot == MAX_LINKS {
+            return;
+        }
         let old = {
             let mut slots = LINKS[self.event].lock();
             ACTIVE[self.event].fetch_sub(1, Ordering::Release);
-            slots[self.slot].take()
+            slots[slot].take()
         };
         drop(old);
     }

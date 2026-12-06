@@ -16,10 +16,48 @@ use crate::prelude::*;
 
 pub(super) fn build() -> SysTreeResult<Arc<dyn SysObj>> {
     let cpu = CpuRootSysNode::new();
+    let publish_topology = has_single_package_topology();
     for cpu_id in all_cpus() {
-        cpu.add_child(CpuSysNode::new(u32::from(cpu_id) as usize)?)?;
+        cpu.add_child(CpuSysNode::new(
+            u32::from(cpu_id) as usize,
+            publish_topology,
+        )?)?;
     }
     Ok(cpu)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn has_single_package_topology() -> bool {
+    let Some(tree) = ostd::arch::boot::DEVICE_TREE.get() else {
+        return false;
+    };
+    let known_board = tree
+        .root()
+        .compatible()
+        .all()
+        .any(|name| name == "eswin,eic7700");
+    if known_board {
+        return true;
+    }
+
+    let Some(map) = tree.find_node("/cpus/cpu-map") else {
+        return false;
+    };
+    let mut groups = map.children();
+    let Some(group) = groups.next() else {
+        return false;
+    };
+    groups.next().is_none()
+        && group.name.starts_with("cluster")
+        && group.children().count() == num_cpus()
+        && group
+            .children()
+            .all(|core| core.name.starts_with("core") && core.property("cpu").is_some())
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn has_single_package_topology() -> bool {
+    false
 }
 
 /// `/sys/devices/system/cpu`.
@@ -78,7 +116,7 @@ struct CpuSysNode {
 
 #[inherit_methods(from = "self.fields")]
 impl CpuSysNode {
-    fn new(cpu_id: usize) -> SysTreeResult<Arc<Self>> {
+    fn new(cpu_id: usize, publish_topology: bool) -> SysTreeResult<Arc<Self>> {
         let mut builder = SysAttrSetBuilder::new();
         builder.add(SysStr::from("online"), SysPerms::DEFAULT_RO_ATTR_PERMS);
         let attrs = builder
@@ -91,8 +129,7 @@ impl CpuSysNode {
                 weak_self.clone(),
             ),
         });
-        // Megrez and the RISC-V virt platform expose one hardware thread per core.
-        if cfg!(target_arch = "riscv64") {
+        if publish_topology {
             node.add_child(TopologySysNode::new(cpu_id))?;
         }
         Ok(node)
