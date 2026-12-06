@@ -7,6 +7,7 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -24,7 +25,8 @@ static void set_net_admin(const struct __user_cap_header_struct *h,
 }
 
 /* Both update types name the existing loopback and request no flag changes. */
-static void request(int fd, unsigned short type, unsigned int index, int want)
+static void request(int fd, unsigned short type, unsigned int index, int want,
+		    bool explicit)
 {
 	static unsigned int seq;
 	struct {
@@ -39,8 +41,10 @@ static void request(int fd, unsigned short type, unsigned int index, int want)
 		.msg = { .ifi_family = AF_UNSPEC, .ifi_index = index },
 	};
 	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-	assert(sendto(fd, &req, req.hdr.nlmsg_len, 0, (struct sockaddr *)&kernel,
-		      sizeof(kernel)) == req.hdr.nlmsg_len);
+	const struct sockaddr *destination =
+		explicit ? (const struct sockaddr *)&kernel : NULL;
+	assert(sendto(fd, &req, req.hdr.nlmsg_len, 0, destination,
+		      explicit ? sizeof(kernel) : 0) == req.hdr.nlmsg_len);
 	union {
 		struct nlmsghdr hdr;
 		char bytes[8192];
@@ -59,7 +63,8 @@ static void request(int fd, unsigned short type, unsigned int index, int want)
 		struct nlmsgerr *err = NLMSG_DATA(&reply.hdr);
 		assert(err->error == -want && err->msg.nlmsg_seq == seq);
 	}
-	printf("NETLINK_OPENER_CASE type=%u want_errno=%d pass=1\n", type, want);
+	printf("NETLINK_OPENER_CASE type=%u explicit=%d want_errno=%d pass=1\n",
+	       type, explicit, want);
 }
 
 int main(void)
@@ -77,16 +82,18 @@ int main(void)
 	set_net_admin(&h, data, 0);
 	int ordinary = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
 	assert(ordinary >= 0);
-	request(privileged, RTM_SETLINK, index, EPERM);
-	request(privileged, RTM_NEWLINK, index, EPERM);
+	request(privileged, RTM_SETLINK, index, EPERM, false);
+	request(privileged, RTM_SETLINK, index, EPERM, true);
+	request(privileged, RTM_NEWLINK, index, EPERM, false);
 
 	/* The ordinary fd is still unbound when the capability is restored. */
 	set_net_admin(&h, data, 1);
-	request(privileged, RTM_SETLINK, index, 0);
-	request(ordinary, RTM_SETLINK, index, EPERM);
-	request(ordinary, RTM_NEWLINK, index, EPERM);
-	request(ordinary, RTM_GETLINK, index, 0);
+	request(privileged, RTM_SETLINK, index, 0, false);
+	request(ordinary, RTM_SETLINK, index, EPERM, false);
+	request(ordinary, RTM_SETLINK, index, 0, true);
+	request(ordinary, RTM_NEWLINK, index, EPERM, false);
+	request(ordinary, RTM_GETLINK, index, 0, false);
 	assert(close(ordinary) == 0 && close(privileged) == 0);
-	puts("NETLINK_OPENER_PASS cases=6");
+	puts("NETLINK_OPENER_PASS cases=8");
 	return 0;
 }

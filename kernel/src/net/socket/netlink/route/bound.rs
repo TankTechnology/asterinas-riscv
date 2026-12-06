@@ -43,6 +43,56 @@ impl datagram_common::Bound for BoundNetlinkRoute {
         remote: &Self::Endpoint,
         flags: SendFlags,
     ) -> Result<usize> {
+        self.send_requests(reader, remote, flags, false)
+    }
+
+    fn try_send_to(
+        &self,
+        reader: &mut dyn MultiRead,
+        remote: &Self::Endpoint,
+        flags: SendFlags,
+    ) -> Result<usize> {
+        self.send_requests(reader, remote, flags, true)
+    }
+
+    fn try_recv(
+        &self,
+        writer: &mut dyn MultiWrite,
+        flags: RecvFlags,
+    ) -> Result<(RecvOutput, NetlinkSocketAddr)> {
+        // TODO: Deal with other flags.
+        if !flags.is_all_supported() {
+            warn!("unsupported flags: {:?}", flags);
+        }
+
+        let mut receive_queue = self.receive_queue.lock();
+
+        receive_queue.dequeue_if(|response, response_len| {
+            let copied_len = response_len.min(writer.sum_lens());
+            response.write_to(writer)?;
+
+            // TODO: The message can only come from kernel socket currently.
+            let remote = NetlinkSocketAddr::new_unspecified();
+
+            let should_dequeue = flags.receive_behavior().will_consume_data();
+            let output = RecvOutput::new_for_packet(flags, copied_len, response_len);
+            Ok((should_dequeue, (output, remote)))
+        })
+    }
+
+    fn check_io_events(&self) -> IoEvents {
+        self.check_io_events_common()
+    }
+}
+
+impl BoundNetlinkRoute {
+    fn send_requests(
+        &self,
+        reader: &mut dyn MultiRead,
+        remote: &NetlinkSocketAddr,
+        flags: SendFlags,
+        explicit_destination: bool,
+    ) -> Result<usize> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
             warn!("unsupported flags: {:?}", flags);
@@ -92,10 +142,14 @@ impl datagram_common::Bound for BoundNetlinkRoute {
                 header.pid = local_port;
             }
 
+            // An explicit destination still requires the sender capability.
+            // The opener check also applies when using the socket's default
+            // destination, to prevent a passed descriptor conveying privilege.
             if matches!(
                 segment,
                 RtnlSegment::NewLink(_) | RtnlSegment::SetLink(_) | RtnlSegment::NewAddr(_)
-            ) && !(self.opener_can_admin && current_can_admin(&self.net_ns))
+            ) && !((explicit_destination || self.opener_can_admin)
+                && current_can_admin(&self.net_ns))
             {
                 let error = Error::with_message(
                     Errno::EPERM,
@@ -112,34 +166,5 @@ impl datagram_common::Bound for BoundNetlinkRoute {
         }
 
         Ok(sum_lens)
-    }
-
-    fn try_recv(
-        &self,
-        writer: &mut dyn MultiWrite,
-        flags: RecvFlags,
-    ) -> Result<(RecvOutput, NetlinkSocketAddr)> {
-        // TODO: Deal with other flags.
-        if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
-        }
-
-        let mut receive_queue = self.receive_queue.lock();
-
-        receive_queue.dequeue_if(|response, response_len| {
-            let copied_len = response_len.min(writer.sum_lens());
-            response.write_to(writer)?;
-
-            // TODO: The message can only come from kernel socket currently.
-            let remote = NetlinkSocketAddr::new_unspecified();
-
-            let should_dequeue = flags.receive_behavior().will_consume_data();
-            let output = RecvOutput::new_for_packet(flags, copied_len, response_len);
-            Ok((should_dequeue, (output, remote)))
-        })
-    }
-
-    fn check_io_events(&self) -> IoEvents {
-        self.check_io_events_common()
     }
 }

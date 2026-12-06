@@ -52,6 +52,17 @@ pub trait Bound {
         flags: SendFlags,
     ) -> Result<usize>;
 
+    /// Sends to an address supplied with this message.
+    /// Most datagram protocols treat it like a connected destination.
+    fn try_send_to(
+        &self,
+        reader: &mut dyn MultiRead,
+        remote: &Self::Endpoint,
+        flags: SendFlags,
+    ) -> Result<usize> {
+        self.try_send(reader, remote, flags)
+    }
+
     fn check_io_events(&self) -> IoEvents;
 }
 

@@ -129,7 +129,13 @@ where
                     (),
                 )
             },
-            |bound, remote_endpoint| bound.try_send(reader, remote_endpoint, flags),
+            |bound, remote_endpoint| {
+                if remote.is_some() {
+                    bound.try_send_to(reader, remote_endpoint, flags)
+                } else {
+                    bound.try_send(reader, remote_endpoint, flags)
+                }
+            },
         )?;
         self.pollee.invalidate();
 
