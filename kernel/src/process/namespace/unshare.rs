@@ -63,8 +63,8 @@ impl ContextUnshareAdminApi for Context<'_> {
         // can, e.g., create a UTS namespace in the same call).
         // Reference: <https://elixir.bootlin.com/linux/v6.18/source/kernel/fork.c#L3282>.
         if flags.contains(CloneFlags::CLONE_NEWUSER) {
-            let creator_euid = self.posix_thread.credentials().euid();
-            let new_user_ns = self.thread_local.borrow_user_ns().new_child(creator_euid);
+            let user_ns = self.thread_local.borrow_user_ns().clone();
+            let new_user_ns = user_ns.new_child(self.posix_thread);
 
             let credentials = self.credentials_mut();
             credentials.set_permitted_capset(CapSet::all());

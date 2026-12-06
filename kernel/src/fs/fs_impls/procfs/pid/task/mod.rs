@@ -9,13 +9,12 @@ use crate::{
             pid::task::{
                 asterinas_syscall::SyscallFileOps, auxv::AuxvFileOps, cgroup::CgroupFileOps,
                 cmdline::CmdlineFileOps, comm::CommFileOps, environ::EnvironFileOps,
-                exe::ExeSymOps, fd::FdDirOps, gid_map::GidMapFileOps, maps::MapsFileOps,
+                exe::ExeSymOps, fd::FdDirOps, id_map::IdMapFileOps, maps::MapsFileOps,
                 mem::MemFileOps, mountinfo::MountInfoFileOps, mounts::MountsFileOps,
                 mountstats::MountStatsFileOps, net::NetDirOps, ns::NsDirOps,
                 oom_score_adj::OomScoreAdjFileOps, pagemap::PagemapFileOps,
                 schedstat::SchedstatFileOps, setgroups::SetgroupsFileOps, stat::StatFileOps,
                 status::StatusFileOps, timens_offsets::TimeNsOffsetsFileOps,
-                uid_map::UidMapFileOps,
             },
             template::{
                 ListedEntry, ProcDir, ProcDirOps, ReaddirEntry, keyed_readdir_entries,
@@ -38,7 +37,7 @@ mod comm;
 mod environ;
 mod exe;
 mod fd;
-mod gid_map;
+mod id_map;
 mod maps;
 mod mem;
 mod mountinfo;
@@ -53,7 +52,6 @@ mod setgroups;
 pub(super) mod stat;
 mod status;
 mod timens_offsets;
-mod uid_map;
 
 /// Represents the inode at `/proc/[pid]/task`.
 pub struct TaskDirOps {
@@ -133,7 +131,7 @@ impl TidDirOps {
             InodeType::Dir,
             FdDirOps::<fd::FileInfoOps>::new_inode,
         ),
-        ("gid_map", InodeType::File, GidMapFileOps::new_inode),
+        ("gid_map", InodeType::File, IdMapFileOps::new_gid_inode),
         ("mem", InodeType::File, MemFileOps::new_inode),
         ("mountinfo", InodeType::File, MountInfoFileOps::new_inode),
         ("mountstats", InodeType::File, MountStatsFileOps::new_inode),
@@ -154,7 +152,7 @@ impl TidDirOps {
             TimeNsOffsetsFileOps::new_inode,
         ),
         ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
-        ("uid_map", InodeType::File, UidMapFileOps::new_inode),
+        ("uid_map", InodeType::File, IdMapFileOps::new_uid_inode),
         ("maps", InodeType::File, MapsFileOps::new_inode),
         ("mounts", InodeType::File, MountsFileOps::new_inode),
     ];

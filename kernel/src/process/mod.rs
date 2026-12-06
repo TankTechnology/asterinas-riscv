@@ -28,6 +28,7 @@ pub use credentials::{Credentials, Gid, Uid};
 pub use execve::do_execve;
 pub(crate) use kill::check_sigpending_limit;
 pub use kill::{kill, kill_all, kill_group, tgkill};
+pub(crate) use namespace::user_ns::IdMap;
 pub use namespace::{
     nsproxy::{ContextSetNsAdminApi, NsProxy, NsProxyBuilder, check_unsupported_ns_flags},
     pid_ns::PidNamespace,

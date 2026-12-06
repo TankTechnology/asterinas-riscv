@@ -5,7 +5,8 @@ use spin::Once;
 use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
-    process::{Gid, Uid},
+    process::{Gid, Uid, credentials::capabilities::CapSet, posix_thread::PosixThread},
+    security::lsm::hooks as lsm_hooks,
 };
 
 /// A single ID mapping extent, in the same shape as a line of
@@ -25,6 +26,7 @@ pub struct IdMapExtent {
 ///
 /// A map can be written only once (cgroup-v2-style "write once" rule),
 /// matching Linux's behavior for `/proc/[pid]/{uid,gid}_map`.
+#[derive(Clone)]
 pub struct IdMap {
     extents: Vec<IdMapExtent>,
     written: bool,
@@ -61,6 +63,23 @@ impl IdMap {
         if self.written {
             return_errno_with_message!(Errno::EPERM, "the ID map has already been written");
         }
+        let ranges_overlap = |a: u32, b: u32, a_count: u32, b_count: u32| {
+            a < b + b_count && b < a + a_count
+        };
+        for (index, extent) in extents.iter().enumerate() {
+            for other in &extents[..index] {
+                if ranges_overlap(extent.first, other.first, extent.count, other.count)
+                    || ranges_overlap(
+                        extent.lower_first,
+                        other.lower_first,
+                        extent.count,
+                        other.count,
+                    )
+                {
+                    return_errno_with_message!(Errno::EINVAL, "ID map extents overlap");
+                }
+            }
+        }
         self.extents = extents;
         self.written = true;
         Ok(())
@@ -90,12 +109,16 @@ impl IdMap {
     ///
     /// Returns `None` if the ID is not mapped.
     pub fn map_up(&self, uid: u32) -> Option<u32> {
-        for extent in &self.extents {
-            if uid >= extent.first && uid - extent.first < extent.count {
-                return Some(extent.lower_first + (uid - extent.first));
-            }
-        }
-        None
+        self.map_range_up(uid, 1)
+    }
+
+    /// Maps a complete contiguous ID range through a single parent extent.
+    pub fn map_range_up(&self, first: u32, count: u32) -> Option<u32> {
+        let end = first.checked_add(count)?;
+        self.extents.iter().find_map(|extent| {
+            (first >= extent.first && end <= extent.first + extent.count)
+                .then(|| extent.lower_first + (first - extent.first))
+        })
     }
 }
 
@@ -106,6 +129,7 @@ pub struct UserNamespace {
     parent: Option<Arc<UserNamespace>>,
     /// The effective UID (in the parent namespace) of the creating process.
     owner_uid: Uid,
+    creator_could_setfcap: bool,
     uid_map: Mutex<IdMap>,
     gid_map: Mutex<IdMap>,
     /// Whether `setgroups` has been disabled via `/proc/[pid]/setgroups`.
@@ -125,6 +149,7 @@ impl UserNamespace {
                 stashed_dentry: StashedDentry::new(),
                 parent: None,
                 owner_uid: Uid::new_root(),
+                creator_could_setfcap: false,
                 uid_map: Mutex::new(IdMap::identity()),
                 gid_map: Mutex::new(IdMap::identity()),
                 setgroups_denied: Mutex::new(false),
@@ -132,17 +157,29 @@ impl UserNamespace {
         })
     }
 
-    /// Creates a child user namespace owned by `owner` (the creator's
-    /// effective UID).
-    pub fn new_child(self: &Arc<Self>, owner: Uid) -> Arc<Self> {
+    /// Creates a child user namespace owned by the creator's effective UID.
+    pub fn new_child(self: &Arc<Self>, creator: &PosixThread) -> Arc<Self> {
+        let owner_uid = creator.credentials().euid();
+        let creator_could_setfcap = lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self,
+            creator,
+            CapSet::SETFCAP,
+        ))
+        .is_ok();
         Arc::new(Self {
             stashed_dentry: StashedDentry::new(),
             parent: Some(self.clone()),
-            owner_uid: owner,
+            owner_uid,
+            creator_could_setfcap,
             uid_map: Mutex::new(IdMap::empty()),
             gid_map: Mutex::new(IdMap::empty()),
-            setgroups_denied: Mutex::new(false),
+            setgroups_denied: Mutex::new(self.is_setgroups_denied()),
         })
+    }
+
+    /// Whether the creator could set file capabilities in the parent namespace.
+    pub fn creator_could_setfcap(&self) -> bool {
+        self.creator_could_setfcap
     }
 
     /// Returns the owner UID of the user namespace (a global kernel ID).
@@ -235,7 +272,8 @@ impl UserNamespace {
     /// Fails with `EPERM` if the GID map has already been written, matching
     /// Linux (setgroups can only be disabled before the GID map is set).
     pub fn deny_setgroups(&self) -> Result<()> {
-        if self.gid_map.lock().is_written() {
+        let gid_map = self.gid_map.lock();
+        if gid_map.is_written() {
             return_errno_with_message!(
                 Errno::EPERM,
                 "setgroups cannot be disabled after the GID map is written"
@@ -244,6 +282,15 @@ impl UserNamespace {
         *self.setgroups_denied.lock() = true;
         Ok(())
     }
+    /// Writes the GID map while serializing against changes to setgroups.
+    pub fn install_gid_map(&self, extents: Vec<IdMapExtent>, require_denial: bool) -> Result<()> {
+        let mut gid_map = self.gid_map.lock();
+        if require_denial && !self.is_setgroups_denied() {
+            return_errno!(Errno::EPERM);
+        }
+        gid_map.write(extents)
+    }
+
 }
 
 impl NsCommonOps for UserNamespace {

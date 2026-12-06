@@ -1022,8 +1022,8 @@ fn clone_user_ns(
         // The new user namespace is owned by the creator's effective UID.
         // Following Linux, the child process will be granted all capabilities
         // within the new namespace (see `clone_child_process`).
-        let creator_euid = ctx.posix_thread.credentials().euid();
-        Ok(thread_local.borrow_user_ns().new_child(creator_euid))
+        let user_ns = thread_local.borrow_user_ns().clone();
+        Ok(user_ns.new_child(ctx.posix_thread))
     } else {
         Ok(thread_local.borrow_user_ns().clone())
     }

@@ -98,7 +98,7 @@ impl PidNamespace {
             Arc::new(Self {
                 parent: None,
                 owner: UserNamespace::get_init_singleton().clone(),
-                stashed_dentry: StashedDentry::new(),
+                stashed_dentry: StashedDentry::initial_pid(),
                 inner: Mutex::new(PidNsInner {
                     // Virtual PIDs in the initial namespace are the global
                     // PIDs; the allocator here only serves as a fallback for

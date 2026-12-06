@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::format;
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use inherit_methods_macro::inherit_methods;
 use ostd::task::Task;
@@ -368,7 +371,17 @@ impl Ord for StashedDentry {
 impl StashedDentry {
     /// Creates a new, empty cache (no dentry allocated yet).
     pub fn new() -> Self {
-        let ino = NsFs::singleton().alloc_id();
+        // Keep allocated inodes outside the fixed initial namespace range.
+        static NEXT_INO: AtomicU64 = AtomicU64::new(0xf000_0000);
+        Self::with_ino(NEXT_INO.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Creates the cache for the initial PID namespace at its Linux ABI inode.
+    pub fn initial_pid() -> Self {
+        Self::with_ino(0xefff_fffc)
+    }
+
+    fn with_ino(ino: u64) -> Self {
         Self {
             ino,
             dentry: Mutex::new(Weak::new()),
