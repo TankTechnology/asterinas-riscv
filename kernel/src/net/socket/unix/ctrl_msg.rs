@@ -6,7 +6,9 @@ use aster_bigtcp::socket::ReceiveBehavior;
 use ostd::task::Task;
 use spin::Once;
 
-use super::{CUserCred, UnixDatagramSocket, UnixStreamSocket, cred::SocketIdentity, scm_graph::SocketNode};
+use super::{
+    CUserCred, UnixDatagramSocket, UnixStreamSocket, cred::SocketIdentity, scm_graph::SocketNode,
+};
 use crate::{
     events::EpollFile,
     fs::file::{
@@ -64,7 +66,9 @@ impl UnixControlMessage {
             Message::Files(msg) => msg.write_to(writer),
             Message::Cred(msg) => msg.write_to(writer),
             Message::CapturedCred(identity) => CredMessage {
-                cred: identity.as_ref().map_or_else(CUserCred::new_overflow, SocketIdentity::to_current),
+                cred: identity
+                    .as_ref()
+                    .map_or_else(CUserCred::new_overflow, SocketIdentity::to_current),
             }
             .write_to(writer),
         }

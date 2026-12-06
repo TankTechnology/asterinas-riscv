@@ -76,7 +76,11 @@ impl<R: TRights> SocketCred<R> {
         let map = user_ns.lock_gid_map();
         self.groups
             .iter()
-            .map(|&gid| map.map_down(gid.into()).map(Gid::new).unwrap_or(Gid::OVERFLOW))
+            .map(|&gid| {
+                map.map_down(gid.into())
+                    .map(Gid::new)
+                    .unwrap_or(Gid::OVERFLOW)
+            })
             .collect()
     }
 
@@ -145,7 +149,9 @@ impl SocketIdentity {
 
     pub(super) fn to_current(&self) -> CUserCred {
         let process = current!();
-        let pid = self.pids.iter()
+        let pid = self
+            .pids
+            .iter()
             .find(|(ns, _)| Arc::ptr_eq(ns, process.pid_ns()))
             .map_or(0, |(_, pid)| *pid);
         let user_ns = process.user_ns().lock().clone();
