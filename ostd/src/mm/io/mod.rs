@@ -885,7 +885,10 @@ impl VmWriter<'_, Fallible> {
         }
 
         #[cfg(target_arch = "riscv64")]
-        if len_to_set >= 256 && self.cursor.addr() < MAX_USERSPACE_VADDR {
+        if len_to_set >= 256
+            && self.cursor.addr() < MAX_USERSPACE_VADDR
+            && !crate::task::atomic_mode::in_atomic_mode()
+        {
             return self.fill_zeros_by_page(len_to_set);
         }
 

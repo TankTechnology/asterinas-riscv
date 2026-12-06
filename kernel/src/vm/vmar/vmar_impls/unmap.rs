@@ -21,7 +21,6 @@ impl Vmar {
                 rmap.remove(self.weak_self.clone(), vm_mapping.map_to_addr());
             }
         }
-        inner.vm_mappings.clear();
 
         // Keep `inner` locked to avoid race conditions.
         let preempt_guard = disable_preempt();
@@ -31,7 +30,12 @@ impl Vmar {
             .cursor_mut(&preempt_guard, &full_range)
             .unwrap();
         cursor.unmap(full_range.len());
+        cursor.flusher().dispatch_tlb_flush();
         cursor.flusher().sync_tlb_flush();
+        drop(cursor);
+
+        // Keep device writer registrations until aliases are gone on every CPU.
+        inner.vm_mappings.clear();
     }
 
     /// Destroys all mappings that fall within the specified
