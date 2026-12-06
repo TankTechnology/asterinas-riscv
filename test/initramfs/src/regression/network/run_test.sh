@@ -50,6 +50,7 @@ sleep 0.2
 ./tcp_msg_dontwait_send
 
 ./netlink_route
+./netlink_opener_cap
 ./route_dump
 ./route_local_dump
 ./route_all_dump
