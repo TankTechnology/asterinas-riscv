@@ -3,14 +3,13 @@
 //! The userspace control plane for a bounded subset of eBPF.
 
 mod program;
-pub(crate) use program::run as run_programs;
-
 use core::{
     fmt::Display,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use ostd::cpu::num_cpus;
+pub(crate) use program::run as run_programs;
 
 use super::SyscallReturn;
 use crate::{
@@ -60,8 +59,13 @@ pub fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<SyscallR
 
     if !matches!(
         cmd,
-        MAP_CREATE | MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY
-            | PROG_LOAD | RAW_TRACEPOINT_OPEN
+        MAP_CREATE
+            | MAP_LOOKUP_ELEM
+            | MAP_UPDATE_ELEM
+            | MAP_DELETE_ELEM
+            | MAP_GET_NEXT_KEY
+            | PROG_LOAD
+            | RAW_TRACEPOINT_OPEN
     ) {
         return_errno_with_message!(Errno::ENOSYS, "unsupported bpf command");
     }

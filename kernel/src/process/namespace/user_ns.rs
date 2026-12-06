@@ -63,9 +63,8 @@ impl IdMap {
         if self.written {
             return_errno_with_message!(Errno::EPERM, "the ID map has already been written");
         }
-        let ranges_overlap = |a: u32, b: u32, a_count: u32, b_count: u32| {
-            a < b + b_count && b < a + a_count
-        };
+        let ranges_overlap =
+            |a: u32, b: u32, a_count: u32, b_count: u32| a < b + b_count && b < a + a_count;
         for (index, extent) in extents.iter().enumerate() {
             for other in &extents[..index] {
                 if ranges_overlap(extent.first, other.first, extent.count, other.count)
@@ -296,7 +295,6 @@ impl UserNamespace {
         }
         gid_map.write(extents)
     }
-
 }
 
 impl NsCommonOps for UserNamespace {

@@ -188,7 +188,9 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
         }
         match *insn {
             Instruction::Exit => continue,
-            Instruction::MovReg(dst, _) | Instruction::MovImm(dst, _) | Instruction::LoadContext(dst) => {
+            Instruction::MovReg(dst, _)
+            | Instruction::MovImm(dst, _)
+            | Instruction::LoadContext(dst) => {
                 initialized |= 1 << dst;
             }
             Instruction::CurrentPidTgid => {
@@ -206,9 +208,10 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
 }
 
 fn merge(states: &mut [Option<u16>], pc: usize, initialized: u16) -> Result<()> {
-    let state = states
-        .get_mut(pc)
-        .ok_or(Error::with_message(Errno::EINVAL, "bpf control flow leaves the program"))?;
+    let state = states.get_mut(pc).ok_or(Error::with_message(
+        Errno::EINVAL,
+        "bpf control flow leaves the program",
+    ))?;
     *state = Some(state.map_or(initialized, |previous| previous & initialized));
     Ok(())
 }
@@ -225,7 +228,9 @@ impl Link {
         if u32_at(&attr, 12) != 0 {
             return_errno!(Errno::EINVAL);
         }
-        let name = ctx.user_space().read_cstring(u64_at(&attr, 0) as Vaddr, 32)?;
+        let name = ctx
+            .user_space()
+            .read_cstring(u64_at(&attr, 0) as Vaddr, 32)?;
         let event = match name.as_bytes() {
             b"sys_enter" => 0,
             b"sys_exit" => 1,
@@ -242,12 +247,19 @@ impl Link {
         let common = file_common("anon_inode:bpf-link");
         let slot = {
             let mut slots = LINKS[event].lock();
-            let slot = slots.iter().position(Option::is_none).ok_or(Errno::ENOSPC)?;
+            let slot = slots
+                .iter()
+                .position(Option::is_none)
+                .ok_or(Errno::ENOSPC)?;
             slots[slot] = Some(program);
             ACTIVE[event].fetch_add(1, Ordering::Release);
             slot
         };
-        Ok(Arc::new(Self { common, event, slot }))
+        Ok(Arc::new(Self {
+            common,
+            event,
+            slot,
+        }))
     }
 }
 

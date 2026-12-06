@@ -51,9 +51,9 @@ pub mod request_queue;
 use ::device_id::DeviceId;
 use component::{ComponentInitError, init_component};
 pub use device_id::{EXTENDED_DEVICE_ID_ALLOCATOR, MajorIdOwner, acquire_major, allocate_major};
-use ostd::sync::{LocalIrqDisabled, SpinLock};
-pub use iostats::IoStatsSnapshot;
 use iostats::IoStats;
+pub use iostats::IoStatsSnapshot;
+use ostd::sync::{LocalIrqDisabled, SpinLock};
 pub use partition::{PartitionInfo, PartitionNode};
 
 use self::{
@@ -160,7 +160,10 @@ pub fn collect_all() -> Vec<Arc<dyn BlockDevice>> {
 
 /// Looks up a block device of a given device ID.
 pub fn lookup(id: DeviceId) -> Option<Arc<dyn BlockDevice>> {
-    DEVICE_REGISTRY.lock().get(&id.to_raw()).map(|entry| entry.device.clone())
+    DEVICE_REGISTRY
+        .lock()
+        .get(&id.to_raw())
+        .map(|entry| entry.device.clone())
 }
 
 /// Returns an I/O statistics snapshot for a registered device.
