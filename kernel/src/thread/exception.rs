@@ -40,6 +40,19 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
     generate_fault_signal(exception, ctx, user_ctx);
 }
 
+ostd::cpu_local! {
+    static RESOLVED_PAGE_FAULTS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+}
+
+pub(crate) fn resolved_page_faults() -> u64 {
+    use core::sync::atomic::Ordering;
+
+    ostd::cpu::all_cpus()
+        .map(|cpu| RESOLVED_PAGE_FAULTS.get_on_cpu(cpu).load(Ordering::Relaxed))
+        .sum()
+}
+
 /// Handles the page fault occurs in the VMAR.
 fn handle_page_fault_from_vmar(vmar: &Vmar, page_fault_info: &PageFaultInfo) -> Result<()> {
     if let Err(e) = vmar.handle_page_fault(page_fault_info) {
@@ -49,6 +62,10 @@ fn handle_page_fault_from_vmar(vmar: &Vmar, page_fault_info: &PageFaultInfo) -> 
         );
         return Err(e);
     }
+    let guard = ostd::irq::disable_local();
+    RESOLVED_PAGE_FAULTS
+        .get_with(&guard)
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

@@ -38,7 +38,7 @@ cpu_local! {
 /// maximum size of each allocation.
 ///
 /// A maximum buddy order of 32 supports up to 4KiB*2^31 = 8 TiB of chunks.
-const MAX_BUDDY_ORDER: BuddyOrder = 32;
+pub(super) const MAX_BUDDY_ORDER: BuddyOrder = 32;
 
 /// Maximum supported order of the buddy system for CPU-local buddy system.
 ///
@@ -239,6 +239,23 @@ fn drain_local_pool(cpu: CpuId) {
 
     let mut global_pool = OnDemandGlobalLock::new();
     local_pool.drain_into(&mut *global_pool.get());
+}
+
+pub(super) fn count_free_chunks_by_order() -> [usize; MAX_BUDDY_ORDER] {
+    let mut counts = [0; MAX_BUDDY_ORDER];
+    // Each locked read is bounded by the number of orders. Concurrent transfers
+    // may occur between reads, so the combined snapshot is approximate.
+    for cpu in all_cpus() {
+        let local = LOCAL_POOL.get_on_cpu(cpu).lock();
+        for (total, count) in counts.iter_mut().zip(local.count_by_order()) {
+            *total += count;
+        }
+    }
+    let global = GLOBAL_POOL.lock();
+    for (total, count) in counts.iter_mut().zip(global.count_by_order()) {
+        *total += count;
+    }
+    counts
 }
 
 pub(super) fn add_free_memory(_guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {

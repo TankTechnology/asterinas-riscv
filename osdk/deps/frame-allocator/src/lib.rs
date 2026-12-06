@@ -55,6 +55,11 @@ pub fn load_total_free_size() -> usize {
     TOTAL_FREE_SIZE.get()
 }
 
+/// Counts free chunks per order in the CPU-local and global pools.
+pub fn load_free_chunks_by_order() -> [usize; pools::MAX_BUDDY_ORDER] {
+    pools::count_free_chunks_by_order()
+}
+
 /// The global frame allocator provided by OSDK.
 ///
 /// It is a singleton that provides frame allocation for the kernel. If

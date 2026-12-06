@@ -28,6 +28,11 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
         self.total_size
     }
 
+    /// Gets the number of chunks per free list in bounded time.
+    pub(crate) fn count_by_order(&self) -> [usize; MAX_ORDER] {
+        core::array::from_fn(|order| self.lists[order].size())
+    }
+
     /// Inserts a free chunk into the set.
     pub(crate) fn insert_chunk(&mut self, addr: Paddr, order: BuddyOrder) {
         debug_assert!(order < MAX_ORDER);

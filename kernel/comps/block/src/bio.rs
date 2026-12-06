@@ -65,6 +65,7 @@ impl Bio {
             .sum();
 
         let metadata = Arc::new(BioMetadata {
+            stats: Once::new(),
             type_,
             sid_range: start_sid..start_sid + nsectors,
             status: AtomicU32::new(BioStatus::Init as u32),
@@ -127,6 +128,10 @@ impl Bio {
         );
         assert!(result.is_ok());
 
+        if let Some(stats) = crate::io_stats_for_bio(block_device) {
+            metadata.stats.call_once(|| stats).begin();
+        }
+
         let waiter_metadata = metadata.clone();
         let submitted_bio = SubmittedBio {
             metadata,
@@ -135,6 +140,9 @@ impl Bio {
             segments,
         };
         if let Err(e) = block_device.enqueue(submitted_bio) {
+            if let Some(stats) = waiter_metadata.stats.get() {
+                stats.finish(waiter_metadata.type_(), 0, false);
+            }
             // Fail to submit, revert the status.
             let result = waiter_metadata.status.compare_exchange(
                 BioStatus::Submit as u32,
@@ -257,6 +265,11 @@ impl SubmittedBio {
         // finished, so a synchronous waiter can safely use that page.
         general_complete_fn(metadata.type_(), status, complete_fn);
 
+        if let Some(stats) = metadata.stats.get() {
+            let sectors = metadata.sid_range.end.to_raw() - metadata.sid_range.start.to_raw();
+            stats.finish(metadata.type_(), sectors, status == BioStatus::Complete);
+        }
+
         let result = metadata.status.compare_exchange(
             BioStatus::Submit as u32,
             status as u32,
@@ -281,6 +294,7 @@ impl Debug for SubmittedBio {
 
 /// The metadata and waitable state shared by submitted `Bio`s and their waiter handles.
 struct BioMetadata {
+    stats: Once<Arc<crate::iostats::IoStats>>,
     /// The type of the I/O
     type_: BioType,
     /// The logical range of target sectors on device

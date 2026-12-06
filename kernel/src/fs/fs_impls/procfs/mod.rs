@@ -42,7 +42,9 @@ use crate::{
     },
 };
 
+mod buddyinfo;
 mod cmdline;
+mod diskstats;
 mod cpuinfo;
 mod drm_scanout;
 mod filesystems;
@@ -61,6 +63,7 @@ mod thread_self;
 mod trace;
 mod uptime;
 mod version;
+mod vmstat;
 
 pub(super) fn init() {
     crate::fs::vfs::registry::register(&ProcFsType).unwrap();
@@ -188,8 +191,10 @@ impl RootDirOps {
             InodeType::File,
             DrmScanoutFileOps::new_inode,
         ),
+        ("buddyinfo", InodeType::File, buddyinfo::BuddyInfoFileOps::new_inode),
         ("cmdline", InodeType::File, CmdLineFileOps::new_inode),
         ("cpuinfo", InodeType::File, CpuInfoFileOps::new_inode),
+        ("diskstats", InodeType::File, diskstats::DiskStatsFileOps::new_inode),
         (
             "filesystems",
             InodeType::File,
@@ -216,6 +221,7 @@ impl RootDirOps {
             sysrq::SysRqTriggerFileOps::new_inode,
         ),
         ("version", InodeType::File, VersionFileOps::new_inode),
+        ("vmstat", InodeType::File, vmstat::VmStatFileOps::new_inode),
     ];
 }
 
