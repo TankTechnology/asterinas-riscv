@@ -3,12 +3,12 @@
 macro_rules! impl_socket_options {
     ($(
         $(#[$outer:meta])*
-        pub struct $name: ident ( $value_ty:ty );
+         $vis:vis struct $name: ident ( $value_ty:ty );
     )*) => {
         $(
             $(#[$outer])*
             #[derive(Debug)]
-            pub struct $name (Option<$value_ty>);
+            $vis struct $name (Option<$value_ty>);
 
             impl $name {
                 pub fn new() -> Self {

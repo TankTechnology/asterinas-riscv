@@ -303,9 +303,14 @@ fn test_run(address: u64, size: u64, ctx: &Context) -> Result<isize> {
     }
     let mut packet = allocate_zeroed(len)?;
     read_user(ctx, u64_at(&attr, 16), &mut packet)?;
+    let started = aster_time::read_monotonic_time();
     let result = program.filter_packet(&packet);
+    let elapsed = aster_time::read_monotonic_time().saturating_sub(started);
+    let duration = elapsed.as_nanos().min(u32::MAX as u128) as u32;
     let retval = address.checked_add(4).ok_or(Errno::EFAULT)?;
+    let duration_address = address.checked_add(36).ok_or(Errno::EFAULT)?;
     write_user(ctx, retval, &result.to_ne_bytes())?;
+    write_user(ctx, duration_address, &duration.to_ne_bytes())?;
     Ok(0)
 }
 
