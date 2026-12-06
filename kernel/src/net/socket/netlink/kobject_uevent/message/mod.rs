@@ -59,6 +59,10 @@ impl QueueableMessage for UeventMessage {
     fn total_len(&self) -> usize {
         self.uevent.len()
     }
+
+    fn filter_bytes(&self) -> Option<&[u8]> {
+        Some(self.as_bytes())
+    }
 }
 
 impl MulticastMessage for UeventMessage {}

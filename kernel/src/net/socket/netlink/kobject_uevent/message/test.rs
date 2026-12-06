@@ -50,8 +50,9 @@ fn synthetic_uevent() {
 fn multicast_synthetic_uevent() {
     let tables = Arc::new(NetlinkSocketTable::new());
     let other_tables = Arc::new(NetlinkSocketTable::new());
-    let (queue, receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
-    let (other_queue, other_receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
+    let (queue, receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new(), None);
+    let (other_queue, other_receiver) =
+        MessageQueue::<UeventMessage>::new_pair(Pollee::new(), None);
     let socket_addr = NetlinkSocketAddr::new(100, GroupIdSet::new(0x1));
     let _bound_handle = NetlinkUeventProtocol::bind(&tables, &socket_addr, receiver).unwrap();
     let _other_handle =

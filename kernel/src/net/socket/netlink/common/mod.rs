@@ -17,6 +17,7 @@ use crate::{
             netlink::{
                 AddMembership, DropMembership, ExtAck, GetStrictChk, ListMemberships,
                 NetlinkControlMessage, PktInfo,
+                receiver::SocketFilter,
                 table::{StandardNetlinkProtocol, SupportedNetlinkProtocol},
             },
             options::{
@@ -412,7 +413,7 @@ impl<P: SupportedNetlinkProtocol> Inner<UnboundNetlink<P>, BoundNetlink<P::Messa
         }
     }
 
-    fn set_filter(&mut self, filter: Option<bound::SocketFilter>) {
+    fn set_filter(&mut self, filter: Option<SocketFilter>) {
         match self {
             Inner::Unbound(unbound_socket) => unbound_socket.set_filter(filter),
             Inner::Bound(bound_socket) => bound_socket.set_filter(filter),
@@ -435,14 +436,14 @@ fn do_netlink_setsockopt<P: SupportedNetlinkProtocol>(
         }
         attach_filter @ AttachFilter => {
             let filter = attach_filter.get().unwrap().clone();
-            inner.set_filter(Some(bound::SocketFilter::Classic(filter)));
+            inner.set_filter(Some(SocketFilter::Classic(filter)));
         }
         attach_bpf @ AttachBpf => {
             if P::protocol_id() != StandardNetlinkProtocol::KOBJECT_UEVENT as u32 {
                 return_errno!(Errno::ENOPROTOOPT);
             }
             let filter = attach_bpf.get().unwrap().clone();
-            inner.set_filter(Some(bound::SocketFilter::Extended(filter)));
+            inner.set_filter(Some(SocketFilter::Extended(filter)));
         }
         _detach_filter @ DetachFilter => {
             inner.set_filter(None);

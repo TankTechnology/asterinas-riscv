@@ -1,6 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::{events::IoEvents, prelude::*, process::signal::Pollee};
+use crate::{
+    events::IoEvents,
+    prelude::*,
+    process::signal::Pollee,
+    syscall::SocketFilterProgram,
+    util::bpf::{self, SockFilter},
+};
+
+#[derive(Clone)]
+pub(super) enum SocketFilter {
+    Classic(Arc<Vec<SockFilter>>),
+    Extended(Arc<SocketFilterProgram>),
+}
+
+impl SocketFilter {
+    fn keep_len(&self, message: &[u8]) -> usize {
+        match self {
+            Self::Classic(filter) => {
+                if matches!(bpf::run_filter(filter, message, true), Some(verdict) if verdict != 0) {
+                    message.len()
+                } else {
+                    0
+                }
+            }
+            Self::Extended(filter) => message.len().min(filter.filter_packet(message) as usize),
+        }
+    }
+}
 
 pub struct MessageReceiver<Message> {
     message_queue: Arc<Mutex<MessageQueue<Message>>>,
@@ -8,16 +35,21 @@ pub struct MessageReceiver<Message> {
 }
 
 pub(super) struct MessageQueue<Message> {
-    messages: VecDeque<Message>,
+    messages: VecDeque<(Message, usize)>,
+    filter: Option<SocketFilter>,
     total_length: usize,
     error: Option<Error>,
 }
 
 impl<Message> MessageQueue<Message> {
     /// Creates a pair of a [`MessageQueue`] and a [`MessageReceiver`].
-    pub(super) fn new_pair(pollee: Pollee) -> (Arc<Mutex<Self>>, MessageReceiver<Message>) {
+    pub(super) fn new_pair(
+        pollee: Pollee,
+        filter: Option<SocketFilter>,
+    ) -> (Arc<Mutex<Self>>, MessageReceiver<Message>) {
         let queue = Arc::new(Mutex::new(Self {
             messages: VecDeque::new(),
+            filter,
             total_length: 0,
             error: None,
         }));
@@ -26,6 +58,10 @@ impl<Message> MessageQueue<Message> {
             pollee,
         };
         (queue, receiver)
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
+        self.filter = filter;
     }
 
     /// Returns whether the message queue is empty.
@@ -46,6 +82,11 @@ impl<Message> MessageQueue<Message> {
 pub trait QueueableMessage {
     /// Counts and returns the length of the message.
     fn total_len(&self) -> usize;
+
+    /// The protocol payload when socket filtering is supported.
+    fn filter_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl<Message: QueueableMessage> MessageQueue<Message> {
@@ -64,11 +105,11 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
             return Err(error);
         }
 
-        let Some(message) = self.messages.front() else {
+        let Some((message, length)) = self.messages.front() else {
             return_errno_with_message!(Errno::EAGAIN, "the receive buffer is empty");
         };
 
-        let length = message.total_len();
+        let length = *length;
         let (should_pop, result) = f(message, length)?;
         if should_pop {
             self.messages.pop_front().unwrap();
@@ -80,9 +121,7 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
 
     /// Tries to enqueue a new message. Returns `false` if the buffer is full.
     #[must_use]
-    pub(self) fn enqueue(&mut self, message: Message) -> bool {
-        let length = message.total_len();
-
+    fn enqueue(&mut self, message: Message, length: usize) -> bool {
         // Currently, we don't support sending netlink messages between user spaces, so only the
         // kernel can enqueue new messages. If the kernel fails to enqueue a new message, `ENOBUFS`
         // will be returned when userspace calls `recv`.
@@ -94,7 +133,7 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
             return false;
         }
 
-        self.messages.push_back(message);
+        self.messages.push_back((message, length));
         self.total_length += length;
 
         true
@@ -103,7 +142,20 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
 
 impl<Message: QueueableMessage> MessageReceiver<Message> {
     pub(super) fn enqueue_message(&self, message: Message) {
-        let is_ok = self.message_queue.lock().enqueue(message);
+        let is_ok = {
+            let mut queue = self.message_queue.lock();
+            let length = match (&queue.filter, message.filter_bytes()) {
+                (Some(filter), Some(bytes)) => {
+                    let length = filter.keep_len(bytes);
+                    if length == 0 {
+                        return;
+                    }
+                    length
+                }
+                _ => message.total_len(),
+            };
+            queue.enqueue(message, length)
+        };
         if is_ok {
             self.pollee.notify(IoEvents::IN);
         } else {

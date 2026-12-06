@@ -5,24 +5,18 @@ use crate::{
     net::{
         net_ns::NetNamespace,
         socket::netlink::{
-            GroupIdSet, NetlinkSocketAddr, receiver::MessageQueue, table::BoundHandle,
+            GroupIdSet, NetlinkSocketAddr,
+            receiver::{MessageQueue, SocketFilter},
+            table::BoundHandle,
         },
     },
     prelude::*,
-    syscall::SocketFilterProgram,
-    util::bpf::{self, SockFilter},
 };
-
-pub(super) enum SocketFilter {
-    Classic(Arc<Vec<SockFilter>>),
-    Extended(Arc<SocketFilterProgram>),
-}
 
 pub struct BoundNetlink<Message: 'static> {
     pub(in crate::net::socket::netlink) handle: BoundHandle<Message>,
     pub(in crate::net::socket::netlink) remote_addr: NetlinkSocketAddr,
     pub(in crate::net::socket::netlink) receive_queue: Arc<Mutex<MessageQueue<Message>>>,
-    filter: Option<SocketFilter>,
     pub(in crate::net::socket::netlink) net_ns: Arc<NetNamespace>,
     pub(in crate::net::socket::netlink) opener_can_admin: bool,
 }
@@ -31,7 +25,6 @@ impl<Message: 'static> BoundNetlink<Message> {
     pub(super) fn new(
         handle: BoundHandle<Message>,
         message_queue: Arc<Mutex<MessageQueue<Message>>>,
-        filter: Option<SocketFilter>,
         net_ns: Arc<NetNamespace>,
         opener_can_admin: bool,
     ) -> Self {
@@ -39,31 +32,13 @@ impl<Message: 'static> BoundNetlink<Message> {
             handle,
             remote_addr: NetlinkSocketAddr::new_unspecified(),
             receive_queue: message_queue,
-            filter,
             net_ns,
             opener_can_admin,
         }
     }
 
     pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
-        self.filter = filter;
-    }
-
-    /// Returns the number of bytes the attached filter keeps.
-    pub(in crate::net::socket::netlink) fn filter_len(&self, message: &[u8]) -> usize {
-        match &self.filter {
-            None => message.len(),
-            Some(SocketFilter::Classic(filter)) => {
-                if matches!(bpf::run_filter(filter, message, true), Some(verdict) if verdict != 0) {
-                    message.len()
-                } else {
-                    0
-                }
-            }
-            Some(SocketFilter::Extended(filter)) => {
-                message.len().min(filter.filter_packet(message) as usize)
-            }
-        }
+        self.receive_queue.lock().set_filter(filter);
     }
 
     pub(in crate::net::socket::netlink) fn bind_common(

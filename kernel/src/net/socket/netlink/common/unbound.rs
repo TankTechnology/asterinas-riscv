@@ -9,8 +9,8 @@ use crate::{
         socket::{
             netlink::{
                 GroupIdSet, NetlinkSocketAddr,
-                common::bound::{BoundNetlink, SocketFilter},
-                receiver::MessageQueue,
+                common::bound::BoundNetlink,
+                receiver::{MessageQueue, SocketFilter},
                 table::SupportedNetlinkProtocol,
             },
             util::datagram_common,
@@ -61,7 +61,7 @@ impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
         pollee: &Pollee,
     ) -> Result<BoundNetlink<P::Message>> {
         let (message_queue, message_receiver) =
-            MessageQueue::<P::Message>::new_pair(pollee.clone());
+            MessageQueue::<P::Message>::new_pair(pollee.clone(), self.filter.clone());
 
         let bound_handle = {
             let mut endpoint = endpoint;
@@ -76,7 +76,6 @@ impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
         Ok(BoundNetlink::new(
             bound_handle,
             message_queue,
-            self.filter.take(),
             self.net_ns.clone(),
             self.opener_can_admin,
         ))
