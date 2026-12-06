@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::marker::PhantomData;
+
 use aster_rights::{Dup, Read, ReadDupOp, ReadOp, TRights};
 use aster_rights_proc::require;
 
@@ -8,88 +10,83 @@ use crate::{
     process::{Credentials, Gid, Pid, Uid, posix_thread::AsPosixThread},
 };
 
+/// Captures the effective peer identity and groups at connection or listen time.
 pub(super) struct SocketCred<R = ReadOp> {
-    pid: Pid,
-    cred: Credentials<R>,
+    effective: CUserCred,
+    groups: Arc<[Gid]>,
+    rights: PhantomData<R>,
 }
 
 impl SocketCred<ReadOp> {
     pub(super) fn new_current() -> Self {
-        let pid = current!().pid();
-        let cred = current_thread!().as_posix_thread().unwrap().credentials();
-
-        Self { pid, cred }
+        Self::capture()
     }
 
     #[cfg(ktest)]
     pub(super) fn new_test_root() -> Self {
-        Self {
-            pid: 1,
-            cred: Credentials::<ReadOp>::new_root(),
-        }
+        Self::capture_root()
     }
 }
 
 impl SocketCred<ReadDupOp> {
     pub(super) fn new_current() -> Self {
-        let pid = current!().pid();
-        let cred = current_thread!()
-            .as_posix_thread()
-            .unwrap()
-            .credentials_dup();
-
-        Self { pid, cred }
+        Self::capture()
     }
 
     #[cfg(ktest)]
     pub(super) fn new_test_root() -> Self {
-        Self {
-            pid: 1,
-            cred: Credentials::<ReadDupOp>::new_root(),
-        }
+        Self::capture_root()
     }
 }
 
 impl<R: TRights> SocketCred<R> {
-    /// Converts to a [`CUserCred`] with the PID and the _effective_ UID/GID.
-    #[require(R > Read)]
-    pub(super) fn to_effective_c_cred(&self) -> CUserCred {
-        CUserCred {
-            pid: self.pid,
-            uid: self.cred.euid(),
-            gid: self.cred.egid(),
+    fn capture() -> Self {
+        let creds = current_thread!().as_posix_thread().unwrap().credentials();
+        Self::capture_with(current!().pid(), &creds)
+    }
+
+    #[cfg(ktest)]
+    fn capture_root() -> Self {
+        Self::capture_with(1, &Credentials::<ReadOp>::new_root())
+    }
+
+    fn capture_with(pid: Pid, creds: &Credentials<ReadOp>) -> Self {
+        Self {
+            effective: CUserCred {
+                pid,
+                uid: creds.euid(),
+                gid: creds.egid(),
+            },
+            groups: creds.groups().iter().copied().collect(),
+            rights: PhantomData,
         }
     }
 
-    /// Converts to a [`CUserCred`] with the PID and the _real_ UID/GID.
     #[require(R > Read)]
-    pub(super) fn to_real_c_cred(&self) -> CUserCred {
-        CUserCred {
-            pid: self.pid,
-            uid: self.cred.ruid(),
-            gid: self.cred.rgid(),
-        }
+    pub(super) fn to_effective_c_cred(&self) -> CUserCred {
+        self.effective
     }
 
     #[require(R > Read)]
     pub(super) fn groups(&self) -> Arc<[Gid]> {
-        self.cred.groups().iter().cloned().collect()
+        self.groups.clone()
     }
 
     #[require(R > R1)]
     pub(super) fn restrict<R1: TRights>(self) -> SocketCred<R1> {
-        let Self { pid, cred } = self;
         SocketCred {
-            pid,
-            cred: cred.restrict(),
+            effective: self.effective,
+            groups: self.groups,
+            rights: PhantomData,
         }
     }
 
     #[require(R > Dup)]
     pub(super) fn dup(&self) -> Self {
         Self {
-            pid: self.pid,
-            cred: self.cred.dup(),
+            effective: self.effective,
+            groups: self.groups.clone(),
+            rights: PhantomData,
         }
     }
 }
@@ -106,6 +103,16 @@ pub struct CUserCred {
 }
 
 impl CUserCred {
+    /// Captures the current sender identity without retaining live credentials.
+    pub(super) fn new_current_real() -> Self {
+        let creds = current_thread!().as_posix_thread().unwrap().credentials();
+        Self {
+            pid: current!().pid(),
+            uid: creds.ruid(),
+            gid: creds.rgid(),
+        }
+    }
+
     pub(in crate::net) const fn new_invalid() -> Self {
         Self {
             pid: 0,

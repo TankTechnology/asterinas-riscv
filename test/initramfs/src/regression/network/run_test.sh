@@ -40,6 +40,7 @@ sleep 0.2
 ./unix_datagram_err
 ./unix_seqpacket_err
 ./unix_scm_rights_acyclic
+./unix_cred_snapshot
 ./unix_stream_err
 ./ipv6_udp
 ./ipv6_dual_stack
