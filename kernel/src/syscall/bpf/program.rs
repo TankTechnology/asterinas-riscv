@@ -83,7 +83,10 @@ impl Program {
         let mut bytes = allocate_zeroed(len * 8)?;
         read_user(ctx, u64_at(&attr, 8), &mut bytes)?;
         Ok(Arc::new(Self {
-            common: file_common("anon_inode:bpf-prog"),
+            common: FileCommon::new(
+                AnonInodeFs::new_path(|_| "anon_inode:bpf-prog".to_string()),
+                StatusFlags::empty(),
+            ),
             code: verify(&bytes)?,
             run_count: AtomicU64::new(0),
             last_result: AtomicU64::new(0),
@@ -244,7 +247,10 @@ impl Link {
         };
         let file: Arc<dyn Any + Send + Sync> = file;
         let program = file.downcast::<Program>().map_err(|_| Errno::EINVAL)?;
-        let common = file_common("anon_inode:bpf-link");
+        let common = FileCommon::new(
+            AnonInodeFs::new_path(|_| "anon_inode:bpf-link".to_string()),
+            StatusFlags::empty(),
+        );
         let slot = {
             let mut slots = LINKS[event].lock();
             let slot = slots
@@ -272,13 +278,6 @@ impl Drop for Link {
         };
         drop(old);
     }
-}
-
-fn file_common(name: &'static str) -> FileCommon {
-    FileCommon::new(
-        AnonInodeFs::new_path(move |_| name.to_string()),
-        StatusFlags::empty(),
-    )
 }
 
 impl Pollable for Program {
