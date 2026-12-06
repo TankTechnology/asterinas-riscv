@@ -47,6 +47,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* The mode U-Boot wrote into the device tree. The defaults are
@@ -593,20 +594,73 @@ static void dirty_rect(int fd, struct buffer *buffer)
         printf("DRM_SHADOW_BYTES first=%llu after_repeat=%llu\n", first, repeated);
         fail_with("shadow-repeat", "repeated-copy");
     }
+    const size_t length = (size_t)MODE_PITCH * MODE_HEIGHT;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0)
+        fail_and_hold("shadow-page-size");
+
+    void *readonly = mmap(NULL, length, PROT_READ, MAP_SHARED, fbdev_fd, 0);
+    if (readonly == MAP_FAILED)
+        fail_and_hold("shadow-readonly-map");
+    if (mprotect(readonly, (size_t)page_size, PROT_READ | PROT_WRITE) == 0 || errno != EACCES)
+        fail_with("shadow-readonly-map", "write-upgrade-allowed");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0 || dirty_bytes() != first)
+        fail_with("shadow-readonly-map", "history-disabled");
+
     int writable = open("/dev/fb0", O_RDWR | O_CLOEXEC);
-    size_t length = (size_t)MODE_PITCH * MODE_HEIGHT;
-    volatile uint32_t *mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, writable, 0);
-    if (writable < 0 || mapping == MAP_FAILED)
+    if (writable < 0)
+        fail_and_hold("shadow-open-writer");
+    void *mapping = mmap(NULL, length, PROT_READ, MAP_SHARED, writable, 0);
+    if (mapping == MAP_FAILED || close(writable) < 0)
         fail_and_hold("shadow-map");
-    mapping[(size_t)DAMAGE_Y1 * (MODE_PITCH / 4U) + DAMAGE_X1] =
-        pattern_z(DAMAGE_X1, DAMAGE_Y1);
-    if (munmap((void *)mapping, length) < 0 || close(writable) < 0)
-        fail_and_hold("shadow-unmap");
+    const size_t pixel_offset = (size_t)DAMAGE_Y1 * MODE_PITCH + DAMAGE_X1 * 4U;
+    const size_t page_offset = pixel_offset - pixel_offset % (size_t)page_size;
+    if (mprotect((char *)mapping + page_offset, (size_t)page_size, PROT_READ | PROT_WRITE) < 0)
+        fail_and_hold("shadow-split-upgrade");
+
+    int ready[2], release[2];
+    if (pipe(ready) < 0 || pipe(release) < 0)
+        fail_and_hold("shadow-sync-pipe");
+    pid_t child = fork();
+    if (child < 0)
+        fail_and_hold("shadow-fork");
+    char signal_byte = 'x';
+    if (child == 0) {
+        close(ready[0]);
+        close(release[1]);
+        *(volatile uint32_t *)((char *)mapping + pixel_offset) =
+            pattern_z(DAMAGE_X1, DAMAGE_Y1);
+        if (write(ready[1], &signal_byte, 1) != 1 ||
+            read(release[0], &signal_byte, 1) != 1 || munmap(mapping, length) < 0)
+            _exit(1);
+        _exit(0);
+    }
+
+    close(ready[1]);
+    close(release[0]);
+    if (read(ready[0], &signal_byte, 1) != 1 || munmap(mapping, length) < 0)
+        fail_and_hold("shadow-parent-unmap");
+    close(ready[0]);
     if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0)
         fail_and_hold("shadow-fallback");
     if (dirty_bytes() != 2 * first || fbdev_at(DAMAGE_X1, DAMAGE_Y1) != pattern_b(DAMAGE_X1, DAMAGE_Y1))
         fail_with("shadow-fallback", "pixel-or-byte-count");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0 || dirty_bytes() != 3 * first)
+        fail_with("shadow-fork", "inherited-alias-not-tracked");
+
+    int status;
+    if (write(release[1], &signal_byte, 1) != 1 || close(release[1]) < 0 ||
+        waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fail_and_hold("shadow-child-unmap");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0 || dirty_bytes() != 4 * first)
+        fail_with("shadow-reseed", "history-not-reseeded");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0 || dirty_bytes() != 4 * first)
+        fail_with("shadow-recovery", "repeated-copy-after-unmap");
+    if (munmap(readonly, length) < 0)
+        fail_and_hold("shadow-readonly-unmap");
     printf("DRM_SHADOW_REGRESSION_PASS first=%llu repeated=0 fallback=%llu\n", first, first);
+    printf("DRM_FBDEV_ALIAS_LIFETIME_PASS readonly=0 inherited=%llu reseed=%llu recovered=0\n",
+           first, first);
 #endif
     publish("DRM_FIRMWARE_DIRTYFB PASS");
 }
