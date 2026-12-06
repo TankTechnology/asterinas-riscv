@@ -173,7 +173,7 @@ fn verify(bytes: &[u8]) -> Result<Vec<Instruction>> {
 
 fn verify_flow(code: &[Instruction]) -> Result<()> {
     let mut incoming = [None; MAX_INSNS];
-    incoming[0] = Some(0u16);
+    incoming[0] = Some(1u16 << 1);
     for (pc, insn) in code.iter().enumerate() {
         let Some(mut initialized) = incoming[pc] else {
             continue;
@@ -184,6 +184,7 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
             | Instruction::JumpEq(src, ..)
             | Instruction::JumpNe(src, ..) => 1 << src,
             Instruction::Exit => 1,
+            Instruction::LoadContext(_) => 1 << 1,
             _ => 0,
         };
         if initialized & required != required {
@@ -197,7 +198,7 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
                 initialized |= 1 << dst;
             }
             Instruction::CurrentPidTgid => {
-                initialized &= !0b0011_1100;
+                initialized &= !0b0011_1110;
                 initialized |= 1;
             }
             Instruction::JumpEq(_, _, offset) | Instruction::JumpNe(_, _, offset) => {

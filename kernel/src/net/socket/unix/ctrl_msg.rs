@@ -6,7 +6,7 @@ use aster_bigtcp::socket::ReceiveBehavior;
 use ostd::task::Task;
 use spin::Once;
 
-use super::{CUserCred, UnixDatagramSocket, UnixStreamSocket, scm_graph::SocketNode};
+use super::{CUserCred, UnixDatagramSocket, UnixStreamSocket, cred::SocketIdentity, scm_graph::SocketNode};
 use crate::{
     events::EpollFile,
     fs::file::{
@@ -29,6 +29,7 @@ pub struct UnixControlMessage(Message);
 enum Message {
     Files(FileMessage),
     Cred(CredMessage),
+    CapturedCred(Option<SocketIdentity>),
 }
 
 impl UnixControlMessage {
@@ -62,6 +63,10 @@ impl UnixControlMessage {
         match &self.0 {
             Message::Files(msg) => msg.write_to(writer),
             Message::Cred(msg) => msg.write_to(writer),
+            Message::CapturedCred(identity) => CredMessage {
+                cred: identity.as_ref().map_or_else(CUserCred::new_overflow, SocketIdentity::to_current),
+            }
+            .write_to(writer),
         }
     }
 }
@@ -214,7 +219,7 @@ enum CControlType {
 #[derive(Default)]
 pub(super) struct AuxiliaryData {
     files: Vec<Arc<dyn FileLike>>,
-    cred: Option<CUserCred>,
+    cred: Option<SocketIdentity>,
     scm_files: ScmFiles,
 }
 
@@ -267,8 +272,8 @@ impl AuxiliaryData {
                     files.append(&mut msg_files);
                 }
                 Message::Cred(CredMessage { cred: msg_cred }) => {
-                    let cur_cred = CUserCred::new_current_real();
-                    if cur_cred != msg_cred {
+                    let cur_cred = SocketIdentity::current_real();
+                    if !cur_cred.matches_current_input(msg_cred) {
                         // FIXME: Allow this if we're root or have the CAP_SYS_ADMIN capability.
                         return_errno_with_message!(
                             Errno::EPERM,
@@ -277,6 +282,7 @@ impl AuxiliaryData {
                     }
                     cred = Some(cur_cred);
                 }
+                Message::CapturedCred(_) => return_errno!(Errno::EINVAL),
             }
         }
 
@@ -374,7 +380,7 @@ impl AuxiliaryData {
     /// Fills the current credentials if there are no credentials.
     pub(super) fn fill_cred(&mut self) {
         if self.cred.is_none() {
-            self.cred = Some(CUserCred::new_current_real());
+            self.cred = Some(SocketIdentity::current_real());
         }
     }
 
@@ -389,9 +395,7 @@ impl AuxiliaryData {
         let Self { files, cred, .. } = self;
 
         if is_pass_cred {
-            let unix_ctrl_msg = UnixControlMessage(Message::Cred(CredMessage {
-                cred: cred.unwrap_or_else(CUserCred::new_overflow),
-            }));
+            let unix_ctrl_msg = UnixControlMessage(Message::CapturedCred(cred.clone()));
             ctrl_msgs.push(ControlMessage::Unix(unix_ctrl_msg));
         }
 

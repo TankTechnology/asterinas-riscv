@@ -99,7 +99,7 @@ pub struct Process {
     pid_ns: Arc<PidNamespace>,
     /// The process's virtual PID in its own PID namespace and in every
     /// ancestor namespace, innermost first. Immutable after creation.
-    ns_vpids: Box<[(Arc<PidNamespace>, u32)]>,
+    ns_vpids: Arc<[(Arc<PidNamespace>, u32)]>,
 
     vmar: Mutex<Option<Arc<Vmar>>>,
     /// Wait for child status changed
@@ -261,7 +261,7 @@ impl Process {
             Self {
                 pid,
                 pid_ns,
-                ns_vpids,
+                ns_vpids: ns_vpids.into(),
                 vmar: Mutex::new(Some(vmar)),
                 children_wait_queue,
                 pidfile_pollee: Pollee::new(),
@@ -328,6 +328,11 @@ impl Process {
     /// every ancestor namespace, innermost first.
     pub fn ns_vpids(&self) -> &[(Arc<PidNamespace>, u32)] {
         &self.ns_vpids
+    }
+
+    /// Shares the immutable PID namespace view without retaining the process.
+    pub(crate) fn snapshot_ns_vpids(&self) -> Arc<[(Arc<PidNamespace>, Pid)]> {
+        self.ns_vpids.clone()
     }
 
     /// Returns whether this process is the init process of a non-initial
