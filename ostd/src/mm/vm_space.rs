@@ -641,7 +641,7 @@ pub(super) fn try_clear_user_ram(vaddr: Vaddr, len: usize) -> Option<usize> {
     if !prop.priv_flags.contains(PrivilegedPageFlags::USER)
         || !prop
             .flags
-            .contains(PageFlags::W | PageFlags::ACCESSED | PageFlags::DIRTY)
+            .contains(PageFlags::RW | PageFlags::ACCESSED | PageFlags::DIRTY)
         || prop.cache != CachePolicy::Writeback
     {
         // Leave permission, COW and A/D faults to the ordinary user access.

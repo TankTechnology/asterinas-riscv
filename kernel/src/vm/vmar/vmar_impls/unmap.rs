@@ -30,7 +30,6 @@ impl Vmar {
             .cursor_mut(&preempt_guard, &full_range)
             .unwrap();
         cursor.unmap(full_range.len());
-        cursor.flusher().dispatch_tlb_flush();
         cursor.flusher().sync_tlb_flush();
         drop(cursor);
 
