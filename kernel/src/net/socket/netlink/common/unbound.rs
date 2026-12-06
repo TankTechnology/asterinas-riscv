@@ -21,15 +21,17 @@ use crate::{
 
 pub(super) struct UnboundNetlink<P: SupportedNetlinkProtocol> {
     net_ns: Arc<NetNamespace>,
+    opener_can_admin: bool,
     groups: GroupIdSet,
     filter: Option<Arc<Vec<SockFilter>>>,
     phantom: PhantomData<BoundNetlink<P::Message>>,
 }
 
 impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
-    pub(super) fn new(net_ns: Arc<NetNamespace>) -> Self {
+    pub(super) fn new(net_ns: Arc<NetNamespace>, opener_can_admin: bool) -> Self {
         Self {
             net_ns,
+            opener_can_admin,
             groups: GroupIdSet::new_empty(),
             filter: None,
             phantom: PhantomData,
@@ -75,6 +77,7 @@ impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
             message_queue,
             self.filter.take(),
             self.net_ns.clone(),
+            self.opener_can_admin,
         ))
     }
 }

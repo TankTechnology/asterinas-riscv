@@ -42,6 +42,23 @@ use crate::{
     },
 };
 
+/// Checks the current task against the owner of the socket's network namespace.
+pub(super) fn current_can_admin(net_ns: &NetNamespace) -> bool {
+    use crate::{
+        process::{credentials::capabilities::CapSet, posix_thread::AsPosixThread},
+        security::lsm::hooks as lsm_hooks,
+    };
+
+    current_thread!().as_posix_thread().is_some_and(|thread| {
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            net_ns.owner(),
+            thread,
+            CapSet::NET_ADMIN,
+        ))
+        .is_ok()
+    })
+}
+
 mod bound;
 mod unbound;
 
@@ -79,7 +96,7 @@ where
         debug_assert!(socket_type == SockType::SOCK_RAW || socket_type == SockType::SOCK_DGRAM);
 
         let net_ns = current_net_ns();
-        let unbound = UnboundNetlink::new(net_ns.clone());
+        let unbound = UnboundNetlink::new(net_ns.clone(), current_can_admin(&net_ns));
         let status_flags = if is_nonblocking {
             StatusFlags::O_NONBLOCK
         } else {

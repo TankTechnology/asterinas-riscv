@@ -18,6 +18,7 @@ pub struct BoundNetlink<Message: 'static> {
     pub(in crate::net::socket::netlink) receive_queue: Arc<Mutex<MessageQueue<Message>>>,
     pub(in crate::net::socket::netlink) filter: Option<Arc<Vec<SockFilter>>>,
     pub(in crate::net::socket::netlink) net_ns: Arc<NetNamespace>,
+    pub(in crate::net::socket::netlink) opener_can_admin: bool,
 }
 
 impl<Message: 'static> BoundNetlink<Message> {
@@ -26,6 +27,7 @@ impl<Message: 'static> BoundNetlink<Message> {
         message_queue: Arc<Mutex<MessageQueue<Message>>>,
         filter: Option<Arc<Vec<SockFilter>>>,
         net_ns: Arc<NetNamespace>,
+        opener_can_admin: bool,
     ) -> Self {
         Self {
             handle,
@@ -33,6 +35,7 @@ impl<Message: 'static> BoundNetlink<Message> {
             receive_queue: message_queue,
             filter,
             net_ns,
+            opener_can_admin,
         }
     }
 

@@ -6,8 +6,8 @@ use crate::{
     net::socket::{
         netlink::{
             NetlinkSocketAddr,
-            common::BoundNetlink,
-            message::{ContinueRead, ProtocolSegment},
+            common::{BoundNetlink, current_can_admin},
+            message::{ContinueRead, ErrorSegment, ProtocolSegment},
             route::kernel::get_netlink_route_kernel,
         },
         util::{RecvFlags, RecvOutput, SendFlags, datagram_common},
@@ -92,6 +92,22 @@ impl datagram_common::Bound for BoundNetlinkRoute {
                 header.pid = local_port;
             }
 
+            if matches!(
+                segment,
+                RtnlSegment::NewLink(_) | RtnlSegment::SetLink(_) | RtnlSegment::NewAddr(_)
+            ) && !(self.opener_can_admin && current_can_admin(&self.net_ns))
+            {
+                let error = Error::with_message(
+                    Errno::EPERM,
+                    "changing links or addresses requires network administration privilege",
+                );
+                rtnl_kernel.report_error(
+                    ErrorSegment::new_from_request(segment.header(), Some(error)),
+                    local_port,
+                    &self.net_ns,
+                );
+                continue;
+            }
             rtnl_kernel.handle_request(&segment, local_port, &self.net_ns);
         }
 
