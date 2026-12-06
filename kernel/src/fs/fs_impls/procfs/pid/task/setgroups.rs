@@ -4,89 +4,130 @@ use aster_util::printer::VmPrinter;
 
 use super::TidDirOps;
 use crate::{
+    events::IoEvents,
     fs::{
-        file::mkmod,
-        procfs::template::{ProcFile, ProcFileOps},
-        vfs::inode::Inode,
+        file::{AccessMode, PerOpenFileOps, StatusFlags, mkmod},
+        procfs::template::{ProcFile, ProcFileOpsByHandle},
+        vfs::inode::{FileOps, Inode},
     },
     prelude::*,
-    process::{credentials::capabilities::CapSet, posix_thread::AsPosixThread},
+    process::{
+        UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::AsPosixThread,
+        signal::{PollHandle, Pollable},
+    },
     security::lsm::hooks as lsm_hooks,
     thread::Thread,
 };
 
-/// Represents the inode at `/proc/[pid]/task/[tid]/setgroups` (and also
-/// `/proc/[pid]/setgroups`).
-///
-/// Writing "deny" permanently disables `setgroups(2)` for processes in the
-/// target user namespace and unlocks writing an unprivileged `gid_map`.
-/// It can only be written before the GID map is set.
-pub struct SetgroupsFileOps(TidDirOps);
+/// Reports and controls the target user namespace's supplementary group policy.
+pub(super) struct SetgroupsFileOps(TidDirOps);
 
 impl SetgroupsFileOps {
-    pub fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3401>
+    pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r, u+w))
     }
 }
 
-impl ProcFileOps for SetgroupsFileOps {
+impl ProcFileOpsByHandle for SetgroupsFileOps {
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.0.thread()
     }
 
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+    fn open(
+        &self,
+        access_mode: AccessMode,
+        _status_flags: StatusFlags,
+    ) -> Result<Box<dyn PerOpenFileOps>> {
         let Some(process) = self.0.process() else {
             return_errno_with_message!(Errno::ESRCH, "the process does not exist");
         };
-
-        let mut printer = VmPrinter::new_skip(writer, offset);
-
-        let user_ns = process.user_ns().lock();
-        if user_ns.is_setgroups_denied() {
-            writeln!(printer, "deny")?;
-        } else {
-            writeln!(printer, "allow")?;
+        // The descriptor stays attached to this namespace even if the target
+        // later exits or changes namespaces.
+        let user_ns = process.user_ns().lock().clone();
+        if access_mode.is_writable() {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                &user_ns,
+                current_thread!().as_posix_thread().unwrap(),
+                CapSet::SYS_ADMIN,
+            ))
+            .map_err(|_| {
+                Error::with_message(Errno::EACCES, "opening setgroups requires CAP_SYS_ADMIN")
+            })?;
         }
+        Ok(Box::new(SetgroupsHandle(user_ns)))
+    }
+}
 
+struct SetgroupsHandle(Arc<UserNamespace>);
+
+impl Pollable for SetgroupsHandle {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for SetgroupsHandle {
+    fn read_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        let mut printer = VmPrinter::new_skip(writer, offset);
+        let state = if self.0.is_setgroups_denied() {
+            "deny"
+        } else {
+            "allow"
+        };
+        writeln!(printer, "{state}")?;
         Ok(printer.bytes_written())
     }
 
-    fn write_at(&self, _offset: usize, reader: &mut VmReader) -> Result<usize> {
-        let Some(process) = self.0.process() else {
-            return_errno_with_message!(Errno::ESRCH, "the process does not exist");
-        };
-
-        let (content, len) = reader
-            .read_cstring_until_end(PAGE_SIZE)
-            .map_err(|_| Error::with_message(Errno::EFAULT, "failed to read the value"))?;
-        let value = content
-            .to_str()
-            .map_err(|_| Error::with_message(Errno::EINVAL, "the value is not valid UTF-8"))?
-            .trim();
-
-        let user_ns = process.user_ns().lock().clone();
-        let Some(parent_ns) = user_ns.parent_ns().cloned() else {
+    fn write_at(
+        &self,
+        offset: usize,
+        reader: &mut VmReader,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        let len = reader.remain();
+        let mut buffer = [0u8; 7];
+        if offset != 0 || len > buffer.len() {
             return_errno_with_message!(
-                Errno::EPERM,
-                "setgroups cannot be modified in the initial user namespace"
+                Errno::EINVAL,
+                "setgroups expects at most seven bytes at offset zero"
             );
-        };
-        match value {
-            "deny" => user_ns.deny_setgroups()?,
-            "allow" => {
-                // Re-enabling setgroups requires CAP_SETGID in the parent
-                // user namespace, matching Linux.
-                let current_thread = current_thread!();
-                lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                    parent_ns.as_ref(),
-                    current_thread.as_posix_thread().unwrap(),
-                    CapSet::SETGID,
-                ))?;
-            }
-            _ => return_errno_with_message!(Errno::EINVAL, "unsupported setgroups value"),
         }
 
+        reader.read_fallible(&mut VmWriter::from(&mut buffer[..len]))?;
+        // Linux treats the bounded input as a C string and accepts trailing whitespace.
+        let value = buffer[..len]
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default();
+        let keyword_len = value
+            .iter()
+            .rposition(|&byte| !matches!(byte, b' ' | b'\t'..=b'\r'))
+            .map_or(0, |idx| idx + 1);
+        match &value[..keyword_len] {
+            b"allow" if self.0.is_setgroups_denied() => {
+                return_errno_with_message!(Errno::EPERM, "setgroups was permanently disabled");
+            }
+            b"allow" => (),
+            b"deny" => self.0.deny_setgroups()?,
+            _ => return_errno_with_message!(Errno::EINVAL, "unknown setgroups policy"),
+        }
         Ok(len)
+    }
+}
+
+impl PerOpenFileOps for SetgroupsHandle {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
     }
 }

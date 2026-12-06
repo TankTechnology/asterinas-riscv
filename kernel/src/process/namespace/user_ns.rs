@@ -278,13 +278,17 @@ impl UserNamespace {
     /// Linux (setgroups can only be disabled before the GID map is set).
     pub fn deny_setgroups(&self) -> Result<()> {
         let gid_map = self.gid_map.lock();
+        let mut denied = self.setgroups_denied.lock();
+        if *denied {
+            return Ok(());
+        }
         if gid_map.is_written() {
             return_errno_with_message!(
                 Errno::EPERM,
                 "setgroups cannot be disabled after the GID map is written"
             );
         }
-        *self.setgroups_denied.lock() = true;
+        *denied = true;
         Ok(())
     }
     /// Writes the GID map while serializing against changes to setgroups.
