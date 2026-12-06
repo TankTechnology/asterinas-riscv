@@ -51,8 +51,8 @@ impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
         self.groups.drop_groups(groups);
     }
 
-    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
-        self.filter = filter;
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) -> bool {
+        core::mem::replace(&mut self.filter, filter).is_some()
     }
 
     fn bind_common(

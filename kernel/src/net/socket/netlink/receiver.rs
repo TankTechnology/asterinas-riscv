@@ -16,16 +16,11 @@ pub(super) enum SocketFilter {
 
 impl SocketFilter {
     fn keep_len(&self, message: &[u8]) -> usize {
-        match self {
-            Self::Classic(filter) => {
-                if matches!(bpf::run_filter(filter, message, true), Some(verdict) if verdict != 0) {
-                    message.len()
-                } else {
-                    0
-                }
-            }
-            Self::Extended(filter) => message.len().min(filter.filter_packet(message) as usize),
-        }
+        let verdict = match self {
+            Self::Classic(filter) => bpf::run_filter(filter, message, true).unwrap_or(0),
+            Self::Extended(filter) => filter.filter_packet(message),
+        };
+        message.len().min(verdict as usize)
     }
 }
 
@@ -60,8 +55,8 @@ impl<Message> MessageQueue<Message> {
         (queue, receiver)
     }
 
-    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
-        self.filter = filter;
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) -> bool {
+        core::mem::replace(&mut self.filter, filter).is_some()
     }
 
     /// Returns whether the message queue is empty.

@@ -57,8 +57,7 @@ pub(crate) fn run(event: SyscallEvent, value: u64, ctx: &Context) {
     let programs = LINKS[index].lock().clone();
     for program in programs.iter().flatten() {
         let result = program.execute(value, pid_tgid, &[]);
-        program.last_result.store(result, Ordering::Relaxed);
-        program.run_count.fetch_add(1, Ordering::Relaxed);
+        program.record_run(result);
     }
 }
 
@@ -103,7 +102,14 @@ impl Program {
 
     /// Executes an attached socket filter against a kernel packet buffer.
     pub(crate) fn filter_packet(&self, packet: &[u8]) -> u32 {
-        self.execute(packet.len() as u64, 0, packet) as u32
+        let result = self.execute(packet.len() as u64, 0, packet) as u32;
+        self.record_run(u64::from(result));
+        result
+    }
+
+    fn record_run(&self, result: u64) {
+        self.last_result.store(result, Ordering::Relaxed);
+        self.run_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn execute(&self, event_value: u64, pid_tgid: u64, packet: &[u8]) -> u64 {
@@ -304,7 +310,7 @@ fn test_run(address: u64, size: u64, ctx: &Context) -> Result<isize> {
     let mut packet = allocate_zeroed(len)?;
     read_user(ctx, u64_at(&attr, 16), &mut packet)?;
     let started = aster_time::read_monotonic_time();
-    let result = program.filter_packet(&packet);
+    let result = program.execute(packet.len() as u64, 0, &packet) as u32;
     let elapsed = aster_time::read_monotonic_time().saturating_sub(started);
     let duration = elapsed.as_nanos().min(u32::MAX as u128) as u32;
     let retval = address.checked_add(4).ok_or(Errno::EFAULT)?;

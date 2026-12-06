@@ -37,8 +37,8 @@ impl<Message: 'static> BoundNetlink<Message> {
         }
     }
 
-    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) {
-        self.receive_queue.lock().set_filter(filter);
+    pub(super) fn set_filter(&mut self, filter: Option<SocketFilter>) -> bool {
+        self.receive_queue.lock().set_filter(filter)
     }
 
     pub(in crate::net::socket::netlink) fn bind_common(

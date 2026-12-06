@@ -413,7 +413,7 @@ impl<P: SupportedNetlinkProtocol> Inner<UnboundNetlink<P>, BoundNetlink<P::Messa
         }
     }
 
-    fn set_filter(&mut self, filter: Option<SocketFilter>) {
+    fn set_filter(&mut self, filter: Option<SocketFilter>) -> bool {
         match self {
             Inner::Unbound(unbound_socket) => unbound_socket.set_filter(filter),
             Inner::Bound(bound_socket) => bound_socket.set_filter(filter),
@@ -446,7 +446,9 @@ fn do_netlink_setsockopt<P: SupportedNetlinkProtocol>(
             inner.set_filter(Some(SocketFilter::Extended(filter)));
         }
         _detach_filter @ DetachFilter => {
-            inner.set_filter(None);
+            if !inner.set_filter(None) {
+                return_errno!(Errno::ENOENT);
+            }
         }
         // NETLINK_PKTINFO is handled in `set_option` (socket-level state).
         // NETLINK_EXT_ACK only enables extended-ACK TLVs in error messages,
