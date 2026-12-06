@@ -115,11 +115,13 @@ impl Program {
                 Instruction::MovImm(dst, imm) => regs[dst] = imm,
                 Instruction::MovReg(dst, src) => regs[dst] = regs[src],
                 Instruction::AddImm(dst, imm) => regs[dst] = regs[dst].wrapping_add(imm),
-                Instruction::LoadContext(dst) => regs[dst] = event_value,
+                Instruction::LoadContext(dst, _) => regs[dst] = event_value,
+                Instruction::SaveSocketContext => (),
                 Instruction::LoadPacket(offset, width) => {
                     let Some(bytes) = packet.get(offset..offset + width) else {
                         return 0;
                     };
+                    regs[2..=5].fill(0);
                     regs[0] = bytes
                         .iter()
                         .fold(0, |value, &byte| (value << 8) | u64::from(byte));
@@ -144,7 +146,8 @@ enum Instruction {
     MovImm(usize, u64),
     MovReg(usize, usize),
     AddImm(usize, u64),
-    LoadContext(usize),
+    LoadContext(usize, usize),
+    SaveSocketContext,
     LoadPacket(usize, usize),
     CurrentPidTgid,
     JumpEq(usize, u64, usize),
@@ -169,17 +172,19 @@ fn verify(bytes: &[u8], kind: u32) -> Result<Vec<Instruction>> {
         }
         let off = i16::from_ne_bytes([bytes[2], bytes[3]]);
         let imm = i32::from_ne_bytes(bytes[4..8].try_into().unwrap()) as i64 as u64;
-        // R1 carries the event context and is never available as a scalar.
-        // Offset 8 is the syscall number at entry and the return value at exit.
+        // Context registers never participate in scalar operations. Legacy
+        // packet loads require the socket context saved in R6.
+        let scalar = |reg| reg != 1 && (kind != SOCKET_FILTER || reg != 6);
         let insn = match (bytes[0], dst, src, off, imm) {
-            (0xb7, dst, 0, 0, imm) if dst != 1 => Instruction::MovImm(dst, imm),
-            (0xbf, dst, src, 0, 0) if dst != 1 && src != 1 => Instruction::MovReg(dst, src),
-            (0x07, dst, 0, 0, imm) if dst != 1 => Instruction::AddImm(dst, imm),
-            (0x79, dst, 1, 8, 0) if kind == RAW_TRACEPOINT && dst != 1 => {
-                Instruction::LoadContext(dst)
+            (0xb7, dst, 0, 0, imm) if scalar(dst) => Instruction::MovImm(dst, imm),
+            (0xbf, 6, 1, 0, 0) if kind == SOCKET_FILTER => Instruction::SaveSocketContext,
+            (0xbf, dst, src, 0, 0) if scalar(dst) && scalar(src) => Instruction::MovReg(dst, src),
+            (0x07, dst, 0, 0, imm) if scalar(dst) => Instruction::AddImm(dst, imm),
+            (0x79, dst, 1, 8, 0) if kind == RAW_TRACEPOINT && scalar(dst) => {
+                Instruction::LoadContext(dst, 1)
             }
-            (0x61, dst, 1, 0, 0) if kind == SOCKET_FILTER && dst != 1 => {
-                Instruction::LoadContext(dst)
+            (0x61, dst, src @ (1 | 6), 0, 0) if kind == SOCKET_FILTER && scalar(dst) => {
+                Instruction::LoadContext(dst, src)
             }
             (op @ (0x20 | 0x28 | 0x30), 0, 0, 0, imm)
                 if kind == SOCKET_FILTER && imm <= i32::MAX as u64 =>
@@ -192,10 +197,10 @@ fn verify(bytes: &[u8], kind: u32) -> Result<Vec<Instruction>> {
                 Instruction::LoadPacket(imm as usize, width)
             }
             (0x85, 0, 0, 0, 14) if kind == RAW_TRACEPOINT => Instruction::CurrentPidTgid,
-            (0x15, dst, 0, off, imm) if dst != 1 && off > 0 => {
+            (0x15, dst, 0, off, imm) if scalar(dst) && off > 0 => {
                 Instruction::JumpEq(dst, imm, off as usize)
             }
-            (0x55, dst, 0, off, imm) if dst != 1 && off > 0 => {
+            (0x55, dst, 0, off, imm) if scalar(dst) && off > 0 => {
                 Instruction::JumpNe(dst, imm, off as usize)
             }
             (0x95, 0, 0, 0, 0) => Instruction::Exit,
@@ -220,7 +225,9 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
             | Instruction::JumpEq(src, ..)
             | Instruction::JumpNe(src, ..) => 1 << src,
             Instruction::Exit => 1,
-            Instruction::LoadContext(_) | Instruction::LoadPacket(..) => 1 << 1,
+            Instruction::LoadContext(_, src) => 1 << src,
+            Instruction::SaveSocketContext => 1 << 1,
+            Instruction::LoadPacket(..) => 1 << 6,
             _ => 0,
         };
         if initialized & required != required {
@@ -230,10 +237,14 @@ fn verify_flow(code: &[Instruction]) -> Result<()> {
             Instruction::Exit => continue,
             Instruction::MovReg(dst, _)
             | Instruction::MovImm(dst, _)
-            | Instruction::LoadContext(dst) => {
+            | Instruction::LoadContext(dst, _) => {
                 initialized |= 1 << dst;
             }
-            Instruction::LoadPacket(..) => initialized |= 1,
+            Instruction::SaveSocketContext => initialized |= 1 << 6,
+            Instruction::LoadPacket(..) => {
+                initialized &= !0b0011_1110;
+                initialized |= 1;
+            }
             Instruction::CurrentPidTgid => {
                 initialized &= !0b0011_1110;
                 initialized |= 1;
