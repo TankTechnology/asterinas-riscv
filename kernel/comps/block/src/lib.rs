@@ -169,10 +169,16 @@ pub fn io_stats(id: DeviceId) -> Option<IoStatsSnapshot> {
     Some(registry.get(&id.to_raw())?.stats.snapshot())
 }
 
-fn io_stats_for_bio(device: &dyn BlockDevice) -> Option<Arc<IoStats>> {
+fn io_stats_for_bio(device: &dyn BlockDevice) -> [Option<Arc<IoStats>>; 2] {
     let registry = DEVICE_REGISTRY.lock();
-    let entry = registry.get(&device.id().to_raw())?;
-    core::ptr::addr_eq(device, entry.device.as_ref()).then(|| entry.stats.clone())
+    let lookup = |target: &dyn BlockDevice| {
+        let entry = registry.get(&target.id().to_raw())?;
+        core::ptr::addr_eq(target, entry.device.as_ref()).then(|| entry.stats.clone())
+    };
+    let backing = device
+        .downcast_ref::<PartitionNode>()
+        .and_then(|partition| lookup(partition.backing_device()));
+    [lookup(device), backing]
 }
 
 struct RegisteredBlockDevice {

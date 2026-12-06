@@ -261,6 +261,12 @@ pub struct PartitionNode {
     info: PartitionInfo,
 }
 
+impl PartitionNode {
+    pub(super) fn backing_device(&self) -> &dyn BlockDevice {
+        self.device.as_ref()
+    }
+}
+
 impl BlockDevice for PartitionNode {
     fn enqueue(&self, mut bio: SubmittedBio) -> Result<(), BioEnqueueError> {
         bio.set_sid_offset(self.info.start_sector());
