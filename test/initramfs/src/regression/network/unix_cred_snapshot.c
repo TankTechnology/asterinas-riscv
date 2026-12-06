@@ -3,14 +3,53 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <grp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static void check_peer_pid(int fd, pid_t pid)
+{
+	struct ucred peer;
+	socklen_t len = sizeof(peer);
+	assert(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0);
+	assert(len == sizeof(peer) && peer.pid == pid);
+}
+
+static void test_relisten(void)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+			 "cred-snapshot-%d", getpid());
+	assert(n > 0 && (size_t)n < sizeof(addr.sun_path) - 1);
+	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + n;
+	int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+	int first = socket(AF_UNIX, SOCK_STREAM, 0);
+	int second = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(listener >= 0 && first >= 0 && second >= 0);
+	assert(bind(listener, (struct sockaddr *)&addr, len) == 0);
+	assert(listen(listener, 4) == 0);
+	assert(connect(first, (struct sockaddr *)&addr, len) == 0);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (child == 0)
+		_exit(listen(listener, 8) != 0);
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	assert(connect(second, (struct sockaddr *)&addr, len) == 0);
+	check_peer_pid(first, getpid());
+	check_peer_pid(second, child);
+	assert(close(first) == 0 && close(second) == 0 && close(listener) == 0);
+}
 
 /* Electron's zygote receiver reads queued credentials after the sender runs. */
 int main(void)
 {
+	test_relisten();
 	int pair[2], on = 1;
 	struct ucred peer;
 	socklen_t len = sizeof(peer);

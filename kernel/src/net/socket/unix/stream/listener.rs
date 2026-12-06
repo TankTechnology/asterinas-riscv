@@ -124,8 +124,8 @@ impl Listener {
         self.backlog.check_io_events()
     }
 
-    pub(super) fn cred(&self) -> &SocketCred<ReadDupOp> {
-        &self.backlog.listener_cred
+    pub(super) fn cred(&self) -> SocketCred<ReadDupOp> {
+        self.backlog.listener_cred.lock().dup()
     }
 }
 
@@ -205,7 +205,7 @@ pub(super) struct Backlog {
     incoming_conns: SpinLock<Option<VecDeque<Connected>>>,
     scm_node: StreamBacklogNode,
     connect_wait_queue: WaitQueue,
-    listener_cred: SocketCred<ReadDupOp>,
+    listener_cred: SpinLock<SocketCred<ReadDupOp>>,
     is_pass_cred: AtomicBool,
     is_seqpacket: bool,
 }
@@ -255,7 +255,7 @@ impl Backlog {
             incoming_conns: SpinLock::new(incoming_sockets),
             scm_node: StreamBacklogNode::new(),
             connect_wait_queue: WaitQueue::new(),
-            listener_cred,
+            listener_cred: SpinLock::new(listener_cred),
             is_pass_cred: AtomicBool::new(false),
             is_seqpacket,
         }
@@ -284,8 +284,21 @@ impl Backlog {
     }
 
     fn set_backlog(&self, backlog: usize) {
-        let old_backlog = self.backlog.swap(backlog, Ordering::Relaxed);
-
+        #[cfg(not(ktest))]
+        let credentials = SocketCred::<ReadDupOp>::new_current();
+        #[cfg(ktest)]
+        let credentials = SocketCred::<ReadDupOp>::new_test_root();
+        let (old_backlog, previous_credentials) = {
+            // Serialize the new backlog and credentials with incoming connects.
+            let _incoming = self.incoming_conns.lock();
+            let previous_credentials =
+                core::mem::replace(&mut *self.listener_cred.lock(), credentials);
+            (
+                self.backlog.swap(backlog, Ordering::Relaxed),
+                previous_credentials,
+            )
+        };
+        drop(previous_credentials);
         if old_backlog < backlog {
             self.connect_wait_queue.wake_all();
         }
@@ -369,7 +382,7 @@ impl Backlog {
         let (mut client_conn, mut server_conn) = init.into_connected(
             self.addr.clone(),
             pollee,
-            self.listener_cred.dup().restrict(),
+            self.listener_cred.lock().dup().restrict(),
         );
         client_conn.attach_owner(client_node);
         server_conn.attach_owner(&self.scm_node);
