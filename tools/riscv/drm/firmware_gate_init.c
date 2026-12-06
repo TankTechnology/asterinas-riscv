@@ -37,6 +37,7 @@
  */
 
 #define _GNU_SOURCE
+#include <sys/mount.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -278,6 +279,7 @@ static const uint32_t SAMPLE_Y[] = {0U, 1U, MODE_HEIGHT / 2U, MODE_HEIGHT - 1U};
 /* The fbdev mapping, opened once and kept: every stage reads the scanout
  * through it, which is the point -- it is not the DRM side. */
 static int fbdev_fd = -1;
+#ifndef FIRMWARE_SHADOW_GATE
 static const uint32_t *fbdev_pixels;
 static size_t fbdev_length;
 
@@ -294,10 +296,43 @@ static void open_fbdev(void)
     fbdev_pixels = mapping;
 }
 
-static const uint32_t *fbdev_at(uint32_t x, uint32_t y)
+static uint32_t fbdev_at(uint32_t x, uint32_t y)
 {
-    return &fbdev_pixels[(size_t)y * (MODE_PITCH / 4U) + x];
+    return fbdev_pixels[(size_t)y * (MODE_PITCH / 4U) + x];
 }
+
+#else
+static void open_fbdev(void)
+{
+    fbdev_fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+    if (fbdev_fd < 0)
+        fail_and_hold("open-fb0");
+    if (mount("proc", "/proc", "proc", 0, NULL) < 0)
+        fail_and_hold("mount-proc");
+}
+
+static uint32_t fbdev_at(uint32_t x, uint32_t y)
+{
+    uint32_t pixel = 0;
+    if (pread(fbdev_fd, &pixel, sizeof(pixel), (off_t)y * MODE_PITCH + x * 4U) != sizeof(pixel))
+        fail_and_hold("read-fb0");
+    return pixel;
+}
+
+static unsigned long long dirty_bytes(void)
+{
+    char line[512] = {0};
+    int fd = open("/proc/asterinas_drm_scanout", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, line, sizeof(line) - 1) <= 0)
+        fail_and_hold("read-dirty-stats");
+    close(fd);
+    const char *field = strstr(line, " dirty_bytes=");
+    if (!field)
+        fail_with("dirty-stats", "missing-dirty-bytes");
+    return strtoull(field + sizeof(" dirty_bytes=") - 1, NULL, 10);
+}
+
+#endif
 
 /* Every sample must hold `want`. `stage` names the failure, and `where` says
  * whether the sample was inside or outside the damaged region, because those
@@ -309,7 +344,7 @@ static void require_samples(uint32_t (*want)(uint32_t, uint32_t), const char *st
         for (size_t j = 0; j < SAMPLE_COUNT; ++j) {
             uint32_t x = SAMPLE_X[i];
             uint32_t y = SAMPLE_Y[j];
-            uint32_t found = *fbdev_at(x, y);
+            uint32_t found = fbdev_at(x, y);
             uint32_t expected = want(x, y);
             if (found != expected) {
                 printf("DRM_FIRMWARE_MISMATCH x=%u y=%u found=%08x want=%08x "
@@ -341,7 +376,7 @@ static void require_samples_outside_damage(uint32_t (*want)(uint32_t, uint32_t),
             if (in_damage(x, y))
                 continue;
             ++checked;
-            uint32_t found = *fbdev_at(x, y);
+            uint32_t found = fbdev_at(x, y);
             uint32_t expected = want(x, y);
             if (found != expected) {
                 printf("DRM_FIRMWARE_MISMATCH x=%u y=%u found=%08x want=%08x "
@@ -531,7 +566,7 @@ static void dirty_rect(int fd, struct buffer *buffer)
     /* 4. The rectangle carries `B`... */
     for (uint32_t y = DAMAGE_Y1; y < DAMAGE_Y2; y += 16U) {
         for (uint32_t x = DAMAGE_X1; x < DAMAGE_X2; x += 16U) {
-            uint32_t found = *fbdev_at(x, y);
+            uint32_t found = fbdev_at(x, y);
             uint32_t expected = pattern_b(x, y);
             if (found != expected) {
                 printf("DRM_FIRMWARE_MISMATCH x=%u y=%u found=%08x want=%08x "
@@ -547,6 +582,32 @@ static void dirty_rect(int fd, struct buffer *buffer)
      * source but not the screen. */
     require_samples_outside_damage(pattern_a, "dirtyfb");
 
+#ifdef FIRMWARE_SHADOW_GATE
+    unsigned long long first = dirty_bytes();
+    if (first != (DAMAGE_X2 - DAMAGE_X1) * (DAMAGE_Y2 - DAMAGE_Y1) * 4U)
+        fail_with("shadow-first-copy", "wrong-byte-count");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0)
+        fail_and_hold("shadow-repeat");
+    unsigned long long repeated = dirty_bytes();
+    if (repeated != first) {
+        printf("DRM_SHADOW_BYTES first=%llu after_repeat=%llu\n", first, repeated);
+        fail_with("shadow-repeat", "repeated-copy");
+    }
+    int writable = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    size_t length = (size_t)MODE_PITCH * MODE_HEIGHT;
+    volatile uint32_t *mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, writable, 0);
+    if (writable < 0 || mapping == MAP_FAILED)
+        fail_and_hold("shadow-map");
+    mapping[(size_t)DAMAGE_Y1 * (MODE_PITCH / 4U) + DAMAGE_X1] =
+        pattern_z(DAMAGE_X1, DAMAGE_Y1);
+    if (munmap((void *)mapping, length) < 0 || close(writable) < 0)
+        fail_and_hold("shadow-unmap");
+    if (ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty) != 0)
+        fail_and_hold("shadow-fallback");
+    if (dirty_bytes() != 2 * first || fbdev_at(DAMAGE_X1, DAMAGE_Y1) != pattern_b(DAMAGE_X1, DAMAGE_Y1))
+        fail_with("shadow-fallback", "pixel-or-byte-count");
+    printf("DRM_SHADOW_REGRESSION_PASS first=%llu repeated=0 fallback=%llu\n", first, first);
+#endif
     publish("DRM_FIRMWARE_DIRTYFB PASS");
 }
 

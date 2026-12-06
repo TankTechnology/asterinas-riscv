@@ -27,6 +27,7 @@ MAX_MARKER = b"DRM_FIRMWARE_MAX PASS"
 SETCRTC_MARKER = b"DRM_FIRMWARE_SETCRTC PASS"
 PAGEFLIP_MARKER = b"DRM_FIRMWARE_PAGEFLIP PASS"
 DIRTYFB_MARKER = b"DRM_FIRMWARE_DIRTYFB PASS"
+SHADOW_MARKER = b"DRM_SHADOW_REGRESSION_PASS"
 READY_MARKER = DRM_FIRMWARE_READY_LINE
 # A failure is either an errno from a syscall or a named condition the probe
 # decided for itself, so both forms have to be matched: a probe that exits with
@@ -212,15 +213,22 @@ def run_firmware_gate(
                 screenshot=output.path / "framebuffer.ppm",
                 display_audit=output.path / "display-audit.json",
             )
-            classified = classify_transcript(
-                _read_serial_log(output.path / "serial.log")
-            )
+            transcript = _read_serial_log(output.path / "serial.log")
+            classified = classify_transcript(transcript)
             if not bool(base_result.passed):
                 result = FirmwareGateResult(
                     False,
                     "base U-Boot gate failed",
                     classified.stage_count,
                     classified.failed_stage,
+                )
+            elif (
+                classified.passed
+                and profile.name == "megrez-sv48-svade-drm-firmware-shadow"
+                and SHADOW_MARKER not in transcript
+            ):
+                result = FirmwareGateResult(
+                    False, "missing scanout history result", classified.stage_count, "shadow"
                 )
             else:
                 result = classified

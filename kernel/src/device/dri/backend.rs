@@ -535,9 +535,14 @@ pub(super) struct FirmwareFramebufferBackend {
     /// in pixels times four — not the framebuffer's own stride, which may be
     /// larger and is padded to by [`Self::present_framebuffer`].
     row_bytes: usize,
-    /// One row of scratch space, so a copy never needs a second full buffer.
-    scratch_row: Mutex<Vec<u8>>,
+    scratch: Mutex<FirmwareScratch>,
     stats: Mutex<FirmwareBackendStats>,
+}
+
+struct FirmwareScratch {
+    row: Vec<u8>,
+    history: Vec<u8>,
+    generation: Option<u64>,
 }
 
 static FIRMWARE_BACKEND: Once<Arc<FirmwareFramebufferBackend>> = Once::new();
@@ -577,7 +582,11 @@ impl FirmwareFramebufferBackend {
             width,
             height,
             row_bytes,
-            scratch_row: Mutex::new(vec![0; row_bytes]),
+            scratch: Mutex::new(FirmwareScratch {
+                row: vec![0; row_bytes],
+                history: Vec::new(),
+                generation: None,
+            }),
             stats: Mutex::new(FirmwareBackendStats::default()),
         })
     }
@@ -713,6 +722,67 @@ impl FirmwareFramebufferBackend {
         Ok(())
     }
 
+    fn copy_history_span(
+        &self,
+        source: &Vmo,
+        source_offset: usize,
+        destination_offset: usize,
+        row: &mut [u8],
+        previous: &mut [u8],
+        compare: bool,
+        phase: Option<&mut PhaseStats>,
+    ) -> Result<usize> {
+        let before = phase.is_some().then(aster_time::read_monotonic_time);
+        source.read(source_offset, &mut VmWriter::from(&mut *row).to_fallible())?;
+        let after_read = before.map(|_| aster_time::read_monotonic_time());
+        let mut copied = 0;
+        let mut changed_start = None;
+        const TILE_SIZE: usize = 256;
+        if compare && row.len() >= 4 * TILE_SIZE {
+            for (index, (new, old)) in row
+                .chunks(TILE_SIZE)
+                .zip(previous.chunks(TILE_SIZE))
+                .enumerate()
+            {
+                let start = index * TILE_SIZE;
+                if new != old {
+                    changed_start.get_or_insert(start);
+                } else if let Some(first) = changed_start.take() {
+                    self.write_scanout_span(destination_offset + first, &row[first..start])?;
+                    copied += start - first;
+                }
+            }
+        } else {
+            changed_start = Some(0);
+        }
+        if let Some(first) = changed_start {
+            self.write_scanout_span(destination_offset + first, &row[first..])?;
+            copied += row.len() - first;
+        }
+        // Copy the same bytes sent to scanout, even if GEM changes after read.
+        previous.copy_from_slice(row);
+        if let (Some(phase), Some(before), Some(after_read)) = (phase, before, after_read) {
+            let after_write = aster_time::read_monotonic_time();
+            phase.rows += 1;
+            phase.bytes = phase.bytes.saturating_add(row.len() as u64);
+            phase.read_ns = phase.read_ns.saturating_add(
+                u64::try_from(after_read.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX),
+            );
+            phase.write_ns = phase.write_ns.saturating_add(
+                u64::try_from(after_write.saturating_sub(after_read).as_nanos())
+                    .unwrap_or(u64::MAX),
+            );
+        }
+        Ok(copied)
+    }
+
+    fn write_scanout_span(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let io_mem = self.framebuffer.io_mem();
+        io_mem.write_bytes(offset, bytes)?;
+        io_mem.sync_to_device(offset..offset + bytes.len())?;
+        Ok(())
+    }
+
     /// Refuses a buffer whose geometry the firmware scanout cannot accept.
     fn validate_buffer(&self, buffer: &ScanoutBuffer) -> Result<()> {
         // The mode is fixed, so a buffer of another size has nowhere to go.
@@ -813,7 +883,24 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
         self.validate_buffer(&buffer)?;
         let started = aster_time::read_monotonic_time();
         let (source, height, pitch) = (&buffer.source, buffer.height, buffer.pitch_bytes);
-        let mut scratch_row = self.scratch_row.lock();
+        let mut scratch = self.scratch.lock();
+        let FirmwareScratch {
+            row: scratch_row,
+            history,
+            generation,
+        } = &mut *scratch;
+        *generation = None;
+        let scanout_generation = self.framebuffer.scanout_generation();
+        let history_size = self.row_bytes * height as usize;
+        if scanout_generation.is_some()
+            && history.len() < history_size
+            && history
+                .try_reserve_exact(history_size - history.len())
+                .is_ok()
+        {
+            history.resize(history_size, 0);
+        }
+        let capture = scanout_generation.is_some() && history.len() == history_size;
         let profile = PHASE_PROFILE.load(Ordering::Relaxed);
         let mut phase = PhaseStats::default();
         for row in 0..height as usize {
@@ -830,14 +917,30 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
                     })?;
             let sample =
                 profile && (row == 0 || row == height as usize / 2 || row + 1 == height as usize);
-            self.copy_row(
-                source,
-                source_offset,
-                destination_offset,
-                &mut scratch_row,
-                sample,
-                &mut phase,
-            )?;
+            if capture {
+                let start = row * self.row_bytes;
+                self.copy_history_span(
+                    source,
+                    source_offset,
+                    destination_offset,
+                    scratch_row,
+                    &mut history[start..start + self.row_bytes],
+                    false,
+                    sample.then_some(&mut phase),
+                )?;
+            } else {
+                self.copy_row(
+                    source,
+                    source_offset,
+                    destination_offset,
+                    scratch_row,
+                    sample,
+                    &mut phase,
+                )?;
+            }
+        }
+        if capture && scanout_generation == self.framebuffer.scanout_generation() {
+            *generation = scanout_generation;
         }
         let copied_bytes =
             u64::try_from(self.row_bytes.saturating_mul(height as usize)).unwrap_or(u64::MAX);
@@ -849,7 +952,7 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             finished,
             profile.then_some(phase),
         );
-        drop(scratch_row);
+        drop(scratch);
         if let Some((present, totals)) = report {
             if profile && phase.rows != 0 {
                 Self::log_phase(totals);
@@ -872,16 +975,70 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             return self.present_framebuffer(buffer);
         }
         self.validate_buffer(&buffer)?;
-        let mut copied_bytes = 0u64;
         let started = aster_time::read_monotonic_time();
+        let mut scratch = self.scratch.lock();
+        let FirmwareScratch {
+            row,
+            history,
+            generation,
+        } = &mut *scratch;
+        let scanout_generation = self.framebuffer.scanout_generation();
+        let previous_generation = generation.take();
+        let compare = scanout_generation.is_some() && previous_generation == scanout_generation;
+        let profile = PHASE_PROFILE.load(Ordering::Relaxed);
+        let (mut copied_bytes, mut phase) = self.copy_damage(
+            &buffer,
+            damage,
+            row,
+            compare.then_some(&mut *history),
+            profile,
+        )?;
+        if compare {
+            if scanout_generation == self.framebuffer.scanout_generation() {
+                *generation = scanout_generation;
+            } else {
+                // A writer appeared during comparison. Repaint all original
+                // clips before using damage information from the next frame.
+                let (repainted, repaint_phase) =
+                    self.copy_damage(&buffer, damage, row, None, profile)?;
+                copied_bytes = copied_bytes.saturating_add(repainted);
+                phase = repaint_phase;
+            }
+        }
+        let finished = aster_time::read_monotonic_time();
+        let report = self.record_present(
+            PresentKind::Dirty,
+            copied_bytes,
+            started,
+            finished,
+            profile.then_some(phase),
+        );
+        drop(scratch);
+        if let Some((present, totals)) = report {
+            if profile && phase.rows != 0 {
+                Self::log_phase(totals);
+            }
+            Self::log_present(present);
+        }
+        Ok(())
+    }
+}
 
+impl FirmwareFramebufferBackend {
+    fn copy_damage(
+        &self,
+        buffer: &ScanoutBuffer,
+        damage: &[DamageRect],
+        scratch_row: &mut [u8],
+        mut history: Option<&mut [u8]>,
+        profile: bool,
+    ) -> Result<(u64, PhaseStats)> {
+        let mut copied_bytes = 0u64;
         let (source, pitch, base) = (
             &buffer.source,
             buffer.pitch_bytes,
             buffer.source_offset_bytes,
         );
-        let mut scratch_row = self.scratch_row.lock();
-        let profile = PHASE_PROFILE.load(Ordering::Relaxed);
         let mut phase = PhaseStats::default();
         visit_damage_union(damage, |rect| {
             let x_offset = (rect.x1 as usize)
@@ -910,34 +1067,34 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
                     && (row == rect.y1 as usize
                         || row == (rect.y1 as usize + rect.y2 as usize) / 2
                         || row + 1 == rect.y2 as usize);
-                self.copy_row(
-                    source,
-                    source_offset,
-                    destination_offset,
-                    &mut scratch_row[..span_bytes],
-                    sample,
-                    &mut phase,
-                )?;
-                copied_bytes = copied_bytes.saturating_add(span_bytes as u64);
+                let scratch = &mut scratch_row[..span_bytes];
+                let copied = if let Some(history) = history.as_deref_mut() {
+                    let start = row * self.row_bytes + x_offset;
+                    self.copy_history_span(
+                        source,
+                        source_offset,
+                        destination_offset,
+                        scratch,
+                        &mut history[start..start + span_bytes],
+                        true,
+                        sample.then_some(&mut phase),
+                    )?
+                } else {
+                    self.copy_row(
+                        source,
+                        source_offset,
+                        destination_offset,
+                        scratch,
+                        sample,
+                        &mut phase,
+                    )?;
+                    span_bytes
+                };
+                copied_bytes = copied_bytes.saturating_add(copied as u64);
             }
             Ok(())
         })?;
-        let finished = aster_time::read_monotonic_time();
-        let report = self.record_present(
-            PresentKind::Dirty,
-            copied_bytes,
-            started,
-            finished,
-            profile.then_some(phase),
-        );
-        drop(scratch_row);
-        if let Some((present, totals)) = report {
-            if profile && phase.rows != 0 {
-                Self::log_phase(totals);
-            }
-            Self::log_present(present);
-        }
-        Ok(())
+        Ok((copied_bytes, phase))
     }
 }
 
