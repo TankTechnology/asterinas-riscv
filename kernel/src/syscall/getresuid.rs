@@ -16,14 +16,17 @@ pub fn sys_getresuid(
     let credentials = ctx.posix_thread.credentials();
     let user_space = ctx.user_space();
 
-    let ruid = credentials.ruid();
-    user_space.write_val(ruid_ptr, &ruid)?;
-
-    let euid = credentials.euid();
-    user_space.write_val(euid_ptr, &euid)?;
-
-    let suid = credentials.suid();
-    user_space.write_val(suid_ptr, &suid)?;
+    let (real, effective, saved) = {
+        let user_ns = ctx.process.user_ns().lock();
+        (
+            user_ns.map_kuid(credentials.ruid()),
+            user_ns.map_kuid(credentials.euid()),
+            user_ns.map_kuid(credentials.suid()),
+        )
+    };
+    user_space.write_val(ruid_ptr, &real)?;
+    user_space.write_val(euid_ptr, &effective)?;
+    user_space.write_val(suid_ptr, &saved)?;
 
     Ok(SyscallReturn::Return(0))
 }

@@ -204,8 +204,7 @@ impl<T: NsCommonOps> PerOpenFileOps for NsFile<T> {
                 })?;
 
                 let current = current!();
-                let current_user_ns = current.user_ns().lock();
-                if !current_user_ns.is_same_or_ancestor_of(user_ns) {
+                if !current.user_ns().lock().is_same_or_ancestor_of(user_ns) {
                     return_errno_with_message!(
                         Errno::EPERM,
                         "the current namespace is not an ancestor of the owner user namespace"
@@ -238,6 +237,7 @@ impl<T: NsCommonOps> PerOpenFileOps for NsFile<T> {
                     )
                 })?;
                 let uid = user_ns.owner_uid()?;
+                let uid = current!().user_ns().lock().map_kuid(uid);
                 cmd.write(&uid.into())?;
                 Ok(0)
             }
