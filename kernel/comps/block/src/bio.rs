@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::boxed::Box;
+use core::time::Duration;
 
 use align_ext::AlignExt;
 use aster_util::mem_obj_slice::Slice;
@@ -128,12 +129,10 @@ impl Bio {
         );
         assert!(result.is_ok());
 
-        let stats = metadata
-            .stats
-            .call_once(|| crate::io_stats_for_bio(block_device));
-        for stats in stats.iter().flatten() {
-            stats.begin();
-        }
+        metadata.stats.call_once(|| {
+            crate::io_stats_for_bio(block_device)
+                .map(|stats| stats.map(|stats| (stats.begin(), stats)))
+        });
 
         let waiter_metadata = metadata.clone();
         let submitted_bio = SubmittedBio {
@@ -143,8 +142,8 @@ impl Bio {
             segments,
         };
         if let Err(e) = block_device.enqueue(submitted_bio) {
-            for stats in waiter_metadata.stats.get().into_iter().flatten().flatten() {
-                stats.finish(waiter_metadata.type_(), 0, false);
+            for (started, stats) in waiter_metadata.stats.get().into_iter().flatten().flatten() {
+                stats.finish(*started, waiter_metadata.type_(), 0, false);
             }
             // Fail to submit, revert the status.
             let result = waiter_metadata.status.compare_exchange(
@@ -261,17 +260,22 @@ impl SubmittedBio {
             ..
         } = self;
 
+        for (started, stats) in metadata.stats.get().into_iter().flatten().flatten() {
+            let sectors = metadata.sid_range.end.to_raw() - metadata.sid_range.start.to_raw();
+            stats.finish(
+                *started,
+                metadata.type_(),
+                sectors,
+                status == BioStatus::Complete,
+            );
+        }
+
         drop(segments);
 
         // The callback may copy read data into a cache page or restore dirty
         // state after failed writeback. Publish completion only after it has
         // finished, so a synchronous waiter can safely use that page.
         general_complete_fn(metadata.type_(), status, complete_fn);
-
-        for stats in metadata.stats.get().into_iter().flatten().flatten() {
-            let sectors = metadata.sid_range.end.to_raw() - metadata.sid_range.start.to_raw();
-            stats.finish(metadata.type_(), sectors, status == BioStatus::Complete);
-        }
 
         let result = metadata.status.compare_exchange(
             BioStatus::Submit as u32,
@@ -297,7 +301,7 @@ impl Debug for SubmittedBio {
 
 /// The metadata and waitable state shared by submitted `Bio`s and their waiter handles.
 struct BioMetadata {
-    stats: Once<[Option<Arc<crate::iostats::IoStats>>; 2]>,
+    stats: Once<[Option<(Duration, Arc<crate::iostats::IoStats>)>; 2]>,
     /// The type of the I/O
     type_: BioType,
     /// The logical range of target sectors on device

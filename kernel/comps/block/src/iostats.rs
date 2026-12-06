@@ -1,82 +1,153 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Per-device I/O counters behind `/proc/diskstats` and `/sys/block/*/stat`.
-//!
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+
+use core::{fmt, time::Duration};
+
+use aster_time::read_monotonic_time;
+use ostd::sync::{LocalIrqDisabled, SpinLock};
 
 use crate::bio::BioType;
 
-/// One device's counters.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IoStats {
-    reads: AtomicU64,
-    read_sectors: AtomicU64,
-    writes: AtomicU64,
-    write_sectors: AtomicU64,
-    in_flight: AtomicU64,
+    // Submission and completion can occur on different CPUs. Update queue
+    // depth, elapsed time, and completion totals within the same lock.
+    state: SpinLock<IoStatsState, LocalIrqDisabled>,
 }
 
-/// A consistent-enough copy for a reader; each field is read once.
+impl Default for IoStats {
+    fn default() -> Self {
+        Self {
+            state: SpinLock::new(IoStatsState::default()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct IoStatsState {
+    totals: IoStatsSnapshot,
+    last_update: Duration,
+}
+
+/// One device's counters. Timings use nanoseconds internally so that
+/// multiple requests shorter than a millisecond still accumulate.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IoStatsSnapshot {
     pub reads: u64,
     pub read_sectors: u64,
+    pub read_nanos: u64,
     pub writes: u64,
     pub write_sectors: u64,
+    pub write_nanos: u64,
     pub in_flight: u64,
+    pub busy_nanos: u64,
+    pub weighted_nanos: u64,
+    pub flushes: u64,
+    pub flush_nanos: u64,
 }
 
 impl fmt::Display for IoStatsSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Merges and timings are unavailable. Reserve their standard columns.
+        const NANOS_PER_MILLI: u64 = 1_000_000;
+
+        // Merges and discards are unavailable. Reserve their standard columns.
         write!(
             f,
-            "{} 0 {} 0 {} 0 {} 0 {} 0 0 0 0 0 0 0 0",
-            self.reads, self.read_sectors, self.writes, self.write_sectors, self.in_flight,
+            "{} 0 {} {} {} 0 {} {} {} {} {} 0 0 0 0 {} {}",
+            self.reads,
+            self.read_sectors,
+            self.read_nanos / NANOS_PER_MILLI,
+            self.writes,
+            self.write_sectors,
+            self.write_nanos / NANOS_PER_MILLI,
+            self.in_flight,
+            self.busy_nanos / NANOS_PER_MILLI,
+            self.weighted_nanos / NANOS_PER_MILLI,
+            self.flushes,
+            self.flush_nanos / NANOS_PER_MILLI,
         )
     }
 }
 
 impl IoStats {
-    /// A request entered the queue.
-    pub(crate) fn begin(&self) {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
+    /// A request begins submitting to this device.
+    pub(crate) fn begin(&self) -> Duration {
+        let mut state = self.state.lock();
+        let now = read_monotonic_time();
+        state.begin_at(now);
+        now
     }
 
-    /// A request finished. Only completed requests are counted in the
-    /// per-direction totals, so a failed request shows up as neither read nor
-    /// written -- which is what `iostat` expects to see.
-    pub(crate) fn finish(&self, type_: BioType, sectors: u64, completed: bool) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        if !completed {
-            return;
-        }
-        match type_ {
-            BioType::Read => {
-                self.reads.fetch_add(1, Ordering::Relaxed);
-                self.read_sectors.fetch_add(sectors, Ordering::Relaxed);
-            }
-            BioType::Write => {
-                self.writes.fetch_add(1, Ordering::Relaxed);
-                self.write_sectors.fetch_add(sectors, Ordering::Relaxed);
-            }
-            // Cache flushes move no sectors; they are counted nowhere.
-            BioType::Flush => {}
-        }
+    /// A request has completed or failed to enqueue.
+    pub(crate) fn finish(&self, started: Duration, type_: BioType, sectors: u64, completed: bool) {
+        let mut state = self.state.lock();
+        state.finish_at(read_monotonic_time(), started, type_, sectors, completed);
     }
 
     pub fn snapshot(&self) -> IoStatsSnapshot {
-        IoStatsSnapshot {
-            reads: self.reads.load(Ordering::Relaxed),
-            read_sectors: self.read_sectors.load(Ordering::Relaxed),
-            writes: self.writes.load(Ordering::Relaxed),
-            write_sectors: self.write_sectors.load(Ordering::Relaxed),
-            in_flight: self.in_flight.load(Ordering::Relaxed),
+        let mut state = self.state.lock();
+        state.advance_to(read_monotonic_time());
+        state.totals
+    }
+}
+
+impl IoStatsState {
+    fn advance_to(&mut self, now: Duration) {
+        let elapsed = nanos(now.saturating_sub(self.last_update));
+        self.last_update = self.last_update.max(now);
+
+        let totals = &mut self.totals;
+        if totals.in_flight != 0 {
+            totals.busy_nanos = totals.busy_nanos.saturating_add(elapsed);
+            totals.weighted_nanos = totals
+                .weighted_nanos
+                .saturating_add(elapsed.saturating_mul(totals.in_flight));
         }
     }
+
+    fn begin_at(&mut self, now: Duration) {
+        self.advance_to(now);
+        self.totals.in_flight += 1;
+    }
+
+    fn finish_at(
+        &mut self,
+        now: Duration,
+        started: Duration,
+        type_: BioType,
+        sectors: u64,
+        completed: bool,
+    ) {
+        self.advance_to(now);
+        let totals = &mut self.totals;
+        totals.in_flight -= 1;
+        if !completed {
+            return;
+        }
+
+        let elapsed = nanos(now.saturating_sub(started));
+        match type_ {
+            BioType::Read => {
+                totals.reads += 1;
+                totals.read_sectors += sectors;
+                totals.read_nanos = totals.read_nanos.saturating_add(elapsed);
+            }
+            BioType::Write => {
+                totals.writes += 1;
+                totals.write_sectors += sectors;
+                totals.write_nanos = totals.write_nanos.saturating_add(elapsed);
+            }
+            BioType::Flush => {
+                totals.flushes += 1;
+                totals.flush_nanos = totals.flush_nanos.saturating_add(elapsed);
+            }
+        }
+    }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(ktest)]
@@ -86,29 +157,43 @@ mod tests {
     use super::*;
 
     #[ktest]
-    fn failed_requests_are_not_counted_as_io() {
-        let stats = IoStats::default();
-        stats.begin();
-        stats.finish(BioType::Read, 8, false);
-        assert_eq!(stats.snapshot(), IoStatsSnapshot::default());
+    fn overlapping_requests_weight_queue_time_without_double_counting_busy_time() {
+        let ms = Duration::from_millis;
+        let mut state = IoStatsState::default();
+        state.begin_at(ms(1));
+        state.begin_at(ms(2));
+        state.finish_at(ms(3), ms(1), BioType::Read, 8, true);
+        state.advance_to(ms(4));
+        assert_eq!(state.totals.in_flight, 1);
+        assert_eq!(state.totals.busy_nanos, nanos(ms(3)));
+        assert_eq!(state.totals.weighted_nanos, nanos(ms(4)));
 
-        stats.begin();
-        stats.finish(BioType::Read, 8, true);
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot.reads, 1);
-        assert_eq!(snapshot.read_sectors, 8);
-        assert_eq!(snapshot.in_flight, 0);
+        state.finish_at(ms(5), ms(2), BioType::Write, 16, true);
+        state.advance_to(ms(20));
+        assert_eq!(state.totals.in_flight, 0);
+        assert_eq!(state.totals.busy_nanos, nanos(ms(4)));
+        assert_eq!(state.totals.weighted_nanos, nanos(ms(5)));
+        assert_eq!(state.totals.read_nanos, nanos(ms(2)));
+        assert_eq!(state.totals.write_nanos, nanos(ms(3)));
+        assert_eq!(
+            alloc::format!("{}", state.totals),
+            "1 0 8 2 1 0 16 3 0 4 5 0 0 0 0 0 0"
+        );
     }
 
     #[ktest]
-    fn reads_and_writes_count_separately() {
-        let stats = IoStats::default();
-        stats.begin();
-        stats.finish(BioType::Write, 16, true);
-        stats.begin();
-        stats.finish(BioType::Read, 4, true);
-        let snapshot = stats.snapshot();
-        assert_eq!((snapshot.reads, snapshot.writes), (1, 1));
-        assert_eq!((snapshot.read_sectors, snapshot.write_sectors), (4, 16));
+    fn rejected_requests_balance_queue_depth_without_counting_completions() {
+        let ms = Duration::from_millis;
+        let mut state = IoStatsState::default();
+        state.begin_at(ms(1));
+        state.finish_at(ms(2), ms(1), BioType::Read, 8, false);
+        assert_eq!(state.totals.in_flight, 0);
+        assert_eq!(state.totals.reads, 0);
+        assert_eq!(state.totals.read_nanos, 0);
+
+        state.begin_at(ms(3));
+        state.finish_at(ms(4), ms(3), BioType::Flush, 0, true);
+        assert_eq!(state.totals.flushes, 1);
+        assert_eq!(state.totals.flush_nanos, nanos(ms(1)));
     }
 }
