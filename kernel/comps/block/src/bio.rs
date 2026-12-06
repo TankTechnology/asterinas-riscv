@@ -143,7 +143,7 @@ impl Bio {
             segments,
         };
         if let Err(e) = block_device.enqueue(submitted_bio) {
-            for stats in stats.iter().flatten() {
+            for stats in waiter_metadata.stats.get().into_iter().flatten().flatten() {
                 stats.finish(waiter_metadata.type_(), 0, false);
             }
             // Fail to submit, revert the status.

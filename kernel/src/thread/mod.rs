@@ -20,7 +20,7 @@ mod stats;
 use stats::CONTEXT_SWITCH_COUNTER;
 pub use stats::collect_context_switch_count;
 pub mod exception;
-pub(crate) use exception::resolved_page_faults;
+pub(crate) use exception::page_faults;
 pub mod kernel_thread;
 pub mod oops;
 pub mod task;

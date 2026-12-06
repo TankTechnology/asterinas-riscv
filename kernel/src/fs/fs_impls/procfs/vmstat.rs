@@ -21,7 +21,7 @@ impl ProcFileOps for VmStatFileOps {
         let mut printer = VmPrinter::new_skip(writer, offset);
         let free_pages = osdk_frame_allocator::load_total_free_size() / PAGE_SIZE;
         writeln!(printer, "nr_free_pages {free_pages}")?;
-        writeln!(printer, "pgfault {}", crate::thread::resolved_page_faults())?;
+        writeln!(printer, "pgfault {}", crate::thread::page_faults())?;
         Ok(printer.bytes_written())
     }
 }

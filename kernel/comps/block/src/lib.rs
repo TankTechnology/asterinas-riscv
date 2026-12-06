@@ -53,7 +53,7 @@ use component::{ComponentInitError, init_component};
 pub use device_id::{EXTENDED_DEVICE_ID_ALLOCATOR, MajorIdOwner, acquire_major, allocate_major};
 use iostats::IoStats;
 pub use iostats::IoStatsSnapshot;
-use ostd::sync::{LocalIrqDisabled, SpinLock};
+use ostd::sync::{LocalIrqDisabled, RwLock};
 pub use partition::{PartitionInfo, PartitionNode};
 
 use self::{
@@ -124,7 +124,7 @@ pub enum Error {
 
 /// Registers a new block device.
 pub fn register(device: Arc<dyn BlockDevice>) -> Result<(), Error> {
-    let mut registry = DEVICE_REGISTRY.lock();
+    let mut registry = DEVICE_REGISTRY.write();
     let id = device.id().to_raw();
     if registry.contains_key(&id) {
         return Err(Error::Registered);
@@ -143,7 +143,7 @@ pub fn register(device: Arc<dyn BlockDevice>) -> Result<(), Error> {
 /// Unregisters an existing block device, returning the device if found.
 pub fn unregister(id: DeviceId) -> Result<Arc<dyn BlockDevice>, Error> {
     DEVICE_REGISTRY
-        .lock()
+        .write()
         .remove(&id.to_raw())
         .map(|entry| entry.device)
         .ok_or(Error::NotFound)
@@ -152,7 +152,7 @@ pub fn unregister(id: DeviceId) -> Result<Arc<dyn BlockDevice>, Error> {
 /// Collects all block devices.
 pub fn collect_all() -> Vec<Arc<dyn BlockDevice>> {
     DEVICE_REGISTRY
-        .lock()
+        .read()
         .values()
         .map(|entry| entry.device.clone())
         .collect()
@@ -161,19 +161,19 @@ pub fn collect_all() -> Vec<Arc<dyn BlockDevice>> {
 /// Looks up a block device of a given device ID.
 pub fn lookup(id: DeviceId) -> Option<Arc<dyn BlockDevice>> {
     DEVICE_REGISTRY
-        .lock()
+        .read()
         .get(&id.to_raw())
         .map(|entry| entry.device.clone())
 }
 
 /// Returns an I/O statistics snapshot for a registered device.
 pub fn io_stats(id: DeviceId) -> Option<IoStatsSnapshot> {
-    let registry = DEVICE_REGISTRY.lock();
+    let registry = DEVICE_REGISTRY.read();
     Some(registry.get(&id.to_raw())?.stats.snapshot())
 }
 
 fn io_stats_for_bio(device: &dyn BlockDevice) -> [Option<Arc<IoStats>>; 2] {
-    let registry = DEVICE_REGISTRY.lock();
+    let registry = DEVICE_REGISTRY.read();
     let lookup = |target: &dyn BlockDevice| {
         let entry = registry.get(&target.id().to_raw())?;
         core::ptr::addr_eq(target, entry.device.as_ref()).then(|| entry.stats.clone())
@@ -189,8 +189,8 @@ struct RegisteredBlockDevice {
     stats: Arc<IoStats>,
 }
 
-static DEVICE_REGISTRY: SpinLock<BTreeMap<u32, RegisteredBlockDevice>, LocalIrqDisabled> =
-    SpinLock::new(BTreeMap::new());
+static DEVICE_REGISTRY: RwLock<BTreeMap<u32, RegisteredBlockDevice>, LocalIrqDisabled> =
+    RwLock::new(BTreeMap::new());
 
 #[init_component]
 fn init() -> Result<(), ComponentInitError> {
