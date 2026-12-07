@@ -25,6 +25,7 @@ pub fn sys_getrusage(target: i32, rusage_addr: Vaddr, ctx: &Context) -> Result<S
     if rusage_addr != 0 {
         let rusage = match rusage_target {
             RusageTarget::ForSelf => {
+                ctx.posix_thread.account_cpu_time();
                 let process = ctx.process.as_ref();
                 rusage_t {
                     ru_utime: process.prof_clock().user_clock().read_time().into(),
@@ -34,6 +35,7 @@ pub fn sys_getrusage(target: i32, rusage_addr: Vaddr, ctx: &Context) -> Result<S
             }
             RusageTarget::Thread => {
                 let posix_thread = ctx.posix_thread;
+                posix_thread.account_cpu_time();
                 rusage_t {
                     ru_utime: posix_thread.prof_clock().user_clock().read_time().into(),
                     ru_stime: posix_thread.prof_clock().kernel_clock().read_time().into(),

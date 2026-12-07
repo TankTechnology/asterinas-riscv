@@ -186,6 +186,8 @@ pub struct PosixThread {
     /// Cached process-level CPU clocks and timer managers to avoid `Weak<Process>::upgrade()`
     /// reference-count contention across cores on every system call and context switch.
     process_cpu_clocks: Once<ProcessCpuClocks>,
+    /// Current execution privilege mode for tick/switch CPU-time attribution.
+    cpu_time_mode: core::sync::atomic::AtomicU8,
     /// Precise CPU-time state while this thread is scheduled.
     cpu_time_accounting: SpinLock<CpuTimeAccounting>,
     /// Opt-in bounded syscall records; storage is allocated on first entry.
@@ -480,17 +482,39 @@ impl PosixThread {
     }
 
     #[inline]
+    fn has_active_cpu_timers(&self) -> bool {
+        if self.virtual_timer_manager.may_have_callbacks()
+            || self.prof_timer_manager.may_have_callbacks()
+        {
+            return true;
+        }
+        self.cached_process_cpu_clocks().is_some_and(|c| {
+            c.virtual_timers.may_have_callbacks() || c.prof_timers.may_have_callbacks()
+        })
+    }
+
+    #[inline]
     pub(crate) fn switch_cpu_time_mode_with_irq_disabled(
         &self,
         mode: CpuTimeMode,
         _guard: &ostd::irq::DisabledLocalIrqGuard,
     ) {
+        let prev_raw = self.cpu_time_mode.swap(mode as u8, Ordering::Relaxed);
+        // On RISC-V cores (e.g. SiFive P550), `rdtime` traps into M-mode OpenSBI
+        // and performs an uncached CLINT MMIO read (~350 ns single-core, >2,500 ns
+        // under 4-core bus contention). Avoid reading `rdtime` on every syscall
+        // entry/exit unless a CPU-time timer is actively armed; timer interrupts,
+        // context switches, and explicit CPU-clock queries still flush exact deltas.
+        if !self.has_active_cpu_timers() {
+            return;
+        }
+        let prev_mode = CpuTimeMode::from_u8(prev_raw);
         let elapsed = self
             .cpu_time_accounting
             .lock()
             .switch_mode(ostd::arch::read_tsc(), mode);
-        if let Some((old_mode, elapsed)) = elapsed {
-            self.charge_cpu_delta(old_mode, elapsed);
+        if let Some((_, elapsed)) = elapsed {
+            self.charge_cpu_delta(prev_mode, elapsed);
             self.process_cpu_timers();
         }
     }
@@ -500,17 +524,20 @@ impl PosixThread {
         &self,
         _guard: &ostd::irq::DisabledLocalIrqGuard,
     ) {
+        let mode = CpuTimeMode::from_u8(self.cpu_time_mode.load(Ordering::Relaxed));
         let elapsed = self
             .cpu_time_accounting
             .lock()
             .pause(ostd::arch::read_tsc());
-        if let Some((mode, elapsed)) = elapsed {
+        if let Some((_, elapsed)) = elapsed {
             self.charge_cpu_delta(mode, elapsed);
             self.process_cpu_timers();
         }
     }
 
     pub(crate) fn resume_cpu_time(&self) {
+        self.cpu_time_mode
+            .store(CpuTimeMode::Kernel as u8, Ordering::Relaxed);
         self.cpu_time_accounting
             .disable_irq()
             .lock()
@@ -518,12 +545,13 @@ impl PosixThread {
     }
 
     pub(crate) fn account_cpu_time(&self) {
+        let mode = CpuTimeMode::from_u8(self.cpu_time_mode.load(Ordering::Relaxed));
         let elapsed = self
             .cpu_time_accounting
             .disable_irq()
             .lock()
-            .elapsed_to(ostd::arch::read_tsc());
-        if let Some((mode, elapsed)) = elapsed {
+            .switch_mode(ostd::arch::read_tsc(), mode);
+        if let Some((_, elapsed)) = elapsed {
             self.charge_cpu_delta(mode, elapsed);
         }
     }

@@ -28,10 +28,18 @@ use crate::{
     },
 };
 
+#[repr(u8)]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CpuTimeMode {
-    User,
-    Kernel,
+    User = 0,
+    Kernel = 1,
+}
+
+impl CpuTimeMode {
+    #[inline]
+    pub(crate) const fn from_u8(val: u8) -> Self {
+        if val == 0 { Self::User } else { Self::Kernel }
+    }
 }
 
 #[derive(Clone, Copy)]

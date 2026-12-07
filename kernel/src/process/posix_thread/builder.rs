@@ -259,6 +259,9 @@ impl PosixThreadBuilder {
                     signalled_waker: SpinLock::new(None),
                     prof_clock,
                     process_cpu_clocks: Once::new(),
+                    cpu_time_mode: core::sync::atomic::AtomicU8::new(
+                        crate::process::CpuTimeMode::Kernel as u8,
+                    ),
                     cpu_time_accounting: SpinLock::new(CpuTimeAccounting::new()),
                     syscall_diagnostics: Default::default(),
                     virtual_timer_manager,

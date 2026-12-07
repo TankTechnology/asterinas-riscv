@@ -202,8 +202,14 @@ pub(super) fn read_clock(clockid: clockid_t, ctx: &Context) -> Result<Duration> 
                 false,
             )),
             ClockId::CLOCK_BOOTTIME => Ok(apply_time_ns(BootTimeClock::get().read_time(), true)),
-            ClockId::CLOCK_PROCESS_CPUTIME_ID => Ok(ctx.process.prof_clock().read_time()),
-            ClockId::CLOCK_THREAD_CPUTIME_ID => Ok(ctx.posix_thread.prof_clock().read_time()),
+            ClockId::CLOCK_PROCESS_CPUTIME_ID => {
+                ctx.posix_thread.account_cpu_time();
+                Ok(ctx.process.prof_clock().read_time())
+            }
+            ClockId::CLOCK_THREAD_CPUTIME_ID => {
+                ctx.posix_thread.account_cpu_time();
+                Ok(ctx.posix_thread.prof_clock().read_time())
+            }
         }
     } else {
         let dynamic_clockid_info = DynamicClockIdInfo::try_from(clockid)?;
@@ -212,6 +218,9 @@ pub(super) fn read_clock(clockid: clockid_t, ctx: &Context) -> Result<Duration> 
                 let process = pid_table::pid_table_mut()
                     .get_process(pid)
                     .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid clock ID"))?;
+                if Arc::ptr_eq(&process, &ctx.process) {
+                    ctx.posix_thread.account_cpu_time();
+                }
                 match clock_type {
                     // Asterinas accounts execution time in one combined
                     // user-plus-kernel clock.  Until sub-tick scheduler
@@ -230,6 +239,7 @@ pub(super) fn read_clock(clockid: clockid_t, ctx: &Context) -> Result<Duration> 
                     .get_thread(tid)
                     .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid clock ID"))?;
                 let posix_thread = thread.as_posix_thread().unwrap();
+                posix_thread.account_cpu_time();
                 match clock_type {
                     DynamicCpuClockType::Profiling | DynamicCpuClockType::Scheduling => {
                         Ok(posix_thread.prof_clock().read_time())

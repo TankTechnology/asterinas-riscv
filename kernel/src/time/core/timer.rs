@@ -210,6 +210,12 @@ impl TimerManager {
         self.request_interrupt_at(expired_time);
     }
 
+    /// Returns whether any timer callbacks might currently be queued.
+    #[inline]
+    pub fn may_have_callbacks(&self) -> bool {
+        self.may_have_callbacks.load(Ordering::Relaxed)
+    }
+
     /// Checks and processes the managed timers.
     ///
     /// If any of the timers have timed out, call the corresponding callback functions.
