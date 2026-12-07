@@ -195,16 +195,30 @@ fn do_epoll_pwait2(
         .downcast_ref::<EpollFile>()
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "not epoll file"))?;
 
-    let result = epoll_file.wait(max_events, timeout.as_ref());
+    const STACK_EPOLL_EVENTS: usize = 32;
+    let mut stack_events = [c_epoll_event::default(); STACK_EPOLL_EVENTS];
+    let mut heap_events = Vec::new();
+    let use_stack = max_events <= STACK_EPOLL_EVENTS;
+    let mut stack_len = 0usize;
+
+    let result = epoll_file.wait_with(max_events, timeout.as_ref(), |ep_event| {
+        let raw = c_epoll_event::from(&ep_event);
+        if use_stack {
+            stack_events[stack_len] = raw;
+            stack_len += 1;
+        } else {
+            heap_events.push(raw);
+        }
+    });
 
     // As mentioned in the manual, the return value should be zero if no file descriptor becomes ready
     // during the requested `timeout` milliseconds. So we ignore `Err(ETIME)` and return an empty vector.
     //
     // Manual: <https://www.man7.org/linux/man-pages/man2/epoll_wait.2.html>
-    let epoll_events = match result {
-        Ok(events) => {
+    let events_len = match result {
+        Ok(len) => {
             if profile_call.is_some() {
-                if events.is_empty() {
+                if len == 0 {
                     EPOLL_RET_ZERO.fetch_add(1, Ordering::Relaxed);
                 } else {
                     EPOLL_RET_NONZERO.fetch_add(1, Ordering::Relaxed);
@@ -213,9 +227,9 @@ fn do_epoll_pwait2(
             if let Some(call) = profile_call
                 && (call <= 16 || call.is_multiple_of(EPOLL_PROFILE_LOG_INTERVAL))
             {
-                epoll_profile_snapshot(call, "return", epfd, events.len(), ctx);
+                epoll_profile_snapshot(call, "return", epfd, len, ctx);
             }
-            events
+            len
         }
         Err(e) if e.error() == Errno::ETIME => {
             if let Some(call) = profile_call
@@ -241,16 +255,17 @@ fn do_epoll_pwait2(
         }
     };
 
-    // Write back
-    let mut write_addr = events_addr;
-    let user_space = ctx.user_space();
-    for epoll_event in epoll_events.iter() {
-        let c_epoll_event = c_epoll_event::from(epoll_event);
-        user_space.write_val(write_addr, &c_epoll_event)?;
-        write_addr += size_of::<c_epoll_event>();
+    if events_len > 0 {
+        let out_slice = if use_stack {
+            &stack_events[..events_len]
+        } else {
+            &heap_events[..events_len]
+        };
+        ctx.user_space()
+            .write_bytes(events_addr, out_slice.as_bytes())?;
     }
 
-    Ok(epoll_events.len())
+    Ok(events_len)
 }
 
 pub fn sys_epoll_wait(

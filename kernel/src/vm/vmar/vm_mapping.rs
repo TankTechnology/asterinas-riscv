@@ -452,8 +452,21 @@ impl VmMapping {
         if !is_write
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
-            && self.vmo().is_none_or(|vmo| !vmo.vmo().is_mounted_tmpfs())
         {
+            if self.vmo().is_some_and(|vmo| vmo.vmo().is_mounted_tmpfs()) {
+                // First handle the exact faulting page to preserve tmpfs sparse-file
+                // bounds (SIGBUS/ENXIO), page-limit checks, and fallocate materialization,
+                // then opportunistically map any already-resident surrounding pages.
+                self.handle_single_page_fault(
+                    vm_space,
+                    page_aligned_addr,
+                    page_fault_info.required_perms,
+                    rss_delta,
+                )?;
+                self.map_resident_tmpfs_pages_around(vm_space, page_aligned_addr, rss_delta);
+                return Ok(());
+            }
+
             let res = self.handle_page_faults_around(
                 vm_space,
                 page_aligned_addr,
@@ -703,6 +716,58 @@ impl VmMapping {
             is_readonly = !self.is_shared || (vmo.vmo().has_backend() && !write);
             Ok((page, is_readonly))
         }
+    }
+
+    /// Maps already-materialized resident tmpfs pages surrounding a read fault
+    /// without allocating sparse holes or materializing uninitialized reservations.
+    fn map_resident_tmpfs_pages_around(
+        &self,
+        vm_space: &VmSpace,
+        page_aligned_addr: Vaddr,
+        rss_delta: &mut RssDelta,
+    ) {
+        const SURROUNDING_PAGE_NUM: usize = 16;
+        const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
+
+        let Some(vmo) = self.vmo() else {
+            return;
+        };
+        let around_page_addr = page_aligned_addr & SURROUNDING_PAGE_ADDR_MASK;
+        let size = min(vmo.valid_size(), self.map_size.get()).align_down(PAGE_SIZE);
+        let start_addr = max(around_page_addr, self.map_to_addr);
+        let end_addr = min(
+            start_addr + SURROUNDING_PAGE_NUM * PAGE_SIZE,
+            self.map_to_addr + size,
+        );
+        if end_addr <= start_addr + PAGE_SIZE {
+            return;
+        }
+
+        let mut page_flags = PageFlags::from(self.perms);
+        if !self.is_shared || vmo.vmo().has_backend() {
+            page_flags.remove(PageFlags::W);
+        }
+        page_flags.record_access(PageAccess::Read);
+        let page_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
+
+        let preempt_guard = disable_preempt();
+        let Ok(mut cursor) = vm_space.cursor_mut(&preempt_guard, &(start_addr..end_addr)) else {
+            return;
+        };
+
+        let start_offset = vmo.offset() + (start_addr - self.map_to_addr);
+        let end_offset = vmo.offset() + (end_addr - self.map_to_addr);
+        vmo.vmo()
+            .for_each_resident_page_in_range(&(start_offset..end_offset), |rel_off, frame| {
+                let target_addr = start_addr + rel_off;
+                if target_addr == page_aligned_addr || cursor.jump(target_addr).is_err() {
+                    return;
+                }
+                if let Ok((_, None)) = cursor.query() {
+                    cursor.map(frame.into(), page_prop);
+                    rss_delta.add(self.rss_type(), 1);
+                }
+            });
     }
 
     /// Handles a page fault and maps additional surrounding pages.

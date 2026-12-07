@@ -54,16 +54,18 @@ pub(super) fn with_poll_select_timeout<T: Pod + From<Duration>>(
     wait: impl FnOnce() -> Result<SyscallReturn>,
 ) -> Result<SyscallReturn> {
     let clock = MonotonicClock::timer_manager().clock();
-    let deadline = timeout.map(|duration| clock.read_time().saturating_add(duration));
+    let deadline = timeout
+        .filter(|duration| !duration.is_zero())
+        .map(|duration| clock.read_time().saturating_add(duration));
     let result = wait();
 
-    if let Some(deadline) = deadline {
+    if timeout.is_some() {
         if Personality::from_bits_truncate(ctx.posix_thread.personality())
             .contains(Personality::STICKY_TIMEOUTS)
         {
             return result;
         }
-        if timeout.is_some_and(|duration| !duration.is_zero()) {
+        if let Some(deadline) = deadline {
             let remaining = deadline.saturating_sub(clock.read_time());
             if ctx
                 .user_space()
@@ -148,30 +150,46 @@ fn do_select(
     timeout: Option<&Duration>,
     ctx: &Context,
 ) -> Result<usize> {
-    // Convert the `FdSet`s to an array of `PollFd`s
-    let poll_fds = {
-        let mut poll_fds = Vec::with_capacity(nfds as usize);
-        for raw_fd in 0..nfds {
-            let events = {
-                let readable = readfds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
-                let writable = writefds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
-                let except = exceptfds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
-                convert_rwe_to_events(readable, writable, except)
-            };
+    // Convert the `FdSet`s to an array of `PollFd`s, keeping common <= 128 FD sets on stack.
+    const STACK_SELECT_FDS: usize = 128;
+    let mut stack_poll_fds: [PollFd; STACK_SELECT_FDS] =
+        core::array::from_fn(|_| PollFd::new(None, IoEvents::empty()));
+    let mut stack_len = 0usize;
+    let mut heap_poll_fds = Vec::new();
+    let use_stack = (nfds as usize) <= STACK_SELECT_FDS;
+    if !use_stack {
+        heap_poll_fds.reserve_exact(nfds as usize);
+    }
 
-            if events.is_empty() {
-                continue;
-            }
+    for raw_fd in 0..nfds {
+        let events = {
+            let readable = readfds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
+            let writable = writefds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
+            let except = exceptfds.as_ref().is_some_and(|fds| fds.is_set(raw_fd));
+            convert_rwe_to_events(readable, writable, except)
+        };
 
-            let Ok(fd) = FileDesc::try_from(raw_fd) else {
-                // Linux will ignore FDs that are greater than the maximum FD ever opened by the
-                // process. So here we can break the loop and skip the remaining FDs.
-                break;
-            };
-            let poll_fd = PollFd::new(Some(fd), events);
-            poll_fds.push(poll_fd);
+        if events.is_empty() {
+            continue;
         }
-        poll_fds
+
+        let Ok(fd) = FileDesc::try_from(raw_fd) else {
+            // Linux will ignore FDs that are greater than the maximum FD ever opened by the
+            // process. So here we can break the loop and skip the remaining FDs.
+            break;
+        };
+        let poll_fd = PollFd::new(Some(fd), events);
+        if use_stack {
+            stack_poll_fds[stack_len] = poll_fd;
+            stack_len += 1;
+        } else {
+            heap_poll_fds.push(poll_fd);
+        }
+    }
+    let poll_fds: &[PollFd] = if use_stack {
+        &stack_poll_fds[..stack_len]
+    } else {
+        &heap_poll_fds
     };
 
     // Clear up the three input `FdSet`s, which will be used for output as well
@@ -186,14 +204,14 @@ fn do_select(
     }
 
     // Do the `poll` syscall that is equivalent to the `select` syscall
-    let num_revents = do_poll(&poll_fds, timeout.copied().map(Timeout::After), ctx)?;
+    let num_revents = do_poll(poll_fds, timeout.copied().map(Timeout::After), ctx)?;
     if num_revents == 0 {
         return Ok(0);
     }
 
     // Convert `PollFd` results to `FdSet` results
     let mut total_revents = 0;
-    for poll_fd in &poll_fds {
+    for poll_fd in poll_fds {
         let raw_fd = RawFileDesc::from(poll_fd.fd().unwrap());
         let revents = poll_fd.revents().get();
         let (readable, writable, except) = convert_events_to_rwe(revents)?;

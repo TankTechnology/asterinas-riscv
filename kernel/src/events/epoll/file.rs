@@ -283,11 +283,25 @@ impl EpollFile {
     /// expires or a signal arrives.
     pub fn wait(&self, max_events: usize, timeout: Option<&Duration>) -> Result<Vec<EpollEvent>> {
         let mut ep_events = Vec::new();
+        self.wait_with(max_events, timeout, |event| ep_events.push(event))?;
+        Ok(ep_events)
+    }
+
+    pub fn wait_with<F>(
+        &self,
+        max_events: usize,
+        timeout: Option<&Duration>,
+        mut push_event: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(EpollEvent),
+    {
+        let mut count = 0usize;
 
         self.wait_events(IoEvents::IN, timeout, || {
-            self.pop_multi_ready(max_events, &mut ep_events);
+            self.pop_multi_ready_with(max_events, &mut count, &mut push_event);
 
-            if ep_events.is_empty() {
+            if count == 0 {
                 return Err(Error::with_message(
                     Errno::EAGAIN,
                     "there are no available events",
@@ -297,14 +311,17 @@ impl EpollFile {
             Ok(())
         })?;
 
-        Ok(ep_events)
+        Ok(count)
     }
 
-    fn pop_multi_ready(&self, max_events: usize, ep_events: &mut Vec<EpollEvent>) {
+    fn pop_multi_ready_with<F>(&self, max_events: usize, count: &mut usize, push_event: &mut F)
+    where
+        F: FnMut(EpollEvent),
+    {
         let mut pop_iter = self.ready.lock_pop();
 
         loop {
-            if ep_events.len() >= max_events {
+            if *count >= max_events {
                 break;
             }
 
@@ -326,9 +343,10 @@ impl EpollFile {
                 continue;
             };
 
-            // Save the event in the output vector, if any.
+            // Save the event in the caller's sink, if any.
             if let Some(event) = ep_event {
-                ep_events.push(event);
+                push_event(event);
+                *count += 1;
             }
 
             // Add the entry back to the ready list, if necessary.

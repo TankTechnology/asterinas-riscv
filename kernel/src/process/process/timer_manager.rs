@@ -28,10 +28,53 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum CpuTimeMode {
     User,
     Kernel,
+}
+
+#[derive(Clone, Copy)]
+enum TscToNsScale {
+    ExactMul(u64),
+    MulShift { mult: u64, shift: u32 },
+}
+
+static TSC_TO_NS_SCALE: spin::Once<TscToNsScale> = spin::Once::new();
+
+#[inline]
+fn tsc_ticks_to_ns(ticks: u64) -> u64 {
+    let scale = *TSC_TO_NS_SCALE.call_once(|| {
+        let freq = arch::tsc_freq();
+        if freq == 0 {
+            return TscToNsScale::ExactMul(0);
+        }
+        if 1_000_000_000u64.is_multiple_of(freq) {
+            return TscToNsScale::ExactMul(1_000_000_000 / freq);
+        }
+        // Compute a fixed-point (mult, shift) so `(ticks * mult) >> shift`
+        // converts hardware counter deltas to nanoseconds without 128-bit division.
+        let mut shift = 32u32;
+        while shift > 0 {
+            let mult = (1_000_000_000u128 << shift) / u128::from(freq);
+            if mult <= u128::from(u64::MAX) {
+                return TscToNsScale::MulShift {
+                    mult: mult as u64,
+                    shift,
+                };
+            }
+            shift -= 1;
+        }
+        TscToNsScale::ExactMul((1_000_000_000 / freq).max(1))
+    });
+
+    match scale {
+        TscToNsScale::ExactMul(factor) => ticks.saturating_mul(factor),
+        TscToNsScale::MulShift { mult, shift } => {
+            let ns = (u128::from(ticks) * u128::from(mult)) >> shift;
+            u64::try_from(ns).unwrap_or(u64::MAX)
+        }
+    }
 }
 
 pub(crate) struct CpuTimeAccounting {
@@ -47,17 +90,25 @@ impl CpuTimeAccounting {
         }
     }
 
+    #[inline]
     pub(crate) fn elapsed_to(&mut self, now: u64) -> Option<(CpuTimeMode, Duration)> {
-        let last = self.last_tsc.replace(now)?;
+        let Some(last) = self.last_tsc else {
+            self.last_tsc = Some(now);
+            return None;
+        };
         let ticks = now.wrapping_sub(last);
-        let nanoseconds = u128::from(ticks)
-            .saturating_mul(1_000_000_000)
-            .checked_div(u128::from(arch::tsc_freq()))
-            .unwrap_or(0);
-        let nanoseconds = u64::try_from(nanoseconds).unwrap_or(u64::MAX);
+        if ticks == 0 {
+            return None;
+        }
+        self.last_tsc = Some(now);
+        let nanoseconds = tsc_ticks_to_ns(ticks);
+        if nanoseconds == 0 {
+            return None;
+        }
         Some((self.mode, Duration::from_nanos(nanoseconds)))
     }
 
+    #[inline]
     pub(crate) fn switch_mode(
         &mut self,
         now: u64,
@@ -68,12 +119,14 @@ impl CpuTimeAccounting {
         elapsed
     }
 
+    #[inline]
     pub(crate) fn pause(&mut self, now: u64) -> Option<(CpuTimeMode, Duration)> {
         let elapsed = self.elapsed_to(now);
         self.last_tsc = None;
         elapsed
     }
 
+    #[inline]
     pub(crate) fn resume_kernel(&mut self, now: u64) {
         debug_assert!(self.last_tsc.is_none());
         self.last_tsc = Some(now);

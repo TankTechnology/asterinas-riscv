@@ -18,14 +18,16 @@ use crate::{
 
 pub fn sys_poll(fds: Vaddr, nfds: u32, timeout: i32, ctx: &Context) -> Result<SyscallReturn> {
     ctx.thread_local.restart_block().take();
-    let deadline = if timeout >= 0 {
+    let deadline = if timeout > 0 {
         let clock = MonotonicClock::timer_manager().clock();
-        Some(
+        Some(PollDeadline::When(
             clock
                 .read_time()
                 .checked_add(Duration::from_millis(timeout as _))
                 .ok_or_else(|| Error::with_message(Errno::EINVAL, "poll deadline overflows"))?,
-        )
+        ))
+    } else if timeout == 0 {
+        Some(PollDeadline::Zero)
     } else {
         None
     };
@@ -38,17 +40,27 @@ pub fn sys_poll(fds: Vaddr, nfds: u32, timeout: i32, ctx: &Context) -> Result<Sy
     .restart(ctx)
 }
 
+#[derive(Clone, Copy)]
+enum PollDeadline {
+    Zero,
+    When(Duration),
+}
+
 /// A poll restart retains the host-clock deadline and rereads the user array.
 #[derive(Clone, Copy)]
 pub(crate) struct PollRestart {
     fds: Vaddr,
     nfds: u32,
-    deadline: Option<Duration>,
+    deadline: Option<PollDeadline>,
 }
 
 impl PollRestart {
     pub(super) fn restart(self, ctx: &Context) -> Result<SyscallReturn> {
-        let result = do_sys_poll(self.fds, self.nfds, self.deadline.map(Timeout::When), ctx);
+        let timeout = self.deadline.map(|deadline| match deadline {
+            PollDeadline::Zero => Timeout::After(Duration::ZERO),
+            PollDeadline::When(when) => Timeout::When(when),
+        });
+        let result = do_sys_poll(self.fds, self.nfds, timeout, ctx);
         match result {
             Err(err) if err.error() == Errno::EINTR => {
                 // Linux v6.12 fs/select.c: do_restart_poll. A caught handler
@@ -84,22 +96,39 @@ pub(super) fn do_sys_poll(
     }
 
     let user_space = ctx.user_space();
+    let nfds_usize = nfds as usize;
+    const STACK_POLLFDS: usize = 64;
 
-    let poll_fds = {
+    let mut stack_raw = [c_pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; STACK_POLLFDS];
+    let mut stack_poll_fds: [PollFd; STACK_POLLFDS] =
+        core::array::from_fn(|_| PollFd::new(None, IoEvents::empty()));
+    let mut heap_poll_fds = Vec::new();
+
+    let poll_fds: &[PollFd] = if nfds_usize <= STACK_POLLFDS {
+        if nfds_usize > 0 {
+            user_space.read_bytes(fds, stack_raw[..nfds_usize].as_mut_bytes())?;
+            for i in 0..nfds_usize {
+                let poll_fd = PollFd::from(stack_raw[i]);
+                poll_fd.revents().set(IoEvents::empty());
+                stack_poll_fds[i] = poll_fd;
+            }
+        }
+        &stack_poll_fds[..nfds_usize]
+    } else {
         let mut read_addr = fds;
-        let mut poll_fds = Vec::with_capacity(nfds as _);
-
-        for _ in 0..nfds {
+        heap_poll_fds.reserve_exact(nfds_usize);
+        for _ in 0..nfds_usize {
             let c_poll_fd = user_space.read_val::<c_pollfd>(read_addr)?;
             read_addr += size_of::<c_pollfd>();
-
             let poll_fd = PollFd::from(c_poll_fd);
-            // Always clear the `revents` field first.
             poll_fd.revents().set(IoEvents::empty());
-            poll_fds.push(poll_fd);
+            heap_poll_fds.push(poll_fd);
         }
-
-        poll_fds
+        &heap_poll_fds
     };
 
     debug!(
@@ -107,7 +136,7 @@ pub(super) fn do_sys_poll(
         poll_fds, nfds, timeout
     );
 
-    let result = do_poll(&poll_fds, timeout, ctx);
+    let result = do_poll(poll_fds, timeout, ctx);
 
     // Write back -- even when `do_poll` returns an error
     // because the `revents` field may contain garbage and must be cleared.
@@ -204,6 +233,15 @@ enum PollerResult {
 impl PollFiles<'_> {
     /// Registers the files with a poller, or exits early if some events are detected.
     fn register_poller(&self, timeout: Option<Timeout>) -> PollerResult {
+        // Fast path: check readiness without allocating a `Poller`, arming a
+        // hardware timer, or taking observer registration write locks. This
+        // also handles non-blocking `timeout == 0` polls in a single pass.
+        let is_zero_timeout = matches!(timeout, Some(Timeout::After(d)) if d.is_zero());
+        let ready = self.count_events();
+        if ready > 0 || is_zero_timeout {
+            return PollerResult::FoundEvents(ready);
+        }
+
         // Relative syscall timeouts use the high-resolution host clock. A
         // jiffies-based deadline can expire before the requested duration and
         // disagree with ppoll's remaining-time copyback.

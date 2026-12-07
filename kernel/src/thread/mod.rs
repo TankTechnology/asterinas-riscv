@@ -37,7 +37,7 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
     };
 
     if let Some(posix_thread) = task.as_posix_thread() {
-        posix_thread.pause_cpu_time();
+        posix_thread.pause_cpu_time_with_irq_disabled(irq_guard);
     }
 
     thread_local.supp_user_context().before_schedule(irq_guard);
@@ -70,16 +70,16 @@ fn pre_user_run_handler(guard: &DisabledLocalIrqGuard) {
 
     task.as_posix_thread()
         .unwrap()
-        .switch_cpu_time_mode(CpuTimeMode::User);
+        .switch_cpu_time_mode_with_irq_disabled(CpuTimeMode::User, guard);
 
     thread_local.supp_user_context().before_user_exec(guard);
 }
 
-fn post_user_run_handler(_guard: &DisabledLocalIrqGuard) {
+fn post_user_run_handler(guard: &DisabledLocalIrqGuard) {
     let task = Task::current().unwrap();
     task.as_posix_thread()
         .unwrap()
-        .switch_cpu_time_mode(CpuTimeMode::Kernel);
+        .switch_cpu_time_mode_with_irq_disabled(CpuTimeMode::Kernel, guard);
 }
 
 pub(super) fn init() {

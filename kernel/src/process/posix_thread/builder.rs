@@ -258,6 +258,7 @@ impl PosixThreadBuilder {
                     group_stop_participant: Mutex::new(Default::default()),
                     signalled_waker: SpinLock::new(None),
                     prof_clock,
+                    process_cpu_clocks: Once::new(),
                     cpu_time_accounting: SpinLock::new(CpuTimeAccounting::new()),
                     syscall_diagnostics: Default::default(),
                     virtual_timer_manager,

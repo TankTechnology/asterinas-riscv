@@ -427,6 +427,30 @@ impl Vmo {
         self.try_operate_on_range_internal(range, operate, CommitMode::Read)
     }
 
+    /// Visits only already-materialized resident pages within `range`, skipping
+    /// sparse holes and uninitialized tmpfs `fallocate` reservations.
+    pub fn for_each_resident_page_in_range<F>(&self, range: &Range<usize>, mut operate: F)
+    where
+        F: FnMut(usize, CachePage),
+    {
+        let end = range.end.min(self.size());
+        if range.start >= end {
+            return;
+        }
+        let page_idx_range = get_page_idx_range(&(range.start..end));
+        let start_idx = page_idx_range.start;
+        let guard = disable_preempt();
+        let mut cursor = self.pages.cursor(&guard, start_idx as u64);
+        for idx in page_idx_range {
+            if let Some(page) = cursor.load()
+                && !page.is_uninit()
+            {
+                operate((idx - start_idx) * PAGE_SIZE, page.clone());
+            }
+            cursor.next();
+        }
+    }
+
     fn try_operate_on_range_internal<F>(
         &self,
         range: &Range<usize>,

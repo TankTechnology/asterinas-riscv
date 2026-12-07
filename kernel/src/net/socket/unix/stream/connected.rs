@@ -593,7 +593,7 @@ fn map_reservation_error(error: ReservationError) -> Error {
     }
 }
 
-pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 65536;
+pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 262_144;
 
 #[cfg(ktest)]
 mod test {

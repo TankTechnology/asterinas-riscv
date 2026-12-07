@@ -103,7 +103,9 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
             need_flush_on_self = true;
         }
 
-        if let Some(ipi_sender) = self.ipi_sender {
+        if !target_cpus.is_empty()
+            && let Some(ipi_sender) = self.ipi_sender
+        {
             for cpu in target_cpus.iter() {
                 self.have_unsynced_flush.add(cpu);
 

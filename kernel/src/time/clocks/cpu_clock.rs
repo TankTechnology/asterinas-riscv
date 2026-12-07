@@ -32,12 +32,11 @@ impl CpuClock {
 
     /// Adds elapsed CPU time to this clock.
     pub fn add_duration(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
         let nanoseconds = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self
-            .nanoseconds
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                Some(old.saturating_add(nanoseconds))
-            });
+        self.nanoseconds.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 }
 

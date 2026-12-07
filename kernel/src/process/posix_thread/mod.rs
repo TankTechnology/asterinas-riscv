@@ -141,6 +141,12 @@ impl Drop for SeccompFilter {
     }
 }
 
+struct ProcessCpuClocks {
+    prof_clock: Arc<ProfClock>,
+    virtual_timers: Arc<TimerManager>,
+    prof_timers: Arc<TimerManager>,
+}
+
 pub struct PosixThread {
     // Immutable part
     process: Weak<Process>,
@@ -177,6 +183,9 @@ pub struct PosixThread {
     // Time
     /// A profiling clock measures the user CPU time and kernel CPU time in the thread.
     prof_clock: Arc<ProfClock>,
+    /// Cached process-level CPU clocks and timer managers to avoid `Weak<Process>::upgrade()`
+    /// reference-count contention across cores on every system call and context switch.
+    process_cpu_clocks: Once<ProcessCpuClocks>,
     /// Precise CPU-time state while this thread is scheduled.
     cpu_time_accounting: SpinLock<CpuTimeAccounting>,
     /// Opt-in bounded syscall records; storage is allocated on first entry.
@@ -433,6 +442,26 @@ impl PosixThread {
         &self.prof_clock
     }
 
+    #[inline]
+    fn cached_process_cpu_clocks(&self) -> Option<&ProcessCpuClocks> {
+        if let Some(clocks) = self.process_cpu_clocks.get() {
+            return Some(clocks);
+        }
+        let process = self.process.upgrade()?;
+        Some(self.process_cpu_clocks.call_once(|| {
+            ProcessCpuClocks {
+                prof_clock: process.prof_clock().clone(),
+                virtual_timers: process
+                    .timer_manager()
+                    .virtual_timer()
+                    .timer_manager()
+                    .clone(),
+                prof_timers: process.timer_manager().prof_timer().timer_manager().clone(),
+            }
+        }))
+    }
+
+    #[inline]
     fn charge_cpu_delta(&self, mode: CpuTimeMode, elapsed: Duration) {
         let thread_clock = match mode {
             CpuTimeMode::User => self.prof_clock.user_clock(),
@@ -440,38 +469,45 @@ impl PosixThread {
         };
         thread_clock.add_duration(elapsed);
 
-        let Some(process) = self.process.upgrade() else {
+        let Some(process_clocks) = self.cached_process_cpu_clocks() else {
             return;
         };
         let process_clock = match mode {
-            CpuTimeMode::User => process.prof_clock().user_clock(),
-            CpuTimeMode::Kernel => process.prof_clock().kernel_clock(),
+            CpuTimeMode::User => process_clocks.prof_clock.user_clock(),
+            CpuTimeMode::Kernel => process_clocks.prof_clock.kernel_clock(),
         };
         process_clock.add_duration(elapsed);
     }
 
-    pub(crate) fn switch_cpu_time_mode(&self, mode: CpuTimeMode) {
+    #[inline]
+    pub(crate) fn switch_cpu_time_mode_with_irq_disabled(
+        &self,
+        mode: CpuTimeMode,
+        _guard: &ostd::irq::DisabledLocalIrqGuard,
+    ) {
         let elapsed = self
             .cpu_time_accounting
-            .disable_irq()
             .lock()
             .switch_mode(ostd::arch::read_tsc(), mode);
         if let Some((old_mode, elapsed)) = elapsed {
             self.charge_cpu_delta(old_mode, elapsed);
+            self.process_cpu_timers();
         }
-        self.process_cpu_timers();
     }
 
-    pub(crate) fn pause_cpu_time(&self) {
+    #[inline]
+    pub(crate) fn pause_cpu_time_with_irq_disabled(
+        &self,
+        _guard: &ostd::irq::DisabledLocalIrqGuard,
+    ) {
         let elapsed = self
             .cpu_time_accounting
-            .disable_irq()
             .lock()
             .pause(ostd::arch::read_tsc());
         if let Some((mode, elapsed)) = elapsed {
             self.charge_cpu_delta(mode, elapsed);
+            self.process_cpu_timers();
         }
-        self.process_cpu_timers();
     }
 
     pub(crate) fn resume_cpu_time(&self) {
@@ -492,18 +528,11 @@ impl PosixThread {
         }
     }
 
+    #[inline]
     pub(crate) fn process_cpu_timers(&self) {
-        if let Some(process) = self.process.upgrade() {
-            process
-                .timer_manager()
-                .virtual_timer()
-                .timer_manager()
-                .process_expired_timers();
-            process
-                .timer_manager()
-                .prof_timer()
-                .timer_manager()
-                .process_expired_timers();
+        if let Some(process_clocks) = self.cached_process_cpu_clocks() {
+            process_clocks.virtual_timers.process_expired_timers();
+            process_clocks.prof_timers.process_expired_timers();
         }
         self.virtual_timer_manager.process_expired_timers();
         self.process_expired_timers();

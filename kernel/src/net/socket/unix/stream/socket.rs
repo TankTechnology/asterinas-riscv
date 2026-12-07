@@ -573,13 +573,63 @@ impl Socket for UnixStreamSocket {
         }
         let mut auxiliary_data = AuxiliaryData::from_control(control_messages)?;
 
-        if flags.contains(SendFlags::MSG_DONTWAIT) {
-            self.try_send(reader, &mut auxiliary_data, flags)
-        } else {
-            self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
-                self.try_send(reader, &mut auxiliary_data, flags)
-            })
+        if flags.contains(SendFlags::MSG_DONTWAIT) || self.is_nonblocking() {
+            return self.try_send(reader, &mut auxiliary_data, flags);
         }
+        if self.is_seqpacket() || reader.is_empty() {
+            return self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
+                self.try_send(reader, &mut auxiliary_data, flags)
+            });
+        }
+
+        let send_timeout = self.timeouts.send_timeout();
+        let mut total_sent = 0usize;
+        let mut poller: Option<crate::process::signal::Poller> = None;
+        while !reader.is_empty() {
+            match self.try_send(reader, &mut auxiliary_data, flags) {
+                Ok(sent) => {
+                    total_sent += sent;
+                    if sent == 0 {
+                        break;
+                    }
+                }
+                Err(err) if err.error() == Errno::EAGAIN => {
+                    if send_timeout.is_some_and(|duration| duration.is_zero()) {
+                        return if total_sent > 0 {
+                            Ok(total_sent)
+                        } else {
+                            Err(err)
+                        };
+                    }
+                    let poller = poller.get_or_insert_with(|| {
+                        let mut p = crate::process::signal::Poller::new(send_timeout.as_ref());
+                        let _ = self.poll(IoEvents::OUT, Some(p.as_handle_mut()));
+                        p
+                    });
+                    if self.poll(IoEvents::OUT, None).is_empty()
+                        && let Err(wait_err) = poller.wait()
+                    {
+                        if total_sent > 0 {
+                            return Ok(total_sent);
+                        }
+                        return Err(match wait_err.error() {
+                            Errno::ETIME => {
+                                Error::with_message(Errno::EAGAIN, "the socket timeout expired")
+                            }
+                            _ => wait_err,
+                        });
+                    }
+                }
+                Err(err) => {
+                    return if total_sent > 0 {
+                        Ok(total_sent)
+                    } else {
+                        Err(err)
+                    };
+                }
+            }
+        }
+        Ok(total_sent)
     }
 
     fn recvmsg(
