@@ -8,8 +8,9 @@ use crate::{
     context::current_userspace,
     prelude::*,
     process::posix_thread::futex::{
-        FutexFlags, FutexOp, FutexVisibility, futex_op_and_flags_from_u32, futex_requeue,
-        futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
+        FutexFlags, FutexOp, FutexVisibility, FutexWaitvTarget, futex_op_and_flags_from_u32,
+        futex_requeue, futex_wait_bitset, futex_wait_multiple, futex_wake, futex_wake_bitset,
+        futex_wake_op,
     },
     syscall::{SyscallReturn, restart_syscall::RestartBlock},
     time::{
@@ -50,10 +51,12 @@ pub fn sys_futex(
         // MONOTONIC timestamps belong to the caller's time namespace, whereas
         // timer managers and saved restart deadlines always use host clocks.
         let deadline = if futex_op == FutexOp::FUTEX_WAIT {
-            MonotonicClock::timer_manager()
-                .clock()
-                .read_time()
-                .saturating_add(timeout)
+            let now = if is_real_time {
+                RealTimeClock::timer_manager().clock().read_time()
+            } else {
+                MonotonicClock::timer_manager().clock().read_time()
+            };
+            now.saturating_add(timeout)
         } else if is_real_time {
             timeout
         } else {
@@ -70,9 +73,6 @@ pub fn sys_futex(
     let res = match futex_op {
         FutexOp::FUTEX_WAIT | FutexOp::FUTEX_WAIT_BITSET => {
             let deadline = get_futex_deadline(utime_addr)?;
-            if is_real_time && futex_op == FutexOp::FUTEX_WAIT {
-                return_errno_with_message!(Errno::ENOSYS, "FUTEX_WAIT cannot use CLOCK_REALTIME");
-            }
             let bitset = if futex_op == FutexOp::FUTEX_WAIT {
                 u32::MAX // FUTEX_BITSET_MATCH_ANY
             } else {
@@ -150,6 +150,115 @@ pub fn sys_futex(
 
     debug!("futex returns, tid= {} ", ctx.posix_thread.tid());
     Ok(SyscallReturn::Return(res as _))
+}
+
+const FUTEX_WAITV_MAX: u32 = 128;
+const FUTEX2_SIZE_U32: u32 = 0x02;
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+const FUTEX2_PRIVATE: u32 = FutexFlags::FUTEX_PRIVATE.bits();
+const CLOCK_REALTIME_ID: i32 = 0;
+const CLOCK_MONOTONIC_ID: i32 = 1;
+
+/// User-space element of `futex_waitv(2)`.
+///
+/// Reference: <https://elixir.bootlin.com/linux/v6.12/source/include/uapi/linux/futex.h#L69>
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+struct FutexWaitvEntry {
+    val: u64,
+    uaddr: u64,
+    flags: u32,
+    __reserved: u32,
+}
+
+const _: () = assert!(size_of::<FutexWaitvEntry>() == 24);
+
+pub fn sys_futex_waitv(
+    waiters_addr: Vaddr,
+    nr_futexes: u32,
+    flags: u32,
+    timeout_addr: Vaddr,
+    clockid: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    if flags != 0 {
+        return_errno_with_message!(Errno::EINVAL, "futex_waitv flags must be zero");
+    }
+    if nr_futexes == 0 || nr_futexes > FUTEX_WAITV_MAX || waiters_addr == 0 {
+        return_errno_with_message!(Errno::EINVAL, "invalid futex_waitv waiter count or pointer");
+    }
+
+    let managed_timeout = if timeout_addr != 0 {
+        let is_real_time = match clockid {
+            CLOCK_REALTIME_ID => true,
+            CLOCK_MONOTONIC_ID => false,
+            _ => return_errno_with_message!(Errno::EINVAL, "unsupported futex_waitv clockid"),
+        };
+        let time_spec: timespec_t = current_userspace!().read_val(timeout_addr)?;
+        let timeout = Duration::try_from(time_spec)?;
+        let (deadline, timer_manager) = if is_real_time {
+            (timeout, RealTimeClock::timer_manager())
+        } else {
+            let host_deadline = ctx
+                .thread_local
+                .borrow_ns_proxy()
+                .unwrap()
+                .time_ns()
+                .remove_offset(timeout, false);
+            (host_deadline, MonotonicClock::timer_manager())
+        };
+        Some(ManagedTimeout::new_with_manager(
+            Timeout::When(deadline),
+            timer_manager,
+        ))
+    } else {
+        None
+    };
+
+    let user_space = ctx.user_space();
+    let count = nr_futexes as usize;
+    let mut targets = Vec::with_capacity(count);
+    for idx in 0..count {
+        let entry_addr = idx
+            .checked_mul(size_of::<FutexWaitvEntry>())
+            .and_then(|off| waiters_addr.checked_add(off))
+            .ok_or_else(|| Error::with_message(Errno::EFAULT, "futex_waitv address overflow"))?;
+        let entry: FutexWaitvEntry = user_space.read_val(entry_addr)?;
+        if entry.__reserved != 0 {
+            return_errno_with_message!(Errno::EINVAL, "futex_waitv reserved field must be zero");
+        }
+        if entry.flags & !(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE) != 0 {
+            return_errno_with_message!(Errno::EINVAL, "unsupported futex_waitv entry flags");
+        }
+        if (entry.flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 {
+            return_errno_with_message!(Errno::EINVAL, "futex_waitv requires FUTEX_32");
+        }
+        let addr = usize::try_from(entry.uaddr)
+            .map_err(|_| Error::with_message(Errno::EINVAL, "invalid futex_waitv uaddr"))?;
+        if addr == 0 {
+            return_errno_with_message!(Errno::EINVAL, "null futex_waitv uaddr");
+        }
+        let visibility = if entry.flags & FUTEX2_PRIVATE != 0 {
+            FutexVisibility::Private
+        } else {
+            FutexVisibility::Shared
+        };
+        targets.push(FutexWaitvTarget {
+            addr,
+            val: entry.val as u32,
+            visibility,
+        });
+    }
+
+    let woken_idx = futex_wait_multiple(&targets, managed_timeout, ctx).map_err(|err| {
+        match err.error() {
+            Errno::ETIME => Error::new(Errno::ETIMEDOUT),
+            Errno::EINTR => Error::new(Errno::ERESTARTSYS),
+            _ => err,
+        }
+    })?;
+
+    Ok(SyscallReturn::Return(woken_idx as _))
 }
 
 /// A timed futex wait's immutable arguments and host-clock deadline.

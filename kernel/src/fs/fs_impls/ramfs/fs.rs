@@ -67,6 +67,26 @@ impl RamFs {
         Self::new_internal("rootfs")
     }
 
+    pub(in crate::fs) fn new_fusectl() -> Arc<Self> {
+        const FUSE_CTL_SUPER_MAGIC: u64 = 0x6573_5543;
+        let anon_device_id =
+            AnonDeviceId::acquire().expect("no device ID is available for fusectl");
+        let sb = SuperBlock::new(
+            FUSE_CTL_SUPER_MAGIC,
+            BLOCK_SIZE,
+            NAME_MAX,
+            anon_device_id.id(),
+        );
+        Self::new_internal_with_sb(
+            "fusectl",
+            anon_device_id,
+            sb,
+            mkmod!(a+rx),
+            (Uid::new_root(), Gid::new_root()),
+            None,
+        )
+    }
+
     pub fn new_tmpfs() -> Arc<Self> {
         Self::new_tmpfs_mount(
             tmpfs::default_max_blocks(),

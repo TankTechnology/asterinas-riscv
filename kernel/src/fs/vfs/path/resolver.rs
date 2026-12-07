@@ -158,6 +158,15 @@ impl PathResolver {
         Self { root, cwd }
     }
 
+    /// Creates a temporary `PathResolver` rooted at `scoped_root` for `openat2`
+    /// (`RESOLVE_IN_ROOT` / `RESOLVE_BENEATH`).
+    pub(crate) fn with_scoped_root(scoped_root: Path) -> Self {
+        Self {
+            root: scoped_root.clone(),
+            cwd: scoped_root,
+        }
+    }
+
     /// Gets the path of the root directory.
     pub fn root(&self) -> &Path {
         &self.root
@@ -588,6 +597,17 @@ impl PathResolver {
     }
 
     fn lookup_component(&self, path: &Path, name: &str, lookup: MountLookup) -> Result<Path> {
+        self.lookup_component_restricted(path, name, lookup, false, None)
+    }
+
+    fn lookup_component_restricted(
+        &self,
+        path: &Path,
+        name: &str,
+        lookup: MountLookup,
+        beneath: bool,
+        xdev_mount_id: Option<u32>,
+    ) -> Result<Path> {
         let dir_dentry = path.dentry.as_dir_dentry_or_err()?;
 
         if path.inode().check_permission(Permission::MAY_EXEC).is_err() {
@@ -600,13 +620,28 @@ impl PathResolver {
         let target_path = if super::is_dot(name) {
             return Ok(path.this());
         } else if super::is_dotdot(name) {
-            self.resolve_parent(path).unwrap_or_else(|| path.this())
+            if beneath && path == &self.root {
+                return_errno_with_message!(Errno::EXDEV, "path escapes beneath root via ..");
+            }
+            match self.resolve_parent(path) {
+                Some(parent) => parent,
+                None if beneath => {
+                    return_errno_with_message!(Errno::EXDEV, "path escapes beneath root");
+                }
+                None => path.this(),
+            }
         } else {
             let target_dentry = dir_dentry.lookup_child(name)?;
             Path::new(path.mount.clone(), target_dentry)
         };
 
-        Ok(target_path.get_top_path_for(lookup))
+        let top = target_path.get_top_path_for(lookup);
+        if let Some(allowed_mnt_id) = xdev_mount_id
+            && top.mount_node().id() != allowed_mnt_id
+        {
+            return_errno_with_message!(Errno::EXDEV, "cross-mount traversal prohibited");
+        }
+        Ok(top)
     }
 
     /// Lookups the target `Path` according to the `fs_path`.
@@ -655,6 +690,28 @@ impl PathResolver {
         policy: SymlinkPolicy,
     ) -> Result<LookupResult> {
         self.walk(fs_path, follow_tail_link, policy, MountLookup::Access)
+    }
+
+    /// Walks a relative path starting from `self.root` under `openat2` `RESOLVE_BENEATH`
+    /// and/or `RESOLVE_NO_XDEV` restrictions.
+    pub(crate) fn lookup_scoped(
+        &self,
+        relative_path: &str,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        beneath: bool,
+        no_xdev: bool,
+    ) -> Result<LookupResult> {
+        let xdev_mount_id = no_xdev.then(|| self.root.mount_node().id());
+        self.lookup_from_parent_restricted(
+            &self.root,
+            relative_path,
+            follow_tail_link,
+            policy,
+            MountLookup::Access,
+            beneath,
+            xdev_mount_id,
+        )
     }
 
     pub(crate) fn lookup_for_unmount(
@@ -733,6 +790,28 @@ impl PathResolver {
         policy: SymlinkPolicy,
         lookup: MountLookup,
     ) -> Result<LookupResult> {
+        self.lookup_from_parent_restricted(
+            parent,
+            relative_path,
+            follow_tail_link,
+            policy,
+            lookup,
+            false,
+            None,
+        )
+    }
+
+    #[expect(clippy::redundant_closure, clippy::too_many_arguments)]
+    fn lookup_from_parent_restricted(
+        &self,
+        parent: &Path,
+        relative_path: &str,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        lookup: MountLookup,
+        beneath: bool,
+        xdev_mount_id: Option<u32>,
+    ) -> Result<LookupResult> {
         debug_assert!(!relative_path.starts_with('/'));
 
         if relative_path.len() > PATH_MAX {
@@ -760,7 +839,13 @@ impl PathResolver {
 
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
-            let next_path = match self.lookup_component(&current_path, next_name, lookup) {
+            let next_path = match self.lookup_component_restricted(
+                &current_path,
+                next_name,
+                lookup,
+                beneath,
+                xdev_mount_id,
+            ) {
                 Ok(child) => child,
                 Err(e) => {
                     if next_is_tail && e.error() == Errno::ENOENT {
@@ -809,6 +894,12 @@ impl PathResolver {
 
                         // Change the path and relative path according to symlink
                         if link_path_remain.starts_with('/') {
+                            if beneath {
+                                return_errno_with_message!(
+                                    Errno::EXDEV,
+                                    "absolute symlink escapes RESOLVE_BENEATH"
+                                );
+                            }
                             current_path = self.root.clone();
                         }
                         let link_path = link_path_opt.get_or_insert_with(|| String::new());
@@ -822,6 +913,14 @@ impl PathResolver {
                             return_errno_with_message!(
                                 Errno::ELOOP,
                                 "magic link traversal is disabled"
+                            );
+                        }
+                        if beneath
+                            || xdev_mount_id.is_some_and(|id| path.mount_node().id() != id)
+                        {
+                            return_errno_with_message!(
+                                Errno::EXDEV,
+                                "magic link escapes scoped openat2 root"
                             );
                         }
                         current_path = path;

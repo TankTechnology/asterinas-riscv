@@ -12,8 +12,13 @@ use crate::{
     syscall::constants::MAX_FILENAME_LEN,
 };
 
+const AT_SYMLINK_NOFOLLOW: u32 = 0x0100;
+const AT_NO_AUTOMOUNT: u32 = 0x0800;
+const AT_EMPTY_PATH: u32 = 0x1000;
 /// `flags` bit: apply the change to the whole mount subtree.
 const AT_RECURSIVE: u32 = 0x8000;
+const MOUNT_SETATTR_VALID_FLAGS: u32 =
+    AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_RECURSIVE;
 
 /// `mount_attr::attr_set` / `attr_clr` bits (`linux/mount.h`).
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
@@ -73,7 +78,7 @@ pub fn sys_mount_setattr(
         dfd, path, flags, attr_addr, size,
     );
 
-    if flags & !AT_RECURSIVE != 0 {
+    if flags & !MOUNT_SETATTR_VALID_FLAGS != 0 {
         return_errno_with_message!(Errno::EINVAL, "invalid mount_setattr flags");
     }
     let recursive = flags & AT_RECURSIVE != 0;
@@ -104,14 +109,19 @@ pub fn sys_mount_setattr(
 
     let target_path = {
         let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dfd, &path, EmptyPathStr::Reject)?;
-        ctx.thread_local
-            .borrow_fs()
-            .resolver()
-            .read()
-            .lookup(&fs_path)?
-            .get_top_path()
+        let fs_path = FsPath::from_fd_at(dfd, &path, EmptyPathStr::AllowIfFlag(flags))?;
+        let fs_ref = ctx.thread_local.borrow_fs();
+        let resolver = fs_ref.resolver().read();
+        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            resolver.lookup_no_follow(&fs_path)?
+        } else {
+            resolver.lookup(&fs_path)?
+        };
+        resolved.get_top_path()
     };
+    if target_path.is_pseudo() {
+        return_errno_with_message!(Errno::EINVAL, "cannot set mount attributes on pseudo path");
+    }
 
     if attr.propagation != 0 {
         if attr.propagation & !MS_PROPAGATION != 0 || attr.propagation.count_ones() != 1 {
@@ -128,11 +138,9 @@ pub fn sys_mount_setattr(
     }
 
     if attr.attr_set != 0 || attr.attr_clr != 0 {
-        let current = target_path.mount_node().flags();
         let set = mount_attr_to_per_mount_flags(attr.attr_set);
         let clr = mount_attr_to_per_mount_flags(attr.attr_clr);
-        let new_flags = (current | set) & !clr;
-        target_path.remount(new_flags, None, None, ctx)?;
+        target_path.update_mount_flags(set, clr, recursive, ctx)?;
     }
 
     Ok(SyscallReturn::Return(0))

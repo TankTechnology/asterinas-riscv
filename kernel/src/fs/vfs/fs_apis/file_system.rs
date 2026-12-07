@@ -161,6 +161,12 @@ pub trait FileSystem: Any + Sync + Send {
     /// Returns the super block of this file system.
     fn sb(&self) -> SuperBlock;
 
+    /// Returns the container device ID of this file system without forcing a remote
+    /// `statfs` round-trip on user-space / network filesystems.
+    fn container_dev_id(&self) -> DeviceId {
+        self.sb().container_dev_id
+    }
+
     /// Returns the flags of this file system.
     fn flags(&self) -> FsFlags {
         // TODO: Currently we do not support any flags for filesystems.

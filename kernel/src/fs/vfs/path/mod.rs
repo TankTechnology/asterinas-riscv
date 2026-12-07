@@ -296,7 +296,7 @@ impl Path {
     }
 
     /// Returns true if the `Path` represents a pseudo file.
-    fn is_pseudo(&self) -> bool {
+    pub(crate) fn is_pseudo(&self) -> bool {
         self.dentry.is_pseudo()
     }
 
@@ -586,6 +586,74 @@ impl Path {
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
         Ok(())
+    }
+
+    /// Updates per-mount flags (`set` and `clr`) on a mount root or recursively across a
+    /// mount subtree (including detached mounts created by `fsmount` / `open_tree`).
+    pub fn update_mount_flags(
+        &self,
+        set: PerMountFlags,
+        clr: PerMountFlags,
+        recursive: bool,
+        ctx: &Context,
+    ) -> Result<()> {
+        if !self.is_mount_root() {
+            return_errno_with_message!(Errno::EINVAL, "the path is not a mount root");
+        }
+
+        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
+        let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_mount_admin(ctx.posix_thread)?;
+        if !current_mnt_ns.owns(&self.mount) {
+            return_errno_with_message!(Errno::EINVAL, "the path is not in this mount namespace");
+        }
+
+        let mut topology_guard = MountTopology::write_lock();
+        if recursive {
+            self.mount.try_walk_tree(|mount| {
+                let new_flags = (mount.flags() | set) & !clr;
+                mount.remount(new_flags, None, None, ctx, &mut topology_guard)
+            })?;
+        } else {
+            let new_flags = (self.mount.flags() | set) & !clr;
+            self.mount
+                .remount(new_flags, None, None, ctx, &mut topology_guard)?;
+        }
+        drop(topology_guard);
+        current_mnt_ns.notify_mount_change();
+        Ok(())
+    }
+
+    /// Clones a detached private mount or mount subtree rooted at `self` for `open_tree(2)`.
+    pub fn clone_detached_mount_tree(&self, recursive: bool, ctx: &Context) -> Result<Arc<Mount>> {
+        if self.is_pseudo() {
+            return_errno_with_message!(Errno::EINVAL, "cannot clone a pseudo path");
+        }
+
+        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
+        let current_mnt_ns = current_ns_proxy.unwrap().mnt_ns();
+        current_mnt_ns.check_mount_admin(ctx.posix_thread)?;
+        if current_mnt_ns.would_form_mnt_ns_loop(&self.dentry) {
+            return_errno_with_message!(
+                Errno::EINVAL,
+                "the source is a mount namespace file that would create a namespace loop"
+            );
+        }
+
+        let mut topology_guard = MountTopology::write_lock();
+        let current_mnt_ns_ref = current_mnt_ns.weak_ref();
+        let mut pending = PendingPropagationChanges::default();
+        let new_mount = self.mount.clone_mount_tree(
+            &self.dentry,
+            &current_mnt_ns_ref,
+            recursive,
+            MountTreeCopy::Bind {
+                preserve_propagation: false,
+            },
+            &mut pending,
+        )?;
+        pending.commit(&mut topology_guard);
+        Ok(new_mount)
     }
 
     /// Creates a bind mount from the current path to the destination path.

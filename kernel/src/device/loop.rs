@@ -44,7 +44,7 @@ use crate::{
         posix_thread::FileTableRefMut,
         signal::{PollHandle, Pollable},
     },
-    util::ioctl::{RawIoctl, dispatch_ioctl},
+    util::ioctl::RawIoctl,
 };
 
 /// Number of loop devices to pre-create.
@@ -424,13 +424,6 @@ impl Device for LoopFile {
     }
 }
 
-mod ioctl_defs {
-    use crate::util::ioctl::{NoData, OutData, ioc};
-
-    pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);
-    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);
-}
-
 /// Per-open-file handle for a loop device.
 struct OpenLoopDevice {
     device: Arc<dyn BlockDevice>,
@@ -561,24 +554,13 @@ impl PerOpenFileOps for OpenLoopDevice {
     }
 
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
-        use ioctl_defs::*;
-
-        dispatch_ioctl!(match raw_ioctl {
-            _cmd @ BlkGetSectorSize => {
-                let sector_size = SECTOR_SIZE as i32;
-                current_userspace!().write_val(raw_ioctl.arg(), &sector_size)?;
-                Ok(0)
-            }
-            cmd @ BlkGetSize64 => {
-                let size = self.loop_dev().size_bytes() as u64;
-                cmd.write(&size)?;
-                Ok(0)
-            }
-            _ => return_errno_with_message!(
-                Errno::ENOTTY,
-                "the ioctl command is not supported by loop devices"
-            ),
-        })
+        let loop_dev = self.loop_dev();
+        super::registry::block::handle_common_block_ioctl(
+            raw_ioctl,
+            loop_dev.size_bytes() / SECTOR_SIZE,
+            loop_dev.is_read_only(),
+            SECTOR_SIZE as i32,
+        )
     }
 
     fn ioctl_with_table(
@@ -773,11 +755,21 @@ inherit_sys_branch_node!(BlockSysNode, fields, {
     }
 });
 
+const DISK_SUBSYSTEM_TARGET: &str = "../../../../class/block";
+const PART_SUBSYSTEM_TARGET: &str = "../../../../../class/block";
+
 type BlockSysPath = (Arc<dyn BlockDevice>, String);
 
-/// Adds the boot-time block devices to the tree already created by loop init.
+/// Returns the `/sys/devices/virtual/block` branch node holding canonical block directories.
+pub(super) fn virtual_block_sys_node() -> Arc<dyn SysObj> {
+    VIRTUAL_BLOCK_SYS_NODE.get().unwrap().clone()
+}
+
+/// Adds the boot-time block devices to `/sys/devices/virtual/block` and links top-level
+/// disks under `/sys/block`.
 pub(super) fn publish_registered_block_devices() -> SysTreeResult<Vec<BlockSysPath>> {
-    let block = BLOCK_SYS_NODE.get().unwrap();
+    let virtual_block = VIRTUAL_BLOCK_SYS_NODE.get().unwrap();
+    let block_links = BLOCK_SYS_NODE.get().unwrap();
     let devices = aster_block::collect_all();
     let mut paths = Vec::with_capacity(devices.len());
     let mut parents = BTreeMap::new();
@@ -790,7 +782,9 @@ pub(super) fn publish_registered_block_devices() -> SysTreeResult<Vec<BlockSysPa
         }
         if device.downcast_ref::<LoopDevice>().is_none() {
             let node = RegisteredBlockSysNode::new(device.clone(), None);
-            block.add_child(node.clone())?;
+            virtual_block.add_child(node.clone())?;
+            let link_target = alloc::format!("../devices/virtual/block/{}", device.name());
+            block_links.add_child(super::sysfs::SysfsSymlink::new(device.name(), &link_target))?;
             parents.insert(device.name(), node);
         }
         paths.push((device.clone(), device.name().to_string()));
@@ -824,14 +818,14 @@ struct RegisteredBlockSysNode {
 impl RegisteredBlockSysNode {
     fn new(device: Arc<dyn BlockDevice>, partition: Option<u32>) -> Arc<Self> {
         let mut builder = SysAttrSetBuilder::new();
-        for name in ["dev", "size", "stat", "uevent"] {
+        for name in ["dev", "ro", "size", "stat", "uevent"] {
             builder.add(SysStr::from(name), SysPerms::DEFAULT_RO_ATTR_PERMS);
         }
         if partition.is_some() {
             builder.add(SysStr::from("partition"), SysPerms::DEFAULT_RO_ATTR_PERMS);
         }
         let attrs = builder.build().expect("failed to build block attributes");
-        Arc::new_cyclic(|weak_self| Self {
+        let node = Arc::new_cyclic(|weak_self| Self {
             fields: BranchNodeFields::new(
                 device.name().to_string().into(),
                 attrs,
@@ -839,7 +833,15 @@ impl RegisteredBlockSysNode {
             ),
             device,
             partition,
-        })
+        });
+        let subsystem_target = if partition.is_some() {
+            PART_SUBSYSTEM_TARGET
+        } else {
+            DISK_SUBSYSTEM_TARGET
+        };
+        node.add_child(super::sysfs::SysfsSymlink::new("subsystem", subsystem_target))
+            .expect("failed to register block subsystem symlink");
+        node
     }
 
     fn add_child(&self, child: Arc<dyn SysObj>) -> SysTreeResult<()>;
@@ -854,6 +856,7 @@ inherit_sys_branch_node!(RegisteredBlockSysNode, fields, {
     ) -> SysTreeResult<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
         match name {
+            "ro" => writeln!(printer, "0")?,
             "partition" => writeln!(
                 printer,
                 "{}",
@@ -934,6 +937,12 @@ impl LoopSysNode {
         sys_node
             .add_child(LoopInfoSysNode::new(device))
             .expect("failed to register the loop info sysfs node");
+        sys_node
+            .add_child(super::sysfs::SysfsSymlink::new(
+                "subsystem",
+                DISK_SUBSYSTEM_TARGET,
+            ))
+            .expect("failed to register the loop subsystem symlink");
         sys_node
     }
 
@@ -1121,13 +1130,15 @@ static LOOP_MAJOR: Mutex<Option<aster_block::MajorIdOwner>> = Mutex::new(None);
 static LOOP_DEVICES: Mutex<Vec<Arc<LoopDevice>>> = Mutex::new(Vec::new());
 static LOOP_CONTROL_MAJOR: Mutex<Option<CharMajorIdOwner>> = Mutex::new(None);
 static BLOCK_SYS_NODE: Once<Arc<BlockSysNode>> = Once::new();
+static VIRTUAL_BLOCK_SYS_NODE: Once<Arc<BlockSysNode>> = Once::new();
 
 pub(super) fn init_in_first_kthread() {
     let major = aster_block::allocate_major().expect("failed to allocate loop block major");
     *LOOP_MAJOR.lock() = Some(major);
 
-    // Create the `/sys/block` branch and one `/sys/block/loopN` node per loop
-    // device. The sysfs singleton is initialized before device init.
+    // Create canonical `/sys/devices/virtual/block/loopN` directories and
+    // `/sys/block/loopN` symlinks matching Linux's block sysfs topology.
+    let virtual_block_node = VIRTUAL_BLOCK_SYS_NODE.call_once(BlockSysNode::new);
     let block_sys_node = BLOCK_SYS_NODE.call_once(BlockSysNode::new);
     crate::fs::sysfs::systree_singleton()
         .root()
@@ -1141,9 +1152,13 @@ pub(super) fn init_in_first_kthread() {
         let name = alloc::format!("loop{}", i);
         let device = LoopDevice::new(id, &name);
         aster_block::register(device.clone()).expect("failed to register loop device");
-        block_sys_node
+        virtual_block_node
             .add_child(LoopSysNode::new(device.clone()) as Arc<dyn SysObj>)
             .expect("failed to register the loop device sysfs node");
+        let link_target = alloc::format!("../devices/virtual/block/{name}");
+        block_sys_node
+            .add_child(super::sysfs::SysfsSymlink::new(&name, &link_target))
+            .expect("failed to register the /sys/block loop symlink");
         devices.push(device);
     }
 }

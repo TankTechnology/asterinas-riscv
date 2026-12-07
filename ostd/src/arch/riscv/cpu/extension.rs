@@ -13,6 +13,7 @@ pub(in crate::arch) fn init() {
 
     let device_tree = DEVICE_TREE.get().expect("Device tree not initialized");
     let mut cpu_count = 0;
+    let mut cboz_block_size: Option<u32> = None;
 
     for cpu in device_tree.cpus() {
         // FIXME: We should find a robust method to identify the management
@@ -23,6 +24,13 @@ pub(in crate::arch) fn init() {
         }
 
         cpu_count += 1;
+
+        if cboz_block_size.is_none()
+            && let Some(prop) = cpu.property("riscv,cboz-block-size")
+            && let Some(val) = prop.as_usize()
+        {
+            cboz_block_size = u32::try_from(val).ok();
+        }
 
         let cpu_isa_extensions = if let Some(isa_extensions) = cpu.property("riscv,isa-extensions")
         {
@@ -43,11 +51,49 @@ pub(in crate::arch) fn init() {
     crate::info!("Detected ISA extensions: {:?}", global_isa_extensions);
 
     GLOBAL_ISA_EXTENSIONS.call_once(|| global_isa_extensions);
+
+    let mvendorid = sbi_rt::get_mvendorid() as u64;
+    let marchid = sbi_rt::get_marchid() as u64;
+    let mimpid = sbi_rt::get_mimpid() as u64;
+    let zicboz_block_size = if global_isa_extensions.contains(IsaExtensions::ZICBOZ) {
+        cboz_block_size.unwrap_or(64)
+    } else {
+        0
+    };
+    CPU_MACHINE_INFO.call_once(|| CpuMachineInfo {
+        mvendorid,
+        marchid,
+        mimpid,
+        zicboz_block_size,
+    });
+}
+
+/// Machine-level CPU identification and cache-block metadata cached at boot.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuMachineInfo {
+    /// RISC-V `mvendorid` CSR value reported by SBI.
+    pub mvendorid: u64,
+    /// RISC-V `marchid` CSR value reported by SBI.
+    pub marchid: u64,
+    /// RISC-V `mimpid` CSR value reported by SBI.
+    pub mimpid: u64,
+    /// `Zicboz` cache block size in bytes (`0` when `Zicboz` is absent).
+    pub zicboz_block_size: u32,
 }
 
 /// Checks if the specified set of ISA extensions are available.
 pub fn has_extensions(required: IsaExtensions) -> bool {
     GLOBAL_ISA_EXTENSIONS.get().unwrap().contains(required)
+}
+
+/// Returns the detected global RISC-V ISA extensions common to all application harts.
+pub fn isa_extensions() -> IsaExtensions {
+    *GLOBAL_ISA_EXTENSIONS.get().unwrap()
+}
+
+/// Returns the cached machine-level CPU identification and `Zicboz` block size.
+pub fn cpu_machine_info() -> CpuMachineInfo {
+    *CPU_MACHINE_INFO.get().unwrap()
 }
 
 fn parse_isa_string(isa: &fdt::node::NodeProperty) -> IsaExtensions {
@@ -107,6 +153,7 @@ fn parse_isa_extensions_list(isa_extensions: &fdt::node::NodeProperty) -> IsaExt
 }
 
 static GLOBAL_ISA_EXTENSIONS: Once<IsaExtensions> = Once::new();
+static CPU_MACHINE_INFO: Once<CpuMachineInfo> = Once::new();
 
 /// A macro for RISC-V ISA extension definition and lookup table generation.
 macro_rules! define_isa_extensions {

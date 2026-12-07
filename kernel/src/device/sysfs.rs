@@ -41,6 +41,9 @@ pub(super) fn init_in_first_process() -> Result<()> {
     let system_node = AttrLessSysNode::new("system");
     system_node.add_child(cpu_sysfs::build()?)?;
     devices_node.add_child(system_node as Arc<dyn SysObj>)?;
+    let virtual_node = AttrLessSysNode::new("virtual");
+    virtual_node.add_child(super::r#loop::virtual_block_sys_node())?;
+    devices_node.add_child(virtual_node as Arc<dyn SysObj>)?;
     root.add_child(devices_node as Arc<dyn SysObj>)?;
     let drm_device = DrmSysDevice {
         nodes: super::dri::exposed_nodes(),
@@ -130,7 +133,7 @@ fn install_block_links(class: &AttrLessSysNode, dev: &AttrLessSysNode) -> SysTre
     let dev_block = AttrLessSysNode::new("block");
     let paths = super::r#loop::publish_registered_block_devices()?;
     for (device, path) in paths {
-        let target = alloc::format!("../../block/{path}");
+        let target = alloc::format!("../../devices/virtual/block/{path}");
         class_block.add_child(SysfsSymlink::new(device.name(), &target))?;
         let id = device.id();
         let id_name = alloc::format!("{}:{}", id.major().get(), id.minor().get());
@@ -228,12 +231,12 @@ inherit_sys_branch_node!(AttrLessSysNode, fields, {
 });
 
 #[derive(Debug)]
-struct SysfsSymlink {
+pub(super) struct SysfsSymlink {
     fields: SymlinkNodeFields<Self>,
 }
 
 impl SysfsSymlink {
-    fn new(name: &str, target: &str) -> Arc<Self> {
+    pub(super) fn new(name: &str, target: &str) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
             fields: SymlinkNodeFields::new(
                 SysStr::from(name.to_string()),

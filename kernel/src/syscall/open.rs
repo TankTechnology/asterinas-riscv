@@ -7,7 +7,7 @@ use crate::{
         file::{
             AccessMode, CreationFlags, FileLike, InodeHandle, InodeMode, InodeType, OpenArgs,
             StatusFlags,
-            file_table::{FdFlags, RawFileDesc},
+            file_table::{FdFlags, RawFileDesc, get_file_fast},
         },
         vfs::{
             inode::HardLinkability,
@@ -20,6 +20,14 @@ use crate::{
     syscall::constants::MAX_FILENAME_LEN,
 };
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OpenResolveOpts {
+    pub policy: Option<SymlinkPolicy>,
+    pub in_root: bool,
+    pub beneath: bool,
+    pub no_xdev: bool,
+}
+
 pub fn sys_openat(
     dirfd: RawFileDesc,
     path_addr: Vaddr,
@@ -27,17 +35,18 @@ pub fn sys_openat(
     mode: u16,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    openat_with_policy(dirfd, path_addr, flags, mode, SymlinkPolicy::Follow, ctx)
+    openat_with_resolve(dirfd, path_addr, flags, mode, OpenResolveOpts::default(), ctx)
 }
 
-pub(super) fn openat_with_policy(
+pub(super) fn openat_with_resolve(
     dirfd: RawFileDesc,
     path_addr: Vaddr,
     flags: u32,
     mode: u16,
-    policy: SymlinkPolicy,
+    resolve: OpenResolveOpts,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    let policy = resolve.policy.unwrap_or(SymlinkPolicy::Follow);
     let file_handle = ctx
         .user_space()
         .with_filename(path_addr, MAX_FILENAME_LEN, |path| {
@@ -45,20 +54,18 @@ pub(super) fn openat_with_policy(
                 "dirfd = {}, path = {:?}, flags = {}, mode = {}",
                 dirfd, path, flags, mode
             );
-            let fs_path = FsPath::from_fd_at(dirfd, path, EmptyPathStr::Reject)?;
-
             let fs_ref = ctx.thread_local.borrow_fs();
             let mask_mode = mode & !fs_ref.umask().get();
+            let inode_mode = InodeMode::from_bits_truncate(mask_mode);
 
             let path_resolver = fs_ref.resolver().read();
-            do_open(
-                &path_resolver,
-                &fs_path,
-                flags,
-                InodeMode::from_bits_truncate(mask_mode),
-                policy,
-            )
-            .map_err(|err| match err.error() {
+            let res = if resolve.in_root || resolve.beneath || resolve.no_xdev {
+                do_open_scoped(&path_resolver, dirfd, path, flags, inode_mode, policy, resolve, ctx)
+            } else {
+                let fs_path = FsPath::from_fd_at(dirfd, path, EmptyPathStr::Reject)?;
+                do_open(&path_resolver, &fs_path, flags, inode_mode, policy)
+            };
+            res.map_err(|err| match err.error() {
                 Errno::EINTR => Error::new(Errno::ERESTARTSYS),
                 _ => err,
             })
@@ -101,6 +108,54 @@ fn do_open(
 
     let lookup_res =
         path_resolver.lookup_with_policy(fs_path, open_args.follow_tail_link(), policy)?;
+    finish_open_lookup(lookup_res, open_args)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn do_open_scoped(
+    path_resolver: &PathResolver,
+    dirfd: RawFileDesc,
+    raw_path: &str,
+    flags: u32,
+    mode: InodeMode,
+    policy: SymlinkPolicy,
+    resolve: OpenResolveOpts,
+    ctx: &Context,
+) -> Result<Arc<dyn FileLike>> {
+    if raw_path.is_empty() {
+        return_errno_with_message!(Errno::ENOENT, "the path is empty");
+    }
+    if resolve.beneath && raw_path.starts_with('/') {
+        return_errno_with_message!(Errno::EXDEV, "absolute path is rejected by RESOLVE_BENEATH");
+    }
+
+    let base_root = if raw_path.starts_with('/') && !resolve.in_root {
+        path_resolver.root().clone()
+    } else if dirfd == AT_FDCWD {
+        path_resolver.cwd().clone()
+    } else {
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        let file = get_file_fast!(&mut file_table, dirfd.try_into()?);
+        file.path().clone()
+    };
+
+    let rel = raw_path.trim_start_matches('/');
+    if !rel.is_empty() && base_root.type_() != InodeType::Dir {
+        return_errno_with_message!(Errno::ENOTDIR, "openat2 base fd is not a directory");
+    }
+    let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
+    let scoped = PathResolver::with_scoped_root(base_root);
+    let lookup_res = scoped.lookup_scoped(
+        rel,
+        open_args.follow_tail_link(),
+        policy,
+        resolve.beneath,
+        resolve.no_xdev,
+    )?;
+    finish_open_lookup(lookup_res, open_args)
+}
+
+fn finish_open_lookup(lookup_res: LookupResult, open_args: OpenArgs) -> Result<Arc<dyn FileLike>> {
     if open_args.is_tmpfile() {
         return do_open_tmpfile(lookup_res.into_path()?, &open_args);
     }

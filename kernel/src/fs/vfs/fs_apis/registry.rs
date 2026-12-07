@@ -205,13 +205,16 @@ pub fn register(new_type: &'static dyn DynFsType) -> Result<()> {
 
 /// Looks up a FS type.
 pub fn look_up(name: &str) -> Option<&'static dyn DynFsType> {
-    FS_REGISTRY
-        .get()
-        .unwrap()
-        .fs_table
-        .lock()
-        .get(name)
-        .cloned()
+    let table = FS_REGISTRY.get().unwrap().fs_table.lock();
+    if let Some(fs_type) = table.get(name).cloned() {
+        return Some(fs_type);
+    }
+    if let Some((base, _subtype)) = name.split_once('.')
+        && matches!(base, "fuse" | "fuseblk")
+    {
+        return table.get(base).cloned();
+    }
+    None
 }
 
 /// Executes a user-provided operation with an iterator that can access each

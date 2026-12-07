@@ -69,27 +69,32 @@ pub(super) fn init_in_first_process(path_resolver: &PathResolver) -> Result<()> 
 }
 
 mod ioctl_defs {
-    use crate::util::ioctl::{NoData, OutData, ioc};
+    use crate::util::ioctl::{InData, NoData, OutData, ioc};
 
     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>
 
-    /// Returns the device size in bytes.
-    pub(super) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);
-
+    /// Returns whether the block device is read-only (`0` = read-write).
+    pub(crate) type BlkRoGet = ioc!(BLKROGET, 0x12, 94, NoData);
+    /// Returns the device size in 512-byte sectors (`unsigned long`).
+    pub(crate) type BlkGetSize = ioc!(BLKGETSIZE, 0x12, 96, NoData);
+    /// Flushes block device buffers.
+    pub(crate) type BlkFlsBuf = ioc!(BLKFLSBUF, 0x12, 97, NoData);
     /// Returns the logical sector size of the block device.
-    ///
-    /// This is the smallest unit of I/O the device can address and,
-    /// importantly, the minimum alignment required for `O_DIRECT` I/O on
-    /// files backed by this device. Both buffer address and offset must be a
-    /// multiple of this value.
-    ///
-    /// Benchmarks and filesystem tests (for example, `xfstests`, LTP
-    /// `preadv03`/`pwritev03`) rely on this ioctl to size `O_DIRECT` buffers.
-    /// If the effective alignment enforced by the filesystem layered on top
-    /// is larger than the hardware sector, such as `ext2`'s 4 KiB block, this
-    /// ioctl must return that larger value. Otherwise user programs will align
-    /// correctly for the device but still hit `EINVAL` at the filesystem.
-    pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);
+    pub(crate) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);
+    /// Returns the soft block size of the block device (`size_t` / `int`).
+    pub(crate) type BlkBszGet = ioc!(BLKBSZGET, 0x12, 112, OutData<usize>);
+    /// Sets the soft block size of the block device.
+    pub(crate) type BlkBszSet = ioc!(BLKBSZSET, 0x12, 113, InData<usize>);
+    /// Returns the device size in bytes.
+    pub(crate) type BlkGetSize64 = ioc!(BLKGETSIZE64, 0x12, 114, OutData<u64>);
+    /// Returns the minimum I/O size in bytes (`unsigned int`).
+    pub(crate) type BlkIoMin = ioc!(BLKIOMIN, 0x12, 120, NoData);
+    /// Returns the optimal I/O size in bytes (`unsigned int`).
+    pub(crate) type BlkIoOpt = ioc!(BLKIOOPT, 0x12, 121, NoData);
+    /// Returns the alignment offset in bytes (`int`).
+    pub(crate) type BlkAlignOff = ioc!(BLKALIGNOFF, 0x12, 122, NoData);
+    /// Returns the physical sector size in bytes (`unsigned int`).
+    pub(crate) type BlkPbszGet = ioc!(BLKPBSZGET, 0x12, 123, NoData);
 }
 
 /// Represents a block device inode in the filesystem.
@@ -218,33 +223,90 @@ impl PerOpenFileOps for OpenBlockFile {
     }
 
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
-        use ioctl_defs::*;
-
-        dispatch_ioctl!(match raw_ioctl {
-            _cmd @ BlkGetSectorSize => {
-                // TODO: Query the per-device logical block size once block device metadata
-                // exposes it. For now, report the effective minimum I/O granularity enforced
-                // by Asterinas filesystems so userspace can use `BLKSSZGET` for `O_DIRECT`
-                // alignment.
-                let sector_size = SECTOR_SIZE.max(BLOCK_SIZE) as i32;
-                current_userspace!().write_val(raw_ioctl.arg(), &sector_size)?;
-                Ok(0)
-            }
-            cmd @ BlkGetSize64 => {
-                let size = (self.0.metadata().nr_sectors * SECTOR_SIZE) as u64;
-                cmd.write(&size)?;
-                Ok(0)
-            }
-            _ => return_errno_with_message!(
-                Errno::ENOTTY,
-                "the ioctl command is not supported by block devices"
-            ),
-        })
+        handle_common_block_ioctl(
+            raw_ioctl,
+            self.0.metadata().nr_sectors,
+            false,
+            SECTOR_SIZE.max(BLOCK_SIZE) as i32,
+        )
     }
 
     fn settable_status_flags(&self) -> SettableStatusFlags {
         SettableStatusFlags::minimal().with_o_direct()
     }
+}
+
+pub(crate) fn handle_common_block_ioctl(
+    raw_ioctl: RawIoctl,
+    nr_sectors: usize,
+    read_only: bool,
+    logical_sector_size: i32,
+) -> Result<i32> {
+    use ioctl_defs::*;
+
+    dispatch_ioctl!(match raw_ioctl {
+        _cmd @ BlkRoGet => {
+            let ro = i32::from(read_only);
+            current_userspace!().write_val(raw_ioctl.arg(), &ro)?;
+            Ok(0)
+        }
+        _cmd @ BlkGetSize => {
+            let sectors = nr_sectors as u64;
+            current_userspace!().write_val(raw_ioctl.arg(), &sectors)?;
+            Ok(0)
+        }
+        _cmd @ BlkFlsBuf => {
+            Ok(0)
+        }
+        _cmd @ BlkGetSectorSize => {
+            current_userspace!().write_val(raw_ioctl.arg(), &logical_sector_size)?;
+            Ok(0)
+        }
+        _cmd @ BlkBszGet => {
+            let bsz = BLOCK_SIZE as i32;
+            current_userspace!().write_val(raw_ioctl.arg(), &bsz)?;
+            Ok(0)
+        }
+        _cmd @ BlkBszSet => {
+            let bsz: i32 = current_userspace!().read_val(raw_ioctl.arg())?;
+            let Ok(bsz) = usize::try_from(bsz) else {
+                return_errno_with_message!(Errno::EINVAL, "invalid block size");
+            };
+            if !(SECTOR_SIZE..=BLOCK_SIZE).contains(&bsz) || !bsz.is_power_of_two() {
+                return_errno_with_message!(Errno::EINVAL, "invalid block size");
+            }
+            Ok(0)
+        }
+        cmd @ BlkGetSize64 => {
+            let size = (nr_sectors * SECTOR_SIZE) as u64;
+            cmd.write(&size)?;
+            Ok(0)
+        }
+        _cmd @ BlkIoMin => {
+            let iomin = SECTOR_SIZE as u32;
+            current_userspace!().write_val(raw_ioctl.arg(), &iomin)?;
+            Ok(0)
+        }
+        _cmd @ BlkIoOpt => {
+            let ioopt = BLOCK_SIZE as u32;
+            current_userspace!().write_val(raw_ioctl.arg(), &ioopt)?;
+            Ok(0)
+        }
+        _cmd @ BlkAlignOff => {
+            let align = 0i32;
+            current_userspace!().write_val(raw_ioctl.arg(), &align)?;
+            Ok(0)
+        }
+        _cmd @ BlkPbszGet => {
+            let pbsz = SECTOR_SIZE as u32;
+            current_userspace!().write_val(raw_ioctl.arg(), &pbsz)?;
+            Ok(0)
+        }
+        _ => return_errno_with_message!(
+            Errno::ENOTTY,
+            "the ioctl command is not supported by block devices"
+        ),
+    })
 }
 
 pub(super) fn lookup(id: DeviceId) -> Option<Arc<dyn Device>> {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use self::{fs::FsDirOps, kernel::KernelDirOps, net::NetDirOps};
+use self::{fs::FsDirOps, kernel::KernelDirOps, net::NetDirOps, user::UserDirOps};
 use super::{
     StaticEntry,
     template::{ReaddirEntry, listed_entries_from_table, visit_listed_entries},
@@ -20,6 +20,7 @@ use crate::{
 mod fs;
 mod kernel;
 mod net;
+mod user;
 mod vm;
 
 pub(crate) fn boot_id_text() -> &'static str {
@@ -41,6 +42,7 @@ impl SysDirOps {
         ("fs", InodeType::Dir, FsDirOps::new_inode),
         ("kernel", InodeType::Dir, KernelDirOps::new_inode),
         ("net", InodeType::Dir, NetDirOps::new_inode),
+        ("user", InodeType::Dir, UserDirOps::new_inode),
         ("vm", InodeType::Dir, VmDirOps::new_inode),
     ];
 }

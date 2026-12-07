@@ -99,6 +99,12 @@ fn do_sys_preadv(
         return Ok(0);
     }
 
+    if let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(fuse_dev) = inode.downcast_open_file::<fs::fuse::FuseDevFile>()?
+    {
+        return fuse_dev.read_vectored(&mut writer_array, inode.status_flags());
+    }
+
     let mut total_len: usize = 0;
     let mut cur_offset = offset as usize;
 
@@ -156,13 +162,17 @@ fn do_sys_readv(
     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
     if !writer_array.writers_mut().is_empty()
         && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
-        && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
     {
-        let len = pipe.read(&mut writer_array, inode.status_flags())?;
-        if len > 0 {
-            fs::vfs::notify::on_access(&file);
+        if let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()? {
+            let len = pipe.read(&mut writer_array, inode.status_flags())?;
+            if len > 0 {
+                fs::vfs::notify::on_access(&file);
+            }
+            return Ok(len);
         }
-        return Ok(len);
+        if let Some(fuse_dev) = inode.downcast_open_file::<fs::fuse::FuseDevFile>()? {
+            return fuse_dev.read_vectored(&mut writer_array, inode.status_flags());
+        }
     }
 
     if let Some(socket) = file.as_socket() {

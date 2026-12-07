@@ -34,6 +34,10 @@ impl FuseFileHandle {
     pub const fn new(raw: u64) -> Self {
         Self(raw)
     }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 /// A FUSE inode identifier (`nodeid`) exchanged on the protocol.
@@ -90,6 +94,11 @@ impl FuseGeneration {
 pub struct LookupCount(AtomicU64);
 
 impl LookupCount {
+    /// Creates a counter seeded at zero (e.g., for root or uninitialized inodes).
+    pub const fn zero() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
     /// Creates a counter seeded with the lookup reference carried by an
     /// [`crate::EntryReply`] reply.
     pub const fn initial() -> Self {

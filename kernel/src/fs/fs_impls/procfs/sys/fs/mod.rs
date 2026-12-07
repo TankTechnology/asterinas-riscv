@@ -39,6 +39,11 @@ impl FsDirOps {
         ("nr_open", InodeType::File, NrOpenFileOps::new_inode),
         ("file-max", InodeType::File, FileMaxFileOps::new_inode),
         (
+            "mount-max",
+            InodeType::File,
+            super::kernel::overflow::ConstIntSysctlFileOps::mount_max_inode,
+        ),
+        (
             "pipe-max-size",
             InodeType::File,
             PipeMaxSizeFileOps::new_inode,

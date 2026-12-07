@@ -39,8 +39,9 @@ use super::{
     fsconfig::sys_fsconfig,
     fsmount::sys_fsmount,
     fsopen::sys_fsopen,
+    fspick::sys_fspick,
     fsync::{sys_fdatasync, sys_fsync},
-    futex::sys_futex,
+    futex::{sys_futex, sys_futex_waitv},
     get_ioprio::sys_ioprio_get,
     get_priority::sys_get_priority,
     getcpu::sys_getcpu,
@@ -95,6 +96,7 @@ use super::{
     munmap::sys_munmap,
     nanosleep::{sys_clock_nanosleep, sys_nanosleep},
     open::{sys_creat, sys_open, sys_openat},
+    open_tree::sys_open_tree,
     openat2::sys_openat2,
     pause::sys_pause,
     personality::sys_personality,
@@ -473,10 +475,12 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PWRITEV2 = 328         => sys_pwritev2(args[..6]);
     SYS_STATX = 332            => sys_statx(args[..5]);
     SYS_PIDFD_SEND_SIGNAL = 424 => sys_pidfd_send_signal(args[..4]);
+    SYS_OPEN_TREE = 428        => sys_open_tree(args[..3]);
     SYS_MOVE_MOUNT = 429        => sys_move_mount(args[..5]);
     SYS_FSOPEN = 430           => sys_fsopen(args[..2]);
     SYS_FSCONFIG = 431         => sys_fsconfig(args[..5]);
     SYS_FSMOUNT = 432          => sys_fsmount(args[..3]);
+    SYS_FSPICK = 433           => sys_fspick(args[..3]);
     SYS_PIDFD_OPEN = 434       => sys_pidfd_open(args[..2]);
     SYS_CLONE3 = 435           => sys_clone3(args[..2], &user_ctx);
     SYS_CLOSE_RANGE = 436      => sys_close_range(args[..3]);
@@ -485,6 +489,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_FACCESSAT2 = 439       => sys_faccessat2(args[..4]);
     SYS_EPOLL_PWAIT2 = 441     => sys_epoll_pwait2(args[..6]);
     SYS_MOUNT_SETATTR = 442    => sys_mount_setattr(args[..5]);
+    SYS_FUTEX_WAITV = 449      => sys_futex_waitv(args[..5]);
     SYS_FCHMODAT2 = 452        => sys_fchmodat2(args[..4]);
     SYS_STATMOUNT = 457 => sys_statmount(args[..4]);
     SYS_LISTMOUNT = 458        => sys_listmount(args[..4]);

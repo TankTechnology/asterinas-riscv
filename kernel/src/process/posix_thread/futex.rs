@@ -131,10 +131,7 @@ pub fn futex_wait_bitset(
     // repeated timeout/spurious-wakeup behavior.  Record the wait identity and
     // outcome so the next bounded diagnostic run can distinguish those cases
     // without tracing every syscall or perturbing normal boots.
-    let was_woken = FUTEX_BUCKETS
-        .get()
-        .unwrap()
-        .finish_wait(location, &waiter.waker());
+    let was_woken = FUTEX_BUCKETS.get().unwrap().finish_wait(location);
     if let (Some(elapsed), true) = (elapsed, FUTEX_PROFILE.load(Ordering::Relaxed)) {
         if elapsed >= FUTEX_WAIT_DETAIL_THRESHOLD_JIFFIES {
             let event = FUTEX_WAIT_DETAIL_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -228,6 +225,143 @@ pub fn futex_wake_bitset(
     }
 
     Ok(res)
+}
+
+/// One validated futex target for `futex_waitv(2)`.
+#[derive(Clone, Copy, Debug)]
+pub struct FutexWaitvTarget {
+    pub addr: Vaddr,
+    pub val: u32,
+    pub visibility: FutexVisibility,
+}
+
+/// Waits on multiple 32-bit futexes simultaneously, returning the index of the
+/// futex that woke the caller.
+pub fn futex_wait_multiple(
+    targets: &[FutexWaitvTarget],
+    timeout: Option<ManagedTimeout>,
+    ctx: &Context,
+) -> Result<usize> {
+    let user_space = ctx.user_space();
+    let mut keys = Vec::with_capacity(targets.len());
+    for target in targets {
+        keys.push(FutexKey::new(
+            target.addr,
+            FUTEX_BITSET_MATCH_ANY,
+            &user_space,
+            target.visibility,
+        )?);
+    }
+
+    let buckets = FUTEX_BUCKETS.get().unwrap();
+    loop {
+        let (waiter, waker) = Waiter::new_pair();
+        let mut locations: Vec<Arc<AtomicUsize>> = Vec::with_capacity(targets.len());
+        let mut fault_addr: Option<Vaddr> = None;
+        let mut mismatch = false;
+
+        for (idx, (target, key)) in targets.iter().zip(keys.iter()).enumerate() {
+            let (bucket_index, futex_bucket_ref) = get_futex_bucket(key);
+            let futex_bucket = futex_bucket_ref.lock();
+            let pf_result = ctx
+                .thread_local
+                .with_page_fault_disabled(|| user_space.atomic_load::<u32>(target.addr));
+            let Some(load_res) = pf_result else {
+                drop(futex_bucket);
+                fault_addr = Some(target.addr);
+                break;
+            };
+            let val = match load_res {
+                Ok(val) => val,
+                Err(err) => {
+                    drop(futex_bucket);
+                    let mut woken_idx = None;
+                    for (j, loc) in locations.iter().enumerate() {
+                        if buckets.finish_wait(loc) && woken_idx.is_none() {
+                            woken_idx = Some(j);
+                        }
+                    }
+                    if let Some(j) = woken_idx {
+                        return Ok(j);
+                    }
+                    return Err(err);
+                }
+            };
+            if val != target.val {
+                drop(futex_bucket);
+                mismatch = true;
+                break;
+            }
+
+            let loc = Arc::new(AtomicUsize::new(bucket_index));
+            let item = FutexItem {
+                location: loc.clone(),
+                key: key.clone(),
+                waker: waker.clone(),
+            };
+            let mut futex_bucket = futex_bucket;
+            futex_bucket.add_item(item);
+            drop(futex_bucket);
+            locations.push(loc);
+            let _ = idx;
+        }
+
+        if let Some(addr) = fault_addr {
+            let mut woken_idx = None;
+            for (j, loc) in locations.iter().enumerate() {
+                if buckets.finish_wait(loc) && woken_idx.is_none() {
+                    woken_idx = Some(j);
+                }
+            }
+            if let Some(j) = woken_idx {
+                return Ok(j);
+            }
+            user_space
+                .vmar()
+                .handle_page_fault(&PageFaultInfo::new(addr, VmPerms::READ))
+                .map_err(|_| {
+                    Error::with_message(
+                        Errno::EFAULT,
+                        "the page fault of the futex word cannot be resolved",
+                    )
+                })?;
+            continue;
+        }
+
+        if mismatch {
+            let mut woken_idx = None;
+            for (j, loc) in locations.iter().enumerate() {
+                if buckets.finish_wait(loc) && woken_idx.is_none() {
+                    woken_idx = Some(j);
+                }
+            }
+            if let Some(j) = woken_idx {
+                return Ok(j);
+            }
+            return_errno_with_message!(
+                Errno::EAGAIN,
+                "a futex word does not contain the expected value"
+            );
+        }
+
+        let result = waiter.pause_timeout(&timeout.into());
+        let mut woken_idx = None;
+        for (idx, loc) in locations.iter().enumerate() {
+            if buckets.finish_wait(loc) && woken_idx.is_none() {
+                woken_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = woken_idx {
+            return Ok(idx);
+        }
+        if let Err(err) = result {
+            return Err(err);
+        }
+        return_errno_with_message!(
+            Errno::EINTR,
+            "the current thread is interrupted by a signal"
+        );
+    }
 }
 
 /// This struct encodes the operation and comparison that are to be performed during
@@ -528,7 +662,7 @@ impl FutexBucketVec {
 
     /// A requeue can move a sleeping thread while it is entering timeout or signal cleanup.
     /// Recheck under the indicated bucket's lock, which serializes both moves and wakes.
-    fn finish_wait(&self, location: &AtomicUsize, waker: &Arc<Waker>) -> bool {
+    fn finish_wait(&self, location: &Arc<AtomicUsize>) -> bool {
         loop {
             let index = location.load(Ordering::Acquire);
             if index == WOKEN {
@@ -536,7 +670,7 @@ impl FutexBucketVec {
             }
             let mut bucket = self.vec[index].lock();
             if location.load(Ordering::Relaxed) == index {
-                let item = bucket.remove_by_waker(waker);
+                let item = bucket.remove_by_location(location);
                 debug_assert!(item.is_some());
                 return false;
             }
@@ -563,11 +697,11 @@ impl FutexBucket {
         self.items.push(item);
     }
 
-    pub(self) fn remove_by_waker(&mut self, waker: &Arc<Waker>) -> Option<FutexItem> {
+    pub(self) fn remove_by_location(&mut self, location: &Arc<AtomicUsize>) -> Option<FutexItem> {
         let idx = self
             .items
             .iter()
-            .position(|item| Arc::ptr_eq(&item.waker, waker))?;
+            .position(|item| Arc::ptr_eq(&item.location, location))?;
         Some(self.items.swap_remove(idx))
     }
 

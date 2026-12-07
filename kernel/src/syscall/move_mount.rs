@@ -7,7 +7,7 @@ use crate::{
             DetachedMountFile,
             file_table::{RawFileDesc, get_file_fast},
         },
-        vfs::path::{EmptyPathStr, FsPath, Mount, Path},
+        vfs::path::{EmptyPathStr, FsPath, Path, PathResolver},
     },
     prelude::*,
 };
@@ -21,7 +21,12 @@ pub fn sys_move_mount(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let flags = MoveMountFlags::try_from(flags)?;
-    let supported_flags = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
+    let supported_flags = MoveMountFlags::MOVE_MOUNT_F_SYMLINKS
+        | MoveMountFlags::MOVE_MOUNT_F_AUTOMOUNTS
+        | MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
+        | MoveMountFlags::MOVE_MOUNT_T_SYMLINKS
+        | MoveMountFlags::MOVE_MOUNT_T_AUTOMOUNTS
+        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH;
     if !(flags - supported_flags).is_empty() {
         return_errno_with_message!(Errno::EOPNOTSUPP, "unsupported move_mount flags");
     }
@@ -30,53 +35,66 @@ pub fn sys_move_mount(
     let from_path = ctx
         .user_space()
         .read_cstring(from_path_addr, MAX_FILENAME_LEN)?;
-    let source = if from_path.is_empty() {
-        if !flags.contains(MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH) {
-            return_errno_with_message!(Errno::ENOENT, "the source path is empty");
-        }
-        MoveMountSource::Detached(get_detached_mount(from_dfd, ctx)?)
-    } else {
-        MoveMountSource::Path(from_path)
-    };
-
     let to_path = ctx
         .user_space()
         .read_cstring(to_path_addr, MAX_FILENAME_LEN)?;
 
     let fs_ref = ctx.thread_local.borrow_fs();
     let path_resolver = fs_ref.resolver().read();
-    let to_path = to_path.to_string_lossy();
-    let to_fs_path = FsPath::from_fd_at(to_dfd, &to_path, EmptyPathStr::Reject)?;
-    let target_path = path_resolver.lookup(&to_fs_path)?;
-    match source {
-        MoveMountSource::Detached(detached_mount) => {
-            let detached_root = Path::new_fs_root(detached_mount);
-            detached_root.move_mount_to(&target_path, ctx)?;
-        }
-        MoveMountSource::Path(from_path) => {
-            let from_path = from_path.to_string_lossy();
-            let from_fs_path = FsPath::from_fd_at(from_dfd, &from_path, EmptyPathStr::Reject)?;
-            let source_path = path_resolver.lookup(&from_fs_path)?;
-            source_path.move_mount_to(&target_path, ctx)?;
-        }
-    };
+
+    let source_path = resolve_endpoint(
+        &path_resolver,
+        from_dfd,
+        &from_path.to_string_lossy(),
+        flags.contains(MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH),
+        flags.contains(MoveMountFlags::MOVE_MOUNT_F_SYMLINKS),
+        ctx,
+    )?;
+    let target_path = resolve_endpoint(
+        &path_resolver,
+        to_dfd,
+        &to_path.to_string_lossy(),
+        flags.contains(MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH),
+        flags.contains(MoveMountFlags::MOVE_MOUNT_T_SYMLINKS),
+        ctx,
+    )?;
+
+    source_path.move_mount_to(&target_path, ctx)?;
 
     Ok(SyscallReturn::Return(0))
 }
 
-enum MoveMountSource {
-    Detached(Arc<Mount>),
-    Path(CString),
-}
+fn resolve_endpoint(
+    path_resolver: &PathResolver,
+    dfd: RawFileDesc,
+    path_str: &str,
+    allow_empty: bool,
+    follow_symlinks: bool,
+    ctx: &Context,
+) -> Result<Path> {
+    if path_str.is_empty() {
+        if !allow_empty {
+            return_errno_with_message!(Errno::ENOENT, "the move_mount path is empty");
+        }
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        let file = get_file_fast!(&mut file_table, dfd.try_into()?);
+        if let Some(mount_file) = file.downcast_ref::<DetachedMountFile>() {
+            return Ok(Path::new_fs_root(mount_file.mount()));
+        }
+        let path = file.path().clone();
+        if path.is_pseudo() {
+            return_errno_with_message!(Errno::EINVAL, "the file cannot be used with move_mount");
+        }
+        return Ok(path.get_top_path());
+    }
 
-fn get_detached_mount(from_dfd: RawFileDesc, ctx: &Context) -> Result<Arc<Mount>> {
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, from_dfd.try_into()?);
-    let mount_file = file
-        .downcast_ref::<DetachedMountFile>()
-        .ok_or_else(|| Error::with_message(Errno::EINVAL, "the file is not a detached mount"))?;
-
-    Ok(mount_file.mount())
+    let fs_path = FsPath::from_fd_at(dfd, path_str, EmptyPathStr::Reject)?;
+    let resolved = if follow_symlinks {
+        path_resolver.lookup(&fs_path)?
+    } else {
+        path_resolver.lookup_no_follow(&fs_path)?
+    };
+    Ok(resolved.get_top_path())
 }
 
 bitflags! {

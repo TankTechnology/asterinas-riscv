@@ -86,6 +86,22 @@ impl FsConfigFile {
         }
     }
 
+    /// Creates a filesystem configuration file in the `Reconfiguring` state for `fspick(2)`.
+    pub fn new_reconfiguring(fs_type: &'static dyn DynFsType, fs: Arc<dyn FileSystem>) -> Self {
+        let pseudo_path = AnonInodeFs::new_path(|_| "anon_inode:[fscontext]".to_string());
+        let flags = fs.flags();
+        Self {
+            fs_type,
+            config: Mutex::new(FsConfig {
+                flags,
+                source: None,
+                extra_options: String::new(),
+                state: FsConfigState::Reconfiguring(fs),
+            }),
+            common: FileCommon::new(pseudo_path, StatusFlags::empty()),
+        }
+    }
+
     /// Sets a flag-style filesystem configuration option.
     ///
     /// This is valid in the `Configuring` and `Reconfiguring` states.
@@ -263,6 +279,10 @@ impl FileLike for FsConfigFile {
         &self.common
     }
 
+    fn is_scm_rights_proven_leaf(&self) -> bool {
+        true
+    }
+
     fn dump_proc_fdinfo(self: Arc<Self>, fd_flags: FdFlags) -> Box<dyn Display> {
         struct FdInfo {
             access_mode: AccessMode,
@@ -328,6 +348,10 @@ impl FileLike for DetachedMountFile {
 
     fn common(&self) -> &FileCommon {
         &self.common
+    }
+
+    fn is_scm_rights_proven_leaf(&self) -> bool {
+        true
     }
 
     fn dump_proc_fdinfo(self: Arc<Self>, fd_flags: FdFlags) -> Box<dyn Display> {

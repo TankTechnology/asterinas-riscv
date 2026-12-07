@@ -100,6 +100,12 @@ fn do_sys_pwritev(
         return Ok(0);
     }
 
+    if let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(fuse_dev) = inode.downcast_open_file::<fs::fuse::FuseDevFile>()?
+    {
+        return fuse_dev.write_vectored(&mut reader_array);
+    }
+
     let mut total_len: usize = 0;
     let mut cur_offset = offset as usize;
 
@@ -152,14 +158,17 @@ fn do_sys_writev(
         return Ok(0);
     }
 
-    if let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
-        && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
-    {
-        let len = pipe.write(&mut reader_array, inode.status_flags())?;
-        if len > 0 {
-            fs::vfs::notify::on_modify(&file);
+    if let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>() {
+        if let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()? {
+            let len = pipe.write(&mut reader_array, inode.status_flags())?;
+            if len > 0 {
+                fs::vfs::notify::on_modify(&file);
+            }
+            return Ok(len);
         }
-        return Ok(len);
+        if let Some(fuse_dev) = inode.downcast_open_file::<fs::fuse::FuseDevFile>()? {
+            return fuse_dev.write_vectored(&mut reader_array);
+        }
     }
 
     if let Some(socket) = file.as_socket() {

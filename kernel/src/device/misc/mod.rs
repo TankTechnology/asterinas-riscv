@@ -21,6 +21,7 @@ pub(super) fn init_in_first_kthread() {
 
     hwrng::init_in_first_kthread();
     sound::init_in_first_kthread();
+    super::registry::char::register(crate::fs::fuse::new_fuse_device()).unwrap();
 
     #[cfg(target_arch = "x86_64")]
     ostd::if_tdx_enabled!({

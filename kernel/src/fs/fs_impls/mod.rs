@@ -9,6 +9,7 @@ pub mod configfs;
 pub mod devpts;
 pub mod exfat;
 pub mod ext2;
+pub mod fuse;
 pub mod mqueue;
 pub mod overlayfs;
 pub mod procfs;
@@ -31,6 +32,7 @@ pub(super) fn init() {
 
     ext2::init();
     exfat::init();
+    fuse::init();
     overlayfs::init();
     virtiofs::init();
 }

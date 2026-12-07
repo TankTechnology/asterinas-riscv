@@ -11,6 +11,7 @@ use crate::{
                 cap_last_cap::CapLastCapFileOps,
                 core_pattern::CorePatternFileOps,
                 dmesg_restrict::DmesgRestrictFileOps,
+                overflow::ConstIntSysctlFileOps,
                 pid_max::PidMaxFileOps,
                 random::RandomDirOps,
                 tainted::TaintedFileOps,
@@ -34,6 +35,7 @@ mod cap_last_cap;
 mod core_pattern;
 mod dmesg_restrict;
 mod msg;
+pub(super) mod overflow;
 mod pid_max;
 mod random;
 mod tainted;
@@ -100,9 +102,24 @@ impl KernelDirOps {
             msg::MessageLimitFileOps::next_id_inode,
         ),
         ("osrelease", InodeType::File, OsReleaseFileOps::new_inode),
+        (
+            "overflowgid",
+            InodeType::File,
+            ConstIntSysctlFileOps::overflow_gid_inode,
+        ),
+        (
+            "overflowuid",
+            InodeType::File,
+            ConstIntSysctlFileOps::overflow_uid_inode,
+        ),
         ("pid_max", InodeType::File, PidMaxFileOps::new_inode),
         ("random", InodeType::Dir, RandomDirOps::new_inode),
         ("tainted", InodeType::File, TaintedFileOps::new_inode),
+        (
+            "unprivileged_userns_clone",
+            InodeType::File,
+            ConstIntSysctlFileOps::unprivileged_userns_inode,
+        ),
         ("version", InodeType::File, VersionFileOps::new_inode),
     ];
 }
