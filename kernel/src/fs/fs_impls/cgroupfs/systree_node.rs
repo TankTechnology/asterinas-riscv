@@ -63,12 +63,24 @@ use inherit_methods_macro::inherit_methods;
 use ostd::sync::{RwMutexReadGuard, RwMutexWriteGuard};
 use spin::Once;
 
-use super::inode::EventsInodeCache;
+use super::inode::{CgroupPermissions, EventsInodeCache, MigrationAccess};
 use crate::{
-    fs::cgroupfs::controller::{Controller, PidsPreCharge, SubCtrlSet, SubCtrlType},
+    fs::{
+        cgroupfs::controller::{Controller, PidsPreCharge, SubCtrlSet, SubCtrlType},
+        file::InodeMode,
+    },
     prelude::*,
-    process::{Pid, Process, pid_table},
+    process::{Gid, Pid, Process, Uid, pid_table, posix_thread::AsPosixThread},
 };
+
+fn current_fs_ids() -> (Uid, Gid) {
+    current_thread!()
+        .as_posix_thread()
+        .map_or((Uid::new_root(), Gid::new_root()), |posix_thread| {
+            let creds = posix_thread.credentials();
+            (creds.fsuid(), creds.fsgid())
+        })
+}
 
 /// A type that provides synchronized access to cgroup membership and sub-controller state.
 ///
@@ -281,6 +293,7 @@ impl CgroupMembership {
 pub(in crate::fs) struct CgroupSystem {
     fields: BranchNodeFields<CgroupNode, Self>,
     controller: Controller,
+    permissions: CgroupPermissions,
 }
 
 impl Debug for CgroupSystem {
@@ -298,6 +311,7 @@ impl Debug for CgroupSystem {
 /// this type.
 pub struct CgroupNode {
     fields: BranchNodeFields<CgroupNode, Self>,
+    permissions: CgroupPermissions,
     /// The controller of this cgroup node.
     controller: Controller,
     /// The inner data. If it is `None`, then the cgroup node is dead.
@@ -391,6 +405,10 @@ impl CgroupSystem {
             CgroupSystem {
                 fields,
                 controller: Controller::new(None),
+                permissions: CgroupPermissions::new(
+                    (Uid::new_root(), Gid::new_root()),
+                    SysPerms::DEFAULT_RW_PERMS.into(),
+                ),
             }
         })
     }
@@ -400,10 +418,31 @@ impl CgroupSysNode for CgroupSystem {
     fn controller(&self) -> &Controller {
         &self.controller
     }
+
+    fn permissions(&self) -> &CgroupPermissions {
+        &self.permissions
+    }
+
+    fn depth(&self) -> usize {
+        0
+    }
+
+    fn create_cgroup(&self, name: &str, mode: InodeMode) -> Result<Arc<CgroupNode>> {
+        // The controller state determines the files visible in the new child.
+        let _cgroup_read_guard = CgroupMembership::read_lock();
+        let child = CgroupNode::new(name.to_string().into(), 1, &self.controller, mode);
+        self.add_child(child.clone())?;
+        Ok(child)
+    }
 }
 
 impl CgroupNode {
-    pub(self) fn new(name: SysStr, depth: usize, parent_controller: &Controller) -> Arc<Self> {
+    fn new(
+        name: SysStr,
+        depth: usize,
+        parent_controller: &Controller,
+        mode: InodeMode,
+    ) -> Arc<Self> {
         let mut builder = SysAttrSetBuilder::new();
         // TODO: Add more attributes as needed. The normal cgroup node may have
         // more attributes than the unified one.
@@ -443,6 +482,7 @@ impl CgroupNode {
             let fields = BranchNodeFields::new(name, attrs, weak_self.clone());
             CgroupNode {
                 fields,
+                permissions: CgroupPermissions::new(current_fs_ids(), mode),
                 controller: Controller::new(Some(parent_controller)),
                 inner: RwMutex::new(Some(Inner::default())),
                 depth,
@@ -456,6 +496,29 @@ impl CgroupNode {
 impl CgroupSysNode for CgroupNode {
     fn controller(&self) -> &Controller {
         &self.controller
+    }
+
+    fn permissions(&self) -> &CgroupPermissions {
+        &self.permissions
+    }
+
+    fn depth(&self) -> usize {
+        self.depth
+    }
+
+    fn create_cgroup(&self, name: &str, mode: InodeMode) -> Result<Arc<CgroupNode>> {
+        let _cgroup_read_guard = CgroupMembership::read_lock();
+        self.with_inner(|_| {
+            let child = CgroupNode::new(
+                name.to_string().into(),
+                self.depth + 1,
+                &self.controller,
+                mode,
+            );
+            self.add_child(child.clone())?;
+            Ok(child)
+        })
+        .ok_or(Error::NotFound)?
     }
 }
 
@@ -597,10 +660,13 @@ inherit_sys_branch_node!(CgroupSystem, fields, {
                 writeln!(printer, "{}", SubCtrlSet::all())?;
             }
             "cgroup.procs" => {
-                let pid_table = pid_table::pid_table_mut();
-                for process in pid_table.iter_processes() {
-                    if process.cgroup().is_none() {
-                        writeln!(printer, "{}", process.pid())?;
+                let observer = current!();
+                let processes: Vec<_> = pid_table::pid_table_mut().iter_processes().collect();
+                for process in processes {
+                    if process.cgroup().is_none()
+                        && let Some(pid) = process.pid_in_ns(observer.pid_ns())
+                    {
+                        writeln!(printer, "{}", pid)?;
                     }
                 }
             }
@@ -618,21 +684,8 @@ inherit_sys_branch_node!(CgroupSystem, fields, {
     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize> {
         match name {
             "cgroup.procs" => {
-                let (content, len) = reader
-                    .read_cstring_until_end(MAX_ATTR_SIZE)
-                    .map_err(|_| Error::PageFault)?;
-                let pid = content
-                    .to_str()
-                    .ok()
-                    .and_then(|string| string.trim().parse::<Pid>().ok())
-                    .ok_or(Error::InvalidOperation)?;
-
-                with_process_cgroup_locked(pid, |process, cgroup_membership| {
-                    cgroup_membership.move_process_to_root(&process);
-                    Ok(())
-                })?;
-
-                Ok(len)
+                let root: Arc<dyn CgroupSysNode> = Self::singleton().clone();
+                move_process_as_current(&root, reader)
             }
             "cgroup.subtree_control" => {
                 let (activate_set, deactivate_set, len) = read_subtree_control_from_reader(reader)?;
@@ -659,12 +712,7 @@ inherit_sys_branch_node!(CgroupSystem, fields, {
     }
 
     fn create_child(&self, name: &str) -> Result<Arc<dyn SysObj>> {
-        // The child node's content depends on our sub-controller activation
-        // state. Take a read lock to prevent any state changes.
-        let _cgroup_read_guard = CgroupMembership::read_lock();
-        let new_child = CgroupNode::new(name.to_string().into(), 1, &self.controller);
-        self.add_child(new_child.clone())?;
-        Ok(new_child)
+        Ok(self.create_cgroup(name, self.perms().into())?)
     }
 });
 
@@ -718,8 +766,11 @@ inherit_sys_branch_node!(CgroupNode, fields, {
                 .ok_or(Error::IsDead)?,
             "cgroup.procs" => self
                 .with_inner(|processes| {
-                    for pid in processes.keys() {
-                        writeln!(printer, "{}", pid)?;
+                    let observer = current!();
+                    for process in processes.values().filter_map(Weak::upgrade) {
+                        if let Some(pid) = process.pid_in_ns(observer.pid_ns()) {
+                            writeln!(printer, "{}", pid)?;
+                        }
                     }
 
                     Ok::<usize, Error>(printer.bytes_written())
@@ -747,20 +798,9 @@ inherit_sys_branch_node!(CgroupNode, fields, {
     fn write_attr(&self, name: &str, reader: &mut VmReader) -> Result<usize> {
         match name {
             "cgroup.procs" => {
-                let (content, len) = reader
-                    .read_cstring_until_end(MAX_ATTR_SIZE)
-                    .map_err(|_| Error::PageFault)?;
-                let pid = content
-                    .to_str()
-                    .ok()
-                    .and_then(|string| string.trim().parse::<Pid>().ok())
-                    .ok_or(Error::InvalidOperation)?;
-
-                with_process_cgroup_locked(pid, |target_process, cgroup_membership| {
-                    cgroup_membership.move_process_to_node(target_process, self)
-                })?;
-
-                Ok(len)
+                let target: Arc<dyn CgroupSysNode> =
+                    self.fields.weak_self().upgrade().ok_or(Error::IsDead)?;
+                move_process_as_current(&target, reader)
             }
             "cgroup.subtree_control" => {
                 let (activate_set, deactivate_set, len) = read_subtree_control_from_reader(reader)?;
@@ -810,19 +850,77 @@ inherit_sys_branch_node!(CgroupNode, fields, {
     }
 
     fn create_child(&self, name: &str) -> Result<Arc<dyn SysObj>> {
-        // The child node's content depends on our sub-controller activation
-        // state. Take a read lock to prevent any state changes.
-        let _cgroup_read_guard = CgroupMembership::read_lock();
-        self.with_inner(|_| {
-            let new_child =
-                CgroupNode::new(name.to_string().into(), self.depth + 1, &self.controller);
-            self.add_child(new_child.clone())?;
-            Ok(new_child as _)
-        })
-        // TODO: This should be checked at upper layers.
-        .ok_or(Error::NotFound)?
+        Ok(self.create_cgroup(name, self.perms().into())?)
     }
 });
+
+fn move_process_as_current(
+    target: &Arc<dyn CgroupSysNode>,
+    reader: &mut VmReader,
+) -> Result<usize> {
+    let access = MigrationAccess::current();
+    if !may_write_procs(&access, target.as_ref()) {
+        return Err(Error::PermissionDenied);
+    }
+    move_process_from_file(target, reader, &access)
+}
+
+fn may_write_procs(access: &MigrationAccess, node: &dyn CgroupSysNode) -> bool {
+    let attrs = node.node_attrs();
+    let procs = attrs.get("cgroup.procs").unwrap();
+    access.may_write(node.permissions().procs_access(procs))
+}
+
+pub(super) fn move_process_from_file(
+    target: &Arc<dyn CgroupSysNode>,
+    reader: &mut VmReader,
+    access: &MigrationAccess,
+) -> Result<usize> {
+    let (content, len) = reader
+        .read_cstring_until_end(MAX_ATTR_SIZE)
+        .map_err(|_| Error::PageFault)?;
+    let pid = content
+        .to_str()
+        .ok()
+        .and_then(|string| string.trim().parse::<Pid>().ok())
+        .ok_or(Error::InvalidOperation)?;
+    with_process_cgroup_locked(pid, |process, membership| {
+        let source: Arc<dyn CgroupSysNode> = match process.cgroup().get() {
+            Some(group) => group.clone(),
+            None => CgroupSystem::singleton().clone(),
+        };
+        let ancestor = common_ancestor(source, target.clone())?;
+        // A delegated subtree cannot import or export a process through an
+        // ancestor whose cgroup.procs the opener cannot write.
+        if !may_write_procs(access, ancestor.as_ref()) {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some(node) = target.as_any().downcast_ref::<CgroupNode>() {
+            membership.move_process_to_node(process, node)
+        } else {
+            membership.move_process_to_root(&process);
+            Ok(())
+        }
+    })?;
+    Ok(len)
+}
+
+fn common_ancestor(
+    mut source: Arc<dyn CgroupSysNode>,
+    mut target: Arc<dyn CgroupSysNode>,
+) -> Result<Arc<dyn CgroupSysNode>> {
+    while source.depth() > target.depth() {
+        source = source.cgroup_parent().ok_or(Error::IsDead)?;
+    }
+    while target.depth() > source.depth() {
+        target = target.cgroup_parent().ok_or(Error::IsDead)?;
+    }
+    while source.id() != target.id() {
+        source = source.cgroup_parent().ok_or(Error::IsDead)?;
+        target = target.cgroup_parent().ok_or(Error::IsDead)?;
+    }
+    Ok(source)
+}
 
 /// A helper function to safely perform an operation on a process's cgroup.
 ///
@@ -838,8 +936,9 @@ where
     let process = if pid == 0 {
         current!()
     } else {
-        pid_table::pid_table_mut()
-            .get_process(pid)
+        current!()
+            .pid_ns()
+            .process_of_vpid(pid)
             .ok_or(Error::InvalidOperation)?
     };
 
@@ -894,6 +993,12 @@ fn read_subtree_control_from_reader(
 /// to provide a common API for controller logics.
 pub trait CgroupSysNode: SysBranchNode {
     fn controller(&self) -> &Controller;
+
+    fn permissions(&self) -> &CgroupPermissions;
+
+    fn depth(&self) -> usize;
+
+    fn create_cgroup(&self, name: &str, mode: InodeMode) -> Result<Arc<CgroupNode>>;
 
     fn cgroup_parent(&self) -> Option<Arc<dyn CgroupSysNode>> {
         let parent = self.parent()?;
