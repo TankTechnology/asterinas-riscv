@@ -734,6 +734,19 @@ impl Ext2 {
         Ok(())
     }
 
+    /// Reads every group's block and inode bitmaps.
+    ///
+    /// Mount defers bitmap loading (`BlockGroup::ensure_bitmaps_loaded` loads
+    /// them on first use), so test fixtures call this to preserve mount-time
+    /// validation of deliberately malformed images.
+    #[cfg(ktest)]
+    pub(super) fn warm_all_group_bitmaps(&self) -> Result<()> {
+        for group in &self.block_groups {
+            group.ensure_bitmaps_loaded()?;
+        }
+        Ok(())
+    }
+
     /// Returns a reference to the block group at `group_idx`.
     pub(super) fn block_group(&self, group_idx: usize) -> &BlockGroup {
         &self.block_groups[group_idx]
@@ -1966,10 +1979,10 @@ mod test {
             .build()
             .unwrap();
         let group = f.ext2.block_group(0);
-        assert!(!group.is_inode_allocated(1));
+        assert!(!group.is_inode_allocated(1).unwrap());
 
         assert_errno!(f.ext2.alloc_ino(ROOT_INO, InodeType::File), Errno::EIO);
-        assert!(!group.is_inode_allocated(1));
+        assert!(!group.is_inode_allocated(1).unwrap());
         assert_eq!(group.free_inodes_count(), 1000);
         assert_eq!(f.ext2.super_block().free_inodes_count(), 1000);
         f.ext2.sync_all().unwrap();
@@ -1985,10 +1998,10 @@ mod test {
             .build()
             .unwrap();
         let group = f.ext2.block_group(0);
-        assert!(group.is_inode_allocated(target_ino));
+        assert!(group.is_inode_allocated(target_ino).unwrap());
 
         assert_errno!(f.ext2.free_inode(target_ino, InodeType::File), Errno::EIO);
-        assert!(group.is_inode_allocated(target_ino));
+        assert!(group.is_inode_allocated(target_ino).unwrap());
         assert_eq!(group.free_inodes_count(), 1013);
         assert_eq!(f.ext2.super_block().free_inodes_count(), 1024);
     }

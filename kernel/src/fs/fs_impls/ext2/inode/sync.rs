@@ -68,7 +68,7 @@ impl Inode {
         // releases can join a sync only after the cleared inode is staged.
         let _reclaim_guard = (!fs.has_journal()).then(|| fs.reclaim_capture_lock.lock());
         let group = fs.block_group(self.block_group_idx);
-        if !group.is_inode_allocated(self.ino) {
+        if !group.is_inode_allocated(self.ino)? {
             return Ok(false);
         }
 

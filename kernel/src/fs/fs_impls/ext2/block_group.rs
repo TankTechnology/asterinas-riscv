@@ -123,22 +123,12 @@ impl BlockGroup {
 
         group_desc.validate_free_counts(last_block_no - first_block_no + 1, nr_inodes_in_group)?;
 
-        // Load and validate bitmaps once during mount, keep them cached in memory.
-        let block_bitmap = Self::load_block_bitmap(
-            block_device.as_ref(),
-            first_block_no,
-            last_block_no,
-            &group_desc,
-        )?;
-        let inode_bitmap =
-            Self::load_inode_bitmap(block_device.as_ref(), nr_inodes_in_group, &group_desc)?;
-
-        group_desc.validate_metadata_blocks(
-            &block_bitmap,
-            first_block_no,
-            last_block_no,
-            nr_inode_table_blocks_per_group,
-        )?;
+        // Defer reading and validating block/inode bitmaps until the group's
+        // allocation state is first consulted (`ensure_bitmaps_loaded`).
+        let block_capacity = (last_block_no - first_block_no + 1) as u16;
+        let inode_capacity = nr_inodes_in_group as u16;
+        let block_bitmap = IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), block_capacity);
+        let inode_bitmap = IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), inode_capacity);
 
         // Create `PageCache` for inode table backed by `InodeTableBackend`.
         let raw_inodes_size = (nr_inodes_per_group as usize) * inode_size;
@@ -156,6 +146,7 @@ impl BlockGroup {
                 desc: Dirty::new(group_desc),
                 block_bitmap: Dirty::new(block_bitmap),
                 inode_bitmap: Dirty::new(inode_bitmap),
+                bitmaps_loaded: false,
                 block_frees: DeferredFrees::default(),
                 inode_frees: DeferredFrees::default(),
                 directory_frees: DeferredFrees::default(),
@@ -214,6 +205,7 @@ impl BlockGroup {
             metadata.desc = Dirty::new(group_desc);
             metadata.block_bitmap = Dirty::new(block_bitmap);
             metadata.inode_bitmap = Dirty::new(inode_bitmap);
+            metadata.bitmaps_loaded = true;
             metadata.block_frees = DeferredFrees::default();
             metadata.inode_frees = DeferredFrees::default();
             metadata.directory_frees = DeferredFrees::default();
@@ -225,10 +217,45 @@ impl BlockGroup {
         Ok(())
     }
 
+    /// Loads and validates this group's block and inode bitmaps on first use.
+    pub(super) fn ensure_bitmaps_loaded(&self) -> Result<()> {
+        if self.metadata.read().bitmaps_loaded {
+            return Ok(());
+        }
+
+        let group_desc = *self.metadata.read().desc;
+        let block_bitmap = Self::load_block_bitmap(
+            self.block_device.as_ref(),
+            self.first_block,
+            self.last_block,
+            &group_desc,
+        )?;
+        let inode_bitmap = Self::load_inode_bitmap(
+            self.block_device.as_ref(),
+            self.nr_inodes_in_group,
+            &group_desc,
+        )?;
+        group_desc.validate_metadata_blocks(
+            &block_bitmap,
+            self.first_block,
+            self.last_block,
+            self.nr_inode_table_blocks_per_group,
+        )?;
+
+        let mut metadata = self.metadata.write();
+        if !metadata.bitmaps_loaded {
+            metadata.block_bitmap = Dirty::new(block_bitmap);
+            metadata.inode_bitmap = Dirty::new(inode_bitmap);
+            metadata.bitmaps_loaded = true;
+        }
+        Ok(())
+    }
+
     /// Returns whether an inode is marked allocated in this group.
-    pub(super) fn is_inode_allocated(&self, ino: Ext2Ino) -> bool {
+    pub(super) fn is_inode_allocated(&self, ino: Ext2Ino) -> Result<bool> {
+        self.ensure_bitmaps_loaded()?;
         let inode_idx = self.inode_idx_in_group(ino);
-        self.metadata.read().inode_bitmap.is_allocated(inode_idx)
+        Ok(self.metadata.read().inode_bitmap.is_allocated(inode_idx))
     }
 
     /// Looks up an allocated inode by inode number.
@@ -241,7 +268,7 @@ impl BlockGroup {
         }
 
         // Slow path: check allocation bitmap, then load from disk.
-        if !self.is_inode_allocated(ino) {
+        if !self.is_inode_allocated(ino)? {
             return_errno!(Errno::ENOENT);
         }
 
@@ -322,6 +349,7 @@ impl BlockGroup {
     /// Returns a read guard over the combined group metadata.
     #[cfg(ktest)]
     pub(super) fn metadata(&self) -> RwMutexReadGuard<'_, BlockGroupMetadata> {
+        let _ = self.ensure_bitmaps_loaded();
         self.metadata.read()
     }
 
@@ -355,6 +383,7 @@ impl BlockGroup {
     /// Returns `Ok(range)` with filesystem-wide block numbers on success, or an empty range
     /// if no allocatable blocks are available. Returns `Err(EIO)` on bitmap corruption.
     pub(super) fn alloc_blocks(&self, count: u32, sb_free_blocks: u32) -> Result<Range<Ext2Bid>> {
+        self.ensure_bitmaps_loaded()?;
         let group_size = self.last_block - self.first_block + 1;
         debug_assert!(group_size <= IdBitmap::capacity() as u32);
 
@@ -422,6 +451,7 @@ impl BlockGroup {
     /// Frees a contiguous range of group-relative block bits.
     /// All bits and the resulting counter are checked before any bit changes.
     pub(super) fn free_blocks(&self, bit_range: Range<u32>) -> Result<u32> {
+        self.ensure_bitmaps_loaded()?;
         let mut metadata = self.metadata.write();
         let new_free_count = self.checked_free_block_count(&metadata, &bit_range)?;
         for block_bit in bit_range.start as u16..bit_range.end as u16 {
@@ -440,6 +470,7 @@ impl BlockGroup {
 
     /// Checks a range before a filesystem-wide free that spans groups.
     pub(super) fn validate_free_blocks(&self, bit_range: Range<u32>) -> Result<()> {
+        self.ensure_bitmaps_loaded()?;
         self.checked_free_block_count(&self.metadata.read(), &bit_range)?;
         Ok(())
     }
@@ -481,6 +512,7 @@ impl BlockGroup {
     /// Returns `Some(inode_idx)` with the 0-based group-relative inode index,
     /// or `None` if no free inode is available in this group.
     pub(super) fn alloc_ino(&self, inode_type: InodeType) -> Result<Option<Ext2Ino>> {
+        self.ensure_bitmaps_loaded()?;
         let mut metadata = self.metadata.write();
 
         if metadata.desc.free_inodes_count == 0 {
@@ -532,6 +564,7 @@ impl BlockGroup {
     ///
     /// Returns an error if the inode was already free.
     pub(super) fn free_inode(&self, ino: Ext2Ino, inode_type: InodeType) -> Result<()> {
+        self.ensure_bitmaps_loaded()?;
         let inode_idx = self.inode_idx_in_group(ino);
         let mut metadata = self.metadata.write();
 
@@ -879,7 +912,7 @@ mod test {
         // overflow the partial group's inode count.
         group.metadata.write().desc.free_inodes_count = 1;
         assert_errno!(group.free_inode(1025, InodeType::File), Errno::EIO);
-        assert!(group.is_inode_allocated(1025));
+        assert!(group.is_inode_allocated(1025).unwrap());
         assert_eq!(group.free_inodes_count(), 1);
         assert_errno!(f.ext2.read_inode(1026), Errno::EIO);
 
@@ -899,6 +932,7 @@ pub(super) struct BlockGroupMetadata {
     pub block_bitmap: Dirty<IdBitmap>,
     /// Inode bitmap cached in memory.
     pub inode_bitmap: Dirty<IdBitmap>,
+    bitmaps_loaded: bool,
     block_frees: DeferredFrees,
     inode_frees: DeferredFrees,
     directory_frees: DeferredFrees,

@@ -865,6 +865,7 @@ impl Ext2FixtureBuilder {
             .custom_device
             .unwrap_or_else(|| disk.clone() as Arc<dyn BlockDevice>);
         let ext2 = Ext2::open(device, FsFlags::empty(), None, false)?;
+        ext2.warm_all_group_bitmaps()?;
 
         Ok(Ext2Fixture {
             disk,
