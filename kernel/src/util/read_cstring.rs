@@ -38,6 +38,64 @@ pub trait ReadCString {
 /// which the user provides a short string.
 const INIT_ALLOC_SIZE: usize = 128;
 
+/// Reads a C string into `buffer` instead of allocating one.
+///
+/// Returns `Ok(Some(len))` (including the terminating nul byte) when the nul
+/// fits within `buffer.len().min(max_len)`, or `Ok(None)` when no nul byte is
+/// found within that bound.
+pub(crate) fn read_cstring_into(
+    reader: &mut VmReader<'_, Fallible>,
+    buffer: &mut [u8],
+    max_len: usize,
+) -> Result<Option<usize>> {
+    let limit = buffer.len().min(max_len);
+    let mut len = 0;
+
+    while !is_addr_aligned(reader.cursor() as usize) && len < limit && reader.has_remain() {
+        let byte = reader.read_val::<u8>()?;
+        buffer[len] = byte;
+        len += 1;
+        if byte == 0 {
+            return Ok(Some(len));
+        }
+    }
+
+    let mut cloned_reader = reader.clone();
+    while len + size_of::<usize>() <= limit {
+        let Ok(word) = cloned_reader.read_val::<usize>() else {
+            break;
+        };
+
+        if has_zero(word) {
+            for byte in word.to_ne_bytes() {
+                reader.skip(1);
+                buffer[len] = byte;
+                len += 1;
+                if byte == 0 {
+                    return Ok(Some(len));
+                }
+            }
+            unreachable!("The branch should never be reached unless `has_zero` has bugs.");
+        }
+
+        reader.skip(size_of::<usize>());
+        let word_bytes = word.to_ne_bytes();
+        buffer[len..len + size_of::<usize>()].copy_from_slice(&word_bytes);
+        len += size_of::<usize>();
+    }
+
+    while len < limit && reader.has_remain() {
+        let byte = reader.read_val::<u8>()?;
+        buffer[len] = byte;
+        len += 1;
+        if byte == 0 {
+            return Ok(Some(len));
+        }
+    }
+
+    Ok(None)
+}
+
 impl ReadCString for VmReader<'_, Fallible> {
     fn read_cstring_until_nul(&mut self, max_len: usize) -> Result<Option<CString>> {
         // This implementation is inspired by

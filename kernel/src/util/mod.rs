@@ -13,3 +13,4 @@ pub use copy_compact::CopyCompat;
 pub(crate) use iovec::PrefaultedVmWriter;
 pub use iovec::{MultiRead, MultiWrite, VmReaderArray, VmWriterArray};
 pub use read_cstring::ReadCString;
+pub(crate) use read_cstring::read_cstring_into;

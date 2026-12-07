@@ -25,14 +25,9 @@ pub fn sys_statx(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let user_space = ctx.user_space();
-    let filename = user_space.read_cstring(filename_ptr, MAX_FILENAME_LEN)?;
     let flags = StatxFlags::from_bits(flags)
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid statx flags"))?;
     let mask = StatxMask::from_bits_truncate(mask);
-    debug!(
-        "dirfd = {}, filename = {:?}, flags = {:?}, mask = {:?}, statx_buf_ptr = 0x{:x}",
-        dirfd, filename, flags, mask, statx_buf_ptr,
-    );
 
     if flags.contains(StatxFlags::AT_STATX_FORCE_SYNC)
         && flags.contains(StatxFlags::AT_STATX_DONT_SYNC)
@@ -47,20 +42,23 @@ pub fn sys_statx(
         );
     }
 
-    let path = {
-        let filename = filename.to_string_lossy();
+    let path = user_space.with_filename(filename_ptr, MAX_FILENAME_LEN, |filename| {
+        debug!(
+            "dirfd = {}, filename = {:?}, flags = {:?}, mask = {:?}, statx_buf_ptr = 0x{:x}",
+            dirfd, filename, flags, mask, statx_buf_ptr,
+        );
         // TODO: We can retrieve the metadata from `FileLike`. See `sys_fstat` as an example.
         let fs_path =
-            FsPath::from_fd_at(dirfd, &filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+            FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();
         if flags.contains(StatxFlags::AT_SYMLINK_NOFOLLOW) {
-            path_resolver.lookup_no_follow(&fs_path)?
+            path_resolver.lookup_no_follow(&fs_path)
         } else {
-            path_resolver.lookup(&fs_path)?
+            path_resolver.lookup(&fs_path)
         }
-    };
+    })?;
 
     let statx = Statx::new(&path, mask)?;
 

@@ -38,32 +38,31 @@ pub(super) fn openat_with_policy(
     policy: SymlinkPolicy,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
-    debug!(
-        "dirfd = {}, path = {:?}, flags = {}, mode = {}",
-        dirfd, path, flags, mode
-    );
+    let file_handle = ctx
+        .user_space()
+        .with_filename(path_addr, MAX_FILENAME_LEN, |path| {
+            debug!(
+                "dirfd = {}, path = {:?}, flags = {}, mode = {}",
+                dirfd, path, flags, mode
+            );
+            let fs_path = FsPath::from_fd_at(dirfd, path, EmptyPathStr::Reject)?;
 
-    let file_handle = {
-        let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dirfd, path.as_ref(), EmptyPathStr::Reject)?;
+            let fs_ref = ctx.thread_local.borrow_fs();
+            let mask_mode = mode & !fs_ref.umask().get();
 
-        let fs_ref = ctx.thread_local.borrow_fs();
-        let mask_mode = mode & !fs_ref.umask().get();
-
-        let path_resolver = fs_ref.resolver().read();
-        do_open(
-            &path_resolver,
-            &fs_path,
-            flags,
-            InodeMode::from_bits_truncate(mask_mode),
-            policy,
-        )
-        .map_err(|err| match err.error() {
-            Errno::EINTR => Error::new(Errno::ERESTARTSYS),
-            _ => err,
-        })?
-    };
+            let path_resolver = fs_ref.resolver().read();
+            do_open(
+                &path_resolver,
+                &fs_path,
+                flags,
+                InodeMode::from_bits_truncate(mask_mode),
+                policy,
+            )
+            .map_err(|err| match err.error() {
+                Errno::EINTR => Error::new(Errno::ERESTARTSYS),
+                _ => err,
+            })
+        })?;
 
     let fd = {
         let file_table = ctx.thread_local.borrow_file_table();

@@ -75,25 +75,24 @@ fn do_faccessat(
     let flags = FaccessatFlags::from_bits(flags)
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid flags"))?;
 
-    let path_name = ctx.user_space().read_cstring(path_ptr, PATH_MAX)?;
-    debug!(
-        "dirfd = {}, path_name = {:?}, mode = {:o}, flags = {:?}",
-        dirfd, path_name, mode, flags
-    );
+    let path = ctx
+        .user_space()
+        .with_filename(path_ptr, PATH_MAX, |path_name| {
+            debug!(
+                "dirfd = {}, path_name = {:?}, mode = {:o}, flags = {:?}",
+                dirfd, path_name, mode, flags
+            );
+            let fs_path =
+                FsPath::from_fd_at(dirfd, path_name, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
-    let path = {
-        let path_name = path_name.to_string_lossy();
-        let fs_path =
-            FsPath::from_fd_at(dirfd, &path_name, EmptyPathStr::AllowIfFlag(flags.bits()))?;
-
-        let fs_ref = ctx.thread_local.borrow_fs();
-        let path_resolver = fs_ref.resolver().read();
-        if flags.contains(FaccessatFlags::AT_SYMLINK_NOFOLLOW) {
-            path_resolver.lookup_no_follow(&fs_path)?
-        } else {
-            path_resolver.lookup(&fs_path)?
-        }
-    };
+            let fs_ref = ctx.thread_local.borrow_fs();
+            let path_resolver = fs_ref.resolver().read();
+            if flags.contains(FaccessatFlags::AT_SYMLINK_NOFOLLOW) {
+                path_resolver.lookup_no_follow(&fs_path)
+            } else {
+                path_resolver.lookup(&fs_path)
+            }
+        })?;
 
     let inode = path.inode();
 

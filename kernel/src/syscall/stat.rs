@@ -50,27 +50,25 @@ pub fn sys_fstatat(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let user_space = ctx.user_space();
-    let filename = user_space.read_cstring(filename_ptr, MAX_FILENAME_LEN)?;
     let flags = StatFlags::from_bits(flags)
         .ok_or_else(|| Error::with_message(Errno::EINVAL, "invalid flags"))?;
-    debug!(
-        "dirfd = {}, filename = {:?}, stat_buf_ptr = 0x{:x}, flags = {:?}",
-        dirfd, filename, stat_buf_ptr, flags
-    );
 
-    let path = {
-        let filename = filename.to_string_lossy();
+    let path = user_space.with_filename(filename_ptr, MAX_FILENAME_LEN, |filename| {
+        debug!(
+            "dirfd = {}, filename = {:?}, stat_buf_ptr = 0x{:x}, flags = {:?}",
+            dirfd, filename, stat_buf_ptr, flags
+        );
         let fs_path =
-            FsPath::from_fd_at(dirfd, &filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+            FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();
         if flags.contains(StatFlags::AT_SYMLINK_NOFOLLOW) {
-            path_resolver.lookup_no_follow(&fs_path)?
+            path_resolver.lookup_no_follow(&fs_path)
         } else {
-            path_resolver.lookup(&fs_path)?
+            path_resolver.lookup(&fs_path)
         }
-    };
+    })?;
 
     let stat = Stat::from(path.metadata()?);
     user_space.write_val(stat_buf_ptr, &stat)?;

@@ -666,6 +666,27 @@ fn check_permission_ids<I: Inode + ?Sized>(
     let metadata = inode.metadata()?;
     let mode = metadata.mode;
 
+    // POSIX grants a permission through exactly one class (owner, group, or
+    // other). Check that class first and only consult capabilities on denial,
+    // matching Linux's `generic_permission()` and avoiding capability/LSM locks
+    // on every path traversal component.
+    let granted_by_mode = if metadata.uid == uid {
+        (!perm.may_read() || mode.is_owner_readable())
+            && (!perm.may_write() || mode.is_owner_writable())
+            && (!perm.may_exec() || mode.is_owner_executable())
+    } else if metadata.gid == gid || posix_thread.credentials().groups().contains(&metadata.gid) {
+        (!perm.may_read() || mode.is_group_readable())
+            && (!perm.may_write() || mode.is_group_writable())
+            && (!perm.may_exec() || mode.is_group_executable())
+    } else {
+        (!perm.may_read() || mode.is_other_readable())
+            && (!perm.may_write() || mode.is_other_writable())
+            && (!perm.may_exec() || mode.is_other_executable())
+    };
+    if granted_by_mode {
+        return Ok(());
+    }
+
     // With DAC_OVERRIDE capability, the user can bypass some permission checks.
     if has_dac_override_capability(task, posix_thread) {
         // Read/write DACs are always overridable.
@@ -688,30 +709,12 @@ fn check_permission_ids<I: Inode + ?Sized>(
                 );
             }
         }
+        if perm.is_empty() {
+            return Ok(());
+        }
     }
 
-    if metadata.uid == uid {
-        if (perm.may_read() && !mode.is_owner_readable())
-            || (perm.may_write() && !mode.is_owner_writable())
-            || (perm.may_exec() && !mode.is_owner_executable())
-        {
-            return_errno_with_message!(Errno::EACCES, "owner permission check failed");
-        }
-    } else if metadata.gid == gid || posix_thread.credentials().groups().contains(&metadata.gid) {
-        if (perm.may_read() && !mode.is_group_readable())
-            || (perm.may_write() && !mode.is_group_writable())
-            || (perm.may_exec() && !mode.is_group_executable())
-        {
-            return_errno_with_message!(Errno::EACCES, "group permission check failed");
-        }
-    } else if (perm.may_read() && !mode.is_other_readable())
-        || (perm.may_write() && !mode.is_other_writable())
-        || (perm.may_exec() && !mode.is_other_executable())
-    {
-        return_errno_with_message!(Errno::EACCES, "other permission check failed");
-    }
-
-    Ok(())
+    return_errno_with_message!(Errno::EACCES, "permission check failed");
 }
 
 fn has_capability(task: &CurrentTask, posix_thread: &PosixThread, cap: CapSet) -> bool {

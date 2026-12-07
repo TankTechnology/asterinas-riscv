@@ -253,6 +253,52 @@ impl<'a> CurrentUserSpace<'a> {
                 )
             })
     }
+
+    /// Reads a path string from user space into a 256-byte stack buffer when it
+    /// fits and is valid UTF-8, falling back to [`Self::read_cstring`] only for
+    /// longer or non-UTF-8 strings.
+    pub fn with_filename<R>(
+        &self,
+        vaddr: Vaddr,
+        max_len: usize,
+        f: impl FnOnce(&str) -> Result<R>,
+    ) -> Result<R> {
+        const STACK_PATH_BUF_LEN: usize = 256;
+        if max_len > 0 {
+            check_vaddr_lowerbound(vaddr)?;
+        }
+
+        let userspace_max_len = VMAR_CAP_ADDR.saturating_sub(vaddr).min(max_len);
+        let mut stack_buf = [0u8; STACK_PATH_BUF_LEN];
+        let stack_limit = STACK_PATH_BUF_LEN.min(userspace_max_len);
+        let mut user_reader = self.reader(vaddr, stack_limit)?;
+        if let Some(len) =
+            crate::util::read_cstring_into(&mut user_reader, &mut stack_buf, stack_limit)?
+        {
+            if let Ok(path_str) = core::str::from_utf8(&stack_buf[..len - 1]) {
+                return f(path_str);
+            }
+            let lossy = String::from_utf8_lossy(&stack_buf[..len - 1]);
+            return f(lossy.as_ref());
+        }
+        if userspace_max_len <= STACK_PATH_BUF_LEN {
+            return Err(if userspace_max_len == max_len {
+                Error::with_message(
+                    Errno::ENAMETOOLONG,
+                    "the C string does not end before reaching the maximum length",
+                )
+            } else {
+                Error::with_message(
+                    Errno::EFAULT,
+                    "the C string does not end before reaching the maximum userspace virtual address",
+                )
+            });
+        }
+
+        let cstr = self.read_cstring(vaddr, max_len)?;
+        let lossy = cstr.to_string_lossy();
+        f(lossy.as_ref())
+    }
 }
 
 impl VmIo for CurrentUserSpace<'_> {
