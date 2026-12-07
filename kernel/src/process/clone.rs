@@ -394,6 +394,10 @@ impl CloneFlags {
             | CloneFlags::CLONE_NEWCGROUP
             | CloneFlags::CLONE_NEWNS
             | CloneFlags::CLONE_NEWUTS
+            | CloneFlags::CLONE_NEWIPC
+            | CloneFlags::CLONE_NEWUSER
+            | CloneFlags::CLONE_NEWPID
+            | CloneFlags::CLONE_NEWNET
             | CloneFlags::CLONE_PARENT;
         let unsupported_flags = *self - supported_flags;
         if !unsupported_flags.is_empty() {

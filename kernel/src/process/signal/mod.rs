@@ -179,7 +179,7 @@ pub fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
 
                 match sig_default_action {
                     SigDefaultAction::Core | SigDefaultAction::Term => {
-                        warn!(
+                        debug!(
                             "PID {}: terminating on signal {}",
                             ctx.process.pid(),
                             sig_num.sig_name()

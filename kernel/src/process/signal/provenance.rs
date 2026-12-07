@@ -33,7 +33,7 @@ pub(crate) fn trace_user_process_enqueue(
 
     let target_main_thread = target.main_thread();
     let target_thread = target_main_thread.as_posix_thread().unwrap();
-    warn!(
+    debug!(
         "A_SIGKILL_PROVENANCE stage=enqueue sender={}/{} target={}/{} origin=user callpoint={} route={}",
         ctx.process.pid(),
         ctx.posix_thread.tid(),
@@ -55,7 +55,7 @@ pub(crate) fn trace_user_thread_enqueue(
         return;
     }
 
-    warn!(
+    debug!(
         "A_SIGKILL_PROVENANCE stage=enqueue sender={}/{} target={}/{} origin=user callpoint={} route={}",
         ctx.process.pid(),
         ctx.posix_thread.tid(),
@@ -73,7 +73,7 @@ pub(crate) fn trace_kernel_process_enqueue(
 ) {
     let target_main_thread = target.main_thread();
     let target_thread = target_main_thread.as_posix_thread().unwrap();
-    warn!(
+    debug!(
         "A_SIGKILL_PROVENANCE stage=enqueue sender={}/{} target={}/{} origin=kernel reason={} route=process",
         sender.process().pid(),
         sender.tid(),
@@ -95,11 +95,7 @@ pub(crate) fn trace_kernel_thread_enqueue(
     let message = format_args!(
         "A_SIGKILL_PROVENANCE stage=enqueue sender={sender_pid}/{sender_tid} target={target_pid}/{target_tid} origin=kernel reason={reason} route=thread"
     );
-    if matches!(reason, "exit-group-sibling" | "execve-sibling") {
-        debug!("{message}");
-    } else {
-        warn!("{message}");
-    }
+    debug!("{message}");
 }
 
 pub(crate) fn trace_delivery(sig_num: SigNum, ctx: &Context) {
@@ -107,7 +103,7 @@ pub(crate) fn trace_delivery(sig_num: SigNum, ctx: &Context) {
         return;
     }
 
-    info!(
+    debug!(
         "A_SIGKILL_PROVENANCE stage=delivery target={}/{} origin=pending-signal",
         ctx.process.pid(),
         ctx.posix_thread.tid(),
