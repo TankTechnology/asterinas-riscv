@@ -48,8 +48,7 @@ pub fn sys_statx(
             dirfd, filename, flags, mask, statx_buf_ptr,
         );
         // TODO: We can retrieve the metadata from `FileLike`. See `sys_fstat` as an example.
-        let fs_path =
-            FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+        let fs_path = FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();

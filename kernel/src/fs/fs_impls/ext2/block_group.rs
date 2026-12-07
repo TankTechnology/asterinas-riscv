@@ -127,8 +127,10 @@ impl BlockGroup {
         // allocation state is first consulted (`ensure_bitmaps_loaded`).
         let block_capacity = (last_block_no - first_block_no + 1) as u16;
         let inode_capacity = nr_inodes_in_group as u16;
-        let block_bitmap = IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), block_capacity);
-        let inode_bitmap = IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), inode_capacity);
+        let block_bitmap =
+            IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), block_capacity);
+        let inode_bitmap =
+            IdBitmap::from_buf(vec![0u8; BLOCK_SIZE].into_boxed_slice(), inode_capacity);
 
         // Create `PageCache` for inode table backed by `InodeTableBackend`.
         let raw_inodes_size = (nr_inodes_per_group as usize) * inode_size;

@@ -58,8 +58,7 @@ pub fn sys_fstatat(
             "dirfd = {}, filename = {:?}, stat_buf_ptr = 0x{:x}, flags = {:?}",
             dirfd, filename, stat_buf_ptr, flags
         );
-        let fs_path =
-            FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+        let fs_path = FsPath::from_fd_at(dirfd, filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();
