@@ -73,7 +73,9 @@ preflight() {
         [ -c "$node" ] && input_nodes=$((input_nodes + 1))
     done
     framebuffer=0
-    [ -c /dev/fb0 ] && framebuffer=1
+    if [ -c /dev/fb0 ] || [ -c /dev/dri/card0 ]; then
+        framebuffer=1
+    fi
     set -- $(input_identity)
     usb_inputs=${1:-0}
     usb_keyboard=${2:-0}
@@ -86,7 +88,9 @@ preflight() {
     for xorg_pid in $(pgrep -x Xorg 2>/dev/null); do
         for xorg_fd in /proc/$xorg_pid/fd/*; do
             xorg_target=$(readlink "$xorg_fd" 2>/dev/null || true)
-            [ "$xorg_target" = /dev/fb0 ] && [ -S /tmp/.X11-unix/X0 ] && xorg=1
+            case "$xorg_target" in
+                /dev/fb0 | /dev/dri/card0) [ -S /tmp/.X11-unix/X0 ] && xorg=1 ;;
+            esac
             [ "$xorg_target" = "/dev/input/$keyboard_node" ] && xorg_keyboard=1
             [ "$xorg_target" = "/dev/input/$mouse_node" ] && xorg_mouse=1
         done
@@ -223,6 +227,23 @@ start_browser() {
         grep -Fq "Option \"Device\" \"/dev/input/$keyboard_node\"" "$runtime_config" &&
             grep -Fq "Option \"Device\" \"/dev/input/$mouse_node\"" "$runtime_config" || status=126
     fi
+    drm_source_config=/etc/asterinas/display-providers/drm/xorg.conf.d/20-asterinas.conf
+    if [ "$offline_desktop" -eq 1 ]; then
+        drm_source_config=/etc/asterinas/display-providers/drm/xorg.conf.d/20-asterinas-no-input.conf
+    fi
+    if [ "$status" -eq 0 ] && [ -f "$drm_source_config" ]; then
+        drm_runtime_directory=$runtime_provider_root/drm/xorg.conf.d
+        drm_runtime_config=$drm_runtime_directory/20-asterinas.conf
+        /usr/bin/mkdir -p "$drm_runtime_directory" || status=126
+        if [ "$status" -eq 0 ] && [ "$offline_desktop" -eq 1 ]; then
+            /usr/bin/cp "$drm_source_config" "$drm_runtime_config" || status=126
+        elif [ "$status" -eq 0 ]; then
+            /usr/bin/sed \
+                -e '/Identifier "Asterinas keyboard"/,/EndSection/ s#Option "Device" "[^"]*"#Option "Device" "/dev/input/'"$keyboard_node"'"#' \
+                -e '/Identifier "Asterinas pointer"/,/EndSection/ s#Option "Device" "[^"]*"#Option "Device" "/dev/input/'"$mouse_node"'"#' \
+                "$drm_source_config" >"$drm_runtime_config" || status=126
+        fi
+    fi
     if [ "$status" -eq 0 ]; then
         systemctl_bounded set-environment \
             ASTERINAS_DISPLAY_PROVIDER_ROOT="$runtime_provider_root" \
@@ -296,14 +317,16 @@ startup_ready_once() {
     systemctl_bounded is-active --quiet asterinas-debug-console.service \
         >/dev/null 2>&1 || return 1
     readiness_reason=framebuffer
-    [ -c /dev/fb0 ] || return 1
+    [ -c /dev/fb0 ] || [ -c /dev/dri/card0 ] || return 1
     readiness_reason=x11-socket
     [ -S /tmp/.X11-unix/X0 ] || return 1
     readiness_reason=xorg-fbdev
     xorg_ready=0
     for xorg_pid in $(pgrep -x Xorg 2>/dev/null); do
         for xorg_fd in /proc/$xorg_pid/fd/*; do
-            [ "$(readlink "$xorg_fd" 2>/dev/null || true)" = /dev/fb0 ] && xorg_ready=1
+            case "$(readlink "$xorg_fd" 2>/dev/null || true)" in
+                /dev/fb0 | /dev/dri/card0) xorg_ready=1 ;;
+            esac
         done
     done
     [ "$xorg_ready" -eq 1 ] || return 1

@@ -126,6 +126,8 @@ const DRM_CAP_DUMB_BUFFER: u64 = 1;
 const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 3;
 const DRM_CAP_DUMB_PREFER_SHADOW: u64 = 4;
 const DRM_CAP_PRIME: u64 = 5;
+const DRM_CAP_CURSOR_WIDTH: u64 = 8;
+const DRM_CAP_CURSOR_HEIGHT: u64 = 9;
 
 /// `DRM_PRIME_CAP_*`: which directions of buffer sharing this device offers.
 ///
@@ -409,6 +411,10 @@ pub(super) fn driver_name() -> &'static str {
 }
 
 pub(super) fn firmware_snapshot_line() -> Option<String> {
+    #[cfg(target_arch = "riscv64")]
+    if let Some(line) = eic7700::native_snapshot_line() {
+        return Some(line);
+    }
     backend::firmware_snapshot_line()
 }
 
@@ -423,39 +429,47 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
             name,
             connector_type: DRM_MODE_CONNECTOR_VIRTUAL,
         },
-        DisplaySource::Firmware(framebuffer) => DisplayDevice {
-            scanout: {
+        DisplaySource::Firmware(framebuffer) => {
+            let (scanout, cursor): (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>) = {
                 #[cfg(target_arch = "riscv64")]
                 if eic7700::native_scanout_requested() {
-                    let native = eic7700::Eic7700Scanout::new(&framebuffer).and_then(|native| {
+                    let native = eic7700::native_backend(&framebuffer).and_then(|native| {
                         prepare_native_pool()?;
                         Ok(native)
                     });
                     match native {
-                        Ok(native) => Arc::new(native) as Arc<dyn ScanoutBackend>,
+                        Ok(native) => (
+                            Arc::clone(&native) as Arc<dyn ScanoutBackend>,
+                            Some(native as Arc<dyn CursorBackend>),
+                        ),
                         Err(error) => {
                             ostd::warn!("ASTERINAS_DC_NATIVE fallback=firmware error={error:?}");
-                            firmware_backend(framebuffer)?
+                            (firmware_backend(framebuffer)?, None)
                         }
                     }
                 } else {
-                    firmware_backend(framebuffer)?
+                    (firmware_backend(framebuffer)?, None)
                 }
                 #[cfg(not(target_arch = "riscv64"))]
-                firmware_backend(framebuffer)?
-            },
-            // The firmware backend owns no display hardware, so it cannot
-            // place a cursor. `None` is what makes the driver refuse cursor
-            // requests outright, which is the answer that lets a client draw
-            // the pointer itself instead of waiting for one that never comes.
-            cursor: None,
-            gpu: None,
-            name,
-            // Not `DRM_MODE_CONNECTOR_VIRTUAL`: there is a real connector here,
-            // firmware is driving it, and this driver has no way to ask what
-            // kind it is. "Unknown" is what the uapi provides for exactly that.
-            connector_type: DRM_MODE_CONNECTOR_UNKNOWN,
-        },
+                {
+                    (firmware_backend(framebuffer)?, None)
+                }
+            };
+            DisplayDevice {
+                scanout,
+                // The pure firmware copy backend owns no display hardware, so it
+                // reports `None` to let clients draw a software cursor. When the
+                // native EIC7700 DC8000 backend adopts the display, it exposes
+                // the controller's 64x64 hardware cursor overlay.
+                cursor,
+                gpu: None,
+                name,
+                // Not `DRM_MODE_CONNECTOR_VIRTUAL`: there is a real connector here,
+                // firmware is driving it, and this driver has no way to ask what
+                // kind it is. "Unknown" is what the uapi provides for exactly that.
+                connector_type: DRM_MODE_CONNECTOR_UNKNOWN,
+            }
+        }
     })
 }
 
@@ -2694,6 +2708,9 @@ impl PerOpenFileOps for DriHandle {
                     DRM_CAP_DUMB_PREFERRED_DEPTH => 24,
                     DRM_CAP_DUMB_PREFER_SHADOW => 0,
                     DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
+                    DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => {
+                        u64::from(cursor::MAX_CURSOR_SIZE)
+                    }
                     _ => {
                         return_errno_with_message!(Errno::EINVAL, "unsupported DRM capability")
                     }

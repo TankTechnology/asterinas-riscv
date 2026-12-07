@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! EIC7700 firmware-mode handoff probe and opt-in native primary scanout.
+//! EIC7700 firmware-mode handoff probe, zero-copy primary scanout, and DC8000
+//! hardware cursor overlay.
 //!
-//! The firmware framebuffer works without owning the display controller. Before
-//! a native scanout backend can replace its copy loop, a selected boot needs to
-//! establish which physical address, stride, and mode the controller actually
-//! scans, and whether the DRM dumb-buffer pool is DMA-reachable. This module
-//! reads those registers once when `asterinas.dc_probe=1` is on the command
-//! line. The separate `asterinas.dc_native_scanout=1` experiment takes ownership
-//! of only the primary address register after validating the live mode.
+//! Firmware continues to own HDMI link training and display timing while
+//! `asterinas.dc_native_scanout=1` adopts the live 1920x1080 linear mode:
+//! - primary scanout points `PRIMARY_ADDRESS` directly at the 32-bit-bounded
+//!   DRM GEM dumb-buffer pool and flushes only damaged L3 cache lines;
+//! - hardware cursor programs the DC8000 64x64 ARGB8888 cursor overlay
+//!   (`CURSOR_CONFIG`, `CURSOR_ADDRESS`, `CURSOR_LOCATION`) inside the same
+//!   register aperture so pointer motion updates a single MMIO register without
+//!   touching framebuffer memory or L3 cache lines.
 
-use core::ops::Range;
+use core::{hint::spin_loop, ops::Range, time::Duration};
 
 use aster_framebuffer::framebuffer::FrameBuffer;
 use ostd::{
@@ -19,10 +21,15 @@ use ostd::{
     io::IoMem,
     mm::{HasPaddr, VmIoOnce, dma::sync_eic7700_dram_to_device},
 };
+use spin::Once;
 
 use super::{
-    backend::{DamageRect, FirmwareFramebufferBackend, ScanoutBackend, ScanoutBuffer},
-    eic7700_contract::checked_scanout_span,
+    backend::{
+        CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend, ScanoutBackend,
+        ScanoutBuffer, visit_damage_union,
+    },
+    cursor::MAX_CURSOR_SIZE,
+    eic7700_contract::{checked_scanout_span, encode_dc_cursor_registers},
 };
 use crate::{prelude::*, vm::page_cache::Vmo};
 
@@ -30,20 +37,35 @@ const DC_REG_START: usize = 0x502c_1400;
 const DC_REG_SIZE: usize = 0x1400;
 const FULL_HD_FRAME_BYTES: usize = 1920 * 1080 * 4;
 const DMA_CLEAN_CHUNK_BYTES: usize = 256 * 1024;
+
 const PRIMARY_ADDRESS: usize = 0x000;
 const PRIMARY_STRIDE: usize = 0x008;
-const PRIMARY_CONFIG: usize = 0x118;
 const DISPLAY_H: usize = 0x030;
 const DISPLAY_V: usize = 0x040;
+const CURSOR_CONFIG: usize = 0x068;
+const CURSOR_ADDRESS: usize = 0x06c;
+const CURSOR_LOCATION: usize = 0x070;
+const PRIMARY_CONFIG: usize = 0x118;
+
 const DC_PITCH_ALIGNMENT: usize = 128;
+const CURSOR_ALIGNMENT: usize = 64;
+const FLIP_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
+
 // The firmware handoff observed on the 1920x1080 Megrez desktop. This masks
 // status-only underflow/flip bits below, while failing closed on tile, scale,
 // rotation, swizzle, clear, and format changes we have not validated.
 const MEGREZ_LINEAR_CONFIG: u32 = 0x1800_4011;
-const DC_STATUS_BITS: u32 = (1 << 5) | (1 << 6);
+// Bit 3 disables vblank shadow latching while plane registers are updated;
+// clearing bit 3 arms the shadow commit for the next vblank.
+const PRIMARY_SHADOW_FREEZE_BIT: u32 = 1 << 3;
+const PRIMARY_UNDERFLOW_BIT: u32 = 1 << 5;
+const PRIMARY_FLIP_IN_PROGRESS_BIT: u32 = 1 << 6;
+const DC_STATUS_BITS: u32 = PRIMARY_UNDERFLOW_BIT | PRIMARY_FLIP_IN_PROGRESS_BIT;
 
-/// The first native display stage adopts firmware's mode and only changes the
-/// primary plane address. It must be explicitly selected for a recovery boot.
+static NATIVE_BACKEND: Once<Arc<Eic7700Scanout>> = Once::new();
+
+/// The native display stage adopts firmware's mode and takes ownership of the
+/// primary plane address and hardware cursor registers when requested.
 pub(super) fn native_scanout_requested() -> bool {
     boot_info()
         .kernel_cmdline
@@ -51,15 +73,68 @@ pub(super) fn native_scanout_requested() -> bool {
         .any(|word| word == "asterinas.dc_native_scanout=1")
 }
 
-struct NativeState {
-    displayed: Option<ScanoutBuffer>,
-    presents: u64,
-    dirties: u64,
-    clean_ns: u64,
+pub(super) fn native_backend(framebuffer: &FrameBuffer) -> Result<Arc<Eic7700Scanout>> {
+    let backend = Arc::new(Eic7700Scanout::new(framebuffer)?);
+    NATIVE_BACKEND.call_once(|| Arc::clone(&backend));
+    Ok(backend)
 }
 
-/// Experimental fixed-mode DC scanout. Firmware continues to own HDMI and
-/// timing, and its framebuffer remains mapped for a reversible handoff.
+pub(super) fn native_snapshot_line() -> Option<String> {
+    let backend = NATIVE_BACKEND.get()?;
+    let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos()).unwrap_or(u64::MAX);
+    let underflow = u8::from(
+        backend
+            .registers
+            .read_once::<u32>(PRIMARY_CONFIG)
+            .unwrap_or(0)
+            & PRIMARY_UNDERFLOW_BIT
+            != 0,
+    );
+    let state = backend.state.lock();
+    let successes = state.full_count.saturating_add(state.dirty_count);
+    Some(alloc::format!(
+        "at_ns={} phase_profile=0 backend=eic7700_dc successes={} full_count={} full_bytes={} full_total_ns={} dirty_count={} dirty_bytes={} dirty_total_ns={} cursor_updates={} cursor_moves={} cursor_hides={} underflow={}\n",
+        now_ns,
+        successes,
+        state.full_count,
+        state.full_bytes,
+        state.full_total_ns,
+        state.dirty_count,
+        state.dirty_bytes,
+        state.dirty_total_ns,
+        state.cursor_updates,
+        state.cursor_moves,
+        state.cursor_hides,
+        underflow,
+    ))
+}
+
+struct ActiveCursor {
+    resource_id: u32,
+    size: u32,
+    _backing: CursorScanoutBuffer,
+}
+
+struct NativeState {
+    displayed: Option<ScanoutBuffer>,
+    full_count: u64,
+    full_bytes: u64,
+    full_total_ns: u64,
+    dirty_count: u64,
+    dirty_bytes: u64,
+    dirty_total_ns: u64,
+    next_cursor_id: u32,
+    cursor: Option<ActiveCursor>,
+    last_cursor_config: u32,
+    cursor_updates: u64,
+    cursor_moves: u64,
+    cursor_hides: u64,
+}
+
+/// Fixed-mode EIC7700 DC8000 zero-copy scanout and hardware cursor backend.
+///
+/// Firmware continues to own HDMI and timing, and its framebuffer remains
+/// mapped for a reversible handoff on drop.
 pub(super) struct Eic7700Scanout {
     registers: IoMem,
     firmware_address: u32,
@@ -99,7 +174,7 @@ impl Eic7700Scanout {
         };
         let firmware_address = read(PRIMARY_ADDRESS)?;
         let stride = read(PRIMARY_STRIDE)? as usize;
-        let config = read(PRIMARY_CONFIG)?;
+        let config = Self::wait_for_flip_idle_on(&registers)?;
         let display_h = read(DISPLAY_H)?;
         let display_v = read(DISPLAY_V)?;
         let width = u32::try_from(framebuffer.width())
@@ -113,12 +188,15 @@ impl Eic7700Scanout {
             || width.checked_mul(4).map(|v| v as usize) != Some(stride)
             || stride % DC_PITCH_ALIGNMENT != 0
             || config & !DC_STATUS_BITS != MEGREZ_LINEAR_CONFIG
-            || config & (1 << 6) != 0
         {
             return_errno_with_message!(Errno::EINVAL, "firmware DC mode is not safe to adopt");
         }
+        // Ensure the hardware cursor overlay starts hidden before DRM clients attach.
+        registers
+            .write_once(CURSOR_CONFIG, &0u32)
+            .map_err(|_| Error::with_message(Errno::EIO, "DC cursor reset failed"))?;
         ostd::info!(
-            "ASTERINAS_DC_NATIVE ready firmware_addr={:#x} mode={}x{} pitch={} config={:#x}",
+            "ASTERINAS_DC_NATIVE ready firmware_addr={:#x} mode={}x{} pitch={} config={:#x} hw_cursor=64x64",
             firmware_address,
             width,
             height,
@@ -133,28 +211,86 @@ impl Eic7700Scanout {
             mode_pitch: stride,
             state: Mutex::new(NativeState {
                 displayed: None,
-                presents: 0,
-                dirties: 0,
-                clean_ns: 0,
+                full_count: 0,
+                full_bytes: 0,
+                full_total_ns: 0,
+                dirty_count: 0,
+                dirty_bytes: 0,
+                dirty_total_ns: 0,
+                next_cursor_id: 1,
+                cursor: None,
+                last_cursor_config: 0,
+                cursor_updates: 0,
+                cursor_moves: 0,
+                cursor_hides: 0,
             }),
         })
     }
 
-    fn clean_range(range: Range<usize>) -> Result<()> {
+    fn wait_for_flip_idle_on(registers: &IoMem) -> Result<u32> {
+        let deadline = aster_time::read_monotonic_time().saturating_add(FLIP_WAIT_TIMEOUT);
+        loop {
+            let config = registers
+                .read_once::<u32>(PRIMARY_CONFIG)
+                .map_err(|_| Error::with_message(Errno::EIO, "DC config read failed"))?;
+            if config & (PRIMARY_SHADOW_FREEZE_BIT | PRIMARY_FLIP_IN_PROGRESS_BIT) == 0 {
+                return Ok(config);
+            }
+            if aster_time::read_monotonic_time() >= deadline {
+                return_errno_with_message!(Errno::EBUSY, "DC shadow or flip timed out");
+            }
+            spin_loop();
+        }
+    }
+
+    fn commit_primary_address(&self, new_address: u32, old_address: u32) -> Result<()> {
+        let config = Self::wait_for_flip_idle_on(&self.registers)?;
+        let frozen = config | PRIMARY_SHADOW_FREEZE_BIT;
+        let armed = config & !PRIMARY_SHADOW_FREEZE_BIT;
+        self.registers
+            .write_once(PRIMARY_CONFIG, &frozen)
+            .map_err(|_| Error::with_message(Errno::EIO, "DC shadow freeze failed"))?;
+        if let Err(err) = self.registers.write_once(PRIMARY_ADDRESS, &new_address) {
+            let _ = self.registers.write_once(PRIMARY_CONFIG, &armed);
+            return Err(Error::with_message(
+                Errno::EIO,
+                "DC primary address write failed",
+            ))
+            .map_err(|e| {
+                let _ = err;
+                e
+            });
+        }
+        let readback_ok =
+            self.registers.read_once::<u32>(PRIMARY_ADDRESS).ok() == Some(new_address);
+        if !readback_ok {
+            let _ = self.registers.write_once(PRIMARY_ADDRESS, &old_address);
+            let _ = self.registers.write_once(PRIMARY_CONFIG, &armed);
+            return_errno_with_message!(Errno::EIO, "DC address readback failed");
+        }
+        self.registers
+            .write_once(PRIMARY_CONFIG, &armed)
+            .map_err(|_| Error::with_message(Errno::EIO, "DC shadow arm failed"))?;
+        Ok(())
+    }
+
+    fn clean_range(range: Range<usize>) -> Result<u64> {
+        let bytes = u64::try_from(range.len()).unwrap_or(u64::MAX);
         for start in (range.start..range.end).step_by(DMA_CLEAN_CHUNK_BYTES) {
             sync_eic7700_dram_to_device(
                 start..range.end.min(start.saturating_add(DMA_CLEAN_CHUNK_BYTES)),
             )
             .map_err(|_| Error::with_message(Errno::EIO, "DC DMA cache clean failed"))?;
         }
-        Ok(())
+        Ok(bytes)
     }
 
-    fn clean_damage(&self, frame: Range<usize>, damage: &[DamageRect]) -> Result<()> {
+    fn clean_damage(&self, frame: Range<usize>, damage: &[DamageRect]) -> Result<u64> {
         if damage.is_empty() {
             return Self::clean_range(frame);
         }
-        for rect in damage {
+        let mut total_bytes = 0u64;
+        visit_damage_union(damage, |rect| {
             let (x1, y1, x2, y2) = rect.bounds();
             let x_start = (x1 as usize)
                 .checked_mul(4)
@@ -165,15 +301,17 @@ impl Eic7700Scanout {
             if x1 == 0 && x2 == self.mode_width {
                 let start = frame.start + y1 as usize * self.mode_pitch;
                 let end = frame.start + y2 as usize * self.mode_pitch;
-                Self::clean_range(start..end)?;
+                total_bytes = total_bytes.saturating_add(Self::clean_range(start..end)?);
             } else {
                 for y in y1..y2 {
                     let row = frame.start + y as usize * self.mode_pitch;
-                    Self::clean_range(row + x_start..row + x_end)?;
+                    total_bytes =
+                        total_bytes.saturating_add(Self::clean_range(row + x_start..row + x_end)?);
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })?;
+        Ok(total_bytes)
     }
 
     fn submit(&self, buffer: ScanoutBuffer, damage: Option<&[DamageRect]>) -> Result<()> {
@@ -213,52 +351,94 @@ impl Eic7700Scanout {
             .displayed
             .as_ref()
             .is_some_and(|previous| previous.paddr().ok() == Some(address as u64));
-        if was_displayed {
+        let (is_dirty, cleaned_bytes) = if was_displayed {
             match damage {
-                Some(rects) => self.clean_damage(range.clone(), rects)?,
-                None => Self::clean_range(range.clone())?,
+                Some(rects) => (true, self.clean_damage(range, rects)?),
+                None => (false, Self::clean_range(range)?),
             }
         } else {
-            Self::clean_range(range.clone())?;
-        }
+            (false, Self::clean_range(range)?)
+        };
         let cleaned_at = aster_time::read_monotonic_time();
         let old_address = self
             .registers
             .read_once::<u32>(PRIMARY_ADDRESS)
             .map_err(|_| Error::with_message(Errno::EIO, "DC address read failed"))?;
         if old_address != address as u32 {
-            let config = self
-                .registers
-                .read_once::<u32>(PRIMARY_CONFIG)
-                .map_err(|_| Error::with_message(Errno::EIO, "DC config read failed"))?;
-            if config & ((1 << 3) | (1 << 6)) != 0 {
-                return_errno_with_message!(Errno::EBUSY, "DC shadow or flip is active");
-            }
-            self.registers
-                .write_once(PRIMARY_ADDRESS, &(address as u32))
-                .map_err(|_| Error::with_message(Errno::EIO, "DC address write failed"))?;
-            if self.registers.read_once::<u32>(PRIMARY_ADDRESS).ok() != Some(address as u32) {
-                let _ = self.registers.write_once(PRIMARY_ADDRESS, &old_address);
-                return_errno_with_message!(Errno::EIO, "DC address readback failed");
-            }
+            self.commit_primary_address(address as u32, old_address)?;
         }
+        let elapsed_ns =
+            u64::try_from(cleaned_at.saturating_sub(started).as_nanos()).unwrap_or(u64::MAX);
         state.displayed = Some(buffer);
-        state.presents = state.presents.saturating_add(u64::from(damage.is_none()));
-        state.dirties = state.dirties.saturating_add(u64::from(damage.is_some()));
-        state.clean_ns = state.clean_ns.saturating_add(
-            u64::try_from(cleaned_at.saturating_sub(started).as_nanos()).unwrap_or(u64::MAX),
-        );
-        let count = state.presents.saturating_add(state.dirties);
-        if count.is_power_of_two() {
+        if is_dirty {
+            state.dirty_count = state.dirty_count.saturating_add(1);
+            state.dirty_bytes = state.dirty_bytes.saturating_add(cleaned_bytes);
+            state.dirty_total_ns = state.dirty_total_ns.saturating_add(elapsed_ns);
+        } else {
+            state.full_count = state.full_count.saturating_add(1);
+            state.full_bytes = state.full_bytes.saturating_add(cleaned_bytes);
+            state.full_total_ns = state.full_total_ns.saturating_add(elapsed_ns);
+        }
+        let count = state.full_count.saturating_add(state.dirty_count);
+        if count.is_power_of_two() && count <= 64 {
             ostd::info!(
                 "ASTERINAS_DC_NATIVE present_count={} dirty_count={} clean_total_ns={} addr={:#x} underflow={}",
-                state.presents,
-                state.dirties,
-                state.clean_ns,
+                state.full_count,
+                state.dirty_count,
+                state.full_total_ns.saturating_add(state.dirty_total_ns),
                 address,
-                self.registers.read_once::<u32>(PRIMARY_CONFIG).unwrap_or(0) & (1 << 5) != 0,
+                self.registers.read_once::<u32>(PRIMARY_CONFIG).unwrap_or(0)
+                    & PRIMARY_UNDERFLOW_BIT
+                    != 0,
             );
         }
+        Ok(())
+    }
+
+    fn apply_cursor_position(
+        &self,
+        state: &mut NativeState,
+        x: i32,
+        y: i32,
+        size: u32,
+    ) -> Result<()> {
+        match encode_dc_cursor_registers(x, y, size, self.mode_width, self.mode_height) {
+            Some((location, config)) => {
+                self.registers
+                    .write_once(CURSOR_LOCATION, &location)
+                    .map_err(|_| {
+                        Error::with_message(Errno::EIO, "DC cursor location write failed")
+                    })?;
+                if state.last_cursor_config != config {
+                    self.registers
+                        .write_once(CURSOR_CONFIG, &config)
+                        .map_err(|_| {
+                            Error::with_message(Errno::EIO, "DC cursor config write failed")
+                        })?;
+                    state.last_cursor_config = config;
+                }
+            }
+            None => {
+                if state.last_cursor_config != 0 {
+                    self.registers
+                        .write_once(CURSOR_CONFIG, &0u32)
+                        .map_err(|_| {
+                            Error::with_message(Errno::EIO, "DC cursor hide write failed")
+                        })?;
+                    state.last_cursor_config = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn disable_cursor_locked(&self, state: &mut NativeState) -> Result<()> {
+        self.registers
+            .write_once(CURSOR_CONFIG, &0u32)
+            .map_err(|_| Error::with_message(Errno::EIO, "DC cursor disable failed"))?;
+        state.cursor = None;
+        state.last_cursor_config = 0;
+        state.cursor_hides = state.cursor_hides.saturating_add(1);
         Ok(())
     }
 }
@@ -269,7 +449,7 @@ impl ScanoutBackend for Eic7700Scanout {
     }
 
     fn fixed_mode(&self) -> Option<(u32, u32)> {
-        Some(self.dimensions())
+        Some((self.mode_width, self.mode_height))
     }
 
     fn present_framebuffer(&self, buffer: ScanoutBuffer) -> Result<()> {
@@ -281,8 +461,85 @@ impl ScanoutBackend for Eic7700Scanout {
     }
 }
 
+impl CursorBackend for Eic7700Scanout {
+    fn dimensions(&self) -> (u32, u32) {
+        (MAX_CURSOR_SIZE, MAX_CURSOR_SIZE)
+    }
+
+    fn update_cursor(&self, buffer: CursorScanoutBuffer) -> Result<u32> {
+        let (width, height) = buffer.dimensions();
+        if width != height || (width != 32 && width != 64) {
+            return_errno_with_message!(
+                Errno::EINVAL,
+                "DC8000 hardware cursor requires 32x32 or 64x64 image"
+            );
+        }
+        let required_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| Error::with_message(Errno::EINVAL, "cursor byte size overflows"))?;
+        if buffer.size_bytes() < required_bytes {
+            return_errno_with_message!(Errno::EINVAL, "cursor buffer smaller than image");
+        }
+        let addr = usize::try_from(buffer.paddr()?)
+            .map_err(|_| Error::with_message(Errno::EINVAL, "cursor physical address overflows"))?;
+        let end = addr
+            .checked_add(required_bytes)
+            .ok_or_else(|| Error::with_message(Errno::EINVAL, "cursor physical span overflows"))?;
+        if addr == 0 || addr % CURSOR_ALIGNMENT != 0 || end > (1usize << 32) {
+            return_errno_with_message!(Errno::EINVAL, "cursor buffer outside DC 32-bit DMA window");
+        }
+
+        Self::clean_range(addr..end)?;
+
+        let (x, y) = buffer.position();
+        let mut state = self.state.lock();
+        let resource_id = state.next_cursor_id;
+        state.next_cursor_id = state.next_cursor_id.wrapping_add(1).max(1);
+
+        self.registers
+            .write_once(CURSOR_ADDRESS, &(addr as u32))
+            .map_err(|_| Error::with_message(Errno::EIO, "DC cursor address write failed"))?;
+        // Force config write after changing CURSOR_ADDRESS so DC8000 latches the new sprite.
+        state.last_cursor_config = 0;
+        self.apply_cursor_position(&mut state, x, y, width)?;
+        state.cursor = Some(ActiveCursor {
+            resource_id,
+            size: width,
+            _backing: buffer,
+        });
+        state.cursor_updates = state.cursor_updates.saturating_add(1);
+        Ok(resource_id)
+    }
+
+    fn move_cursor(&self, x: i32, y: i32) -> Result<()> {
+        let mut state = self.state.lock();
+        let Some(size) = state.cursor.as_ref().map(|c| c.size) else {
+            return Ok(());
+        };
+        self.apply_cursor_position(&mut state, x, y, size)?;
+        state.cursor_moves = state.cursor_moves.saturating_add(1);
+        Ok(())
+    }
+
+    fn hide_cursor(&self, _x: i32, _y: i32) -> Result<()> {
+        let mut state = self.state.lock();
+        self.disable_cursor_locked(&mut state)
+    }
+
+    fn clear_cursor(&self, resource_id: u32, _x: i32, _y: i32) -> Result<bool> {
+        let mut state = self.state.lock();
+        if state.cursor.as_ref().map(|c| c.resource_id) != Some(resource_id) {
+            return Ok(false);
+        }
+        self.disable_cursor_locked(&mut state)?;
+        Ok(true)
+    }
+}
+
 impl Drop for Eic7700Scanout {
     fn drop(&mut self) {
+        let _ = self.registers.write_once(CURSOR_CONFIG, &0u32);
         if self
             .registers
             .write_once(PRIMARY_ADDRESS, &self.firmware_address)
@@ -364,7 +621,7 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
     if FULL_HD_FRAME_BYTES > pool.size() {
         ostd::warn!("ASTERINAS_DC_DMA_PROBE skipped=pool_too_small");
         return;
-    }
+    };
 
     let started = aster_time::read_monotonic_time();
     let clean_result = (pool_addr..end)

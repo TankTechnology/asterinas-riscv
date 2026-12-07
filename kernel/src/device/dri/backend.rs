@@ -156,6 +156,26 @@ impl CursorScanoutBuffer {
             y: position.y,
         }
     }
+
+    pub(super) fn paddr(&self) -> Result<u64> {
+        self.source
+            .paddr()
+            .and_then(|base| base.checked_add(self.source_offset_bytes))
+            .map(|address| address as u64)
+            .ok_or_else(|| Error::with_message(Errno::ENOMEM, "cursor backing is not contiguous"))
+    }
+
+    pub(super) fn size_bytes(&self) -> usize {
+        self.size_bytes as usize
+    }
+
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(super) fn position(&self) -> (i32, i32) {
+        (self.x, self.y)
+    }
 }
 
 /// A rectangle of a framebuffer that changed, in pixels.
@@ -186,7 +206,7 @@ impl DamageRect {
 /// Rectangles are split into bands at clip edges. Within each band, merge
 /// horizontal spans so overlapping clips cannot copy the same pixels twice.
 /// Working storage grows with the clip count, independent of the mode.
-fn visit_damage_union(
+pub(super) fn visit_damage_union(
     damage: &[DamageRect],
     mut visit: impl FnMut(DamageRect) -> Result<()>,
 ) -> Result<()> {
@@ -468,16 +488,7 @@ impl CursorBackend for GpuDevice {
     }
 
     fn update_cursor(&self, buffer: CursorScanoutBuffer) -> Result<u32> {
-        let addr = {
-            let (source, offset) = (&buffer.source, buffer.source_offset_bytes);
-            source
-                .paddr()
-                .and_then(|base| base.checked_add(offset))
-                .map(|address| address as u64)
-                .ok_or_else(|| {
-                    Error::with_message(Errno::ENOMEM, "cursor backing is not contiguous")
-                })?
-        };
+        let addr = buffer.paddr()?;
         GpuDevice::update_cursor(
             self,
             addr,
