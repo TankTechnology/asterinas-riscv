@@ -7,9 +7,9 @@ use ostd::{
     arch::{boot::DEVICE_TREE, read_tsc, tsc_freq},
     io::IoMem,
     mm::{
-        HasPaddr, HasSize, Infallible, PAGE_SIZE, VmReader, VmWriter,
+        HasPaddr, HasSize, PAGE_SIZE,
         dma::{DmaCoherent, DmaWindow},
-        io::{VmIo, VmIoOnce, util::HasVmReaderWriter},
+        io::{VmIo, VmIoOnce},
     },
 };
 
@@ -447,24 +447,18 @@ impl MmioHost {
         self.sdma.is_some()
     }
 
-    pub(crate) fn sdma_reader(&self, len: usize) -> Result<VmReader<'_, Infallible>, HostError> {
+    pub(crate) fn read_sdma_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), HostError> {
         let sdma = self.sdma.as_ref().ok_or(HostError::Unsupported)?;
-        if len > sdma.memory.size() {
-            return Err(HostError::Unsupported);
-        }
-        let mut reader = sdma.memory.reader();
-        reader.limit(len);
-        Ok(reader)
+        sdma.memory
+            .read_bytes(offset, dst)
+            .map_err(|_| HostError::Dma)
     }
 
-    pub(crate) fn sdma_writer(&self, len: usize) -> Result<VmWriter<'_, Infallible>, HostError> {
+    pub(crate) fn write_sdma_bytes(&self, offset: usize, src: &[u8]) -> Result<(), HostError> {
         let sdma = self.sdma.as_ref().ok_or(HostError::Unsupported)?;
-        if len > sdma.memory.size() {
-            return Err(HostError::Unsupported);
-        }
-        let mut writer = sdma.memory.writer();
-        writer.limit(len);
-        Ok(writer)
+        sdma.memory
+            .write_bytes(offset, src)
+            .map_err(|_| HostError::Dma)
     }
 
     pub(crate) fn run_sdma_command(

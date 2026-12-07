@@ -16,10 +16,7 @@ use aster_block::{
     bio::{BioEnqueueError, BioSegment, BioStatus, BioType, SubmittedBio, bio_segment_pool_init},
 };
 use device_id::{DeviceId, MinorId};
-use ostd::{
-    mm::{FallibleVmRead, FallibleVmWrite, io::util::HasVmReaderWriter},
-    sync::{Mutex, SpinLock},
-};
+use ostd::sync::{Mutex, SpinLock};
 
 use crate::{
     MMC_BLOCK_MAJOR_ID, MMC_LAYOUT_32G, MMC_WRITE_PARTITION2, MMC_WRITE_PARTITION3,
@@ -377,28 +374,32 @@ impl MegrezMmcBlock {
             if host.run_sdma_command(command, filled).is_err() {
                 return false;
             }
-            let Ok(mut sdma_reader) = host.sdma_reader(filled) else {
-                return false;
-            };
+            // Stage through a 4 KiB L1-cached stack buffer instead of copying
+            // directly from the `PBMT_NC` SDMA alias to a `PBMT_NC`
+            // `BioSegmentPool` alias: interleaved NC loads and NC stores flush
+            // the SiFive P550 write-combining buffer on every 8-byte word.
+            let mut stage = [0u8; 4096];
+            let mut sdma_pos = 0;
             for &(index, offset, length) in chunks {
                 let segment = &segments[index];
-                if offset == 0 && length == segment.nbytes() {
-                    if segment.write_from_device_reader(&mut sdma_reader).is_err() {
+                let mut done = 0;
+                while done < length {
+                    let step = (length - done).min(stage.len());
+                    if host
+                        .read_sdma_bytes(sdma_pos + done, &mut stage[..step])
+                        .is_err()
+                    {
                         return false;
                     }
-                } else {
-                    if segment.write_from_device(offset, &[]).is_err() {
+                    if segment
+                        .write_from_device(offset + done, &stage[..step])
+                        .is_err()
+                    {
                         return false;
                     }
-                    let Ok(mut writer) = segment.inner_dma_slice().writer() else {
-                        return false;
-                    };
-                    writer.skip(offset).limit(length);
-                    let mut fallible_writer = writer.to_fallible();
-                    if sdma_reader.read_fallible(&mut fallible_writer) != Ok(length) {
-                        return false;
-                    }
+                    done += step;
                 }
+                sdma_pos += length;
             }
             *lba += block_count as u64;
             return true;
@@ -565,22 +566,28 @@ impl MegrezMmcBlock {
 
         if host.has_sdma() {
             let block_count = filled / SECTOR_SIZE;
-            let Ok(mut sdma_writer) = host.sdma_writer(filled) else {
-                return false;
-            };
+            let mut stage = [0u8; 4096];
+            let mut sdma_pos = 0;
             for &(index, offset, length) in chunks {
                 let segment = &segments[index];
-                if segment.read_for_device(offset, &mut []).is_err() {
-                    return false;
+                let mut done = 0;
+                while done < length {
+                    let step = (length - done).min(stage.len());
+                    if segment
+                        .read_for_device(offset + done, &mut stage[..step])
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    if host
+                        .write_sdma_bytes(sdma_pos + done, &stage[..step])
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    done += step;
                 }
-                let Ok(mut reader) = segment.inner_dma_slice().reader() else {
-                    return false;
-                };
-                reader.skip(offset).limit(length);
-                let mut fallible_reader = reader.to_fallible();
-                if sdma_writer.write_fallible(&mut fallible_reader) != Ok(length) {
-                    return false;
-                }
+                sdma_pos += length;
             }
             let command = Command::write_multiple_blocks(*lba as u32, block_count as u16);
             if host.run_sdma_command(command, filled).is_err() {
