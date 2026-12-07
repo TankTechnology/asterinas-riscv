@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::any::Any;
-
 use aster_systree::{SysAttr, SysStr};
 
 use super::{
@@ -152,7 +150,15 @@ impl Pollable for ProcsFile {
     }
 }
 
-impl PerOpenFileOps for ProcsFile {}
+impl PerOpenFileOps for ProcsFile {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+}
 
 /// The canonical events attribute, including its removal state.
 ///

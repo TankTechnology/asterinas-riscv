@@ -25,7 +25,7 @@ use crate::{
     },
     ipc::{IpcNamespace, posix_queue::Queue},
     prelude::*,
-    process::{Gid, Uid, posix_thread::AsThreadLocal},
+    process::{Gid, Uid},
     time::clocks::RealTimeCoarseClock,
 };
 
@@ -50,7 +50,7 @@ impl MqueueFs {
         let ipc_ns = Task::current()
             .and_then(|task| {
                 task.as_thread_local()
-                    .and_then(|tl| tl.borrow_ns_proxy().map(|ns| ns.ipc_ns().clone()))
+                    .map(|tl| tl.borrow_ns_proxy().unwrap().ipc_ns().clone())
             })
             .unwrap_or_else(|| IpcNamespace::get_init_singleton().clone());
         Arc::new_cyclic(|weak_fs| Self {
