@@ -77,18 +77,59 @@ pub(super) fn init(io_mem_builder: &IoMemAllocatorBuilder) {
 }
 
 pub(super) fn sync_to_device(range: Range<Paddr>) -> Result<()> {
-    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?.lock();
     let lines = checked_cache_line_range(range).ok_or(Error::InvalidArgs)?;
+    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?.lock();
 
+    // Order all prior cacheable DRAM stores before submitting flush commands to
+    // the SiFive ccache MMIO aperture (PMA Strongly-Ordered I/O preserves
+    // store order across consecutive `FLUSH64` writes, matching Linux's
+    // `drivers/cache/sifive_ccache.c:ccache_flush64_range`).
+    crate::arch::device::io_mem::fence();
     for line in lines.step_by(CACHE_LINE_SIZE) {
         // SAFETY: Initialization reserves the documented 64-bit EIC7700 L3 flush
         // register. Each submitted value is a checked, aligned Die 0 DRAM address.
         unsafe { flush_register.write_once(0, &(line as u64)) };
-
-        // The controller consumes one address at a time. Order every submission
-        // before reusing its command register for the next cache line.
-        crate::arch::device::io_mem::fence();
     }
+    crate::arch::device::io_mem::fence();
+
+    Ok(())
+}
+
+pub(super) fn sync_rect_to_device(
+    first_row_start: Paddr,
+    pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<()> {
+    if rows == 0 || row_bytes == 0 || row_bytes > pitch {
+        return Err(Error::InvalidArgs);
+    }
+    let last_row_offset = rows
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(pitch))
+        .ok_or(Error::InvalidArgs)?;
+    let last_row_start = first_row_start
+        .checked_add(last_row_offset)
+        .ok_or(Error::InvalidArgs)?;
+    let last_row_end = last_row_start
+        .checked_add(row_bytes)
+        .ok_or(Error::InvalidArgs)?;
+    // Validate that the entire span from first row to last row lies within Die 0 DRAM.
+    let _ = checked_cache_line_range(first_row_start..last_row_end).ok_or(Error::InvalidArgs)?;
+
+    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?.lock();
+    crate::arch::device::io_mem::fence();
+    for row_idx in 0..rows {
+        let row_addr = first_row_start + row_idx * pitch;
+        let line_start = row_addr & !(CACHE_LINE_SIZE - 1);
+        let line_end = (row_addr + row_bytes + (CACHE_LINE_SIZE - 1)) & !(CACHE_LINE_SIZE - 1);
+        for line in (line_start..line_end).step_by(CACHE_LINE_SIZE) {
+            // SAFETY: Every row lies within the validated `[first_row_start, last_row_end)`
+            // Die 0 DRAM interval, and `line` is 64-byte aligned.
+            unsafe { flush_register.write_once(0, &(line as u64)) };
+        }
+    }
+    crate::arch::device::io_mem::fence();
 
     Ok(())
 }

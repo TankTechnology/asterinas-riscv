@@ -70,6 +70,15 @@ pub(crate) fn sync_eic7700_dram_to_device(physical_range: Range<Paddr>) -> Resul
     eic7700_cache::sync_to_device(physical_range)
 }
 
+pub(crate) fn sync_eic7700_dram_rect_to_device(
+    first_row_start: Paddr,
+    pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<()> {
+    eic7700_cache::sync_rect_to_device(first_row_start, pitch, row_bytes, rows)
+}
+
 pub(crate) fn has_uncached_dram_alias() -> bool {
     eic7700_cache::has_uncached_dram_alias()
 }

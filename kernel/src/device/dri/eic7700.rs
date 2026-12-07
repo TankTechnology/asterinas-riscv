@@ -19,7 +19,10 @@ use ostd::{
     arch::boot::DEVICE_TREE,
     boot::boot_info,
     io::IoMem,
-    mm::{HasPaddr, VmIoOnce, dma::sync_eic7700_dram_to_device},
+    mm::{
+        HasPaddr, VmIoOnce,
+        dma::{sync_eic7700_dram_rect_to_device, sync_eic7700_dram_to_device},
+    },
 };
 use spin::Once;
 
@@ -37,6 +40,7 @@ const DC_REG_START: usize = 0x502c_1400;
 const DC_REG_SIZE: usize = 0x1400;
 const FULL_HD_FRAME_BYTES: usize = 1920 * 1080 * 4;
 const DMA_CLEAN_CHUNK_BYTES: usize = 256 * 1024;
+const DMA_CLEAN_RECT_MAX_ROWS: u32 = 64;
 
 const PRIMARY_ADDRESS: usize = 0x000;
 const PRIMARY_STRIDE: usize = 0x008;
@@ -303,10 +307,21 @@ impl Eic7700Scanout {
                 let end = frame.start + y2 as usize * self.mode_pitch;
                 total_bytes = total_bytes.saturating_add(Self::clean_range(start..end)?);
             } else {
-                for y in y1..y2 {
-                    let row = frame.start + y as usize * self.mode_pitch;
-                    total_bytes =
-                        total_bytes.saturating_add(Self::clean_range(row + x_start..row + x_end)?);
+                let row_bytes = x_end - x_start;
+                let mut y = y1;
+                while y < y2 {
+                    let rows = (y2 - y).min(DMA_CLEAN_RECT_MAX_ROWS);
+                    let first_row = frame.start + y as usize * self.mode_pitch + x_start;
+                    sync_eic7700_dram_rect_to_device(
+                        first_row,
+                        self.mode_pitch,
+                        row_bytes,
+                        rows as usize,
+                    )
+                    .map_err(|_| Error::with_message(Errno::EIO, "DC 2D DMA cache clean failed"))?;
+                    total_bytes = total_bytes
+                        .saturating_add((row_bytes as u64).saturating_mul(u64::from(rows)));
+                    y += rows;
                 }
             }
             Ok(())

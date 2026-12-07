@@ -48,3 +48,14 @@ pub use usb_kernel_op::UsbKernelOp;
 pub fn sync_eic7700_dram_to_device(physical_range: Range<Paddr>) -> Result<(), Error> {
     crate::arch::mm::sync_eic7700_dram_to_device(physical_range)
 }
+
+/// Cleans a 2D strided rectangle of EIC7700 Die 0 DRAM in one batched L3 flush.
+#[cfg(target_arch = "riscv64")]
+pub fn sync_eic7700_dram_rect_to_device(
+    first_row_start: Paddr,
+    pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<(), Error> {
+    crate::arch::mm::sync_eic7700_dram_rect_to_device(first_row_start, pitch, row_bytes, rows)
+}
