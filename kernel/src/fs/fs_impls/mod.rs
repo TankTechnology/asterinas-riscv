@@ -9,6 +9,7 @@ pub mod configfs;
 pub mod devpts;
 pub mod exfat;
 pub mod ext2;
+pub mod mqueue;
 pub mod overlayfs;
 pub mod procfs;
 pub mod pseudofs;
@@ -25,6 +26,7 @@ pub(super) fn init() {
     ramfs::init();
     tmpfs::init();
     devpts::init();
+    mqueue::init();
     pseudofs::init();
 
     ext2::init();
