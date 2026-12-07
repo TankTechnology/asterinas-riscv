@@ -52,6 +52,7 @@ mod loadavg;
 mod meminfo;
 mod mounts;
 mod net;
+mod pagetypeinfo;
 mod pid;
 mod self_;
 mod stat;
@@ -64,6 +65,7 @@ mod trace;
 mod uptime;
 mod version;
 mod vmstat;
+mod zoneinfo;
 
 pub(super) fn init() {
     crate::fs::vfs::registry::register(&ProcFsType).unwrap();
@@ -212,6 +214,11 @@ impl RootDirOps {
         ("meminfo", InodeType::File, MemInfoFileOps::new_inode),
         ("mounts", InodeType::SymLink, MountsSymOps::new_inode),
         ("net", InodeType::SymLink, NetSymOps::new_inode),
+        (
+            "pagetypeinfo",
+            InodeType::File,
+            pagetypeinfo::PageTypeInfoFileOps::new_inode,
+        ),
         ("self", InodeType::SymLink, SelfSymOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_inode),
         ("sys", InodeType::Dir, SysDirOps::new_inode),
@@ -230,6 +237,11 @@ impl RootDirOps {
         ),
         ("version", InodeType::File, VersionFileOps::new_inode),
         ("vmstat", InodeType::File, vmstat::VmStatFileOps::new_inode),
+        (
+            "zoneinfo",
+            InodeType::File,
+            zoneinfo::ZoneInfoFileOps::new_inode,
+        ),
     ];
 }
 
