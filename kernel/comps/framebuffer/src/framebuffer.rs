@@ -163,12 +163,17 @@ pub(crate) fn init() {
             line_size: config.line_size,
             pixel_format: config.pixel_format,
             cmap: Mutex::new(default_cmap),
-            scanout_access: boot_info()
+            scanout_access: (!boot_info()
                 .kernel_cmdline
                 .split_whitespace()
                 .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "asterinas.scanout_diff=1")
-                .then(|| Arc::new(SpinLock::new(ScanoutAccess::default()))),
+                .any(|arg| {
+                    matches!(
+                        arg,
+                        "asterinas.scanout_diff=0" | "asterinas.scanout_diff=false"
+                    )
+                }))
+            .then(|| Arc::new(SpinLock::new(ScanoutAccess::default()))),
         }
     };
 

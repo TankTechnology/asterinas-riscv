@@ -42,5 +42,5 @@ if test $? -ne 0; then echo "ASTERINAS_BOOTCMD fail=kernel"; exit 1; fi
 # 192.0.2.10 / 192.0.2.1 are RFC 5737 documentation addresses; substitute
 # the board's real address in your local copy (BOARD_IP / BOARD_GW), never
 # in the repository.
-setenv bootargs console=ttyS0 loglevel=warn init=/init asterinas.mmc_write_partition2 asterinas.reboot_after=900 asterinas.panic_reboot=1 asterinas.net=eic7700-rj45,192.0.2.10/24,192.0.2.1 -- --root-init=systemd --debug-console=isolated-root
+setenv bootargs console=ttyS0 loglevel=warn init=/init asterinas.mmc_write_partition2 asterinas.scanout_diff=1 asterinas.reboot_after=900 asterinas.panic_reboot=true asterinas.net=eic7700-rj45,192.0.2.10/24,192.0.2.1 -- --root-init=systemd --debug-console=isolated-root
 booti 0x80200000 0x88300000:${initrd_size} 0x88000000
