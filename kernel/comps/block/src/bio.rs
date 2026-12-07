@@ -14,7 +14,7 @@ use io_util::{
 use ostd::{
     Error,
     mm::{
-        HasSize, Infallible, USegment, VmIo, VmReader, VmWriter,
+        FallibleVmRead, HasSize, Infallible, USegment, VmIo, VmReader, VmWriter,
         dma::DmaStream,
         io::util::{HasVmReaderWriter, VmReaderWriterResult},
     },
@@ -524,8 +524,12 @@ impl BioSegment {
             return Err(Error::InvalidArgs);
         }
 
-        let mut writer = self.inner.dma_slice.writer()?;
-        let copied_len = reader.read(&mut writer);
+        // Dispatch through `FallibleVmRead` (`__memcpy_fallible`) so aligned
+        // kernel buffers copy 32 bytes per iteration with 64-bit `ld`/`sd`
+        // instead of 1-byte `volatile_copy_memory::<u8>` loads over uncached
+        // DMA aliases.
+        let mut writer = self.inner.dma_slice.writer()?.to_fallible();
+        let copied_len = reader.read_fallible(&mut writer).map_err(|(err, _)| err)?;
         debug_assert_eq!(copied_len, self.nbytes());
         Ok(())
     }

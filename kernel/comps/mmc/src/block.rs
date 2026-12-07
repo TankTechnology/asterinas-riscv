@@ -17,7 +17,7 @@ use aster_block::{
 };
 use device_id::{DeviceId, MinorId};
 use ostd::{
-    mm::io::util::HasVmReaderWriter,
+    mm::{FallibleVmRead, FallibleVmWrite, io::util::HasVmReaderWriter},
     sync::{Mutex, SpinLock},
 };
 
@@ -394,7 +394,8 @@ impl MegrezMmcBlock {
                         return false;
                     };
                     writer.skip(offset).limit(length);
-                    if sdma_reader.read(&mut writer) != length {
+                    let mut fallible_writer = writer.to_fallible();
+                    if sdma_reader.read_fallible(&mut fallible_writer) != Ok(length) {
                         return false;
                     }
                 }
@@ -576,7 +577,8 @@ impl MegrezMmcBlock {
                     return false;
                 };
                 reader.skip(offset).limit(length);
-                if sdma_writer.write(&mut reader) != length {
+                let mut fallible_reader = reader.to_fallible();
+                if sdma_writer.write_fallible(&mut fallible_reader) != Ok(length) {
                     return false;
                 }
             }
