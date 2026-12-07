@@ -67,13 +67,8 @@ impl datagram_common::Unbound for UnboundDatagram {
         pollee: &Pollee,
         options: BindOptions,
     ) -> Result<Self::Bound> {
-        let endpoint =
-            get_ephemeral_endpoint(remote_endpoint, &options.net_ns).ok_or_else(|| {
-                Error::with_message(
-                    Errno::EADDRNOTAVAIL,
-                    "no interface has an address for the specified family",
-                )
-            })?;
+        let endpoint = get_ephemeral_endpoint(remote_endpoint, &options.net_ns)
+            .ok_or_else(|| Error::with_message(Errno::ENETUNREACH, "network is unreachable"))?;
         self.bind(&endpoint, pollee, options)
     }
 

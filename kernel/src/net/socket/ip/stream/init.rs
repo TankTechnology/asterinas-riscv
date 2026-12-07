@@ -161,10 +161,7 @@ impl InitStream {
                 Some(ep) => ep,
                 None => {
                     return Err((
-                        Error::with_message(
-                            Errno::EADDRNOTAVAIL,
-                            "no interface has an address for the specified family",
-                        ),
+                        Error::with_message(Errno::ENETUNREACH, "network is unreachable"),
                         self,
                     ));
                 }

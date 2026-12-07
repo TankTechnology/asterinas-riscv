@@ -209,7 +209,7 @@ impl TimerfdFile {
                 // TODO: Currently this flag has no effect since the system time cannot be changed.
                 // Once add the support for modifying the system time, the corresponding logics for
                 // this flag need to be implemented.
-                warn!("TFD_TIMER_CANCEL_ON_SET is not implemented yet and has no effect");
+                debug!("TFD_TIMER_CANCEL_ON_SET is not implemented yet and has no effect");
             }
 
             let timeout = if flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME) {
