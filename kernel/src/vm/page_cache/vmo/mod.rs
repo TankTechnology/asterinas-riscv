@@ -857,6 +857,42 @@ impl Vmo {
             .map(|_| ())
     }
 
+    /// Prefetches a range of page indices `[start_idx, end_idx)` into a
+    /// backend-backed VMO in coalesced batches, skipping chunks whose pages
+    /// are already up to date without taking the VMO page mutex.
+    pub(super) fn prefetch_pages(&self, start_idx: usize, end_idx: usize) -> Result<()> {
+        if !self.has_backend() || PAGECACHE_PROFILE.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let end_idx = end_idx.min(self.size().div_ceil(PAGE_SIZE));
+        if start_idx >= end_idx {
+            return Ok(());
+        }
+
+        let mut chunk_start = start_idx;
+        while chunk_start < end_idx {
+            let chunk_end = (chunk_start + Self::PAGE_BATCH_CAPACITY).min(end_idx);
+            let first_missing = {
+                let guard = disable_preempt();
+                let mut cursor = self.pages.cursor(&guard, chunk_start as u64);
+                let mut missing = None;
+                for idx in chunk_start..chunk_end {
+                    if !cursor.load().is_some_and(|page| page.is_up_to_date()) {
+                        missing = Some(idx);
+                        break;
+                    }
+                    cursor.next();
+                }
+                missing
+            };
+            if let Some(first_missing) = first_missing {
+                self.commit_range_for_fault(first_missing, chunk_end)?;
+            }
+            chunk_start = chunk_end;
+        }
+        Ok(())
+    }
+
     /// Handles a commit error by performing the necessary I/O or initialization.
     ///
     /// Returns the page index and page that were recovered.
@@ -908,6 +944,10 @@ impl<'a> BackedVmo<'a> {
         let mut existing_pages = Vec::new();
         {
             let mut locked_pages = self.vmo.pages.lock();
+            let end_idx = end_idx.min(self.vmo.size().div_ceil(PAGE_SIZE));
+            if start_idx >= end_idx {
+                return Ok(Vec::new());
+            }
             for index in start_idx..end_idx {
                 let mut cursor = locked_pages.cursor_mut(index as u64);
                 let page = if let Some(page) = cursor.load() {

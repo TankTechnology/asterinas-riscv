@@ -3,7 +3,7 @@
 use super::SyscallReturn;
 use crate::{
     fs::file::{
-        InodeType, StatusFlags,
+        FadviseReadaheadMode, InodeHandle, InodeType, StatusFlags,
         file_table::{RawFileDesc, get_file_fast},
     },
     prelude::*,
@@ -47,24 +47,25 @@ pub fn sys_fadvise64(
         raw_fd, offset, len, behavior
     );
 
-    match behavior {
-        FadviseBehavior::Normal => {
-            debug!("POSIX_FADV_NORMAL is ignored");
-        }
-        FadviseBehavior::Random => {
-            debug!("POSIX_FADV_RANDOM is ignored");
-        }
-        FadviseBehavior::Sequential => {
-            debug!("POSIX_FADV_SEQUENTIAL is ignored");
-        }
-        FadviseBehavior::Willneed => {
-            debug!("POSIX_FADV_WILLNEED is ignored");
-        }
-        FadviseBehavior::Dontneed => {
-            debug!("POSIX_FADV_DONTNEED is ignored");
-        }
-        FadviseBehavior::Noreuse => {
-            debug!("POSIX_FADV_NOREUSE is ignored");
+    if let Some(inode_handle) = file
+        .downcast_ref::<InodeHandle>()
+        .filter(|handle| handle.path().inode().type_() == InodeType::File)
+    {
+        match behavior {
+            FadviseBehavior::Normal => {
+                inode_handle.set_fadvise_mode(FadviseReadaheadMode::Normal);
+            }
+            FadviseBehavior::Random => {
+                inode_handle.set_fadvise_mode(FadviseReadaheadMode::Random);
+            }
+            FadviseBehavior::Sequential => {
+                inode_handle.set_fadvise_mode(FadviseReadaheadMode::Sequential);
+            }
+            FadviseBehavior::Willneed => {
+                let count = if len == 0 { usize::MAX } else { len as usize };
+                let _ = inode_handle.advise_willneed(offset as usize, count);
+            }
+            FadviseBehavior::Dontneed | FadviseBehavior::Noreuse => {}
         }
     }
 

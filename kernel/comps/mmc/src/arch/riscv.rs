@@ -7,9 +7,9 @@ use ostd::{
     arch::{boot::DEVICE_TREE, read_tsc, tsc_freq},
     io::IoMem,
     mm::{
-        HasPaddr, HasSize, PAGE_SIZE,
+        HasPaddr, HasSize, Infallible, PAGE_SIZE, VmReader, VmWriter,
         dma::{DmaCoherent, DmaWindow},
-        io::{VmIo, VmIoOnce},
+        io::{VmIo, VmIoOnce, util::HasVmReaderWriter},
     },
 };
 
@@ -42,6 +42,7 @@ const CLOCK_CORE_DIVISOR_MASK: u32 = 0x0fff << 4;
 const CLOCK_CORE_SELECT_416MHZ: u32 = 1;
 const POLL_BUDGET: usize = 1_000_000;
 const SDMA_ATTEMPTS: usize = 4;
+const SDMA_FAST_POLLS: usize = 64;
 const DMA_DEVICE_START: usize = 0x2000_0000;
 const DMA_CPU_START: usize = 0xc000_0000;
 const DMA_WINDOW_SIZE: usize = 0x4000_0000;
@@ -443,6 +444,42 @@ struct SdmaBuffer {
 }
 
 impl MmioHost {
+    pub(crate) const fn has_sdma(&self) -> bool {
+        self.sdma.is_some()
+    }
+
+    pub(crate) fn sdma_reader(&self, len: usize) -> Result<VmReader<'_, Infallible>, HostError> {
+        let sdma = self.sdma.as_ref().ok_or(HostError::Unsupported)?;
+        if len > sdma.memory.size() {
+            return Err(HostError::Unsupported);
+        }
+        let mut reader = sdma.memory.reader();
+        reader.limit(len);
+        Ok(reader)
+    }
+
+    pub(crate) fn sdma_writer(&self, len: usize) -> Result<VmWriter<'_, Infallible>, HostError> {
+        let sdma = self.sdma.as_ref().ok_or(HostError::Unsupported)?;
+        if len > sdma.memory.size() {
+            return Err(HostError::Unsupported);
+        }
+        let mut writer = sdma.memory.writer();
+        writer.limit(len);
+        Ok(writer)
+    }
+
+    pub(crate) fn run_sdma_command(
+        &mut self,
+        command: Command,
+        length: usize,
+    ) -> Result<(), HostError> {
+        let result = self.submit_sdma(command, length);
+        if result.is_err() {
+            self.reset_data_line();
+        }
+        result
+    }
+
     fn enable_sdma(&mut self, window: DmaWindow) -> Result<(), HostError> {
         let capabilities = self.read32(Register::Capabilities.offset())?;
         if !supports_sdma(capabilities) {
@@ -636,10 +673,22 @@ impl MmioHost {
     fn wait_sdma(&self, mut system_address: u64, timeout_ticks: u64) -> Result<(), HostError> {
         // The hardware counter advances even if interrupts are masked.
         let start = read_tsc();
+        let pace_ticks = (tsc_freq() / 1_000_000).max(1);
+        let mut pending_polls = 0usize;
         loop {
             let status = self.read32(Register::InterruptStatus.offset())?;
             match classify_sdma_interrupt(status) {
-                Ok(SdmaInterrupt::Pending) => spin_loop(),
+                Ok(SdmaInterrupt::Pending) => {
+                    pending_polls = pending_polls.saturating_add(1);
+                    if pending_polls <= SDMA_FAST_POLLS {
+                        spin_loop();
+                    } else {
+                        let poll_start = read_tsc();
+                        while read_tsc().wrapping_sub(poll_start) < pace_ticks {
+                            spin_loop();
+                        }
+                    }
+                }
                 Ok(SdmaInterrupt::Complete) => {
                     self.write32(
                         Register::InterruptStatus.offset(),
@@ -651,6 +700,7 @@ impl MmioHost {
                     self.write32(Register::InterruptStatus.offset(), INTERRUPT_DMA)?;
                     system_address = next_sdma_boundary(system_address).ok_or(HostError::Dma)?;
                     self.write_sdma_address(system_address)?;
+                    pending_polls = 0;
                 }
                 Err(error) => {
                     self.write32(Register::InterruptStatus.offset(), status)?;

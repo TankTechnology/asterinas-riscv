@@ -534,6 +534,18 @@ impl InodeInner {
         self.desc.atime = time;
     }
 
+    /// Returns whether `atime` needs an on-disk update under Linux `relatime`
+    /// semantics (accounting for ext2's 1-second timestamp granularity).
+    fn needs_relatime_update(&self, now: Duration) -> bool {
+        let atime = self.atime();
+        if now.as_secs() == atime.as_secs() {
+            return false;
+        }
+        atime <= self.mtime()
+            || atime <= self.ctime()
+            || now.saturating_sub(atime) >= Duration::from_secs(24 * 60 * 60)
+    }
+
     fn mtime(&self) -> Duration {
         self.desc.mtime
     }

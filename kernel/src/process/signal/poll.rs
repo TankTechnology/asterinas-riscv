@@ -166,19 +166,29 @@ impl Pollee {
         // wakeups the earlier mask asked for. Merge the masks of all
         // registrations of this handle on this pollee instead.
         let weak_inner = Arc::downgrade(&self.inner);
-        let merged_mask = match poller
-            .pollees
-            .iter_mut()
-            .find(|(pollee, _)| Weak::ptr_eq(pollee, &weak_inner))
-        {
-            Some((_, registered_mask)) => {
+        let merged_mask = if let Some((pollee, registered_mask)) = &mut poller.primary {
+            if Weak::ptr_eq(pollee, &weak_inner) {
                 *registered_mask |= mask;
                 *registered_mask
+            } else {
+                match poller
+                    .extra_pollees
+                    .iter_mut()
+                    .find(|(pollee, _)| Weak::ptr_eq(pollee, &weak_inner))
+                {
+                    Some((_, registered_mask)) => {
+                        *registered_mask |= mask;
+                        *registered_mask
+                    }
+                    None => {
+                        poller.extra_pollees.push((weak_inner, mask));
+                        mask
+                    }
+                }
             }
-            None => {
-                poller.pollees.push((weak_inner, mask));
-                mask
-            }
+        } else {
+            poller.primary = Some((weak_inner, mask));
+            mask
         };
 
         self.inner
@@ -221,11 +231,14 @@ impl Pollee {
 pub struct PollHandle {
     // The event observer.
     observer: Weak<dyn Observer<IoEvents>>,
-    // The associated pollees and the event mask registered on each one.
+    // Inline primary slot so single-FD waits and epoll entries avoid allocating
+    // a heap `Vec`.
+    primary: Option<(Weak<PolleeInner>, IoEvents)>,
+    // Additional associated pollees and the event mask registered on each one.
     //
     // A handle may register on one pollee repeatedly with different masks (see
     // `Pollee::register_poller`), so the mask has to be remembered per pollee.
-    pollees: Vec<(Weak<PolleeInner>, IoEvents)>,
+    extra_pollees: Vec<(Weak<PolleeInner>, IoEvents)>,
 }
 
 impl PollHandle {
@@ -237,7 +250,8 @@ impl PollHandle {
     pub fn new(observer: Weak<dyn Observer<IoEvents>>) -> Self {
         Self {
             observer,
-            pollees: Vec::new(),
+            primary: None,
+            extra_pollees: Vec::new(),
         }
     }
 
@@ -247,12 +261,17 @@ impl PollHandle {
     pub fn reset(&mut self) {
         let observer = &self.observer;
 
-        self.pollees
-            .iter()
-            .filter_map(|(pollee, _)| pollee.upgrade())
-            .for_each(|pollee| {
+        if let Some((pollee, _)) = self.primary.take()
+            && let Some(pollee) = pollee.upgrade()
+        {
+            pollee.subject.unregister_observer(observer);
+        }
+
+        for (pollee, _) in self.extra_pollees.drain(..) {
+            if let Some(pollee) = pollee.upgrade() {
                 pollee.subject.unregister_observer(observer);
-            });
+            }
+        }
     }
 }
 
@@ -426,7 +445,6 @@ mod test {
     use ostd::{prelude::*, task::TaskOptions};
 
     use super::*;
-    use crate::events::Observer;
 
     #[ktest]
     fn one_poller_wakes_from_one_of_three_pollees() {

@@ -31,13 +31,14 @@ pub fn sys_readahead(
         return_errno_with_message!(Errno::EBADF, "file is not opened for reading");
     }
 
-    let is_regular_file = file
+    let Some(inode_handle) = file
         .downcast_ref::<InodeHandle>()
-        .is_some_and(|handle| handle.path().inode().type_() == InodeType::File);
-    if !is_regular_file {
+        .filter(|handle| handle.path().inode().type_() == InodeType::File)
+    else {
         return_errno_with_message!(Errno::EINVAL, "file does not support readahead");
-    }
+    };
 
     debug!("raw_fd={raw_fd}, offset=0x{offset:x}, count=0x{count:x}");
+    let _ = inode_handle.advise_willneed(offset as usize, count);
     Ok(SyscallReturn::Return(0))
 }

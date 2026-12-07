@@ -369,16 +369,19 @@ impl ReadySet {
             return;
         }
 
-        let mut entries = self.entries.lock();
+        {
+            let mut entries = self.entries.lock();
 
-        if !observer.is_ready(&entries) {
-            observer.set_ready(&entries);
-            entries.push_back(observer.weak_entry().clone())
+            if !observer.is_ready(&entries) {
+                observer.set_ready(&entries);
+                entries.push_back(observer.weak_entry().clone())
+            }
         }
 
         // Even if the entry is already set to ready,
         // there might be new events that we are interested in.
-        // Wake the poller anyway.
+        // Wake the poller after releasing `entries` so scheduler/IPI wakeups do
+        // not run under the IRQ-disabled ready-queue spinlock.
         self.pollee.notify(IoEvents::IN);
     }
 

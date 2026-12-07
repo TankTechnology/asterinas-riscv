@@ -174,6 +174,16 @@ impl Connected {
 
         // Fast path: There are no auxiliary data to receive.
         if !peer_end.has_aux.load(Ordering::Relaxed) {
+            if no_aux_len == 0 {
+                drop(reader);
+                let read_len = self.inner.read_with(|| Ok(0))?;
+                let ctrl_msgs = if is_pass_cred {
+                    AuxiliaryData::default().generate_control(behavior, is_pass_cred)
+                } else {
+                    Vec::new()
+                };
+                return Ok((RecvOutput::new_for_stream(read_len), ctrl_msgs));
+            }
             let read_len = self.inner.read_with(|| {
                 let head = reader.head();
                 let copy_range = head..head + Wrapping(no_aux_len);
@@ -181,9 +191,12 @@ impl Connected {
             })?;
             if behavior.will_consume_data() {
                 reader.commit_read(read_len);
+                drop(reader);
                 if read_len > 0 {
                     self.inner.notify_read();
                 }
+            } else {
+                drop(reader);
             }
 
             let ctrl_msgs = if is_pass_cred {

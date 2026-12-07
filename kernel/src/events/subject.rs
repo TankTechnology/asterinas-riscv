@@ -66,8 +66,10 @@ impl<E: Events> Default for Subject<E> {
 /// registered observers should not break atomic mode. See also [`Subject`] if the condition may be
 /// violated.
 pub struct SyncSubject<E: Events, F: EventsFilter<E> = ()> {
-    // A table that maintains all interesting observers.
-    observers: SpinLock<BTreeMap<KeyableWeak<dyn Observer<E>>, F>, LocalIrqDisabled>,
+    // A list that maintains all interesting observers while retaining capacity
+    // across 0 <-> 1 observer transitions so blocking waits do not allocate or
+    // free heap nodes with local IRQs disabled.
+    observers: SpinLock<Vec<(Weak<dyn Observer<E>>, F)>, LocalIrqDisabled>,
     // To reduce lock contentions, we maintain a counter for the size of the table
     num_observers: AtomicUsize,
 }
@@ -76,7 +78,7 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
     /// Creates an empty subject.
     pub const fn new() -> Self {
         Self {
-            observers: SpinLock::new(BTreeMap::new()),
+            observers: SpinLock::new(Vec::new()),
             num_observers: AtomicUsize::new(0),
         }
     }
@@ -90,14 +92,19 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
     /// filter will be updated.
     pub fn register_observer(&self, observer: Weak<dyn Observer<E>>, filter: F) {
         let mut observers = self.observers.lock();
-        let is_new = {
-            let observer: KeyableWeak<dyn Observer<E>> = observer.into();
-            observers.insert(observer, filter).is_none()
-        };
-        if is_new {
-            // This `Acquire` pairs with the `Release` in `notify_observers`.
-            self.num_observers.fetch_add(1, Ordering::Acquire);
+        if let Some((_, existing_filter)) = observers
+            .iter_mut()
+            .find(|(existing, _)| Weak::ptr_eq(existing, &observer))
+        {
+            *existing_filter = filter;
+            return;
         }
+        if observers.capacity() == 0 {
+            observers.reserve(2);
+        }
+        observers.push((observer, filter));
+        // This `Acquire` pairs with the `Release` in `notify_observers`.
+        self.num_observers.fetch_add(1, Ordering::Acquire);
     }
 
     /// Unregisters an observer.
@@ -109,15 +116,13 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
         &self,
         observer: &Weak<dyn Observer<E>>,
     ) -> Option<Weak<dyn Observer<E>>> {
-        let observer: KeyableWeak<dyn Observer<E>> = observer.clone().into();
         let mut observers = self.observers.lock();
-        let observer = observers
-            .remove_entry(&observer)
-            .map(|(observer, _)| observer.into());
-        if observer.is_some() {
-            self.num_observers.fetch_sub(1, Ordering::Relaxed);
-        }
-        observer
+        let pos = observers
+            .iter()
+            .position(|(existing, _)| Weak::ptr_eq(existing, observer))?;
+        let (removed, _) = observers.swap_remove(pos);
+        self.num_observers.fetch_sub(1, Ordering::Relaxed);
+        Some(removed)
     }
 
     /// Notifies events to all registered observers.
@@ -138,11 +143,16 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
         // Slow path: broadcast the new events to all observers.
         let mut num_freed = 0;
         let mut observers = self.observers.lock();
-        observers.retain(|observer, filter| {
-            if let Some(observer) = observer.upgrade() {
-                if filter.filter(events) {
-                    observer.on_events(events);
+        observers.retain(|(observer, filter)| {
+            if !filter.filter(events) {
+                if observer.strong_count() == 0 {
+                    num_freed += 1;
+                    return false;
                 }
+                return true;
+            }
+            if let Some(observer) = observer.upgrade() {
+                observer.on_events(events);
                 true
             } else {
                 num_freed += 1;
@@ -158,5 +168,42 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
 impl<E: Events> Default for SyncSubject<E> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use core::sync::atomic::AtomicU32;
+
+    use ostd::prelude::*;
+
+    use super::*;
+    use crate::events::IoEvents;
+
+    struct MaskObserver(AtomicU32);
+
+    impl Observer<IoEvents> for MaskObserver {
+        fn on_events(&self, events: &IoEvents) {
+            self.0.fetch_or(events.bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[ktest]
+    fn sync_subject_retains_capacity_and_updates_filters() {
+        let subject: SyncSubject<IoEvents, IoEvents> = SyncSubject::new();
+        let obs = Arc::new(MaskObserver(AtomicU32::new(0)));
+        let weak: Weak<dyn Observer<IoEvents>> = Arc::downgrade(&obs) as _;
+
+        subject.register_observer(weak.clone(), IoEvents::IN);
+        subject.notify_observers(&IoEvents::OUT);
+        assert_eq!(obs.0.load(Ordering::Relaxed), 0);
+
+        subject.register_observer(weak.clone(), IoEvents::IN | IoEvents::OUT);
+        subject.notify_observers(&IoEvents::OUT);
+        assert_eq!(obs.0.load(Ordering::Relaxed), IoEvents::OUT.bits());
+
+        assert!(subject.unregister_observer(&weak).is_some());
+        assert!(subject.unregister_observer(&weak).is_none());
+        assert!(subject.observers.lock().capacity() >= 2);
     }
 }

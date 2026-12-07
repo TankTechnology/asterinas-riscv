@@ -355,6 +355,20 @@ impl PageCache {
     pub fn fill_zeros(&self, range: Range<usize>) -> Result<()> {
         self.0.fill_zeros(range)
     }
+
+    /// Prefetches the specified byte range into the page cache using coalesced
+    /// multi-page backend reads.
+    ///
+    /// Ranges extending past the current cache capacity are clamped cleanly,
+    /// and anonymous or tmpfs page caches treat this as a no-op.
+    pub fn prefetch_range(&self, range: Range<usize>) -> Result<()> {
+        if range.start >= range.end {
+            return Ok(());
+        }
+        let start_idx = range.start / PAGE_SIZE;
+        let end_idx = range.end.div_ceil(PAGE_SIZE);
+        self.0.prefetch_pages(start_idx, end_idx)
+    }
 }
 
 impl From<Arc<Vmo>> for PageCache {

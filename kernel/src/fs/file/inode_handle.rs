@@ -2,7 +2,11 @@
 
 //! Opened Inode-backed File Handle
 
-use core::fmt::Display;
+use core::{
+    fmt::Display,
+    ops::Range,
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+};
 
 use aster_rights::Rights;
 
@@ -38,6 +42,7 @@ pub struct InodeHandle {
     offset: Mutex<usize>,
     rights: Rights,
     write_access_tracked: bool,
+    readahead: ReadaheadTracker,
 }
 
 impl InodeHandle {
@@ -128,6 +133,7 @@ impl InodeHandle {
             offset: Mutex::new(0),
             rights,
             write_access_tracked,
+            readahead: ReadaheadTracker::new(),
         })
     }
 
@@ -320,6 +326,58 @@ impl InodeHandle {
 
         Ok((open_file.as_ref() as &dyn Any).downcast_ref::<T>())
     }
+
+    /// Sets the `posix_fadvise` sequential/random hint on this file description.
+    pub(crate) fn set_fadvise_mode(&self, mode: FadviseReadaheadMode) {
+        self.readahead.set_mode(mode);
+    }
+
+    /// Prefetches up to a bounded advisory window (`readahead(2)` / `POSIX_FADV_WILLNEED`).
+    pub(crate) fn advise_willneed(&self, offset: usize, count: usize) -> Result<()> {
+        /// Cap a single advisory prefetch call at 2 MiB (matching Linux's
+        /// `max_sane_readahead` scale) so huge advisory lengths stay bounded.
+        const MAX_ADVISORY_PREFETCH_BYTES: usize = 2 * 1024 * 1024;
+
+        if count == 0 || self.open_file.is_some() {
+            return Ok(());
+        }
+        let inode = self.path().inode();
+        let Some(page_cache) = inode.page_cache() else {
+            return Ok(());
+        };
+        let file_size = inode.size();
+        if offset >= file_size {
+            return Ok(());
+        }
+        let len = count
+            .min(MAX_ADVISORY_PREFETCH_BYTES)
+            .min(file_size - offset);
+        if len == 0 {
+            return Ok(());
+        }
+        page_cache.prefetch_range(offset..offset + len)
+    }
+
+    fn maybe_prefetch_sequential(&self, offset: usize, req_len: usize) {
+        if req_len == 0
+            || self.open_file.is_some()
+            || self.status_flags().contains(StatusFlags::O_DIRECT)
+        {
+            return;
+        }
+        let inode = self.path().inode();
+        let Some(page_cache) = inode.page_cache() else {
+            return;
+        };
+        let file_size = inode.size();
+        if offset >= file_size {
+            return;
+        }
+        let effective_len = req_len.min(file_size - offset);
+        if let Some(byte_range) = self.readahead.on_read(offset, effective_len, file_size) {
+            let _ = page_cache.prefetch_range(byte_range);
+        }
+    }
 }
 
 impl Pollable for InodeHandle {
@@ -351,6 +409,7 @@ impl FileLike for InodeHandle {
         }
 
         let mut offset = self.offset.lock();
+        self.maybe_prefetch_sequential(*offset, writer.avail());
 
         let len = file_ops.read_at(*offset, writer, status_flags)?;
         *offset += len;
@@ -395,6 +454,7 @@ impl FileLike for InodeHandle {
         }
 
         let status_flags = self.status_flags();
+        self.maybe_prefetch_sequential(offset, writer.avail());
 
         file_ops.read_at(offset, writer, status_flags)
     }
@@ -774,4 +834,229 @@ fn do_seek_util(offset: &Mutex<usize>, pos: SeekFrom, end: Option<usize>) -> Res
 
     *offset = new_offset;
     Ok(new_offset)
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FadviseReadaheadMode {
+    Normal = 0,
+    Random = 1,
+    Sequential = 2,
+}
+
+/// Lock-free per-open-file sequential read-ahead tracker.
+///
+/// Packs `(last_end_page: u32, prefetched_ahead: u16, window_pages: u16)` into
+/// a single `AtomicU64` so sequential `read(4K)` calls avoid taking an extra
+/// lock and only issue coalesced page-cache prefetches at watermark crossings.
+struct ReadaheadTracker {
+    state: AtomicU64,
+    mode: AtomicU8,
+}
+
+impl ReadaheadTracker {
+    const INITIAL_WINDOW_PAGES: usize = 8;
+    const DEFAULT_MAX_WINDOW_PAGES: usize = 32;
+    const SEQUENTIAL_MAX_WINDOW_PAGES: usize = 64;
+
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            mode: AtomicU8::new(FadviseReadaheadMode::Normal as u8),
+        }
+    }
+
+    fn set_mode(&self, mode: FadviseReadaheadMode) {
+        self.mode.store(mode as u8, Ordering::Relaxed);
+        if mode == FadviseReadaheadMode::Random {
+            self.state.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn max_window_pages(&self) -> Option<usize> {
+        match self.mode.load(Ordering::Relaxed) {
+            x if x == FadviseReadaheadMode::Random as u8 => None,
+            x if x == FadviseReadaheadMode::Sequential as u8 => {
+                Some(Self::SEQUENTIAL_MAX_WINDOW_PAGES)
+            }
+            _ => Some(Self::DEFAULT_MAX_WINDOW_PAGES),
+        }
+    }
+
+    const fn pack(last_end_page: u32, ahead_pages: u16, window_pages: u16) -> u64 {
+        ((last_end_page as u64) << 32) | ((ahead_pages as u64) << 16) | (window_pages as u64)
+    }
+
+    const fn unpack(raw: u64) -> (usize, usize, usize) {
+        let last_end_page = (raw >> 32) as usize;
+        let ahead_pages = ((raw >> 16) & 0xffff) as usize;
+        let window_pages = (raw & 0xffff) as usize;
+        (last_end_page, ahead_pages, window_pages)
+    }
+
+    /// Updates sequential state for a read of `[offset, offset + len)` within a
+    /// file of `file_size` bytes and returns an optional byte range to prefetch.
+    fn on_read(&self, offset: usize, len: usize, file_size: usize) -> Option<Range<usize>> {
+        let max_window = self.max_window_pages()?;
+        if len == 0 || offset >= file_size {
+            return None;
+        }
+        let req_start_page = offset / PAGE_SIZE;
+        let req_end_page = offset
+            .saturating_add(len)
+            .min(file_size)
+            .div_ceil(PAGE_SIZE);
+        let file_end_page = file_size.div_ceil(PAGE_SIZE);
+        if req_start_page >= req_end_page || req_end_page > u32::MAX as usize {
+            return None;
+        }
+
+        let (prev_end, prev_ahead, prev_window) = Self::unpack(self.state.load(Ordering::Relaxed));
+        let prefetched_until = prev_end + prev_ahead;
+
+        let is_bof_seed = req_start_page == 0 && prev_window == 0;
+        let is_sequential = prev_window > 0
+            && req_start_page >= prev_end.saturating_sub(1)
+            && req_start_page <= prefetched_until;
+
+        if !is_bof_seed && !is_sequential {
+            // Unconfirmed jump: record position with minimal seed window, but
+            // do not prefetch unless the next read continues sequentially.
+            self.state.store(
+                Self::pack(
+                    req_end_page as u32,
+                    0,
+                    (Self::INITIAL_WINDOW_PAGES / 2) as u16,
+                ),
+                Ordering::Relaxed,
+            );
+            return None;
+        }
+
+        // Large caller buffers (>= max_window pages) are already batched by
+        // `Vmo::read`; track sequential progress without an extra pre-read batch.
+        if req_end_page - req_start_page >= max_window {
+            let remaining = prefetched_until.saturating_sub(req_end_page);
+            self.state.store(
+                Self::pack(
+                    req_end_page as u32,
+                    remaining.min(u16::MAX as usize) as u16,
+                    max_window as u16,
+                ),
+                Ordering::Relaxed,
+            );
+            return None;
+        }
+
+        // Still well ahead of the watermark: consume from cached pages.
+        if !is_bof_seed && req_end_page < prefetched_until {
+            let remaining = prefetched_until - req_end_page;
+            if remaining > prev_window / 2 {
+                self.state.store(
+                    Self::pack(
+                        req_end_page as u32,
+                        remaining.min(u16::MAX as usize) as u16,
+                        prev_window as u16,
+                    ),
+                    Ordering::Relaxed,
+                );
+                return None;
+            }
+        }
+
+        let next_window = if is_bof_seed {
+            Self::INITIAL_WINDOW_PAGES.min(max_window)
+        } else {
+            prev_window
+                .saturating_mul(2)
+                .clamp(Self::INITIAL_WINDOW_PAGES, max_window)
+        };
+
+        let fetch_start_page = if is_bof_seed {
+            0
+        } else {
+            prefetched_until.max(req_start_page)
+        };
+        let fetch_end_page = (fetch_start_page + next_window).min(file_end_page);
+        let new_ahead = fetch_end_page.saturating_sub(req_end_page);
+
+        self.state.store(
+            Self::pack(
+                req_end_page as u32,
+                new_ahead.min(u16::MAX as usize) as u16,
+                next_window as u16,
+            ),
+            Ordering::Relaxed,
+        );
+
+        (fetch_start_page < fetch_end_page).then(|| {
+            let start_byte = fetch_start_page * PAGE_SIZE;
+            let end_byte = (fetch_end_page * PAGE_SIZE).min(file_size);
+            start_byte..end_byte
+        })
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::{FadviseReadaheadMode, PAGE_SIZE, ReadaheadTracker};
+
+    #[ktest]
+    fn sequential_4k_reads_ramp_window_and_prefetch_only_at_watermarks() {
+        let tracker = ReadaheadTracker::new();
+        let file_size = 128 * PAGE_SIZE;
+
+        // First 4K read at BOF prefetches pages 0..8 (32 KiB).
+        assert_eq!(
+            tracker.on_read(0, PAGE_SIZE, file_size),
+            Some(0..8 * PAGE_SIZE)
+        );
+        // Pages 1..3 hit cached window without triggering a prefetch.
+        for page in 1..3 {
+            assert_eq!(
+                tracker.on_read(page * PAGE_SIZE, PAGE_SIZE, file_size),
+                None
+            );
+        }
+        // Crossing watermark at page 3 ramps to 16 pages: prefetches 8..24.
+        assert_eq!(
+            tracker.on_read(3 * PAGE_SIZE, PAGE_SIZE, file_size),
+            Some(8 * PAGE_SIZE..24 * PAGE_SIZE)
+        );
+        // Pages 4..15 hit cached window without prefetching.
+        for page in 4..15 {
+            assert_eq!(
+                tracker.on_read(page * PAGE_SIZE, PAGE_SIZE, file_size),
+                None
+            );
+        }
+        // Crossing watermark at page 15 ramps to 32 pages (128 KiB): prefetches 24..56.
+        assert_eq!(
+            tracker.on_read(15 * PAGE_SIZE, PAGE_SIZE, file_size),
+            Some(24 * PAGE_SIZE..56 * PAGE_SIZE)
+        );
+    }
+
+    #[ktest]
+    fn random_seeks_and_fadv_random_do_not_prefetch_unnecessarily() {
+        let tracker = ReadaheadTracker::new();
+        let file_size = 128 * PAGE_SIZE;
+
+        // Single jump to middle of file does not prefetch.
+        assert_eq!(tracker.on_read(40 * PAGE_SIZE, PAGE_SIZE, file_size), None);
+        // Another jump elsewhere still does not prefetch.
+        assert_eq!(tracker.on_read(90 * PAGE_SIZE, PAGE_SIZE, file_size), None);
+        // Sequential continuation after 90 -> 91 confirms sequentiality and prefetches.
+        assert_eq!(
+            tracker.on_read(91 * PAGE_SIZE, PAGE_SIZE, file_size),
+            Some(91 * PAGE_SIZE..99 * PAGE_SIZE)
+        );
+
+        // FADV_RANDOM suppresses even BOF sequential read-ahead.
+        tracker.set_mode(FadviseReadaheadMode::Random);
+        assert_eq!(tracker.on_read(0, PAGE_SIZE, file_size), None);
+        assert_eq!(tracker.on_read(PAGE_SIZE, PAGE_SIZE, file_size), None);
+    }
 }
