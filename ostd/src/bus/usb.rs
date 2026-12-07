@@ -34,6 +34,12 @@ use crate::{
 
 const HOST_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYBOARD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to keep looking for the other device once one has been found.
+///
+/// On boards like Megrez where the keyboard and mouse sit on separate xHCI
+/// controllers, waiting for both on the same controller would stall boot for
+/// the full 30-second discovery deadline.
+const HID_DISCOVERY_SETTLE: Duration = Duration::from_millis(1000);
 const BOOT_KEYBOARD_REPORT_LEN: usize = 8;
 /// The boot mouse report: buttons, X displacement, Y displacement.
 const BOOT_MOUSE_REPORT_LEN: usize = 3;
@@ -175,9 +181,12 @@ enum DiscoveryDecision {
 fn discovery_decision(
     keyboard_found: bool,
     mouse_found: bool,
+    settled: bool,
     deadline_expired: bool,
 ) -> DiscoveryDecision {
     if keyboard_found && mouse_found {
+        DiscoveryDecision::Complete
+    } else if settled && (keyboard_found || mouse_found) {
         DiscoveryDecision::Complete
     } else if !deadline_expired {
         DiscoveryDecision::Continue
@@ -631,14 +640,16 @@ struct PollingUsbHidHostInner {
 }
 
 struct BootKeyboardSession {
-    _device: Device,
+    device: Device,
+    interface: BootHidInterface,
     endpoint: HidEndpoint,
     reports: BootKeyboardReportQueue,
     info: UsbDeviceInfo,
 }
 
 struct BootMouseSession {
-    _device: Device,
+    device: Device,
+    interface: BootHidInterface,
     endpoint: HidEndpoint,
     reports: BootReportQueue<MOUSE_REPORT_LEN>,
     info: UsbDeviceInfo,
@@ -967,12 +978,9 @@ fn set_hid_protocol(
     }
 }
 
-/// The `SET_IDLE` duration, in four-millisecond units: 500 ms.
-///
-/// Zero means "report only on change", which is what Linux asks for, but a
-/// bounded period additionally re-sends an unchanged report twice a second, so
-/// the host recovers from a report it lost without waiting for the next motion.
-const SET_IDLE_DURATION: u16 = 0x7d00;
+/// The `SET_IDLE` `wValue` encoding 500 ms (125 * 4 ms = `0x7d` in the upper
+/// byte, report ID `0x00` in the lower byte).
+const SET_IDLE_WVALUE: u16 = 0x7d00;
 
 /// Tells one HID interface how often to repeat its report when nothing changed.
 ///
@@ -991,7 +999,7 @@ fn set_hid_idle(
         request_type: RequestType::Class,
         recipient: Recipient::Interface,
         request: Request::Other(0x0a),
-        value: SET_IDLE_DURATION << 8,
+        value: SET_IDLE_WVALUE,
         index: u16::from(interface.number),
     };
     match drive(device.control_out(setup, &[]), events) {
@@ -1002,6 +1010,51 @@ fn set_hid_idle(
             xhci.kernel_op.as_ref(),
         )),
     }
+}
+
+/// Re-initializes a halted or errored interrupt-IN endpoint by clearing its
+/// USB halt feature and re-claiming the interface (which issues an xHCI
+/// `ConfigureEndpoint` drop+add with a fresh transfer ring).
+fn recover_hid_endpoint(
+    xhci: &XhciHost,
+    events: &EventHandler,
+    device: &mut Device,
+    interface: BootHidInterface,
+    protocol: u16,
+) -> Result<HidEndpoint, UsbKeyboardError> {
+    let clear_halt = ControlSetup {
+        request_type: RequestType::Standard,
+        recipient: Recipient::Endpoint,
+        request: Request::ClearFeature,
+        value: 0,
+        index: u16::from(interface.endpoint),
+    };
+    let _ = drive(device.control_out(clear_halt, &[]), events);
+
+    match drive(
+        device.claim_interface(interface.number, interface.alternate),
+        events,
+    ) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(UsbKeyboardError::ClaimInterface),
+        Err(DriveError::Timeout) => {
+            return Err(timeout_at(
+                UsbKeyboardStage::ClaimInterface,
+                xhci.kernel_op.as_ref(),
+            ));
+        }
+    }
+
+    let _ = set_hid_protocol(xhci, device, events, interface, protocol);
+    let _ = set_hid_idle(xhci, device, events, interface);
+
+    device
+        .endpoint(interface.endpoint)
+        .map(|endpoint| HidEndpoint {
+            endpoint,
+            max_packet_size: interface.max_packet_size,
+        })
+        .map_err(|_| UsbKeyboardError::EndpointOpen)
 }
 
 fn open_hid_device(
@@ -1056,8 +1109,8 @@ fn open_hid_device(
     // (`interrupt_transfer_len`), so the five bytes fit and the report is
     // read whole.
     let protocol = match interface.kind {
-        BootHidKind::Mouse => SET_REPORT_PROTOCOL,
-        BootHidKind::Keyboard => SET_BOOT_PROTOCOL,
+        BootHidKind::Mouse if mouse_layout.is_some() => SET_REPORT_PROTOCOL,
+        BootHidKind::Mouse | BootHidKind::Keyboard => SET_BOOT_PROTOCOL,
     };
 
     match set_hid_protocol(xhci, &mut device, events, interface, protocol) {
@@ -1139,6 +1192,7 @@ impl PollingUsbHidHost {
         let discovery_deadline = Deadline::after(KEYBOARD_DISCOVERY_TIMEOUT);
         let mut keyboard = None;
         let mut mouse = None;
+        let mut settle_deadline: Option<Deadline> = None;
         loop {
             let devices = match drive(xhci.host.probe_devices(), &events) {
                 Ok(Ok(devices)) => devices,
@@ -1180,9 +1234,15 @@ impl PollingUsbHidHost {
                     *slot = Some((device_id, device_info, interface));
                 }
             }
+            if (keyboard.is_some() || mouse.is_some()) && settle_deadline.is_none() {
+                settle_deadline = Some(Deadline::after(HID_DISCOVERY_SETTLE));
+            }
             match discovery_decision(
                 keyboard.is_some(),
                 mouse.is_some(),
+                settle_deadline
+                    .as_ref()
+                    .is_some_and(|deadline| deadline.expired()),
                 discovery_deadline.expired(),
             ) {
                 DiscoveryDecision::Continue => Task::yield_now(),
@@ -1211,7 +1271,8 @@ impl PollingUsbHidHost {
                 keyboard_interface.interval,
             );
             let mut session = BootKeyboardSession {
-                _device: opened_keyboard.device,
+                device: opened_keyboard.device,
+                interface: keyboard_interface,
                 endpoint: opened_keyboard.endpoint,
                 reports: BootKeyboardReportQueue::empty(),
                 info: opened_keyboard.info,
@@ -1240,7 +1301,8 @@ impl PollingUsbHidHost {
                 mouse_interface.interval,
             );
             let mut session = BootMouseSession {
-                _device: opened.device,
+                device: opened.device,
+                interface: mouse_interface,
                 endpoint: opened.endpoint,
                 reports: BootReportQueue::empty(),
                 info: opened.info,
@@ -1302,12 +1364,36 @@ impl PollingUsbHidHost {
         let inner = &mut *self.inner;
         inner.events.handle_event();
         let mut context = Context::from_waker(Waker::noop());
-        if let Some(keyboard) = &mut inner.keyboard
-            && let Some(report) = keyboard
-                .reports
-                .poll(&mut keyboard.endpoint, &mut context)?
-        {
-            return Ok(Some(UsbHidReport::Keyboard(report)));
+        if let Some(keyboard) = &mut inner.keyboard {
+            match keyboard.reports.poll(&mut keyboard.endpoint, &mut context) {
+                Ok(Some(report)) => return Ok(Some(UsbHidReport::Keyboard(report))),
+                Ok(None) => {}
+                Err(error) => {
+                    if error == UsbKeyboardError::Transfer
+                        && let Ok(mut new_endpoint) = recover_hid_endpoint(
+                            &inner._xhci,
+                            &inner.events,
+                            &mut keyboard.device,
+                            keyboard.interface,
+                            SET_BOOT_PROTOCOL,
+                        )
+                    {
+                        let mut new_reports = BootKeyboardReportQueue::empty();
+                        if new_reports.fill(&mut new_endpoint).is_ok() {
+                            let old_endpoint = mem::replace(&mut keyboard.endpoint, new_endpoint);
+                            let old_reports = mem::replace(&mut keyboard.reports, new_reports);
+                            mem::forget((old_endpoint, old_reports));
+                            crate::info!(
+                                "USB HID Keyboard endpoint {:#04x} recovered after transfer error",
+                                keyboard.interface.endpoint,
+                            );
+                        } else {
+                            mem::forget((new_endpoint, new_reports));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
         let Some(mouse) = &mut inner.mouse else {
             return Ok(None);
@@ -1324,10 +1410,33 @@ impl PollingUsbHidHost {
                 mouse.consecutive_failures += 1;
                 let failures = mouse.consecutive_failures;
                 if failures < MOUSE_FAILURE_RETIREMENT_THRESHOLD {
-                    // The queue re-armed the slot, so the next poll asks the
-                    // device again. Keeping the session is the point: removing
-                    // it here is what left a working keyboard next to a cursor
-                    // that could never come back until the next boot.
+                    let protocol = if mouse.layout.is_some() {
+                        SET_REPORT_PROTOCOL
+                    } else {
+                        SET_BOOT_PROTOCOL
+                    };
+                    if error == UsbKeyboardError::Transfer
+                        && let Ok(mut new_endpoint) = recover_hid_endpoint(
+                            &inner._xhci,
+                            &inner.events,
+                            &mut mouse.device,
+                            mouse.interface,
+                            protocol,
+                        )
+                    {
+                        let mut new_reports = BootReportQueue::empty();
+                        if new_reports.fill(&mut new_endpoint).is_ok() {
+                            let old_endpoint = mem::replace(&mut mouse.endpoint, new_endpoint);
+                            let old_reports = mem::replace(&mut mouse.reports, new_reports);
+                            mem::forget((old_endpoint, old_reports));
+                            crate::info!(
+                                "USB HID Mouse endpoint {:#04x} recovered after transfer error",
+                                mouse.interface.endpoint,
+                            );
+                        } else {
+                            mem::forget((new_endpoint, new_reports));
+                        }
+                    }
                     crate::warn!(
                         "USB boot mouse transfer failed, retrying ({}/{}): {:?}",
                         failures,
@@ -1782,16 +1891,56 @@ mod tests {
     }
 
     #[ktest]
+    fn set_idle_encodes_500ms_in_high_byte() {
+        assert_eq!(super::SET_IDLE_WVALUE, 0x7d00);
+        assert_eq!(super::SET_IDLE_WVALUE >> 8, 125);
+        assert_eq!(super::SET_IDLE_WVALUE & 0xff, 0);
+    }
+
+    #[ktest]
     fn completes_discovery_with_either_hid_kind_at_the_deadline() {
         use super::DiscoveryDecision::{Complete, Continue, Missing};
 
-        assert_eq!(super::discovery_decision(false, false, false), Continue);
-        assert_eq!(super::discovery_decision(true, false, false), Continue);
-        assert_eq!(super::discovery_decision(false, true, false), Continue);
-        assert_eq!(super::discovery_decision(true, true, false), Complete);
-        assert_eq!(super::discovery_decision(true, false, true), Complete);
-        assert_eq!(super::discovery_decision(false, true, true), Complete);
-        assert_eq!(super::discovery_decision(false, false, true), Missing);
+        assert_eq!(
+            super::discovery_decision(false, false, false, false),
+            Continue
+        );
+        assert_eq!(
+            super::discovery_decision(true, false, false, false),
+            Continue
+        );
+        assert_eq!(
+            super::discovery_decision(false, true, false, false),
+            Continue
+        );
+        assert_eq!(
+            super::discovery_decision(true, true, false, false),
+            Complete
+        );
+        assert_eq!(
+            super::discovery_decision(true, false, true, false),
+            Complete
+        );
+        assert_eq!(
+            super::discovery_decision(false, true, true, false),
+            Complete
+        );
+        assert_eq!(
+            super::discovery_decision(false, false, true, false),
+            Continue
+        );
+        assert_eq!(
+            super::discovery_decision(true, false, false, true),
+            Complete
+        );
+        assert_eq!(
+            super::discovery_decision(false, true, false, true),
+            Complete
+        );
+        assert_eq!(
+            super::discovery_decision(false, false, false, true),
+            Missing
+        );
     }
 
     fn boot_configuration(protocol: u8, max_packet_size: u16) -> ConfigurationDescriptor {

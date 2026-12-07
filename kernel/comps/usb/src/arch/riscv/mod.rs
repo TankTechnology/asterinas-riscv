@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::sync::Arc;
-use core::{
-    ops::Range,
-    str,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{ops::Range, str};
 
 use aster_input::input_dev::RegisteredInputDevice;
 use aster_pci::PciDeviceLocation;
@@ -20,11 +15,10 @@ use ostd::{
         MouseReportLayout, PollingUsbHidHost, UsbDeviceInfo, UsbHidInfo, UsbHidReport,
         UsbKeyboardError,
     },
-    cpu::{CpuId, CpuSet},
     io::IoMem,
     irq::IrqLine,
     mm::{HasSize, dma::DmaWindow, io::VmIoOnce},
-    sync::{Mutex, SpinLock, Waiter, Waker},
+    sync::{Mutex, SpinLock, Waiter},
     timer,
 };
 use spin::Once;
@@ -587,7 +581,7 @@ fn run_hid_interrupt_driven(
     let host = host_slot.get().unwrap();
 
     let (waiter, waker) = Waiter::new_pair();
-    let irq_wakes = Arc::new(AtomicU64::new(0));
+    let poll_waker = Arc::downgrade(&waker);
 
     // Map the xHCI event-ring interrupt while both the PLIC source and the
     // controller IRQ are disabled.
@@ -617,9 +611,7 @@ fn run_hid_interrupt_driven(
     if mapped_irq
         .on_active_and_mask({
             let waker = waker.clone();
-            let irq_wakes = irq_wakes.clone();
             move |_| {
-                irq_wakes.fetch_add(1, Ordering::Relaxed);
                 waker.wake_up();
             }
         })
@@ -639,12 +631,18 @@ fn run_hid_interrupt_driven(
         }
     };
 
-    ostd::info!("USB HID interrupt-driven loop started");
+    // Keep a 250 Hz (4 ms) periodic timer wakeup active alongside the platform
+    // IRQ callback. On EIC7700 DWC3 (Megrez), a single latched startup IRQ can
+    // fire when the PLIC pin is first unmasked while runtime HID transfer
+    // completions do not raise the PLIC line; relying on one-way IRQ probing or
+    // per-CPU one-shot timers across task migrations can strand HID input.
+    timer::register_callback_on_cpu(move || {
+        if let Some(waker) = poll_waker.upgrade() {
+            waker.wake_up();
+        }
+    });
 
-    let mut poll_wakeup = PollWakeup::new();
-    let mut irq_wakes_seen = irq_wakes.load(Ordering::Relaxed);
-    let mut source = WakeupSource::Proving;
-    let mut probe_polls = 0u32;
+    ostd::info!("USB HID interrupt-driven loop started (250 Hz timer fallback active)");
 
     loop {
         if !process_deferred_hid(host, &mut state) {
@@ -654,126 +652,7 @@ fn run_hid_interrupt_driven(
             ostd::warn!("USB IRQ rearm rejected by mapping state");
             return;
         }
-
-        let wakes = irq_wakes.load(Ordering::Relaxed);
-        let irq_advanced = wakes != irq_wakes_seen;
-        irq_wakes_seen = wakes;
-
-        source = match source {
-            // The first interrupt that reaches this loop ends the probe: from
-            // then on the timer is only a watchdog, not a polling clock.
-            WakeupSource::Proving if irq_advanced => {
-                ostd::info!(
-                    "USB xHCI event-ring interrupt delivers HID wakeups; timer polling disabled"
-                );
-                WakeupSource::Interrupt
-            }
-            // One second of 4 ms polls without a single wakeup means the
-            // interrupt is not routed to us, so polling is the only path.
-            WakeupSource::Proving => {
-                probe_polls = probe_polls.saturating_add(1);
-                if probe_polls >= HID_POLLS_PER_SECOND {
-                    ostd::warn!(
-                        "USB xHCI event-ring interrupt has not fired; polling for HID reports"
-                    );
-                    WakeupSource::Polling
-                } else {
-                    WakeupSource::Proving
-                }
-            }
-            // An interrupt this late means the routing works after all. A
-            // woken waiter without a new wakeup is not evidence of anything
-            // (the waker latches one wake), so the trusted state is one-way.
-            WakeupSource::Polling if irq_advanced => {
-                ostd::info!("USB xHCI event-ring interrupt resumed; timer polling disabled");
-                WakeupSource::Interrupt
-            }
-            WakeupSource::Interrupt => WakeupSource::Interrupt,
-            WakeupSource::Polling => WakeupSource::Polling,
-        };
-
-        poll_wakeup.arm(
-            &waker,
-            match source {
-                WakeupSource::Interrupt => HID_IRQ_WATCHDOG,
-                WakeupSource::Proving | WakeupSource::Polling => HID_POLL_INTERVAL,
-            },
-        );
         waiter.wait();
-    }
-}
-
-/// What wakes the HID worker.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WakeupSource {
-    /// Polling at the fast rate, still waiting for the first interrupt.
-    Proving,
-    /// The event-ring interrupt wakes the worker; the timer only guards it.
-    Interrupt,
-    /// The interrupt does not reach the worker, so the timer polls for reports.
-    Polling,
-}
-
-/// How often the HID task wakes up while the event-ring interrupt is not
-/// delivering wakeups.
-///
-/// USB interrupt endpoints use an 8 ms poll interval, so polling no slower than
-/// that costs no latency the device would not already impose.
-const HID_POLL_INTERVAL: Duration = Duration::from_millis(4);
-
-/// The number of poll iterations that add up to roughly one second.
-const HID_POLLS_PER_SECOND: u32 = 1000 / 4;
-
-/// How long the HID worker sleeps while it trusts the interrupt, before
-/// re-checking the report queues once.
-const HID_IRQ_WATCHDOG: Duration = Duration::from_secs(1);
-
-/// Keeps the HID task waking up on a timer: fast polling while the event-ring
-/// interrupt is not delivering wakeups, and a slow watchdog while it is.
-///
-/// Some SoC integrations wire the DWC3 host controller's event-ring interrupt
-/// to firmware or to nothing the PLIC route table knows about. The interrupt
-/// remains the fast path: it wakes the waiter as soon as a transfer completes.
-/// Without the fallback, though, such a board registers its mouse and keyboard
-/// and then never sees a single report.
-struct PollWakeup {
-    /// The CPUs on which the wakeup callback has already been installed. The
-    /// callback is per-CPU state, so a task that migrates needs it on the CPU
-    /// it arms the one-shot on.
-    installed_on: CpuSet,
-    /// Cleared on drop, so an installed callback stops touching a finished
-    /// task's waiter.
-    alive: Arc<AtomicBool>,
-}
-
-impl PollWakeup {
-    fn new() -> Self {
-        Self {
-            installed_on: CpuSet::new_empty(),
-            alive: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// Arms one timer wakeup for the current CPU.
-    fn arm(&mut self, waker: &Arc<Waker>, after: Duration) {
-        let cpu = CpuId::current_racy();
-        if !self.installed_on.contains(cpu) {
-            let waker = waker.clone();
-            let alive = self.alive.clone();
-            timer::register_high_resolution_callback_on_cpu(move || {
-                if alive.load(Ordering::Acquire) {
-                    waker.wake_up();
-                }
-            });
-            self.installed_on.add(cpu);
-        }
-        timer::request_interrupt_after(after);
-    }
-}
-
-impl Drop for PollWakeup {
-    fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
     }
 }
 

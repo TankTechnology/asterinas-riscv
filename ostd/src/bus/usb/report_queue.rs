@@ -84,15 +84,19 @@ impl<const N: usize> BootReportQueue<N> {
         Ok(())
     }
 
+    fn advance_completion(&mut self) {
+        self.next_completion = if self.next_completion + 1 == REPORT_QUEUE_DEPTH {
+            0
+        } else {
+            self.next_completion + 1
+        };
+    }
+
     /// Delivers the report the queue head holds, if one has arrived.
     ///
-    /// Whenever this returns, the head of the queue holds a live transfer
-    /// again, or the error says why one could not be submitted. That
-    /// invariant matters more than it looks: `next_completion` only advances
-    /// past a slot that delivered a report, so a slot left without a request
-    /// is not idle but wedged. Every later poll would read that same empty
-    /// slot and report the same error forever, which turns one stalled
-    /// transfer into a device that is gone for the rest of the boot.
+    /// Whenever a slot finishes (successfully or with an error), a replacement
+    /// transfer is submitted at the tail of the FIFO endpoint ring and
+    /// `next_completion` advances to the next already-queued slot.
     pub(super) fn poll(
         &mut self,
         endpoint: &mut impl ReportEndpoint<N>,
@@ -105,6 +109,7 @@ impl<const N: usize> BootReportQueue<N> {
             Poll::Ready(Err(error)) => {
                 slot.request = None;
                 rearm(slot, endpoint)?;
+                self.advance_completion();
                 return Err(error);
             }
             Poll::Ready(Ok(completion)) => {
@@ -115,10 +120,12 @@ impl<const N: usize> BootReportQueue<N> {
 
         if completion.status != TransferStatus::Completed {
             rearm(slot, endpoint)?;
+            self.advance_completion();
             return Err(UsbKeyboardError::Transfer);
         }
         if completion.actual_length > N {
             rearm(slot, endpoint)?;
+            self.advance_completion();
             return Err(UsbKeyboardError::InvalidReportLength);
         }
 
@@ -127,11 +134,7 @@ impl<const N: usize> BootReportQueue<N> {
             actual_length: completion.actual_length,
         };
         rearm(slot, endpoint)?;
-        self.next_completion = if self.next_completion + 1 == REPORT_QUEUE_DEPTH {
-            0
-        } else {
-            self.next_completion + 1
-        };
+        self.advance_completion();
         Ok(Some(report))
     }
 }
@@ -440,10 +443,10 @@ mod tests {
 
     /// One failed transfer must not end the device.
     ///
-    /// The head slot only advances after it delivers a report, so a failed
-    /// transfer that left the slot empty would make every later poll re-read
-    /// that same slot and report that same error forever. Both failure shapes
-    /// are exercised because they leave through different branches.
+    /// When a slot fails, it is refilled at the tail of the FIFO ring and
+    /// `next_completion` advances to the next in-flight slot so polling keeps
+    /// draining subsequent reports in FIFO order. Both failure shapes are
+    /// exercised because they leave through different branches.
     #[ktest]
     fn keeps_the_queue_head_alive_after_a_failed_transfer() {
         for (status, actual_length) in [
@@ -462,9 +465,9 @@ mod tests {
             let mut context = Context::from_waker(core::task::Waker::noop());
             assert!(queue.poll(&mut endpoint, &mut context).is_err());
 
-            // The refilled slot carries the next report, so the same queue
-            // delivers again as soon as the device sends one.
-            endpoint.mark_ready(9);
+            // The failed slot was refilled at the tail of the FIFO ring, so
+            // the queue head advances to the next in-flight request (`2`).
+            endpoint.mark_ready(2);
             assert_eq!(
                 queue.poll(&mut endpoint, &mut context),
                 Ok(Some(REPORT_ONE))
