@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use aster_rights::ReadDupOp;
+use spin::Once;
 use takeable::Takeable;
 
 use super::{
-    connected::Connected,
+    connected::{Connected, ConnectedHandle},
     init::Init,
     listener::{Backlog, Listener, get_backlog},
 };
@@ -47,6 +48,7 @@ use crate::{
 pub struct UnixStreamSocket {
     // Lock order: `state` first, `options` second
     state: RwMutex<Takeable<State>>,
+    fast_connected: Once<ConnectedHandle>,
     options: RwLock<OptionSet>,
     timeouts: SocketTimeouts,
 
@@ -191,6 +193,7 @@ impl UnixStreamSocket {
         };
         Arc::new(Self {
             state: RwMutex::new(Takeable::new(State::Init(init))),
+            fast_connected: Once::new(),
             options: RwLock::new(OptionSet::new()),
             timeouts: SocketTimeouts::new(),
             socket_type,
@@ -253,6 +256,9 @@ impl UnixStreamSocket {
             connected.attach_owner(&scm_node);
         }
         let cloned_pollee = connected.cloned_pollee();
+        let fast_connected = Once::new();
+        let handle = connected.handle();
+        fast_connected.call_once(|| handle);
         let status_flags = if is_nonblocking {
             StatusFlags::O_NONBLOCK
         } else {
@@ -260,6 +266,7 @@ impl UnixStreamSocket {
         };
         Arc::new(Self {
             state: RwMutex::new(Takeable::new(State::Connected(connected))),
+            fast_connected,
             options: RwLock::new(options),
             timeouts: SocketTimeouts::new(),
             socket_type,
@@ -276,6 +283,9 @@ impl UnixStreamSocket {
         aux_data: &mut AuxiliaryData,
         _flags: SendFlags,
     ) -> Result<usize> {
+        if let Some(connected) = self.fast_connected.get() {
+            return connected.try_write(buf, aux_data, self.is_seqpacket());
+        }
         match self.state.read().as_ref() {
             State::Connected(connected) => connected.try_write(buf, aux_data, self.is_seqpacket()),
             State::Init(_) | State::Listen(_) => {
@@ -289,6 +299,9 @@ impl UnixStreamSocket {
         buf: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, Vec<ControlMessage>)> {
+        if let Some(connected) = self.fast_connected.get() {
+            return connected.try_read(buf, self.is_seqpacket(), flags);
+        }
         match self.state.read().as_ref() {
             State::Connected(connected) => connected.try_read(buf, self.is_seqpacket(), flags),
             State::Init(_) | State::Listen(_) => {
@@ -333,6 +346,8 @@ impl UnixStreamSocket {
                 Ok(connected) => connected,
                 Err((err, init)) => return (State::Init(init), Err(err)),
             };
+            let handle = connected.handle();
+            self.fast_connected.call_once(|| handle);
 
             (State::Connected(connected), Ok(()))
         })
@@ -360,8 +375,13 @@ pub(super) const SHUT_WRITE_EVENTS: IoEvents = IoEvents::OUT.union(IoEvents::HUP
 
 impl Pollable for UnixStreamSocket {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
-        self.pollee
-            .poll_with(mask, poller, || self.state.read().check_io_events())
+        self.pollee.poll_with(mask, poller, || {
+            if let Some(connected) = self.fast_connected.get() {
+                connected.check_full_io_events()
+            } else {
+                self.state.read().check_io_events()
+            }
+        })
     }
 }
 

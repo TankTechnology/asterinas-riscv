@@ -2,7 +2,7 @@
 
 use core::{
     num::Wrapping,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use ostd::{mm::io::util::HasVmReaderWriter, sync::WaitQueue};
@@ -344,10 +344,14 @@ impl PipeObj {
     }
 
     fn try_write(&self, reader: &mut dyn MultiRead, packet: bool) -> Result<usize> {
+        let mut became_unwritable = true;
         let write = || {
             if packet {
                 let mut buffer = self.reader.consumer.lock();
-                return buffer.write_packet(&mut self.writer.producer.lock(), reader);
+                let mut producer = self.writer.producer.lock();
+                let res = buffer.write_packet(&mut producer, reader);
+                became_unwritable = producer.free_len() < PIPE_BUF;
+                return res;
             }
 
             let mut producer = self.writer.producer.lock();
@@ -355,12 +359,14 @@ impl PipeObj {
                 // No sufficient space for an atomic write
                 return Ok(0);
             }
-            producer.write_fallible(reader)
+            let res = producer.write_fallible(reader);
+            became_unwritable = producer.free_len() < PIPE_BUF;
+            res
         };
 
         let res = self.writer.state.write_with(write);
         if res.is_ok() {
-            self.writer.state.notify_write();
+            self.writer.state.notify_write_state(became_unwritable);
         }
         if res.is_err_and(|e| e.error() == Errno::EPIPE)
             && let Some(posix_thread) = current_thread!().as_posix_thread()
@@ -434,6 +440,7 @@ impl PipeObj {
         for packet in &mut consumer.packets {
             packet.start -= old_head;
         }
+        self.reader.has_resized.store(true, Ordering::Release);
         consumer.bytes = new_consumer;
         *producer = new_producer;
         drop(producer);
@@ -587,30 +594,55 @@ impl ReadBuffer {
 
 struct PipeReader {
     consumer: Mutex<ReadBuffer>,
+    initial_rb: Arc<RingBuffer<u8>>,
+    has_resized: AtomicBool,
     state: Endpoint<EndpointState>,
 }
 
 impl PipeReader {
     fn new(consumer: RbConsumer<u8>, state: Endpoint<EndpointState>) -> Self {
+        let initial_rb = consumer.rb_arc().clone();
         Self {
             consumer: Mutex::new(ReadBuffer {
                 bytes: consumer,
                 packets: VecDeque::new(),
                 padding: 0,
             }),
+            initial_rb,
+            has_resized: AtomicBool::new(false),
             state,
         }
     }
 
     fn try_read(&self, writer: &mut dyn MultiWrite) -> Result<usize> {
+        if !self.has_resized.load(Ordering::Acquire) && self.initial_rb.is_empty() {
+            return if self.state.is_peer_shutdown() {
+                // Re-check under the consumer lock in case the peer wrote just before shutting down.
+                let mut consumer = self.consumer.lock();
+                let read_len = self.state.read_with(|| consumer.read(writer))?;
+                drop(consumer);
+                if read_len > 0 {
+                    self.state.notify_read();
+                }
+                Ok(read_len)
+            } else {
+                return_errno_with_message!(Errno::EAGAIN, "the channel is empty")
+            };
+        }
+
+        let mut was_unwritable = true;
+        let mut became_empty = true;
         let read = || {
             let mut consumer = self.consumer.lock();
-            consumer.read(writer)
+            was_unwritable = consumer.bytes.free_len() < PIPE_BUF;
+            let res = consumer.read(writer);
+            became_empty = consumer.bytes.is_empty();
+            res
         };
 
         let read_len = self.state.read_with(read)?;
         if read_len > 0 {
-            self.state.notify_read();
+            self.state.notify_read_state(was_unwritable, became_empty);
         }
 
         Ok(read_len)
@@ -634,7 +666,12 @@ impl PipeReader {
         if self.state.is_peer_shutdown() {
             events |= IoEvents::HUP;
         }
-        if !self.consumer.lock().bytes.is_empty() {
+        let not_empty = if !self.has_resized.load(Ordering::Acquire) {
+            !self.initial_rb.is_empty()
+        } else {
+            !self.consumer.lock().bytes.is_empty()
+        };
+        if not_empty {
             events |= IoEvents::IN;
         }
         events

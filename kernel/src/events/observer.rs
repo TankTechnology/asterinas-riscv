@@ -30,6 +30,11 @@ use super::Events;
 pub trait Observer<E: Events>: Send + Sync {
     /// Notifies the observer that some interesting events happen.
     fn on_events(&self, events: &E);
+
+    /// Notifies the observer of a synchronous IPC handoff event.
+    fn on_events_sync(&self, events: &E) {
+        self.on_events(events);
+    }
 }
 
 impl<E: Events> Observer<E> for () {

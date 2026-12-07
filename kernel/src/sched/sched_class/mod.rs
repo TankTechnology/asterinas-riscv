@@ -6,6 +6,7 @@
 
 use alloc::{boxed::Box, sync::Arc};
 use core::{
+    cell::Cell,
     fmt,
     ops::Bound,
     sync::atomic::{AtomicBool, Ordering},
@@ -14,7 +15,8 @@ use core::{
 use ostd::{
     arch::read_tsc as sched_clock,
     cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus},
-    irq::disable_local,
+    cpu_local,
+    irq::{DisabledLocalIrqGuard, disable_local},
     sync::{LocalIrqDisabled, SpinLock},
     task::{
         AtomicCpuId, Task,
@@ -51,6 +53,25 @@ use self::{
 };
 
 type SchedEntity = (Arc<Task>, Arc<Thread>);
+
+cpu_local! {
+    /// Timestamp sampled during the scheduler's `update_current` / `try_pick_next`
+    /// critical section immediately preceding a context switch on this CPU.
+    /// Consumed and cleared unconditionally by `post_schedule_handler` so
+    /// `pre_schedule_handler` and `post_schedule_handler` avoid two redundant
+    /// M-mode OpenSBI `rdtime` traps on RISC-V.
+    static LAST_SCHED_TSC: Cell<Option<u64>> = Cell::new(None);
+}
+
+#[inline]
+pub fn peek_last_sched_tsc(guard: &DisabledLocalIrqGuard) -> Option<u64> {
+    LAST_SCHED_TSC.get_with(guard).get()
+}
+
+#[inline]
+pub fn take_last_sched_tsc(guard: &DisabledLocalIrqGuard) -> Option<u64> {
+    LAST_SCHED_TSC.get_with(guard).take()
+}
 
 pub fn init() {
     let scheduler = Box::leak(Box::new(ClassScheduler::new()));
@@ -90,6 +111,7 @@ struct PerCpuClassRqSet {
     fair: fair::FairClassRq,
     idle: idle::IdleClassRq,
     current: Option<(SchedEntity, CurrentRuntime)>,
+    cached_now: Option<u64>,
 }
 
 /// Stores the runtime information of the current task.
@@ -114,9 +136,8 @@ impl CurrentRuntime {
         }
     }
 
-    fn update(&mut self) {
-        let now = sched_clock();
-        self.delta = now - core::mem::replace(&mut self.start, now);
+    fn update_at(&mut self, now: u64) {
+        self.delta = now.saturating_sub(core::mem::replace(&mut self.start, now));
         self.period_delta += self.delta;
     }
 }
@@ -282,7 +303,7 @@ impl Scheduler for ClassScheduler {
         let thread = task.as_thread()?.clone();
 
         let (still_in_rq, cpu) = {
-            let selected_cpu_id = self.select_cpu(&thread);
+            let selected_cpu_id = self.select_cpu_with_flags(&thread, flags);
 
             if let Err(task_cpu_id) = task.cpu().set_if_is_none(selected_cpu_id) {
                 debug_assert!(flags != EnqueueFlags::Spawn);
@@ -337,6 +358,7 @@ impl ClassScheduler {
                 fair: fair::FairClassRq::new(cpu),
                 idle: idle::IdleClassRq::new(),
                 current: None,
+                cached_now: None,
             })
         };
         ClassScheduler {
@@ -346,9 +368,29 @@ impl ClassScheduler {
     }
 
     // TODO: Implement a better algorithm and replace the current naive implementation.
+    #[cfg(ktest)]
     fn select_cpu(&self, thread: &Thread) -> CpuId {
+        self.select_cpu_with_flags(thread, EnqueueFlags::Wake)
+    }
+
+    fn select_cpu_with_flags(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
         let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         let guard = disable_local();
+
+        // Wake-affine synchronous IPC handoff (matching Linux `WF_SYNC` for pipes,
+        // `AF_UNIX`, and epoll notifications triggered by them): when the waker's
+        // CPU has no other queued runnable tasks (`queue_len == 0`) and is allowed
+        // by affinity, wake the peer directly onto the waker's CPU to avoid cross-CPU
+        // SBI IPIs, idle-task context switches, and ring-buffer cache-line bouncing.
+        if flags == EnqueueFlags::WakeSync {
+            let this_cpu = guard.current_cpu();
+            if affinity.contains(this_cpu)
+                && self.rqs[this_cpu.as_usize()].lock().load_stats().queue_len == 0
+            {
+                return this_cpu;
+            }
+        }
+
         let last_cpu = thread
             .sched_attr()
             .last_cpu()
@@ -505,21 +547,39 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
-        self.try_pick_next_at(sched_clock())
+        let now = self.cached_now.take().unwrap_or_else(sched_clock);
+        let picked = self.try_pick_next_at(now);
+        if picked.is_some() {
+            let guard = disable_local();
+            LAST_SCHED_TSC.get_with(&guard).set(Some(now));
+        }
+        picked
     }
 
     fn update_current(&mut self, flags: UpdateFlags) -> bool {
         let (should_preempt, mut lookahead) = if let Some(((_, cur), rt)) = &mut self.current {
-            rt.update();
-            let attr = &cur.sched_attr();
-
-            match attr.policy_kind() {
-                SchedPolicyKind::Stop => (self.stop.update_current(rt, attr, flags), 0),
-                SchedPolicyKind::RealTime => (self.real_time.update_current(rt, attr, flags), 1),
-                SchedPolicyKind::Fair => (self.fair.update_current(rt, attr, flags), 2),
-                SchedPolicyKind::Idle => (self.idle.update_current(rt, attr, flags), 3),
+            let attr = cur.sched_attr();
+            let kind = attr.policy_kind();
+            if kind == SchedPolicyKind::Idle {
+                self.cached_now = None;
+                (self.idle.update_current(rt, attr, flags), 3)
+            } else {
+                let now = sched_clock();
+                rt.update_at(now);
+                self.cached_now =
+                    matches!(flags, UpdateFlags::Wait | UpdateFlags::Yield | UpdateFlags::Exit)
+                        .then_some(now);
+                match kind {
+                    SchedPolicyKind::Stop => (self.stop.update_current(rt, attr, flags), 0),
+                    SchedPolicyKind::RealTime => {
+                        (self.real_time.update_current(rt, attr, flags), 1)
+                    }
+                    SchedPolicyKind::Fair => (self.fair.update_current(rt, attr, flags), 2),
+                    SchedPolicyKind::Idle => unreachable!(),
+                }
             }
         } else {
+            self.cached_now = None;
             (false, 4)
         };
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{LocalIrqDisabled, SpinLock};
@@ -102,6 +105,26 @@ impl WaitQueue {
             drop(wakers);
 
             if waker.wake_up() {
+                return true;
+            }
+        }
+    }
+
+    /// Wakes up one waiting thread synchronously (hinting wake-affine IPC handoff).
+    pub fn wake_one_sync(&self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+
+        loop {
+            let mut wakers = self.wakers.lock();
+            let Some(waker) = wakers.pop_front() else {
+                return false;
+            };
+            self.num_wakers.fetch_sub(1, Ordering::Release);
+            drop(wakers);
+
+            if waker.wake_up_sync() {
                 return true;
             }
         }
@@ -237,6 +260,33 @@ impl Waiter {
         self.waker.clone()
     }
 
+    /// Creates a [`Weak`] reference to the associated [`Waker`] without cloning the [`Arc`].
+    pub fn downgrade_waker(&self) -> Weak<Waker> {
+        Arc::downgrade(&self.waker)
+    }
+
+    /// Resets a previously cached [`Arc<Waker>`] into a [`Waiter`] for the current task
+    /// if and only if it belongs to the current task and no other strong or weak references
+    /// to it remain anywhere in the system.
+    pub fn from_cached_waker(waker: Arc<Waker>) -> Option<Self> {
+        let current = Task::current()?;
+        if Arc::strong_count(&waker) == 1
+            && Arc::weak_count(&waker) == 0
+            && core::ptr::eq(Arc::as_ptr(&waker.task), current.as_ref() as *const Task)
+        {
+            waker.has_woken.store(false, Ordering::Relaxed);
+            Some(Self { waker })
+        } else {
+            None
+        }
+    }
+
+    /// Closes this [`Waiter`] and extracts its [`Arc<Waker>`] so it may be cached for reuse.
+    pub fn into_cached_waker(self) -> Arc<Waker> {
+        self.waker.close();
+        self.waker.clone()
+    }
+
     /// Returns the task that the associated waker will attempt to wake up.
     pub fn task(&self) -> &Arc<Task> {
         &self.waker.task
@@ -266,6 +316,16 @@ impl Waker {
             return false;
         }
         scheduler::unpark_target(self.task.clone());
+
+        true
+    }
+
+    /// Wakes up the associated [`Waiter`] using synchronous IPC wake-affinity.
+    pub fn wake_up_sync(&self) -> bool {
+        if self.has_woken.swap(true, Ordering::Release) {
+            return false;
+        }
+        scheduler::unpark_target_sync(self.task.clone());
 
         true
     }

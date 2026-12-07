@@ -31,6 +31,11 @@ use crate::{
     },
 };
 
+#[derive(Clone)]
+pub(super) struct ConnectedHandle {
+    inner: Endpoint<Inner>,
+}
+
 pub(super) struct Connected {
     // `addr` should be dropped as soon as the socket file is closed,
     // so it must not belong to `Inner`.
@@ -52,9 +57,16 @@ impl Connected {
         let (peer_writer, this_reader) = RingBuffer::new(UNIX_STREAM_DEFAULT_BUF_SIZE).split();
         let storage_node = StreamStorageNode::new();
 
+        let this_reader_rb = this_reader.rb_arc().clone();
+        let this_writer_rb = this_writer.rb_arc().clone();
+        let peer_reader_rb = peer_reader.rb_arc().clone();
+        let peer_writer_rb = peer_writer.rb_arc().clone();
+
         let this_inner = Inner {
             addr: Once::new(),
             state,
+            reader_rb: this_reader_rb,
+            writer_rb: this_writer_rb,
             reader: Mutex::new(this_reader),
             writer: Mutex::new(this_writer),
             all_aux: Mutex::new(VecDeque::new()),
@@ -66,6 +78,8 @@ impl Connected {
         let peer_inner = Inner {
             addr: Once::new(),
             state: peer_state,
+            reader_rb: peer_reader_rb,
+            writer_rb: peer_writer_rb,
             reader: Mutex::new(peer_reader),
             writer: Mutex::new(peer_writer),
             all_aux: Mutex::new(VecDeque::new()),
@@ -147,36 +161,101 @@ impl Connected {
         Ok(())
     }
 
+    pub(super) fn handle(&self) -> ConnectedHandle {
+        ConnectedHandle {
+            inner: self.inner.clone(),
+        }
+    }
+
     pub(super) fn try_read(
         &self,
         writer: &mut dyn MultiWrite,
         is_seqpacket: bool,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, Vec<ControlMessage>)> {
+        ConnectedHandle::try_read_endpoint(&self.inner, writer, is_seqpacket, flags)
+    }
+}
+
+impl ConnectedHandle {
+    pub(super) fn try_read(
+        &self,
+        writer: &mut dyn MultiWrite,
+        is_seqpacket: bool,
+        flags: RecvFlags,
+    ) -> Result<(RecvOutput, Vec<ControlMessage>)> {
+        Self::try_read_endpoint(&self.inner, writer, is_seqpacket, flags)
+    }
+
+    pub(super) fn try_write(
+        &self,
+        reader: &mut dyn MultiRead,
+        aux_data: &mut AuxiliaryData,
+        is_seqpacket: bool,
+    ) -> Result<usize> {
+        Self::try_write_endpoint(&self.inner, reader, aux_data, is_seqpacket)
+    }
+
+    pub(super) fn check_full_io_events(&self) -> IoEvents {
+        let mut events = IoEvents::empty();
+        let is_read_shutdown = self.inner.is_peer_shutdown();
+        let is_write_shutdown = self.inner.is_shutdown();
+        if is_read_shutdown {
+            events |= IoEvents::RDHUP | IoEvents::IN;
+            if is_write_shutdown {
+                events |= IoEvents::HUP;
+            }
+        }
+        if is_write_shutdown {
+            events |= IoEvents::OUT;
+        }
+        let this_end = self.inner.this_end();
+        if !this_end.reader_rb.is_empty() {
+            events |= IoEvents::IN;
+        }
+        if !this_end.writer_rb.is_full() {
+            events |= IoEvents::OUT;
+        }
+        events
+    }
+
+    fn try_read_endpoint(
+        inner: &Endpoint<Inner>,
+        writer: &mut dyn MultiWrite,
+        is_seqpacket: bool,
+        flags: RecvFlags,
+    ) -> Result<(RecvOutput, Vec<ControlMessage>)> {
         let is_empty = writer.is_empty();
+        let this_end = inner.this_end();
+        let peer_end = inner.peer_end();
         if is_empty && !is_seqpacket {
-            if self.inner.this_end().reader.lock().is_empty() {
+            if this_end.reader_rb.is_empty() {
                 return_errno_with_message!(Errno::EAGAIN, "the channel is empty");
             }
             return Ok((RecvOutput::new_for_stream(0), Vec::new()));
         }
 
-        let this_end = self.inner.this_end();
-        let peer_end = self.inner.peer_end();
+        let is_pass_cred = this_end.is_pass_cred.load(Ordering::Relaxed);
+        // Lock-free empty fast fail before acquiring `this_end.reader` Mutex.
+        if !peer_end.has_aux.load(Ordering::Acquire)
+            && this_end.reader_rb.is_empty()
+            && !inner.is_peer_shutdown()
+        {
+            return_errno_with_message!(Errno::EAGAIN, "the channel is empty");
+        }
 
         let mut reader = this_end.reader.lock();
         // `reader.len()` is an `Acquire` operation. So it can guarantee that the `has_aux`
         // check below sees the up-to-date value.
         let no_aux_len = reader.len();
 
-        let is_pass_cred = this_end.is_pass_cred.load(Ordering::Relaxed);
         let behavior = flags.receive_behavior();
 
         // Fast path: There are no auxiliary data to receive.
         if !peer_end.has_aux.load(Ordering::Relaxed) {
             if no_aux_len == 0 {
                 drop(reader);
-                let read_len = self.inner.read_with(|| Ok(0))?;
+                let read_len = inner.read_with(|| Ok(0))?;
                 let ctrl_msgs = if is_pass_cred {
                     AuxiliaryData::default().generate_control(behavior, is_pass_cred)
                 } else {
@@ -184,16 +263,18 @@ impl Connected {
                 };
                 return Ok((RecvOutput::new_for_stream(read_len), ctrl_msgs));
             }
-            let read_len = self.inner.read_with(|| {
+            let was_full = reader.is_full();
+            let read_len = inner.read_with(|| {
                 let head = reader.head();
                 let copy_range = head..head + Wrapping(no_aux_len);
                 reader.ring_buffer().pick_fallible(copy_range, writer)
             })?;
             if behavior.will_consume_data() {
                 reader.commit_read(read_len);
+                let became_empty = reader.is_empty();
                 drop(reader);
                 if read_len > 0 {
-                    self.inner.notify_read();
+                    inner.notify_read_state(was_full, became_empty);
                 }
             } else {
                 drop(reader);
@@ -251,7 +332,7 @@ impl Connected {
 
             // Read the payload bytes of the current auxiliary data.
             let read_res = if !is_empty && (aux_len > 0 || aux_front.is_none()) {
-                self.inner.read_with(|| {
+                inner.read_with(|| {
                     let copy_range = read_start..read_start + Wrapping(aux_len);
                     reader.ring_buffer().pick_fallible(copy_range, writer)
                 })
@@ -287,7 +368,7 @@ impl Connected {
             let consume_tot_len = read_tot_len + trunc_len;
             reader.commit_read(consume_tot_len);
             if consume_tot_len > 0 {
-                self.inner.notify_read();
+                inner.notify_read();
             }
         }
         drop(reader);
@@ -343,15 +424,15 @@ impl Connected {
         Ok((output, ctrl_msgs))
     }
 
-    pub(super) fn try_write(
-        &self,
+    fn try_write_endpoint(
+        inner: &Endpoint<Inner>,
         reader: &mut dyn MultiRead,
         aux_data: &mut AuxiliaryData,
         is_seqpacket: bool,
     ) -> Result<usize> {
         let is_empty = reader.is_empty();
         if is_empty {
-            if self.inner.is_shutdown() {
+            if inner.is_shutdown() {
                 return_errno_with_message!(Errno::EPIPE, "the channel is shut down");
             }
             if !is_seqpacket {
@@ -363,17 +444,21 @@ impl Connected {
             return_errno_with_message!(Errno::EMSGSIZE, "the message is too large");
         }
 
-        let this_end = self.inner.this_end();
+        let this_end = inner.this_end();
         let need_pass_cred = this_end.is_pass_cred.load(Ordering::Relaxed)
-            || self.inner.peer_end().is_pass_cred.load(Ordering::Relaxed);
+            || inner.peer_end().is_pass_cred.load(Ordering::Relaxed);
 
         // Fast path: There are no auxiliary data to transmit.
         if aux_data.is_empty() && !is_seqpacket && !need_pass_cred {
+            let mut became_full = false;
             let mut writer = this_end.writer.lock();
-            let write_len = self
-                .inner
-                .write_with(move || writer.write_fallible(reader))?;
-            self.inner.notify_write();
+            let write_len = inner.write_with(|| {
+                let res = writer.write_fallible(reader);
+                became_full = writer.is_full();
+                res
+            })?;
+            drop(writer);
+            inner.notify_write_state(became_full);
             return Ok(write_len);
         }
 
@@ -412,7 +497,7 @@ impl Connected {
         let (write_start, write_res) = if !is_empty {
             let mut writer = this_end.writer.lock();
             let write_start = writer.tail();
-            let write_res = self.inner.write_with(move || {
+            let write_res = inner.write_with(move || {
                 if is_seqpacket && writer.free_len() < reader.sum_lens() {
                     return Ok(0);
                 }
@@ -447,9 +532,20 @@ impl Connected {
         };
         all_aux.push_back(aux_range);
 
-        self.inner.notify_write();
+        inner.notify_write();
 
         Ok(write_len)
+    }
+}
+
+impl Connected {
+    pub(super) fn try_write(
+        &self,
+        reader: &mut dyn MultiRead,
+        aux_data: &mut AuxiliaryData,
+        is_seqpacket: bool,
+    ) -> Result<usize> {
+        ConnectedHandle::try_write_endpoint(&self.inner, reader, aux_data, is_seqpacket)
     }
 
     pub(super) fn shutdown(&self, cmd: SockShutdownCmd) {
@@ -485,11 +581,11 @@ impl Connected {
         let this_end = self.inner.this_end();
         let mut events = IoEvents::empty();
 
-        if !this_end.reader.lock().is_empty() {
+        if !this_end.reader_rb.is_empty() {
             events |= IoEvents::IN;
         }
 
-        if !this_end.writer.lock().is_full() {
+        if !this_end.writer_rb.is_full() {
             events |= IoEvents::OUT;
         }
 
@@ -537,6 +633,8 @@ impl Drop for Connected {
 struct Inner {
     addr: Once<UnixSocketAddr>,
     state: EndpointState,
+    reader_rb: Arc<RingBuffer<u8>>,
+    writer_rb: Arc<RingBuffer<u8>>,
     // Lock order: `reader` -> `all_aux` & `all_aux` -> `writer`
     reader: Mutex<RbConsumer<u8>>,
     writer: Mutex<RbProducer<u8>>,

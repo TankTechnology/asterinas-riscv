@@ -407,6 +407,8 @@ pub enum EnqueueFlags {
     Spawn,
     /// Wake a sleeping task.
     Wake,
+    /// Wake a sleeping synchronous-IPC peer (e.g., pipe or `AF_UNIX` handoff).
+    WakeSync,
 }
 
 /// Possible triggers of an `update_current` action.
@@ -488,6 +490,14 @@ where
 /// Unblocks a target task.
 pub(crate) fn unpark_target(runnable: Arc<Task>) {
     let preempt_cpu = scheduler_singleton().enqueue(runnable, EnqueueFlags::Wake);
+    if let Some(preempt_cpu_id) = preempt_cpu {
+        set_need_preempt(preempt_cpu_id);
+    }
+}
+
+/// Unblocks a synchronous-IPC target task with wake-affine CPU selection.
+pub(crate) fn unpark_target_sync(runnable: Arc<Task>) {
+    let preempt_cpu = scheduler_singleton().enqueue(runnable, EnqueueFlags::WakeSync);
     if let Some(preempt_cpu_id) = preempt_cpu {
         set_need_preempt(preempt_cpu_id);
     }

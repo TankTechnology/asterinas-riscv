@@ -13,6 +13,7 @@ use ostd::{
 use crate::{
     events::{IoEvents, Observer, SyncSubject},
     prelude::*,
+    process::posix_thread::AsThreadLocal,
     time::wait::TimeoutExt,
 };
 
@@ -196,6 +197,12 @@ impl Pollee {
             .register_observer(poller.observer.clone(), merged_mask);
     }
 
+    /// Returns whether any pollers/observers are currently registered on this pollee.
+    #[inline]
+    pub fn has_observers(&self) -> bool {
+        self.inner.subject.has_observers()
+    }
+
     /// Notifies pollers of some events.
     ///
     /// This method invalidates the (internal) cached events and wakes up all registered pollers
@@ -207,6 +214,13 @@ impl Pollee {
         self.invalidate();
 
         self.inner.subject.notify_observers(&events);
+    }
+
+    /// Notifies pollers of synchronous-IPC events (e.g. pipe or `AF_UNIX` peer handoff).
+    pub fn notify_sync(&self, events: IoEvents) {
+        self.invalidate();
+
+        self.inner.subject.notify_observers_sync(&events);
     }
 
     /// Invalidates the (internal) cached events.
@@ -273,6 +287,10 @@ impl PollHandle {
             }
         }
     }
+
+    fn clear_observer(&mut self) {
+        self.observer = Weak::<()>::new();
+    }
 }
 
 impl Drop for PollHandle {
@@ -319,7 +337,7 @@ impl<O> PollAdaptor<O> {
 /// A poller that can be used to wait for some events.
 pub struct Poller {
     poller: PollHandle,
-    waiter: Waiter,
+    waiter: Option<Waiter>,
     timeout: TimeoutExt<'static>,
 }
 
@@ -336,12 +354,15 @@ impl Poller {
 
     /// Constructs a poller with an explicit timeout clock and deadline.
     pub(crate) fn new_with_timeout(mut timeout: TimeoutExt<'static>) -> Self {
-        let (waiter, waker) = Waiter::new_pair();
+        let waiter = Task::current()
+            .and_then(|task| task.as_thread_local()?.take_reusable_waiter())
+            .unwrap_or_else(|| Waiter::new_pair().0);
+        let weak_observer = waiter.downgrade_waker() as Weak<dyn Observer<IoEvents>>;
         timeout.freeze();
 
         Self {
-            poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),
-            waiter,
+            poller: PollHandle::new(weak_observer),
+            waiter: Some(waiter),
             timeout,
         }
     }
@@ -358,13 +379,34 @@ impl Poller {
     /// [`EINTR`]: crate::error::Errno::EINTR
     /// [`ETIME`]: crate::error::Errno::ETIME
     pub fn wait(&self) -> Result<()> {
-        self.waiter.pause_timeout(&self.timeout)
+        self.waiter
+            .as_ref()
+            .expect("poller waiter is present until drop")
+            .pause_timeout(&self.timeout)
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        self.poller.reset();
+        self.poller.clear_observer();
+        if let Some(waiter) = self.waiter.take() {
+            if let Some(task) = Task::current()
+                && let Some(thread_local) = task.as_thread_local()
+            {
+                thread_local.recycle_waiter(waiter);
+            }
+        }
     }
 }
 
 impl Observer<IoEvents> for Waker {
     fn on_events(&self, _events: &IoEvents) {
         self.wake_up();
+    }
+
+    fn on_events_sync(&self, _events: &IoEvents) {
+        self.wake_up_sync();
     }
 }
 

@@ -125,10 +125,25 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
         Some(removed)
     }
 
+    /// Returns whether any observers are currently registered.
+    #[inline]
+    pub fn has_observers(&self) -> bool {
+        self.num_observers.load(Ordering::Acquire) != 0
+    }
+
     /// Notifies events to all registered observers.
     ///
     /// It will remove the observers which have been freed.
     pub fn notify_observers(&self, events: &E) {
+        self.notify_observers_impl(events, false);
+    }
+
+    /// Notifies synchronous-IPC events to all registered observers.
+    pub fn notify_observers_sync(&self, events: &E) {
+        self.notify_observers_impl(events, true);
+    }
+
+    fn notify_observers_impl(&self, events: &E, sync: bool) {
         // Fast path.
         //
         // Note: This must be an `Acquire` load, to ensure that even if this fast path is used, a
@@ -152,7 +167,11 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
                 return true;
             }
             if let Some(observer) = observer.upgrade() {
-                observer.on_events(events);
+                if sync {
+                    observer.on_events_sync(events);
+                } else {
+                    observer.on_events(events);
+                }
                 true
             } else {
                 num_freed += 1;

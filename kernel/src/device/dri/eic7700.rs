@@ -40,7 +40,7 @@ const DC_REG_START: usize = 0x502c_1400;
 const DC_REG_SIZE: usize = 0x1400;
 const FULL_HD_FRAME_BYTES: usize = 1920 * 1080 * 4;
 const DMA_CLEAN_CHUNK_BYTES: usize = 256 * 1024;
-const DMA_CLEAN_RECT_MAX_ROWS: u32 = 64;
+const DMA_CLEAN_RECT_MAX_ROWS: u32 = 1080;
 
 const PRIMARY_ADDRESS: usize = 0x000;
 const PRIMARY_STRIDE: usize = 0x008;
@@ -302,7 +302,9 @@ impl Eic7700Scanout {
             let x_end = (x2 as usize)
                 .checked_mul(4)
                 .ok_or_else(|| Error::with_message(Errno::EINVAL, "damage X end overflows"))?;
-            if x1 == 0 && x2 == self.mode_width {
+            if (x1 == 0 && x2 == self.mode_width)
+                || (x2.saturating_sub(x1) >= (self.mode_width * 7) / 8)
+            {
                 let start = frame.start + y1 as usize * self.mode_pitch;
                 let end = frame.start + y2 as usize * self.mode_pitch;
                 total_bytes = total_bytes.saturating_add(Self::clean_range(start..end)?);
@@ -361,7 +363,12 @@ impl Eic7700Scanout {
         // Serialize cache synchronization with address updates. The sleeping
         // mutex also keeps the displayed VMO alive until the next submission.
         let mut state = self.state.lock();
-        let started = aster_time::read_monotonic_time();
+        let next_count = state
+            .full_count
+            .saturating_add(state.dirty_count)
+            .saturating_add(1);
+        let sample_timing = next_count <= 64;
+        let started = sample_timing.then(aster_time::read_monotonic_time);
         let was_displayed = state
             .displayed
             .as_ref()
@@ -374,7 +381,10 @@ impl Eic7700Scanout {
         } else {
             (false, Self::clean_range(range)?)
         };
-        let cleaned_at = aster_time::read_monotonic_time();
+        let elapsed_ns = started.map_or(0, |started| {
+            let cleaned_at = aster_time::read_monotonic_time();
+            u64::try_from(cleaned_at.saturating_sub(started).as_nanos()).unwrap_or(u64::MAX)
+        });
         let old_address = self
             .registers
             .read_once::<u32>(PRIMARY_ADDRESS)
@@ -382,8 +392,6 @@ impl Eic7700Scanout {
         if old_address != address as u32 {
             self.commit_primary_address(address as u32, old_address)?;
         }
-        let elapsed_ns =
-            u64::try_from(cleaned_at.saturating_sub(started).as_nanos()).unwrap_or(u64::MAX);
         state.displayed = Some(buffer);
         if is_dirty {
             state.dirty_count = state.dirty_count.saturating_add(1);

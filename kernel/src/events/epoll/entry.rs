@@ -333,6 +333,10 @@ impl events::Observer<IoEvents> for Observer {
     fn on_events(&self, _events: &IoEvents) {
         self.ready_set.push(self);
     }
+
+    fn on_events_sync(&self, _events: &IoEvents) {
+        self.ready_set.push_sync(self);
+    }
 }
 
 /// A set of ready epoll entries.
@@ -357,6 +361,14 @@ impl ReadySet {
     }
 
     pub(super) fn push(&self, observer: &Observer) {
+        self.push_impl(observer, false);
+    }
+
+    pub(super) fn push_sync(&self, observer: &Observer) {
+        self.push_impl(observer, true);
+    }
+
+    fn push_impl(&self, observer: &Observer, sync: bool) {
         // Note that we cannot take the `Inner` lock because we may be in the callback of the event
         // observer. Doing so will cause dead locks due to inconsistent locking orders.
         //
@@ -382,7 +394,11 @@ impl ReadySet {
         // there might be new events that we are interested in.
         // Wake the poller after releasing `entries` so scheduler/IPI wakeups do
         // not run under the IRQ-disabled ready-queue spinlock.
-        self.pollee.notify(IoEvents::IN);
+        if sync {
+            self.pollee.notify_sync(IoEvents::IN);
+        } else {
+            self.pollee.notify(IoEvents::IN);
+        }
     }
 
     pub(super) fn lock_pop(&self) -> ReadySetPopIter<'_> {

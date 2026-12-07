@@ -44,6 +44,11 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
 }
 
 fn post_schedule_handler() {
+    let sched_tsc = {
+        let irq_guard = ostd::irq::disable_local();
+        crate::sched::take_last_sched_tsc(&irq_guard)
+    };
+
     // No races because preemption shouldn't happen in pre-/post-schedule handlers.
     CONTEXT_SWITCH_COUNTER
         .get()
@@ -52,7 +57,7 @@ fn post_schedule_handler() {
 
     let task = Task::current().unwrap();
     if let Some(posix_thread) = task.as_posix_thread() {
-        posix_thread.resume_cpu_time();
+        posix_thread.resume_cpu_time_at(sched_tsc);
     }
     let Some(thread_local) = task.as_thread_local() else {
         return;

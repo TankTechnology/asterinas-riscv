@@ -522,26 +522,28 @@ impl PosixThread {
     #[inline]
     pub(crate) fn pause_cpu_time_with_irq_disabled(
         &self,
-        _guard: &ostd::irq::DisabledLocalIrqGuard,
+        guard: &ostd::irq::DisabledLocalIrqGuard,
     ) {
         let mode = CpuTimeMode::from_u8(self.cpu_time_mode.load(Ordering::Relaxed));
-        let elapsed = self
-            .cpu_time_accounting
-            .lock()
-            .pause(ostd::arch::read_tsc());
+        let now = crate::sched::peek_last_sched_tsc(guard).unwrap_or_else(ostd::arch::read_tsc);
+        let elapsed = self.cpu_time_accounting.lock().pause(now);
         if let Some((_, elapsed)) = elapsed {
             self.charge_cpu_delta(mode, elapsed);
-            self.process_cpu_timers();
+            if self.has_active_cpu_timers() {
+                self.process_cpu_timers();
+            }
         }
     }
 
-    pub(crate) fn resume_cpu_time(&self) {
+    #[inline]
+    pub(crate) fn resume_cpu_time_at(&self, sched_tsc: Option<u64>) {
         self.cpu_time_mode
             .store(CpuTimeMode::Kernel as u8, Ordering::Relaxed);
+        let now = sched_tsc.unwrap_or_else(ostd::arch::read_tsc);
         self.cpu_time_accounting
             .disable_irq()
             .lock()
-            .resume_kernel(ostd::arch::read_tsc());
+            .resume_kernel(now);
     }
 
     pub(crate) fn account_cpu_time(&self) {

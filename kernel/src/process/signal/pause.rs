@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::sync::{WaitQueue, Waiter};
+use ostd::{
+    sync::{WaitQueue, Waiter},
+    task::Task,
+};
 
 use super::sig_mask::SigMask;
 use crate::{
     prelude::*,
     process::{
-        posix_thread::{AsPosixThread, ContextPthreadAdminApi},
+        posix_thread::{AsPosixThread, AsThreadLocal, ContextPthreadAdminApi},
         signal::HandlePendingSignal,
     },
     thread::AsThread,
@@ -244,12 +247,28 @@ impl Pause for WaitQueue {
             return Ok(res);
         }
 
-        let (waiter, _) = Waiter::new_pair();
+        struct ReusableWaiterGuard(Option<Waiter>);
+        impl Drop for ReusableWaiterGuard {
+            fn drop(&mut self) {
+                if let Some(waiter) = self.0.take()
+                    && let Some(task) = Task::current()
+                    && let Some(thread_local) = task.as_thread_local()
+                {
+                    thread_local.recycle_waiter(waiter);
+                }
+            }
+        }
+
+        let waiter = Task::current()
+            .and_then(|task| task.as_thread_local()?.take_reusable_waiter())
+            .unwrap_or_else(|| Waiter::new_pair().0);
+        let guard = ReusableWaiterGuard(Some(waiter));
+        let waiter_ref = guard.0.as_ref().unwrap();
         let cond = || {
-            self.enqueue(waiter.waker());
+            self.enqueue(waiter_ref.waker());
             cond()
         };
-        waiter.pause_until_or_timeout_impl(cond, timeout, reason)
+        waiter_ref.pause_until_or_timeout_impl(cond, timeout, reason)
     }
 
     fn pause_timeout(&self, _timeout: &TimeoutExt<'_>) -> Result<()> {

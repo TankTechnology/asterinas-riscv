@@ -8,7 +8,10 @@ use core::{
 #[cfg(target_arch = "x86_64")]
 use ostd::arch::cpu::context::{FsBase, GsBase};
 use ostd::{
-    arch::cpu::context::FpuContext, irq::DisabledLocalIrqGuard, sync::RwArc, task::CurrentTask,
+    arch::cpu::context::FpuContext,
+    irq::DisabledLocalIrqGuard,
+    sync::{RwArc, Waiter, Waker},
+    task::CurrentTask,
 };
 
 use super::{RobustListHead, cpu_sync::CpuSync};
@@ -32,6 +35,10 @@ pub struct ThreadLocal {
 
     /// The bucket holding this thread's single active futex wait. Reused across waits.
     pub(super) futex_bucket: OnceCell<Arc<AtomicUsize>>,
+
+    /// Reusable `Waker` backing blocking `Poller` / `WaitQueue` sleeps, avoiding per-sleep
+    /// heap allocation and deallocation of `Arc<Waker>`.
+    cached_waker: Cell<Option<Arc<Waker>>>,
 
     // Virtual memory address regions.
     vmar: RefCell<Option<VmarHandle>>,
@@ -82,6 +89,7 @@ impl ThreadLocal {
             set_child_tid: Cell::new(set_child_tid),
             clear_child_tid: Cell::new(clear_child_tid),
             futex_bucket: OnceCell::new(),
+            cached_waker: Cell::new(None),
             vmar: RefCell::new(Some(vmar)),
             page_fault_disabled: Cell::new(false),
             robust_list: RefCell::new(None),
@@ -107,6 +115,25 @@ impl ThreadLocal {
 
     pub fn vmar(&self) -> &RefCell<Option<VmarHandle>> {
         &self.vmar
+    }
+
+    /// Takes a cached [`Waiter`] if one is available and currently unreferenced by any
+    /// observer, timer, or queue.
+    #[inline]
+    pub(crate) fn take_reusable_waiter(&self) -> Option<Waiter> {
+        let waker = self.cached_waker.take()?;
+        Waiter::from_cached_waker(waker)
+    }
+
+    /// Caches a [`Waiter`]'s backing [`Waker`] for reuse on future blocking calls by this thread.
+    #[inline]
+    pub(crate) fn recycle_waiter(&self, waiter: Waiter) {
+        let waker = waiter.into_cached_waker();
+        if let Some(existing) = self.cached_waker.take() {
+            self.cached_waker.set(Some(existing));
+        } else {
+            self.cached_waker.set(Some(waker));
+        }
     }
 
     /// Executes the closure with the page fault handler disabled.

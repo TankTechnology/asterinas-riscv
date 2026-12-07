@@ -80,6 +80,20 @@ pub type RbProducer<T> = Producer<T, Arc<RingBuffer<T>>>;
 /// A consumer backed by an `Arc<RingBuffer<T>>`.
 pub type RbConsumer<T> = Consumer<T, Arc<RingBuffer<T>>>;
 
+impl<T> RbProducer<T> {
+    /// Returns a reference to the backing `Arc<RingBuffer<T>>`.
+    pub fn rb_arc(&self) -> &Arc<RingBuffer<T>> {
+        &self.rb
+    }
+}
+
+impl<T> RbConsumer<T> {
+    /// Returns a reference to the backing `Arc<RingBuffer<T>>`.
+    pub fn rb_arc(&self) -> &Arc<RingBuffer<T>> {
+        &self.rb
+    }
+}
+
 impl<T> RingBuffer<T> {
     const T_SIZE: usize = size_of::<T>();
 

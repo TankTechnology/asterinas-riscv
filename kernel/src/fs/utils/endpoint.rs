@@ -17,6 +17,16 @@ pub struct Endpoint<T> {
     location: Location,
 }
 
+impl<T> Clone for Endpoint<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            location: self.location,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Location {
     Client,
     Server,
@@ -173,14 +183,40 @@ impl<T: AsRef<EndpointState>> Endpoint<T> {
 
     /// Notifies the local/remote [`Pollee`]s that data have been read.
     pub fn notify_read(&self) {
-        self.peer_end().as_ref().pollee.notify(IoEvents::OUT);
+        self.peer_end().as_ref().pollee.notify_sync(IoEvents::OUT);
         self.this_end().as_ref().pollee.invalidate();
+    }
+
+    /// Notifies the local/remote [`Pollee`]s after a read with buffer-transition hints.
+    ///
+    /// Always delivers `OUT` to any registered peer observers (preserving `EPOLLET`
+    /// edge-triggered semantics), while avoiding cross-core cache-line invalidation
+    /// when the peer was already writable and has no observers, or when the local
+    /// buffer still has unread bytes remaining.
+    #[inline]
+    pub fn notify_read_state(&self, was_unwritable: bool, became_empty: bool) {
+        let peer_pollee = &self.peer_end().as_ref().pollee;
+        if was_unwritable || peer_pollee.has_observers() {
+            peer_pollee.notify_sync(IoEvents::OUT);
+        }
+        if became_empty {
+            self.this_end().as_ref().pollee.invalidate();
+        }
     }
 
     /// Notifies the local/remote [`Pollee`]s that data have been written.
     pub fn notify_write(&self) {
-        self.peer_end().as_ref().pollee.notify(IoEvents::IN);
+        self.peer_end().as_ref().pollee.notify_sync(IoEvents::IN);
         self.this_end().as_ref().pollee.invalidate();
+    }
+
+    /// Notifies the local/remote [`Pollee`]s after a write with buffer-transition hints.
+    #[inline]
+    pub fn notify_write_state(&self, became_unwritable: bool) {
+        self.peer_end().as_ref().pollee.notify_sync(IoEvents::IN);
+        if became_unwritable {
+            self.this_end().as_ref().pollee.invalidate();
+        }
     }
 
     /// Polls the I/O events in the local [`Pollee`].
