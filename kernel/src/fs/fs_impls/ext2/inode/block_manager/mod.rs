@@ -256,6 +256,140 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
 
         fs.write_blocks_async(bid, bio_segment, Some(complete_fn), io_batch)
     }
+
+    fn submit_write_bios(
+        &self,
+        requests: Vec<PageCacheWriteRequest>,
+        io_batch: &mut IoBatch,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        let npages = self.npages.load(Ordering::Acquire);
+        if requests
+            .iter()
+            .any(|req| req.idx() >= npages || Iblock::try_from(req.idx()).is_err())
+        {
+            for req in requests {
+                req.submission_failed();
+            }
+            return_errno_with_message!(Errno::EINVAL, "invalid write size");
+        }
+
+        let fs = match self.fs() {
+            Ok(fs) => fs,
+            Err(err) => {
+                for req in requests {
+                    req.submission_failed();
+                }
+                return Err(err);
+            }
+        };
+
+        // Cap each coalesced BIO at 128 pages (512 KiB = one SDHCI request) and
+        // never exceed the underlying block device's segment limit.
+        let max_segments = fs.max_bio_segments().clamp(1, 128);
+        let mut iter = requests.into_iter();
+        let mut run_start_bid = None;
+        let mut run: Vec<PageCacheWriteRequest> = Vec::new();
+        // Hold the block-pointer read lock continuously across lookup and BIO
+        // submission so concurrent truncate/free cannot recycle a physical block
+        // between lookup and submission.
+        let mut tree = self.block_ptr_tree.read();
+
+        while let Some(request) = iter.next() {
+            let idx = request.idx();
+            let iblock = idx as Iblock;
+
+            let bid = match tree.lookup_block(iblock) {
+                Ok(Some(bid)) => bid,
+                Ok(None) => {
+                    if let Err(err) = submit_contiguous_write_run(
+                        &fs,
+                        run_start_bid.take(),
+                        core::mem::take(&mut run),
+                        io_batch,
+                    ) {
+                        request.submission_failed();
+                        for remaining in iter {
+                            remaining.submission_failed();
+                        }
+                        return Err(err);
+                    }
+                    drop(tree);
+                    {
+                        let mut write_tree = self.block_ptr_tree.write();
+                        if let Err(err) = write_tree.resolve_block_range(&fs, iblock, 1) {
+                            request.submission_failed();
+                            for remaining in iter {
+                                remaining.submission_failed();
+                            }
+                            return Err(err);
+                        }
+                    }
+                    tree = self.block_ptr_tree.read();
+                    match tree.lookup_block(iblock) {
+                        Ok(Some(bid)) => bid,
+                        Ok(None) => {
+                            request.submission_failed();
+                            for remaining in iter {
+                                remaining.submission_failed();
+                            }
+                            return_errno_with_message!(
+                                Errno::EIO,
+                                "unexpected hole after writeback allocation"
+                            );
+                        }
+                        Err(err) => {
+                            request.submission_failed();
+                            for remaining in iter {
+                                remaining.submission_failed();
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    for queued in run {
+                        queued.submission_failed();
+                    }
+                    request.submission_failed();
+                    for remaining in iter {
+                        remaining.submission_failed();
+                    }
+                    return Err(err);
+                }
+            };
+
+            let is_continuation = run.len() < max_segments
+                && run_start_bid.is_some_and(|start_bid| {
+                    run.first().is_some_and(|first: &PageCacheWriteRequest| {
+                        continues_read_run(first.idx(), start_bid, run.len(), idx, bid)
+                    })
+                });
+            if !run.is_empty() && !is_continuation {
+                if let Err(err) = submit_contiguous_write_run(
+                    &fs,
+                    run_start_bid.take(),
+                    core::mem::take(&mut run),
+                    io_batch,
+                ) {
+                    request.submission_failed();
+                    for remaining in iter {
+                        remaining.submission_failed();
+                    }
+                    return Err(err);
+                }
+            }
+            if run.is_empty() {
+                run_start_bid = Some(bid);
+            }
+            run.push(request);
+        }
+
+        submit_contiguous_write_run(&fs, run_start_bid, run, io_batch)
+    }
 }
 
 fn continues_read_run(
@@ -315,6 +449,54 @@ fn submit_contiguous_read_run(
     });
 
     fs.read_blocks_async(start_bid, extent_segment, Some(complete_fn), io_batch)
+}
+
+fn submit_contiguous_write_run(
+    fs: &Ext2,
+    start_bid: Option<Ext2Bid>,
+    mut requests: Vec<PageCacheWriteRequest>,
+    io_batch: &mut IoBatch,
+) -> Result<()> {
+    let Some(start_bid) = start_bid else {
+        debug_assert!(requests.is_empty());
+        return Ok(());
+    };
+    debug_assert!(!requests.is_empty());
+
+    if requests.len() == 1 {
+        let (_, page, bio_segment, complete_fn) = requests.pop().unwrap().into_submission_parts();
+        if let Err(err) = fs.write_blocks_async(start_bid, bio_segment, Some(complete_fn), io_batch)
+        {
+            fail_writeback_page(&page);
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    let mut pages = Vec::with_capacity(requests.len());
+    let mut segments = Vec::with_capacity(requests.len());
+    let mut callbacks = Vec::with_capacity(requests.len());
+    for request in requests {
+        let (_, page, segment, complete_fn) = request.into_submission_parts();
+        pages.push(page);
+        segments.push(segment);
+        callbacks.push(complete_fn);
+    }
+
+    let complete_fn: BioCompleteFn = Box::new(move |status| {
+        for callback in callbacks {
+            callback(status);
+        }
+    });
+
+    if let Err(err) = fs.write_blocks_multi_async(start_bid, segments, Some(complete_fn), io_batch)
+    {
+        for page in &pages {
+            fail_writeback_page(page);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(ktest)]

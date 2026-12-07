@@ -1110,6 +1110,12 @@ impl Ext2 {
         }
     }
 
+    /// Returns the maximum number of segments a single BIO may carry on the
+    /// underlying block device.
+    pub(super) fn max_bio_segments(&self) -> usize {
+        self.block_device.metadata().max_nr_segments_per_bio
+    }
+
     /// Submits an asynchronous block write starting at `bid`.
     pub(super) fn write_blocks_async(
         &self,
@@ -1121,6 +1127,23 @@ impl Ext2 {
         self.block_device.write_blocks_async(
             Bid::new(bid as u64),
             bio_segment,
+            complete_fn,
+            io_batch,
+        )?;
+        Ok(())
+    }
+
+    /// Submits one asynchronous multi-segment write for a physically contiguous run.
+    pub(super) fn write_blocks_multi_async(
+        &self,
+        bid: Ext2Bid,
+        segments: Vec<BioSegment>,
+        complete_fn: Option<BioCompleteFn>,
+        io_batch: &mut IoBatch,
+    ) -> Result<()> {
+        self.block_device.write_blocks_multi_async(
+            Bid::new(bid as u64),
+            segments,
             complete_fn,
             io_batch,
         )?;

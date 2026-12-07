@@ -982,14 +982,8 @@ impl<'a> BackedVmo<'a> {
         });
 
         let mut io_batch = IoBatch::with_capacity(pages_to_sync.len());
-        for (idx, page) in pages_to_sync {
-            let locked_page = page.lock();
-            locked_page.wait_until_finish_writing_back();
-            if locked_page.is_dirty() {
-                self.backend
-                    .write_page_async(idx, locked_page, &mut io_batch)?;
-            }
-        }
+        self.backend
+            .write_pages_async(pages_to_sync, &mut io_batch)?;
 
         io_batch.wait_all().map_err(Into::into)
     }
