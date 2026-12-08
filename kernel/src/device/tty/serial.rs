@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::format;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use aster_console::{
     AnyConsoleDevice, ConsoleSendError, ConsoleSendReadyError, SetOutputChangeCallbackError,
     TtyConsoleDevice,
 };
-use ostd::mm::Infallible;
+use ostd::{
+    mm::Infallible,
+    power::{self, ExitCode},
+};
 use spin::Once;
 
 use super::{Tty, TtyDriver};
@@ -84,6 +88,41 @@ impl TtyDriver for SerialDriver {
 }
 
 static SERIAL0: Once<Arc<Tty<SerialDriver>>> = Once::new();
+static SERIAL_SYSRQ_ENABLED: AtomicBool = AtomicBool::new(false);
+static SERIAL_SYSRQ_STATE: AtomicU8 = AtomicU8::new(0);
+
+aster_cmdline::define_kv_param!("asterinas.serial_sysrq", SERIAL_SYSRQ_ENABLED);
+
+const SYSRQ_IDLE: u8 = 0;
+const SYSRQ_SAW_BREAK: u8 = 1;
+const SYSRQ_ARMED: u8 = 2;
+
+/// Advances the 3-wire UART emergency SysRq state machine (`BREAK (0x00)` -> `Ctrl+O (0x0f)` -> `'b'`).
+///
+/// Returns `Some(ExitCode)` when an explicit emergency reboot sequence completes.
+fn advance_serial_sysrq(state: &AtomicU8, ch: u8) -> Option<ExitCode> {
+    let current = state.load(Ordering::Relaxed);
+    match (current, ch) {
+        (_, 0x00) => {
+            state.store(SYSRQ_SAW_BREAK, Ordering::Relaxed);
+            None
+        }
+        (SYSRQ_SAW_BREAK, 0x0f) => {
+            state.store(SYSRQ_ARMED, Ordering::Relaxed);
+            None
+        }
+        (SYSRQ_ARMED, b'b') => {
+            state.store(SYSRQ_IDLE, Ordering::Relaxed);
+            Some(ExitCode::Success)
+        }
+        _ => {
+            if current != SYSRQ_IDLE {
+                state.store(SYSRQ_IDLE, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
 
 /// Returns the `ttyS0` device.
 ///
@@ -141,6 +180,14 @@ pub(super) fn init_in_first_process() -> Result<()> {
                 move |mut reader: VmReader<Infallible>| {
                     let mut chs = vec![0u8; reader.remain()];
                     reader.read(&mut VmWriter::from(chs.as_mut_slice()));
+                    if SERIAL_SYSRQ_ENABLED.load(Ordering::Relaxed) {
+                        for &ch in &chs {
+                            if let Some(code) = advance_serial_sysrq(&SERIAL_SYSRQ_STATE, ch) {
+                                ostd::early_println!("ASTERINAS_SERIAL_SYSRQ command=reboot");
+                                power::emergency_restart(code);
+                            }
+                        }
+                    }
                     let _ = serial0.push_input(chs.as_slice());
                 },
             )));
@@ -415,5 +462,19 @@ mod tests {
 
         let error = driver.push_output(b"x").unwrap_err();
         assert_eq!(error.error(), Errno::EAGAIN);
+    }
+
+    #[ktest]
+    fn serial_sysrq_requires_exact_three_byte_reboot_sequence() {
+        let state = AtomicU8::new(SYSRQ_IDLE);
+        assert_eq!(advance_serial_sysrq(&state, b'b'), None);
+        assert_eq!(advance_serial_sysrq(&state, 0x00), None);
+        assert_eq!(advance_serial_sysrq(&state, b'b'), None);
+        assert_eq!(state.load(Ordering::Relaxed), SYSRQ_IDLE);
+
+        assert_eq!(advance_serial_sysrq(&state, 0x00), None);
+        assert_eq!(advance_serial_sysrq(&state, 0x0f), None);
+        assert_eq!(advance_serial_sysrq(&state, b'b'), Some(ExitCode::Success));
+        assert_eq!(state.load(Ordering::Relaxed), SYSRQ_IDLE);
     }
 }
