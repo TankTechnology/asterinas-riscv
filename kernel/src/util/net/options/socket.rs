@@ -8,10 +8,10 @@ use super::{
 use crate::{
     context::current_userspace,
     net::socket::options::{
-        AcceptConn, AttachFilter, Broadcast, DetachFilter, Error, KeepAlive, Linger, PassCred,
-        PeerCred, PeerGroups, Priority, RecvBuf, RecvBufForce, RecvTimeout, ReuseAddr, ReusePort,
-        SendBuf, SendBufForce, SendTimeout, SockDomain, SockProtocol, SocketOption, SocketType,
-        Timestamp, TimestampNs,
+        AcceptConn, AttachFilter, Broadcast, DetachFilter, DontRoute, Error, KeepAlive, Linger,
+        OobInline, PassCred, PeerCred, PeerGroups, Priority, RecvBuf, RecvBufForce, RecvTimeout,
+        ReuseAddr, ReusePort, SendBuf, SendBufForce, SendTimeout, SockDomain, SockProtocol,
+        SocketOption, SocketType, Timestamp, TimestampNs,
     },
     prelude::*,
     process::Gid,
@@ -66,10 +66,12 @@ pub fn new_socket_option(name: i32) -> Result<Box<dyn RawSocketOption>> {
         CSocketOptionName::REUSEADDR => Ok(Box::new(ReuseAddr::new())),
         CSocketOptionName::TYPE => Ok(Box::new(SocketType::new())),
         CSocketOptionName::ERROR => Ok(Box::new(Error::new())),
+        CSocketOptionName::DONTROUTE => Ok(Box::new(DontRoute::new())),
         CSocketOptionName::BROADCAST => Ok(Box::new(Broadcast::new())),
         CSocketOptionName::SNDBUF => Ok(Box::new(SendBuf::new())),
         CSocketOptionName::RCVBUF => Ok(Box::new(RecvBuf::new())),
         CSocketOptionName::KEEPALIVE => Ok(Box::new(KeepAlive::new())),
+        CSocketOptionName::OOBINLINE => Ok(Box::new(OobInline::new())),
         CSocketOptionName::PRIORITY => Ok(Box::new(Priority::new())),
         CSocketOptionName::LINGER => Ok(Box::new(Linger::new())),
         // On 64-bit systems, the old and new timeout options share the same
@@ -143,10 +145,12 @@ impl RawSocketOption for DetachFilter {
 impl_raw_socket_option!(ReuseAddr);
 impl_raw_sock_option_get_only!(SocketType);
 impl_raw_sock_option_get_only!(Error);
+impl_raw_socket_option!(DontRoute);
 impl_raw_socket_option!(Broadcast);
 impl_raw_socket_option!(SendBuf);
 impl_raw_socket_option!(RecvBuf);
 impl_raw_socket_option!(KeepAlive);
+impl_raw_socket_option!(OobInline);
 impl_raw_socket_option!(Priority);
 impl_raw_socket_option!(Linger);
 impl_raw_socket_option!(RecvTimeout);

@@ -329,6 +329,18 @@ impl Socket for DatagramSocket {
                 socket_errors.set(None);
                 return Ok(());
             }
+            socket_domain @ crate::net::socket::options::SockDomain => {
+                let domain = match self.family {
+                    IpAddressFamily::IPv4 => 2,  // AF_INET
+                    IpAddressFamily::IPv6 => 10, // AF_INET6
+                };
+                socket_domain.set(domain);
+                return Ok(());
+            }
+            socket_protocol @ crate::net::socket::options::SockProtocol => {
+                socket_protocol.set(17); // IPPROTO_UDP
+                return Ok(());
+            }
             _ => (),
         });
 

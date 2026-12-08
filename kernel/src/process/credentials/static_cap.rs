@@ -146,6 +146,17 @@ impl<R: TRights> Credentials<R> {
         self.0.set_suid(euid);
     }
 
+    /// Resets the saved-set user ID and transforms capabilities using optional
+    /// VFS file capabilities (`security.capability`).
+    #[require(R > Write)]
+    pub fn reset_suid_with_file_caps(
+        &self,
+        file_caps: Option<crate::fs::vfs::xattr::VfsFileCaps>,
+    ) {
+        let euid = self.0.euid();
+        self.0.set_suid_with_file_caps(euid, file_caps);
+    }
+
     // *********** GID methods **********
 
     /// Gets the real group ID.

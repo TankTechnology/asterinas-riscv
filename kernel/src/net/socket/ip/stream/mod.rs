@@ -11,8 +11,8 @@ use init::InitStream;
 use listen::ListenStream;
 use observer::StreamObserver;
 use options::{
-    Congestion, DeferAccept, Inq, KeepCnt, KeepIdle, KeepIntvl, MaxSegment, NoDelay, SynCnt,
-    UserTimeout, WindowClamp,
+    Congestion, Cork, DeferAccept, FastOpen, FastOpenConnect, Inq, KeepCnt, KeepIdle, KeepIntvl,
+    MaxSegment, NoDelay, QuickAck, SynCnt, UserTimeout, WindowClamp,
 };
 use ostd::sync::{PreemptDisabled, RwLockReadGuard, RwLockWriteGuard};
 use takeable::Takeable;
@@ -691,6 +691,18 @@ impl Socket for StreamSocket {
                 socket_errors.set(self.test_and_clear_error());
                 return Ok(());
             }
+            socket_domain @ crate::net::socket::options::SockDomain => {
+                let domain = match self.family {
+                    IpAddressFamily::IPv4 => 2,  // AF_INET
+                    IpAddressFamily::IPv6 => 10, // AF_INET6
+                };
+                socket_domain.set(domain);
+                return Ok(());
+            }
+            socket_protocol @ crate::net::socket::options::SockProtocol => {
+                socket_protocol.set(6); // IPPROTO_TCP
+                return Ok(());
+            }
             _ => (),
         });
 
@@ -727,6 +739,9 @@ impl Socket for StreamSocket {
             tcp_no_delay @ NoDelay => {
                 let no_delay = options.tcp.no_delay();
                 tcp_no_delay.set(no_delay);
+            }
+            tcp_cork @ Cork => {
+                tcp_cork.set(options.tcp.cork());
             }
             tcp_maxseg @ MaxSegment => {
                 const DEFAULT_MAX_SEGMEMT: u32 = 536;
@@ -768,6 +783,9 @@ impl Socket for StreamSocket {
                 let window_clamp = options.tcp.window_clamp();
                 tcp_window_clamp.set(window_clamp);
             }
+            tcp_quickack @ QuickAck => {
+                tcp_quickack.set(options.tcp.quickack());
+            }
             tcp_congestion @ Congestion => {
                 let congestion = options.tcp.congestion();
                 tcp_congestion.set(congestion);
@@ -775,6 +793,12 @@ impl Socket for StreamSocket {
             tcp_user_timeout @ UserTimeout => {
                 let user_timeout = options.tcp.user_timeout();
                 tcp_user_timeout.set(user_timeout);
+            }
+            tcp_fastopen @ FastOpen => {
+                tcp_fastopen.set(options.tcp.fastopen());
+            }
+            tcp_fastopen_connect @ FastOpenConnect => {
+                tcp_fastopen_connect.set(options.tcp.fastopen_connect());
             }
             tcp_inq @ Inq => {
                 let inq = options.tcp.receive_inq();
@@ -872,8 +896,17 @@ fn do_tcp_setsockopt(
         tcp_no_delay @ NoDelay => {
             let no_delay = tcp_no_delay.get().unwrap();
             options.tcp.set_no_delay(*no_delay);
+            let nagle = !*no_delay || options.tcp.cork();
             state.set_raw_option(|raw_socket: &dyn RawTcpSetOption| {
-                raw_socket.set_nagle_enabled(!no_delay)
+                raw_socket.set_nagle_enabled(nagle)
+            });
+        }
+        tcp_cork @ Cork => {
+            let cork = *tcp_cork.get().unwrap();
+            options.tcp.set_cork(cork);
+            let nagle = cork || !options.tcp.no_delay();
+            state.set_raw_option(|raw_socket: &dyn RawTcpSetOption| {
+                raw_socket.set_nagle_enabled(nagle)
             });
         }
         tcp_maxseg @ MaxSegment => {
@@ -956,6 +989,9 @@ fn do_tcp_setsockopt(
                 options.tcp.set_window_clamp(*window_clamp);
             }
         }
+        tcp_quickack @ QuickAck => {
+            options.tcp.set_quickack(*tcp_quickack.get().unwrap());
+        }
         tcp_congestion @ Congestion => {
             let congestion = tcp_congestion.get().unwrap();
             options.tcp.set_congestion(*congestion);
@@ -966,6 +1002,18 @@ fn do_tcp_setsockopt(
                 return_errno_with_message!(Errno::EINVAL, "the user timeout cannot be negative");
             }
             options.tcp.set_user_timeout(*user_timeout);
+        }
+        tcp_fastopen @ FastOpen => {
+            let qlen = *tcp_fastopen.get().unwrap();
+            if qlen < 0 {
+                return_errno_with_message!(Errno::EINVAL, "TCP_FASTOPEN queue length cannot be negative");
+            }
+            options.tcp.set_fastopen(qlen);
+        }
+        tcp_fastopen_connect @ FastOpenConnect => {
+            options
+                .tcp
+                .set_fastopen_connect(*tcp_fastopen_connect.get().unwrap());
         }
         tcp_inq @ Inq => {
             let inq = tcp_inq.get().unwrap();

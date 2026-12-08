@@ -1203,6 +1203,63 @@ static int ensure_directory(const char *path)
     return stat(path, &metadata) == 0 && S_ISDIR(metadata.st_mode) ? 0 : -1;
 }
 
+static int run_e2fsck_pass(const char *root_device, const char *mode_flag,
+                           int *exit_code_out)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        char *const argv[] = {
+            "/sbin/e2fsck",
+            (char *)mode_flag,
+            (char *)root_device,
+            NULL,
+        };
+        execv(argv[0], argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    if (!WIFEXITED(status)) {
+        return -1;
+    }
+    *exit_code_out = WEXITSTATUS(status);
+    return 0;
+}
+
+static void run_optional_root_e2fsck(const char *root_device)
+{
+    if (access("/sbin/e2fsck", X_OK) != 0) {
+        return;
+    }
+
+    int exit_code = 0;
+    if (run_e2fsck_pass(root_device, "-p", &exit_code) != 0) {
+        report_progress("root-fsck", "result", "spawn-failed");
+        return;
+    }
+    /*
+     * Bit 4 in e2fsck's exit code means filesystem errors were left
+     * uncorrected by preen mode (`-p`). Fall back to `-y` while the root
+     * block device is still unmounted so stale directory/inode collisions
+     * from an earlier hard power cut are repaired before mount.
+     */
+    if ((exit_code & 4) != 0) {
+        (void)run_e2fsck_pass(root_device, "-y", &exit_code);
+    }
+
+    char code_buf[16];
+    (void)snprintf(code_buf, sizeof(code_buf), "%d", exit_code);
+    report_progress("root-fsck", "exit", code_buf);
+}
+
 static int production_perform_handoff(void *context, enum HandoffStep step,
                                       const char *root_device)
 {
@@ -1236,6 +1293,7 @@ static int production_perform_handoff(void *context, enum HandoffStep step,
              */
             result = mount(root_device, "/newroot", "ext4", 0, NULL);
         } else {
+            run_optional_root_e2fsck(root_device);
             result = mount(root_device, "/newroot", "ext2", 0, NULL);
         }
         break;

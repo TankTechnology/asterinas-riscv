@@ -24,10 +24,12 @@ impl_socket_options!(
     pub struct ReuseAddr(bool);
     pub struct SocketType(SockType);
     pub struct Error(Option<crate::error::Error>);
+    pub struct DontRoute(bool);
     pub struct Broadcast(bool);
     pub struct SendBuf(u32);
     pub struct RecvBuf(u32);
     pub struct KeepAlive(bool);
+    pub struct OobInline(bool);
     pub struct Priority(i32);
     pub struct Linger(LingerOption);
     pub struct RecvTimeout(SocketTimeout);

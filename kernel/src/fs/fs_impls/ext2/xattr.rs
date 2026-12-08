@@ -211,6 +211,17 @@ impl Xattr {
 
     /// Parses a VFS [`XattrName`] into the ext2 `(name_index, name_suffix)` pair.
     fn parse_target_name(name: XattrName) -> Result<(XattrNameIndex, Vec<u8>)> {
+        if name.namespace() == XattrNamespace::System {
+            return match name.full_name() {
+                "system.posix_acl_access" => Ok((XattrNameIndex::PosixAclAccess, Vec::new())),
+                "system.posix_acl_default" => Ok((XattrNameIndex::PosixAclDefault, Vec::new())),
+                _ => return_errno_with_message!(
+                    Errno::EOPNOTSUPP,
+                    "unsupported system extended attribute"
+                ),
+            };
+        }
+
         let name_index = XattrNameIndex::from(name.namespace());
         let stripped_name = name_index.strip_prefix(name.full_name())?;
         if stripped_name.len() > u8::MAX as usize {
@@ -218,6 +229,24 @@ impl Xattr {
         }
         Ok((name_index, stripped_name.as_bytes().to_vec()))
     }
+}
+
+/// Validates a Linux `posix_acl_xattr_header` + entries payload.
+///
+/// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/posix_acl_xattr.h>.
+fn validate_posix_acl_value(value: &[u8]) -> Result<()> {
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const HEADER_LEN: usize = 4;
+    const ENTRY_LEN: usize = 8;
+
+    if value.len() < HEADER_LEN || !(value.len() - HEADER_LEN).is_multiple_of(ENTRY_LEN) {
+        return_errno_with_message!(Errno::EINVAL, "invalid POSIX ACL xattr size");
+    }
+    let version = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return_errno_with_message!(Errno::EINVAL, "unsupported POSIX ACL xattr version");
+    }
+    Ok(())
 }
 
 /// Persistent state for an ext2 xattr block.
@@ -262,6 +291,21 @@ impl XattrCache {
         value: Vec<u8>,
         flags: XattrSetFlags,
     ) -> Result<()> {
+        if matches!(
+            target_index,
+            XattrNameIndex::PosixAclAccess | XattrNameIndex::PosixAclDefault
+        ) {
+            if target_index == XattrNameIndex::PosixAclDefault
+                && !self.inode()?.inode_type().is_directory()
+            {
+                return_errno_with_message!(
+                    Errno::EACCES,
+                    "default POSIX ACLs are only allowed on directories"
+                );
+            }
+            validate_posix_acl_value(&value)?;
+        }
+
         self.ensure_private_block()?;
 
         let (found_idx, insert_at) =
@@ -359,7 +403,7 @@ impl XattrCache {
 
         for entry in &self.entries {
             if namespace == XattrNamespace::User
-                && entry.name_index.namespace() != XattrNamespace::User
+                && entry.name_index.namespace() == XattrNamespace::Trusted
             {
                 continue;
             }
@@ -719,8 +763,8 @@ impl XattrNameIndex {
     pub(super) fn prefix(self) -> &'static str {
         match self {
             Self::User => "user.",
-            Self::PosixAclAccess => "system.posix_acl_access.",
-            Self::PosixAclDefault => "system.posix_acl_default.",
+            Self::PosixAclAccess => "system.posix_acl_access",
+            Self::PosixAclDefault => "system.posix_acl_default",
             Self::Trusted => "trusted.",
             Self::Lustre => "lustre.",
             Self::Security => "security.",
@@ -856,5 +900,69 @@ mod test {
         let raw = read_raw_inode_from_disk(&fixture, file.ino());
         assert_eq!(raw.file_acl, 0);
         assert_eq!(raw.sector_count, 0);
+    }
+
+    #[ktest]
+    fn posix_acl_and_security_capability_xattrs_roundtrip() {
+        let (fixture, root) = default_fixture();
+        let file = create_file(&root, "journal-file");
+
+        // Minimal valid POSIX ACL v2 header (0x0002 LE) + 1 entry (8 bytes).
+        let acl_bytes: [u8; 12] = [2, 0, 0, 0, 1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff];
+        let mut acl_reader = VmReader::from(&acl_bytes[..]).to_fallible();
+        file.set_xattr(
+            XattrName::try_from_full_name("system.posix_acl_access").unwrap(),
+            &mut acl_reader,
+            XattrSetFlags::CREATE_OR_REPLACE,
+        )
+        .unwrap();
+
+        // Default ACL on a non-directory must fail with EACCES.
+        let mut default_acl_reader = VmReader::from(&acl_bytes[..]).to_fallible();
+        assert_eq!(
+            file.set_xattr(
+                XattrName::try_from_full_name("system.posix_acl_default").unwrap(),
+                &mut default_acl_reader,
+                XattrSetFlags::CREATE_OR_REPLACE,
+            )
+            .unwrap_err()
+            .error(),
+            Errno::EACCES
+        );
+
+        // VFS capability v2 payload (20 bytes).
+        let cap_bytes = [
+            1, 0, 0, 2, // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE
+            0, 0x20, 0, 0, // CAP_NET_RAW (1 << 13)
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut cap_reader = VmReader::from(&cap_bytes[..]).to_fallible();
+        file.set_xattr(
+            XattrName::try_from_full_name("security.capability").unwrap(),
+            &mut cap_reader,
+            XattrSetFlags::CREATE_OR_REPLACE,
+        )
+        .unwrap();
+        fixture.ext2.sync_all().unwrap();
+
+        let raw = read_raw_inode_from_disk(&fixture, file.ino());
+        let xattr_offset = Bid::new(raw.file_acl as u64).to_offset();
+        let first_entry = fixture
+            .disk
+            .segment()
+            .read_val::<XattrEntry>(xattr_offset + XATTR_HEADER_SIZE)
+            .unwrap();
+        assert_eq!(first_entry.name_index, XattrNameIndex::PosixAclAccess as u8);
+        assert_eq!(first_entry.name_len, 0);
+
+        let mut list_buf = [0u8; 128];
+        let mut list_writer = VmWriter::from(&mut list_buf[..]).to_fallible();
+        let listed_len = file
+            .list_xattr(XattrNamespace::User, &mut list_writer)
+            .unwrap();
+        assert_eq!(
+            &list_buf[..listed_len],
+            b"system.posix_acl_access\0security.capability\0"
+        );
     }
 }

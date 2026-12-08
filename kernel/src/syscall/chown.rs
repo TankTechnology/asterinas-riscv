@@ -29,6 +29,9 @@ pub fn sys_fchown(raw_fd: RawFileDesc, uid: i32, gid: i32, ctx: &Context) -> Res
     if let Some(gid) = gid {
         path.set_group(gid)?;
     }
+    if uid.is_some() || gid.is_some() {
+        crate::fs::vfs::xattr::clear_file_capabilities(path.inode());
+    }
     Ok(SyscallReturn::Return(0))
 }
 
@@ -88,6 +91,9 @@ pub fn sys_fchownat(
     }
     if let Some(gid) = gid {
         path.set_group(gid)?;
+    }
+    if uid.is_some() || gid.is_some() {
+        crate::fs::vfs::xattr::clear_file_capabilities(path.inode());
     }
     Ok(SyscallReturn::Return(0))
 }

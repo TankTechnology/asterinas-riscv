@@ -12,7 +12,11 @@ use ostd::{
 
 use super::process_vm::activate_vmar;
 use crate::{
-    fs::vfs::{inode::Inode, inode_ext::WriteAccessDenyGuard, path::Path},
+    fs::vfs::{
+        inode_ext::WriteAccessDenyGuard,
+        path::{Path, PerMountFlags},
+        xattr::{VfsFileCaps, read_file_capabilities},
+    },
     prelude::*,
     process::{
         ContextUnshareAdminApi, Credentials, Gid, Process, Uid, pid_table,
@@ -176,7 +180,7 @@ fn do_execve_no_return(
     // This prevents race conditions when checking access permissions while opening
     // `/proc/[pid]/mem` or `/proc/[pid]/maps`.
     let (vmar_guard, old_vmar) = activate_vmar(ctx, new_vmar);
-    apply_caps_from_exec(process, ctx.credentials_mut(), elf_file.inode())?;
+    apply_caps_from_exec(process, ctx.credentials_mut(), &elf_file)?;
     drop(vmar_guard);
     drop(old_vmar);
 
@@ -311,45 +315,55 @@ fn set_cpu_context(
     debug!("user stack top: 0x{:x}", elf_load_info.user_stack_top);
 }
 
-/// Sets the UID and GID in the credentials according to the ELF inode.
+/// Sets the UID, GID, and file capabilities in the credentials according to the ELF path.
 ///
 /// The capabilities will be updated accordingly.
 fn apply_caps_from_exec(
     process: &Process,
     credentials: Credentials<ReadWriteOp>,
-    elf_inode: &Arc<dyn Inode>,
+    elf_file: &Path,
 ) -> Result<()> {
+    let elf_inode = elf_file.inode();
     let mode = elf_inode.mode()?;
-    let no_new_privs = credentials.no_new_privs();
-    let set_uid = if mode.has_set_uid() && !no_new_privs {
+    let allow_privs = !credentials.no_new_privs()
+        && !elf_file.mount_node().flags().contains(PerMountFlags::NOSUID);
+    let set_uid = if mode.has_set_uid() && allow_privs {
         Some(elf_inode.owner()?)
     } else {
         None
     };
-    let set_gid = if mode.has_set_gid() && !no_new_privs {
+    let set_gid = if mode.has_set_gid() && allow_privs {
         Some(elf_inode.group()?)
     } else {
         None
     };
+    let file_caps = if allow_privs {
+        read_file_capabilities(elf_inode)
+    } else {
+        None
+    };
 
-    // Clear the ambient capability set when executing a privileged file.
-    // Currently, only setuid/setgid files are considered privileged.
-    // TODO: Also clear ambient capabilities when executing files with file capabilities
-    // (security.capability xattr) once file capabilities are supported.
-    if set_uid.is_some() || set_gid.is_some() {
+    // Clear the ambient capability set and parent death signal when executing a privileged file.
+    if set_uid.is_some() || set_gid.is_some() || file_caps.is_some() {
         credentials.clear_ambient_capset();
+        process.clear_parent_death_signal();
     }
-    apply_set_uid(process, &credentials, set_uid);
+    apply_set_uid(process, &credentials, set_uid, file_caps);
     apply_set_gid(process, &credentials, set_gid);
     credentials.set_keep_capabilities(false)?;
 
     Ok(())
 }
 
-/// Applies the set-user-ID effect to the credentials.
+/// Applies the set-user-ID and file-capability effects to the credentials.
 ///
 /// If `set_uid` is `Some`, the effective UID is set to the given UID.
-fn apply_set_uid(current: &Process, credentials: &Credentials<ReadWriteOp>, set_uid: Option<Uid>) {
+fn apply_set_uid(
+    current: &Process,
+    credentials: &Credentials<ReadWriteOp>,
+    set_uid: Option<Uid>,
+    file_caps: Option<VfsFileCaps>,
+) {
     if let Some(owner) = set_uid {
         credentials.set_euid(owner);
 
@@ -357,7 +371,7 @@ fn apply_set_uid(current: &Process, credentials: &Credentials<ReadWriteOp>, set_
     }
 
     // No matter whether the file has the set-user-ID bit, SUID should be reset.
-    credentials.reset_suid();
+    credentials.reset_suid_with_file_caps(file_caps);
 }
 
 /// Applies the set-group-ID effect to the credentials.

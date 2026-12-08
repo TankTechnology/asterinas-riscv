@@ -514,6 +514,14 @@ impl Socket for UnixStreamSocket {
                 socket_errors.set(None);
                 return Ok(());
             }
+            socket_domain @ crate::net::socket::options::SockDomain => {
+                socket_domain.set(1); // AF_UNIX
+                return Ok(());
+            }
+            socket_protocol @ crate::net::socket::options::SockProtocol => {
+                socket_protocol.set(0);
+                return Ok(());
+            }
             _ => (),
         });
 
@@ -536,7 +544,7 @@ impl Socket for UnixStreamSocket {
         }
 
         // TODO: Deal with socket options from other levels
-        warn!("only socket-level options are supported");
+        debug!("only socket-level options are supported");
 
         return_errno_with_message!(Errno::ENOPROTOOPT, "the socket option to get is unknown")
     }
@@ -550,7 +558,7 @@ impl Socket for UnixStreamSocket {
         {
             Err(err) if err.error() == Errno::ENOPROTOOPT => {
                 // TODO: Deal with socket options from other levels
-                warn!("only socket-level options are supported");
+                debug!("only socket-level options are supported");
                 return_errno_with_message!(
                     Errno::ENOPROTOOPT,
                     "the socket option to get is unknown"

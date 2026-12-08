@@ -3,8 +3,8 @@
 use super::{RawSocketOption, SocketOption, impl_raw_socket_option};
 use crate::{
     net::socket::ip::stream_options::{
-        Congestion, DeferAccept, Inq, KeepCnt, KeepIdle, KeepIntvl, MaxSegment, NoDelay, SynCnt,
-        UserTimeout, WindowClamp,
+        Congestion, Cork, DeferAccept, FastOpen, FastOpenConnect, Inq, KeepCnt, KeepIdle,
+        KeepIntvl, MaxSegment, NoDelay, QuickAck, SynCnt, UserTimeout, WindowClamp,
     },
     prelude::*,
 };
@@ -35,10 +35,16 @@ pub enum CTcpOptionName {
     DEFER_ACCEPT = 9,
     /// Bound advertised window
     WINDOW_CLAMP = 10,
+    /// Enable quickack mode
+    QUICKACK = 12,
     /// Congestion control algorithm
     CONGESTION = 13,
     /// How long for loss retry before timeout
     USER_TIMEOUT = 18,
+    /// Enable TCP Fast Open on listener
+    FASTOPEN = 23,
+    /// Attempt TCP Fast Open on active connect
+    FASTOPEN_CONNECT = 30,
     /// Notify bytes available to read as a cmsg on read
     INQ = 36,
 }
@@ -48,27 +54,34 @@ pub fn new_tcp_option(name: i32) -> Result<Box<dyn RawSocketOption>> {
     match name {
         CTcpOptionName::NODELAY => Ok(Box::new(NoDelay::new())),
         CTcpOptionName::MAXSEG => Ok(Box::new(MaxSegment::new())),
+        CTcpOptionName::CORK => Ok(Box::new(Cork::new())),
         CTcpOptionName::KEEPIDLE => Ok(Box::new(KeepIdle::new())),
         CTcpOptionName::KEEPINTVL => Ok(Box::new(KeepIntvl::new())),
         CTcpOptionName::KEEPCNT => Ok(Box::new(KeepCnt::new())),
         CTcpOptionName::SYNCNT => Ok(Box::new(SynCnt::new())),
         CTcpOptionName::DEFER_ACCEPT => Ok(Box::new(DeferAccept::new())),
         CTcpOptionName::WINDOW_CLAMP => Ok(Box::new(WindowClamp::new())),
+        CTcpOptionName::QUICKACK => Ok(Box::new(QuickAck::new())),
         CTcpOptionName::CONGESTION => Ok(Box::new(Congestion::new())),
         CTcpOptionName::USER_TIMEOUT => Ok(Box::new(UserTimeout::new())),
+        CTcpOptionName::FASTOPEN => Ok(Box::new(FastOpen::new())),
+        CTcpOptionName::FASTOPEN_CONNECT => Ok(Box::new(FastOpenConnect::new())),
         CTcpOptionName::INQ => Ok(Box::new(Inq::new())),
-        _ => return_errno_with_message!(Errno::ENOPROTOOPT, "unsupported tcp-level option"),
     }
 }
 
 impl_raw_socket_option!(NoDelay);
 impl_raw_socket_option!(MaxSegment);
+impl_raw_socket_option!(Cork);
 impl_raw_socket_option!(KeepIdle);
 impl_raw_socket_option!(KeepIntvl);
 impl_raw_socket_option!(KeepCnt);
 impl_raw_socket_option!(SynCnt);
 impl_raw_socket_option!(DeferAccept);
 impl_raw_socket_option!(WindowClamp);
+impl_raw_socket_option!(QuickAck);
 impl_raw_socket_option!(Congestion);
 impl_raw_socket_option!(UserTimeout);
+impl_raw_socket_option!(FastOpen);
+impl_raw_socket_option!(FastOpenConnect);
 impl_raw_socket_option!(Inq);

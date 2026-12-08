@@ -28,8 +28,8 @@ impl FileSystem for Ext2 {
         if self.fs_flags().contains(FsFlags::RDONLY) {
             return Ok(());
         }
-        self.sync_all()?;
-        if self.block_device().sync()? != BioStatus::Complete {
+        let did_io = self.sync_all_if_dirty()?;
+        if did_io && self.block_device().sync()? != BioStatus::Complete {
             return_errno_with_message!(Errno::EIO, "failed to flush block device");
         }
         Ok(())

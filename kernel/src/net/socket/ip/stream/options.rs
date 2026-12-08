@@ -5,14 +5,18 @@ use crate::{net::socket::options::macros::impl_socket_options, prelude::*};
 impl_socket_options!(
     pub struct NoDelay(bool);
     pub struct MaxSegment(u32);
+    pub struct Cork(bool);
     pub struct KeepIdle(u32);
     pub struct KeepIntvl(u32);
     pub struct KeepCnt(u8);
     pub struct SynCnt(u8);
     pub struct DeferAccept(u32);
     pub struct WindowClamp(u32);
+    pub struct QuickAck(bool);
     pub struct Congestion(CongestionControl);
     pub struct UserTimeout(u32);
+    pub struct FastOpen(i32);
+    pub struct FastOpenConnect(bool);
     pub struct Inq(bool);
 );
 

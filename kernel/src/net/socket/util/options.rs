@@ -15,9 +15,9 @@ use crate::{
     net::socket::{
         netlink::NETLINK_DEFAULT_BUF_SIZE,
         options::{
-            AcceptConn, Broadcast, KeepAlive, Linger, PassCred, PeerCred, PeerGroups, Priority,
-            RecvBuf, RecvBufForce, RecvTimeout, ReuseAddr, ReusePort, SendBuf, SendBufForce,
-            SendTimeout, SocketOption, SocketType, Timestamp, TimestampNs,
+            AcceptConn, Broadcast, DontRoute, KeepAlive, Linger, OobInline, PassCred, PeerCred,
+            PeerGroups, Priority, RecvBuf, RecvBufForce, RecvTimeout, ReuseAddr, ReusePort,
+            SendBuf, SendBufForce, SendTimeout, SocketOption, SocketType, Timestamp, TimestampNs,
             macros::{sock_option_mut, sock_option_ref},
         },
         unix::{CUserCred, UNIX_DATAGRAM_DEFAULT_BUF_SIZE, UNIX_STREAM_DEFAULT_BUF_SIZE},
@@ -33,10 +33,12 @@ use crate::{
 #[set = "pub"]
 pub struct SocketOptionSet {
     reuse_addr: bool,
+    dont_route: bool,
     broadcast: bool,
     send_buf: u32,
     recv_buf: u32,
     keep_alive: bool,
+    oob_inline: bool,
     priority: i32,
     linger: LingerOption,
     reuse_port: bool,
@@ -49,10 +51,12 @@ impl Default for SocketOptionSet {
     fn default() -> Self {
         Self {
             reuse_addr: false,
+            dont_route: false,
             broadcast: false,
             send_buf: MIN_SENDBUF,
             recv_buf: MIN_RECVBUF,
             keep_alive: false,
+            oob_inline: false,
             priority: 0,
             linger: LingerOption::default(),
             reuse_port: false,
@@ -126,6 +130,9 @@ impl SocketOptionSet {
             socket_type @ SocketType => {
                 socket_type.set(socket.socket_type());
             }
+            socket_dont_route @ DontRoute => {
+                socket_dont_route.set(self.dont_route());
+            }
             socket_broadcast @ Broadcast => {
                 let broadcast = self.broadcast();
                 socket_broadcast.set(broadcast);
@@ -141,6 +148,9 @@ impl SocketOptionSet {
             socket_keepalive @ KeepAlive => {
                 let keep_alive = self.keep_alive();
                 socket_keepalive.set(keep_alive);
+            }
+            socket_oob_inline @ OobInline => {
+                socket_oob_inline.set(self.oob_inline());
             }
             socket_priority @ Priority => {
                 let priority = self.priority();
@@ -213,6 +223,9 @@ impl SocketOptionSet {
                 self.set_reuse_addr(*reuse_addr);
                 socket.set_reuse_addr(*reuse_addr);
             }
+            socket_dont_route @ DontRoute => {
+                self.set_dont_route(*socket_dont_route.get().unwrap());
+            }
             socket_broadcast @ Broadcast => {
                 let broadcast = socket_broadcast.get().unwrap();
                 self.set_broadcast(*broadcast);
@@ -237,6 +250,9 @@ impl SocketOptionSet {
                 let keep_alive = socket_keepalive.get().unwrap();
                 self.set_keep_alive(*keep_alive);
                 return Ok(socket.set_keep_alive(*keep_alive));
+            }
+            socket_oob_inline @ OobInline => {
+                self.set_oob_inline(*socket_oob_inline.get().unwrap());
             }
             socket_priority @ Priority => {
                 let priority = socket_priority.get().unwrap();

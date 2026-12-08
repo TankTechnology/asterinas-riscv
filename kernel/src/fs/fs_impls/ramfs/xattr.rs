@@ -79,7 +79,7 @@ impl RamXattr {
 
                 xattr.total_name_count += 1;
                 xattr.total_name_len += name_len;
-                if namespace.is_user() {
+                if namespace != XattrNamespace::Trusted {
                     xattr.user_name_count += 1;
                     xattr.user_name_len += name_len;
                 }
@@ -135,7 +135,7 @@ impl RamXattr {
         }
 
         for (name, _) in &xattr.map {
-            if namespace.is_user() && !name.namespace.is_user() {
+            if namespace.is_user() && name.namespace == XattrNamespace::Trusted {
                 continue;
             }
 
@@ -161,7 +161,7 @@ impl RamXattr {
         let name_len = name.full_name_len();
         xattr.total_name_count -= 1;
         xattr.total_name_len -= name_len;
-        if namespace.is_user() {
+        if namespace != XattrNamespace::Trusted {
             xattr.user_name_count -= 1;
             xattr.user_name_len -= name_len;
         }

@@ -31,6 +31,7 @@ pub fn init_on_each_cpu() {
 
 pub fn init_in_first_kthread(path_resolver: &PathResolver) {
     rootfs::init_in_first_kthread(path_resolver).unwrap();
+    procfs::init_in_first_kthread();
 }
 
 pub fn init_in_first_process(ctx: &Context) {

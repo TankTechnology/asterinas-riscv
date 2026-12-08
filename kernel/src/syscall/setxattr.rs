@@ -13,7 +13,8 @@ use crate::{
         vfs::{
             path::{AT_FDCWD, EmptyPathStr, FsPath, Path},
             xattr::{
-                XATTR_NAME_MAX_LEN, XATTR_VALUE_MAX_LEN, XattrName, XattrNamespace, XattrSetFlags,
+                SECURITY_CAPABILITY_XATTR_NAME, XATTR_NAME_MAX_LEN, XATTR_VALUE_MAX_LEN,
+                XattrName, XattrNamespace, XattrSetFlags,
             },
         },
     },
@@ -119,6 +120,8 @@ fn setxattr(
     let mut value_reader = user_space.reader(value_ptr, value_len)?;
 
     let path = lookup_path_for_xattr(&file_ctx, ctx)?;
+    path.check_mount_writable()?;
+    check_xattr_write_permission(&path, xattr_name, ctx)?;
     path.set_xattr(xattr_name, &mut value_reader, flags)?;
     fs::vfs::notify::on_attr_change(&path);
     Ok(())
@@ -193,21 +196,59 @@ pub(super) fn check_xattr_namespace(namespace: XattrNamespace, ctx: &Context) ->
         return Ok(());
     }
 
+    require_init_ns_capability(CapSet::SYS_ADMIN, ctx)
+}
+
+pub(super) fn check_xattr_write_permission(
+    path: &Path,
+    xattr_name: XattrName<'_>,
+    ctx: &Context,
+) -> Result<()> {
+    match xattr_name.namespace() {
+        XattrNamespace::User => Ok(()),
+        XattrNamespace::Trusted => require_init_ns_capability(CapSet::SYS_ADMIN, ctx),
+        XattrNamespace::Security => {
+            if xattr_name.full_name() == SECURITY_CAPABILITY_XATTR_NAME {
+                require_init_ns_capability(CapSet::SETFCAP, ctx)
+            } else {
+                require_init_ns_capability(CapSet::SYS_ADMIN, ctx)
+            }
+        }
+        XattrNamespace::System => {
+            if !matches!(
+                xattr_name.full_name(),
+                "system.posix_acl_access" | "system.posix_acl_default"
+            ) {
+                return_errno_with_message!(
+                    Errno::EOPNOTSUPP,
+                    "unsupported system extended attribute"
+                );
+            }
+            let owner = path.owner()?;
+            if ctx.posix_thread.credentials().fsuid() == owner {
+                return Ok(());
+            }
+            require_init_ns_capability(CapSet::FOWNER, ctx)
+        }
+    }
+}
+
+fn require_init_ns_capability(capability: CapSet, ctx: &Context) -> Result<()> {
     if !ctx
         .posix_thread
         .credentials()
-        .permitted_capset()
-        .contains(CapSet::SYS_ADMIN)
+        .effective_capset()
+        .contains(capability)
     {
         return_errno_with_message!(
             Errno::EPERM,
-            "try to access trusted xattr without permitted CAP_SYS_ADMIN"
+            "insufficient capabilities for extended attribute operation"
         );
     }
 
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
         UserNamespace::get_init_singleton().as_ref(),
         ctx.posix_thread,
-        CapSet::SYS_ADMIN,
+        capability,
     ))
 }

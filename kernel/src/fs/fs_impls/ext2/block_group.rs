@@ -300,28 +300,32 @@ impl BlockGroup {
         self.inode_cache.write().remove(&inode_idx)
     }
 
-    pub(super) fn sync_inodes_without_table(&self) -> Result<()> {
+    pub(super) fn sync_inodes_without_table(&self) -> Result<bool> {
         // Inodes whose metadata is clean contribute no descriptor and no
         // allocation to the pending transaction, so writing their data back
         // here is not needed for `data=ordered`; durability of their data is
         // their own `fsync`'s job. Skipping them keeps a repeated fsync of one
         // file O(1) instead of O(cached inodes).
         let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
+        let mut synced_any = false;
         for inode in inodes {
             if inode.has_pending_metadata() {
                 inode.sync_all()?;
+                synced_any = true;
             }
         }
-        Ok(())
+        Ok(synced_any)
     }
 
     /// Syncs the dirty part of the inode table back to disk.
-    pub(super) fn sync_inode_table(&self) -> Result<()> {
+    ///
+    /// Returns `Ok(true)` if dirty inode-table pages were written back.
+    pub(super) fn sync_inode_table(&self) -> Result<bool> {
         // Take the range under the lock. A writer that dirties the table after
         // this point records a fresh range for the next sync, so no update is
         // lost and no caller has to walk the whole table.
         let Some(range) = self.inode_table_dirty.write().take() else {
-            return Ok(());
+            return Ok(false);
         };
         if let Err(error) = self.inode_table_cache.flush_range(range.clone()) {
             // Put the range back so a later sync retries it, merged with any
@@ -334,7 +338,7 @@ impl BlockGroup {
             *dirty = Some(merged);
             return Err(error);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Records that `[offset, offset + len)` of the inode table has changed.

@@ -1165,11 +1165,19 @@ impl Ext2 {
 
     /// Syncs cached inodes and block-group-local metadata in all groups.
     pub(super) fn sync_all(&self) -> Result<()> {
+        self.sync_all_if_dirty().map(|_| ())
+    }
+
+    /// Syncs cached inodes and block-group-local metadata, returning `Ok(true)`
+    /// when any dirty data or metadata was written back.
+    pub(super) fn sync_all_if_dirty(&self) -> Result<bool> {
         if self.has_journal() {
+            let mut synced_any = false;
             for group in &self.block_groups {
-                group.sync_inodes_without_table()?;
+                synced_any |= group.sync_inodes_without_table()?;
             }
-            return self.sync_allocation_metadata();
+            let wrote_meta = self.sync_allocation_metadata()?;
+            return Ok(synced_any || wrote_meta);
         }
 
         let _ordered_sync_guard = self.ordered_sync_lock.lock();
@@ -1185,26 +1193,33 @@ impl Ext2 {
         }
         // Inode writeback takes inode locks before the allocator lock. Sweep
         // outside the allocator lock and retain frees that raced with it.
+        let mut synced_any = false;
         for group in &self.block_groups {
-            group.sync_inodes_without_table()?;
+            synced_any |= group.sync_inodes_without_table()?;
         }
 
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
-        self.publish_new_allocations()?;
+        let wrote_allocations = self.publish_new_allocations()?;
+        let mut wrote_inode_table = false;
         for group in &self.block_groups {
-            group.sync_inode_table()?;
+            wrote_inode_table |= group.sync_inode_table()?;
         }
-        self.flush_device()?;
+        let wrote_first_phase = synced_any || wrote_allocations || wrote_inode_table;
+        if wrote_first_phase {
+            self.flush_device()?;
+        }
         let mut group_desc_dirty = false;
         for group in &self.block_groups {
             group_desc_dirty |= group.publish_captured_frees(&self.group_descriptors_segment)?;
         }
-        self.sync_metadata(group_desc_dirty, false)?;
-        self.flush_device()?;
+        let wrote_metadata = self.sync_metadata(group_desc_dirty, false)?;
+        if wrote_metadata {
+            self.flush_device()?;
+        }
         for group in &self.block_groups {
             group.frees_are_durable();
         }
-        Ok(())
+        Ok(wrote_first_phase || wrote_metadata)
     }
 
     /// Persist allocation before a directory or indirect block may publish a
@@ -1214,10 +1229,10 @@ impl Ext2 {
             return Ok(());
         }
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
-        self.publish_new_allocations()
+        self.publish_new_allocations().map(|_| ())
     }
 
-    fn publish_new_allocations(&self) -> Result<()> {
+    fn publish_new_allocations(&self) -> Result<bool> {
         let mut wrote_allocations = false;
         for group in &self.block_groups {
             wrote_allocations |= group.publish_new_allocations(&self.group_descriptors_segment)?;
@@ -1229,14 +1244,17 @@ impl Ext2 {
                 group.allocations_are_durable();
             }
         }
-        Ok(())
+        Ok(wrote_allocations)
     }
 
     pub(super) fn sync_ordered_inode_table(&self, group: &BlockGroup) -> Result<()> {
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
-        self.publish_new_allocations()?;
-        group.sync_inode_table()?;
-        self.flush_device()
+        let wrote_allocations = self.publish_new_allocations()?;
+        let wrote_table = group.sync_inode_table()?;
+        if wrote_allocations || wrote_table {
+            self.flush_device()?;
+        }
+        Ok(())
     }
 
     pub(super) fn reclaim_deferred_space(&self) -> Result<bool> {
@@ -1253,7 +1271,7 @@ impl Ext2 {
 
     /// Persists allocation bitmaps, group descriptors, and the superblock
     /// before an inode-level fsync reports that its block flush completed.
-    pub(super) fn sync_allocation_metadata(&self) -> Result<()> {
+    pub(super) fn sync_allocation_metadata(&self) -> Result<bool> {
         debug_assert!(self.has_journal());
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut bitmap_payloads = Vec::new();
@@ -1263,10 +1281,11 @@ impl Ext2 {
             group_desc_dirty |= group.stage_descriptor(&self.group_descriptors_segment)?;
         }
         // Stage the superblock and descriptors in the same journal transaction.
-        self.sync_metadata(group_desc_dirty, false)?;
+        let staged_meta = self.sync_metadata(group_desc_dirty, false)?;
         let pending = core::mem::take(&mut *self.pending_metadata.lock());
         let pending_for_restore = pending.clone();
-        if !pending.is_empty() || !bitmap_payloads.is_empty() {
+        let wrote_journal = !pending.is_empty() || !bitmap_payloads.is_empty();
+        if wrote_journal {
             let mut metadata_payloads = pending;
             metadata_payloads.extend(bitmap_payloads);
             let blocks: Vec<(Ext2Bid, &[u8])> = metadata_payloads
@@ -1281,7 +1300,7 @@ impl Ext2 {
                 group.clear_allocation_bitmap_dirty();
             }
         }
-        Ok(())
+        Ok(staged_meta || wrote_journal)
     }
 
     /// Allocates a new inode number.
@@ -1376,11 +1395,11 @@ impl Ext2 {
     }
 
     /// Flushes the superblock and all dirty group descriptors to the device.
-    fn sync_metadata(&self, group_desc_dirty: bool, hold_captured: bool) -> Result<()> {
+    fn sync_metadata(&self, group_desc_dirty: bool, hold_captured: bool) -> Result<bool> {
         let mut sb_guard = self.super_block.write();
 
         if !sb_guard.is_dirty() && !group_desc_dirty {
-            return Ok(());
+            return Ok(false);
         }
 
         let nr_block_groups = sb_guard.nr_block_groups() as usize;
@@ -1432,7 +1451,7 @@ impl Ext2 {
             self.write_sb_and_group_descs(&raw_sb, sb_offset, group_desc_bid)?;
         }
         self.super_block.write().clear_dirty();
-        Ok(())
+        Ok(true)
     }
 
     /// Persists one copy of the superblock and group descriptor table into the given block group.

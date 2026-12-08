@@ -1005,8 +1005,10 @@ impl Path {
 
     /// Resizes the file.
     pub fn resize(&self, size: usize) -> Result<()> {
+        self.check_mount_writable()?;
         let inode = self.inode();
         inode.check_permission(Permission::MAY_WRITE)?;
+        crate::fs::vfs::xattr::clear_file_capabilities(inode);
         inode.resize(size)
     }
 }

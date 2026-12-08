@@ -189,6 +189,14 @@ impl Credentials_ {
     }
 
     pub(super) fn set_suid(&self, suid: Uid) {
+        self.set_suid_with_file_caps(suid, None);
+    }
+
+    pub(super) fn set_suid_with_file_caps(
+        &self,
+        suid: Uid,
+        file_caps: Option<crate::fs::vfs::xattr::VfsFileCaps>,
+    ) {
         self.set_resuid_unchecked(None, None, Some(suid));
 
         // Begin to adjust capabilities.
@@ -196,19 +204,25 @@ impl Credentials_ {
         // the "Capabilities and execution of programs by root" section in
         // <https://man7.org/linux/man-pages/man7/capabilities.7.html>.
 
-        let (file_permitted, file_inheritable) =
-            if (self.euid().is_root() || self.ruid().is_root()) && !self.securebits().no_root() {
-                (CapSet::all(), CapSet::all())
-            } else {
-                // TODO: Get the file capabilities from the file system.
-                (CapSet::empty(), CapSet::empty())
-            };
+        let is_root_exec =
+            (self.euid().is_root() || self.ruid().is_root()) && !self.securebits().no_root();
 
-        let file_effective = if self.euid().is_root() && !self.securebits().no_root() {
-            CapSet::all()
+        let (file_permitted, file_inheritable, file_effective) = if is_root_exec {
+            let eff = if self.euid().is_root() {
+                CapSet::all()
+            } else {
+                CapSet::empty()
+            };
+            (CapSet::all(), CapSet::all(), eff)
+        } else if let Some(caps) = file_caps {
+            let eff = if caps.is_effective {
+                CapSet::all()
+            } else {
+                CapSet::empty()
+            };
+            (caps.permitted, caps.inheritable, eff)
         } else {
-            // TODO: Get the file capabilities from the file system.
-            CapSet::empty()
+            (CapSet::empty(), CapSet::empty(), CapSet::empty())
         };
 
         let new_permitted = (self.inheritable_capset() & file_inheritable)

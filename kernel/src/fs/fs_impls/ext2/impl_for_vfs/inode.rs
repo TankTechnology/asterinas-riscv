@@ -304,12 +304,16 @@ impl Inode for Ext2Inode {
         value_reader: &mut VmReader,
         flags: XattrSetFlags,
     ) -> Result<()> {
-        self.check_permission(Permission::MAY_WRITE)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_WRITE)?;
+        }
         self.set_xattr(name, value_reader, flags)
     }
 
     fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
-        self.check_permission(Permission::MAY_READ)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_READ)?;
+        }
         self.get_xattr(name, value_writer)
     }
 
@@ -319,7 +323,9 @@ impl Inode for Ext2Inode {
     }
 
     fn remove_xattr(&self, name: XattrName) -> Result<()> {
-        self.check_permission(Permission::MAY_WRITE)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_WRITE)?;
+        }
         self.remove_xattr(name)
     }
 }

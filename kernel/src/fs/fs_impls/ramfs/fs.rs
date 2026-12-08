@@ -1508,14 +1508,18 @@ impl Inode for RamInode {
         flags: XattrSetFlags,
     ) -> Result<()> {
         RamXattr::check_file_type_for_xattr(self.typ)?;
-        self.check_permission(Permission::MAY_WRITE)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_WRITE)?;
+        }
         self.xattr.set(name, value_reader, flags)
     }
 
     fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
         RamXattr::check_file_type_for_xattr(self.typ)
             .map_err(|_| Error::with_message(Errno::ENODATA, "no available xattrs"))?;
-        self.check_permission(Permission::MAY_READ)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_READ)?;
+        }
         self.xattr.get(name, value_writer)
     }
 
@@ -1531,7 +1535,9 @@ impl Inode for RamInode {
 
     fn remove_xattr(&self, name: XattrName) -> Result<()> {
         RamXattr::check_file_type_for_xattr(self.typ)?;
-        self.check_permission(Permission::MAY_WRITE)?;
+        if name.namespace().is_user() {
+            self.check_permission(Permission::MAY_WRITE)?;
+        }
         self.xattr.remove(name)
     }
 }

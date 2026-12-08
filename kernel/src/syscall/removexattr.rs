@@ -3,8 +3,8 @@
 use super::{
     SyscallReturn,
     setxattr::{
-        XattrFileCtx, check_xattr_namespace, lookup_path_for_xattr, parse_xattr_name,
-        read_xattr_name_cstr_from_user,
+        XattrFileCtx, check_xattr_namespace, check_xattr_write_permission, lookup_path_for_xattr,
+        parse_xattr_name, read_xattr_name_cstr_from_user,
     },
 };
 use crate::{
@@ -59,6 +59,8 @@ fn removexattr(
 
     match lookup_path_for_xattr(&file_ctx, ctx) {
         Ok(path) => {
+            path.check_mount_writable()?;
+            check_xattr_write_permission(&path, xattr_name, ctx)?;
             path.remove_xattr(xattr_name)?;
             fs::vfs::notify::on_attr_change(&path);
             Ok(())

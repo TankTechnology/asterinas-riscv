@@ -12,7 +12,10 @@ use super::{
     relocate::RelocatedRange,
 };
 use crate::{
-    fs::vfs::path::{FsPath, Path, PathResolver},
+    fs::vfs::{
+        path::{FsPath, Path, PathResolver, PerMountFlags},
+        xattr::read_file_capabilities,
+    },
     prelude::*,
     process::{
         posix_thread::AsPosixThread,
@@ -166,7 +169,12 @@ fn map_vmos_and_build_aux_vec(
     // FIXME: We should fetch the setuid/setgid bits and `no_new_privs` from
     // the execve entry and pass them here, rather than re-fetching them here.
     let mode = elf_file.inode().mode()?;
-    let secure = if mode.has_set_uid() || mode.has_set_gid() {
+    let mount_is_nosuid = elf_file.mount_node().flags().contains(PerMountFlags::NOSUID);
+    let has_elevated_file_privs = !mount_is_nosuid
+        && (mode.has_set_uid()
+            || mode.has_set_gid()
+            || read_file_capabilities(elf_file.inode()).is_some());
+    let secure = if has_elevated_file_privs {
         let task = Task::current().unwrap();
         match task.as_posix_thread() {
             Some(posix_thread) if !posix_thread.credentials().no_new_privs() => 1,

@@ -27,6 +27,10 @@ pub(crate) fn boot_id_text() -> &'static str {
     kernel::boot_id_text()
 }
 
+pub(crate) fn init_in_first_kthread() {
+    vm::dirty_writeback::init_in_first_kthread();
+}
+
 /// Represents the inode at `/proc/sys`.
 pub struct SysDirOps;
 
