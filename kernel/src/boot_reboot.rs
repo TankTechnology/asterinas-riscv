@@ -41,27 +41,34 @@ fn panic_shall_restart() -> bool {
     PANIC_REBOOT.load(Ordering::Relaxed)
 }
 
+fn fatal_abort_shall_restart() -> bool {
+    panic_shall_restart() || is_armed()
+}
+
 pub(super) fn arm_if_requested() {
-    if panic_shall_restart() {
-        if panic::inject_fatal_abort_restart_policy(panic_shall_restart) {
-            ostd::early_println!("ASTERINAS_PANIC_REBOOT_ARMED");
-        } else {
+    let want_panic_reboot = panic_shall_restart();
+    let seconds = REBOOT_AFTER_SECONDS.load(Ordering::Relaxed);
+    let now = read_monotonic_time();
+    let deadline = deadline_after_seconds(now, seconds);
+
+    if want_panic_reboot || deadline.is_some() {
+        if panic::inject_fatal_abort_restart_policy(fatal_abort_shall_restart) {
+            if want_panic_reboot {
+                ostd::early_println!("ASTERINAS_PANIC_REBOOT_ARMED");
+            }
+        } else if want_panic_reboot {
             ostd::error!("failed to arm the panic restart policy");
+        } else {
+            ostd::error!(
+                "failed to arm software reboot: fatal-abort restart policy is already installed"
+            );
+            return;
         }
     }
 
-    let seconds = REBOOT_AFTER_SECONDS.load(Ordering::Relaxed);
-    let now = read_monotonic_time();
-    let Some(deadline) = deadline_after_seconds(now, seconds) else {
+    let Some(deadline) = deadline else {
         return;
     };
-
-    if !panic::inject_fatal_abort_restart_policy(is_armed) {
-        ostd::error!(
-            "failed to arm software reboot: fatal-abort restart policy is already installed"
-        );
-        return;
-    }
 
     GRACEFUL_REBOOT_WORK.call_once(|| WorkItem::new(Box::new(graceful_reboot)));
     RECOVERY_STATE.freeze_deadline(deadline);
