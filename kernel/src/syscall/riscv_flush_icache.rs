@@ -23,13 +23,16 @@ pub fn sys_riscv_flush_icache(
     _start: Vaddr,
     _end: Vaddr,
     flags: u64,
-    _ctx: &Context,
+    ctx: &Context,
 ) -> Result<SyscallReturn> {
     if flags & !SYS_RISCV_FLUSH_ICACHE_LOCAL != 0 {
         return_errno_with_message!(Errno::EINVAL, "invalid riscv_flush_icache flags");
     }
 
-    ostd::arch::flush_icache(flags & SYS_RISCV_FLUSH_ICACHE_LOCAL != 0)?;
+    ctx.user_space()
+        .vmar()
+        .vm_space()
+        .flush_icache(flags & SYS_RISCV_FLUSH_ICACHE_LOCAL != 0)?;
 
     Ok(SyscallReturn::Return(0))
 }

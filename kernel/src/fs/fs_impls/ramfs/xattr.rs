@@ -39,6 +39,11 @@ impl RamXattr {
         Self(Once::new())
     }
 
+    /// Lock-free check returning `false` when no extended attributes have ever been set.
+    pub fn may_have_any_xattr(&self) -> bool {
+        self.0.get().is_some()
+    }
+
     pub fn set(
         &self,
         name: XattrName,

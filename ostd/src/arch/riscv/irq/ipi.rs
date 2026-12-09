@@ -79,6 +79,51 @@ pub(crate) fn remote_fence_i_all_online_harts(hw_cpu_ids: &[HwCpuId]) -> Result<
     remote_fence_i_all_online_harts_with(hw_cpu_ids, sbi_rt::remote_fence_i)
 }
 
+/// Flushes the instruction cache on the harts corresponding to `targets` via SBI RFENCE.
+pub(crate) fn remote_fence_i_cpuset(
+    targets: &crate::cpu::CpuSet,
+    hw_cpu_ids: &[HwCpuId],
+) -> Result<(), crate::Error> {
+    use crate::util::id_set::Id;
+
+    let mut first_word_mask = 0usize;
+    let mut fits_first_word = true;
+    for cpu_id in targets.iter() {
+        let hw_id = hw_cpu_ids[cpu_id.as_usize()].0 as usize;
+        if hw_id >= XLEN {
+            fits_first_word = false;
+            break;
+        }
+        first_word_mask |= 1 << hw_id;
+    }
+
+    if fits_first_word {
+        if first_word_mask == 0 {
+            return Ok(());
+        }
+        let ret = sbi_rt::remote_fence_i(sbi_rt::HartMask::from_mask_base(first_word_mask, 0));
+        if ret.error != 0 {
+            crate::error!("SBI remote fence.i failed: error code {}", ret.error);
+            return Err(crate::Error::IoError);
+        }
+        return Ok(());
+    }
+
+    for cpu_id in targets.iter() {
+        let hw_cpu_id = hw_cpu_ids[cpu_id.as_usize()];
+        let ret = sbi_rt::remote_fence_i(single_hart_mask(hw_cpu_id));
+        if ret.error != 0 {
+            crate::error!(
+                "SBI remote fence.i to hart {} failed: error code {}",
+                hw_cpu_id.0,
+                ret.error
+            );
+            return Err(crate::Error::IoError);
+        }
+    }
+    Ok(())
+}
+
 fn remote_fence_i_all_online_harts_with(
     hw_cpu_ids: &[HwCpuId],
     mut remote_fence_i: impl FnMut(sbi_rt::HartMask) -> sbi_rt::SbiRet,

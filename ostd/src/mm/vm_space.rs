@@ -134,8 +134,10 @@ impl VmSpace {
         }
 
         // Record ourselves in the CPU set and the activated VM space pointer.
-        // `Acquire` to ensure the modification to the PT is visible by this CPU.
-        self.cpus.add(cpu, Ordering::Acquire);
+        // `SeqCst` pairs with `VmSpace::flush_icache` so either a concurrent
+        // executable fault observes this CPU in `self.cpus` (and sends SBI
+        // RFENCE) or the local `fence.i` below runs after the fault's stores.
+        self.cpus.add(cpu, Ordering::SeqCst);
 
         let self_ptr = Arc::into_raw(Arc::clone(self)) as *mut VmSpace;
         ACTIVATED_VM_SPACE.store(self_ptr);
@@ -148,6 +150,40 @@ impl VmSpace {
         }
 
         self.pt.activate();
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: `fence.i` only synchronizes the local instruction stream with
+        // prior data stores when switching into this address space.
+        unsafe {
+            core::arch::asm!("fence.i", options(nostack));
+        }
+    }
+
+    /// Synchronizes instruction caches on harts actively executing this `VmSpace`.
+    ///
+    /// Because [`Self::activate`] executes a local `fence.i` after recording a
+    /// CPU in `self.cpus` with `SeqCst` ordering, harts not currently in
+    /// `self.cpus` will automatically synchronize their instruction caches
+    /// before executing user instructions from this address space.
+    #[cfg(target_arch = "riscv64")]
+    pub fn flush_icache(&self, local_only: bool) -> Result<()> {
+        let preempt_guard = disable_preempt();
+        let current_cpu = preempt_guard.current_cpu();
+
+        // SAFETY: Executing `fence.i` is always safe.
+        unsafe { core::arch::asm!("fence.i", options(nostack)) };
+
+        if !local_only && let Some(hw_cpu_ids) = crate::smp::hw_cpu_id_mapping() {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let mut remote_cpus = self.cpus.load(Ordering::Relaxed);
+            remote_cpus.remove(current_cpu);
+            if !remote_cpus.is_empty() {
+                // SAFETY: `fence w, o` only orders prior stores before SBI RFENCE.
+                unsafe { core::arch::asm!("fence w, o", options(nostack)) };
+                crate::arch::irq::remote_fence_i_cpuset(&remote_cpus, hw_cpu_ids)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Creates a reader to read data from the user space of the current task.

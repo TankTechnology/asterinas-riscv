@@ -73,7 +73,7 @@
 
 use core::{
     cmp::Ordering,
-    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrdering},
 };
 
 use super::{fs::Ext2, inode::Inode, prelude::*};
@@ -110,10 +110,15 @@ fn hash_entry(name: &[u8], value: &[u8]) -> u32 {
     hash
 }
 
+const ACL_STATE_UNKNOWN: u8 = 0;
+const ACL_STATE_ABSENT: u8 = 1;
+const ACL_STATE_PRESENT: u8 = 2;
+
 /// External extended-attribute block state for one inode.
 #[derive(Debug)]
 pub(super) struct Xattr {
     may_have_xattrs: AtomicBool,
+    posix_access_acl_state: AtomicU8,
     cache: RwMutex<XattrCache>,
 }
 
@@ -122,6 +127,11 @@ impl Xattr {
     pub(super) fn new(bid: Ext2Bid, inode: Weak<Inode>, fs: Weak<Ext2>) -> Self {
         Self {
             may_have_xattrs: AtomicBool::new(bid != 0),
+            posix_access_acl_state: AtomicU8::new(if bid == 0 {
+                ACL_STATE_ABSENT
+            } else {
+                ACL_STATE_UNKNOWN
+            }),
             cache: RwMutex::new(XattrCache {
                 block_buf: None,
                 entries: Vec::new(),
@@ -131,6 +141,13 @@ impl Xattr {
                 fs,
             }),
         }
+    }
+
+    /// Lock-free check returning `false` only when this inode definitely has no
+    /// `system.posix_acl_access` extended attribute.
+    pub(super) fn may_have_posix_access_acl(&self) -> bool {
+        self.may_have_xattrs.load(AtomicOrdering::Acquire)
+            && self.posix_access_acl_state.load(AtomicOrdering::Acquire) != ACL_STATE_ABSENT
     }
 
     /// Returns the current xattr block number for `InodeDesc.file_acl`.
@@ -158,10 +175,15 @@ impl Xattr {
             value_reader.read_fallible(&mut VmWriter::from(value.as_mut_slice()))?;
         }
 
-        self.cache
-            .write()
-            .set_entry(target_index, target_name, value, flags)?;
-        self.may_have_xattrs.store(true, AtomicOrdering::Release);
+        {
+            let mut cache = self.cache.write();
+            cache.set_entry(target_index, target_name, value, flags)?;
+            if target_index == XattrNameIndex::PosixAclAccess {
+                self.posix_access_acl_state
+                    .store(ACL_STATE_PRESENT, AtomicOrdering::Release);
+            }
+            self.may_have_xattrs.store(true, AtomicOrdering::Release);
+        }
         Ok(())
     }
 
@@ -174,9 +196,25 @@ impl Xattr {
         if !self.may_have_xattrs.load(AtomicOrdering::Acquire) {
             return_errno_with_message!(Errno::ENODATA, "the target xattr does not exist");
         }
-        self.cache
-            .write()
-            .get_entry(target_index, &target_name, vm_writer)
+        if target_index == XattrNameIndex::PosixAclAccess
+            && self.posix_access_acl_state.load(AtomicOrdering::Acquire) == ACL_STATE_ABSENT
+        {
+            return_errno_with_message!(Errno::ENODATA, "the target xattr does not exist");
+        }
+        let mut cache = self.cache.write();
+        let res = cache.get_entry(target_index, &target_name, vm_writer);
+        if target_index == XattrNameIndex::PosixAclAccess {
+            match &res {
+                Ok(_) => self
+                    .posix_access_acl_state
+                    .store(ACL_STATE_PRESENT, AtomicOrdering::Release),
+                Err(err) if err.error() == Errno::ENODATA => self
+                    .posix_access_acl_state
+                    .store(ACL_STATE_ABSENT, AtomicOrdering::Release),
+                Err(_) => {}
+            }
+        }
+        res
     }
 
     /// Lists extended-attribute names in one namespace.
@@ -204,7 +242,13 @@ impl Xattr {
         }
         let mut cache = self.cache.write();
         cache.remove_entry(target_index, &target_name)?;
+        if target_index == XattrNameIndex::PosixAclAccess {
+            self.posix_access_acl_state
+                .store(ACL_STATE_ABSENT, AtomicOrdering::Release);
+        }
         if cache.bid == 0 && cache.entries.is_empty() {
+            self.posix_access_acl_state
+                .store(ACL_STATE_ABSENT, AtomicOrdering::Release);
             self.may_have_xattrs.store(false, AtomicOrdering::Release);
         }
         Ok(())
@@ -217,6 +261,8 @@ impl Xattr {
         }
         let mut cache = self.cache.write();
         cache.free_and_invalidate()?;
+        self.posix_access_acl_state
+            .store(ACL_STATE_ABSENT, AtomicOrdering::Release);
         self.may_have_xattrs.store(false, AtomicOrdering::Release);
         Ok(())
     }

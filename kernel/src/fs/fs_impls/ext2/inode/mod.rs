@@ -76,6 +76,7 @@ mod io_range;
 mod symlink;
 mod sync;
 
+use device_id::DeviceId;
 use ostd::const_assert;
 
 use self::{
@@ -128,6 +129,7 @@ impl FilePerm {
 pub struct Inode {
     ino: Ext2Ino,
     type_: InodeType,
+    container_dev_id: DeviceId,
     inner: RwMutex<InodeInner>,
     block_group_idx: usize,
     fs: Weak<Ext2>,
@@ -145,6 +147,10 @@ impl Inode {
         block_group_idx: usize,
         fs: Weak<Ext2>,
     ) -> Arc<Self> {
+        let container_dev_id = match fs.upgrade() {
+            Some(ext2_fs) => ext2_fs.block_device().id(),
+            None => DeviceId::null(),
+        };
         Arc::new_cyclic(|weak_self: &Weak<Self>| {
             let xattr = match type_ {
                 InodeType::Dir | InodeType::File => Some(Xattr::new(
@@ -161,6 +167,7 @@ impl Inode {
             Self {
                 ino,
                 type_,
+                container_dev_id,
                 inner: RwMutex::new(InodeInner::new(inode_desc, fs.clone())),
                 block_group_idx,
                 fs,

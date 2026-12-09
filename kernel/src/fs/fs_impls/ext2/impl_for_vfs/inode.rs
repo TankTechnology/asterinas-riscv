@@ -90,6 +90,14 @@ impl Inode for Ext2Inode {
         Ok(self.metadata())
     }
 
+    fn mode_uid_gid(&self) -> Result<(InodeMode, Uid, Gid)> {
+        Ok(self.mode_uid_gid())
+    }
+
+    fn may_have_posix_access_acl(&self) -> bool {
+        self.may_have_posix_access_acl()
+    }
+
     fn ino(&self) -> u64 {
         self.ino() as u64
     }

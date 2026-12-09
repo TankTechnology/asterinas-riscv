@@ -20,9 +20,28 @@ const CACHE_LINE_SIZE: usize = 64;
 // that hardware interface; no source implementation is copied here.
 const DIE0_DRAM_START: usize = 0x8000_0000;
 const DIE0_DRAM_END: usize = 0x4_8000_0000;
+const DIE0_CCACHE_CTRL_BASE: usize = 0x0201_0000;
+const DIE0_CCACHE_CTRL_SIZE: usize = 0x0c;
+const CCACHE_CONFIG_OFFSET: usize = 0x00;
+const CCACHE_WAY_ENABLE_OFFSET: usize = 0x08;
 const DIE0_L3_FLUSH_REGISTER: usize = 0x0201_0200;
 const DIE0_UNCACHED_ALIAS_START: usize = 0xc0_0000_0000;
 const DIE0_UNCACHED_ALIAS_END: usize = 0xc4_0000_0000;
+
+/// Computes the target `WAY_ENABLE` index (`ways - 1`) for the SiFive Composable
+/// L3 Cache (`sifive,ccache1`) when fewer than all hardware ways are enabled.
+const fn target_ccache_way_enable(config: u32, current_way_enable: u32) -> Option<u32> {
+    let ways = (config >> 8) & 0xff;
+    if ways == 0 {
+        return None;
+    }
+    let max_way_index = ways - 1;
+    if current_way_enable < max_way_index {
+        Some(max_way_index)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UncachedDmaPath {
@@ -68,12 +87,36 @@ pub(super) fn init(io_mem_builder: &IoMemAllocatorBuilder) {
         return;
     }
 
+    let ccache_ctrl = io_mem_builder.reserve(
+        DIE0_CCACHE_CTRL_BASE..DIE0_CCACHE_CTRL_BASE + DIE0_CCACHE_CTRL_SIZE,
+        CachePolicy::Uncacheable,
+    );
+    // SAFETY: `DIE0_CCACHE_CTRL_BASE..+0x0c` maps the documented SiFive
+    // Composable Cache `CONFIG` (`+0x00`) and `WAY_ENABLE` (`+0x08`) 32-bit
+    // registers on EIC7700. Raising `WAY_ENABLE` to `ways - 1` matches Linux's
+    // `sifive_ccache` initialization so all 16 L3 ways (4 MiB) are active.
+    let (config, way_before, way_after) = unsafe {
+        let cfg: u32 = ccache_ctrl.read_once(CCACHE_CONFIG_OFFSET);
+        let before: u32 = ccache_ctrl.read_once(CCACHE_WAY_ENABLE_OFFSET);
+        if let Some(target) = target_ccache_way_enable(cfg, before) {
+            ccache_ctrl.write_once(CCACHE_WAY_ENABLE_OFFSET, &target);
+            crate::arch::device::io_mem::fence();
+        }
+        let after: u32 = ccache_ctrl.read_once(CCACHE_WAY_ENABLE_OFFSET);
+        (cfg, before, after)
+    };
+
     let flush_register = io_mem_builder.reserve(
         DIE0_L3_FLUSH_REGISTER..DIE0_L3_FLUSH_REGISTER + size_of::<u64>(),
         CachePolicy::Uncacheable,
     );
     L3_FLUSH_REGISTER.call_once(|| SpinLock::new(flush_register));
-    crate::info!("EIC7700 L3 cache flush registered");
+    crate::info!(
+        "EIC7700 L3 cache flush registered (ccache config={:#010x}, way_enable {}->{})",
+        config,
+        way_before,
+        way_after
+    );
 }
 
 pub(super) fn sync_to_device(range: Range<Paddr>) -> Result<()> {
@@ -161,9 +204,19 @@ fn checked_cache_line_range(range: Range<Paddr>) -> Option<Range<Paddr>> {
 mod tests {
     use super::{
         DIE0_DRAM_END, DIE0_DRAM_START, UncachedDmaPath, checked_cache_line_range,
-        is_eic7700_compatible, select_uncached_dma_path, uncached_alias_range,
+        is_eic7700_compatible, select_uncached_dma_path, target_ccache_way_enable,
+        uncached_alias_range,
     };
     use crate::prelude::ktest;
+
+    #[ktest]
+    fn computes_full_16_way_ccache_enable_index() {
+        // Megrez live hardware CONFIG = 0x060a1004 (4 banks, 16 ways, 1024 sets, 64B blocks).
+        assert_eq!(target_ccache_way_enable(0x060a_1004, 0), Some(15));
+        assert_eq!(target_ccache_way_enable(0x060a_1004, 1), Some(15));
+        assert_eq!(target_ccache_way_enable(0x060a_1004, 15), None);
+        assert_eq!(target_ccache_way_enable(0, 0), None);
+    }
 
     #[ktest]
     fn detects_eic7700_from_root_compatible() {

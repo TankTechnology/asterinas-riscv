@@ -1418,6 +1418,15 @@ impl Inode for RamInode {
         })
     }
 
+    fn mode_uid_gid(&self) -> Result<(InodeMode, Uid, Gid)> {
+        let inode_metadata = self.metadata.lock();
+        Ok((inode_metadata.mode, inode_metadata.uid, inode_metadata.gid))
+    }
+
+    fn may_have_posix_access_acl(&self) -> bool {
+        matches!(self.typ, InodeType::File | InodeType::Dir) && self.xattr.may_have_any_xattr()
+    }
+
     fn fs(&self) -> Arc<dyn FileSystem> {
         Weak::upgrade(&self.fs).unwrap()
     }

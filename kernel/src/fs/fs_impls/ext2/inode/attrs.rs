@@ -49,10 +49,6 @@ impl Inode {
         let inner = self.inner.read();
         let block_meta = inner.raw_block_ptrs();
 
-        let container_dev_id = match self.fs.upgrade() {
-            Some(fs) => fs.block_device().id(),
-            None => DeviceId::null(),
-        };
         let self_dev_id =
             if self.type_ == InodeType::CharDevice || self.type_ == InodeType::BlockDevice {
                 DeviceId::from_encoded_u64(block_meta.read_device_id())
@@ -72,10 +68,23 @@ impl Inode {
             nr_hard_links: inner.link_count() as usize,
             uid: Uid::new(inner.uid()),
             gid: Gid::new(inner.gid()),
-            container_dev_id,
+            container_dev_id: self.container_dev_id,
             self_dev_id,
             birth_at: None,
         }
+    }
+
+    /// Returns `(mode, uid, gid)` in one read-lock acquisition without constructing full `Metadata`.
+    pub(in crate::fs::fs_impls::ext2) fn mode_uid_gid(&self) -> (InodeMode, Uid, Gid) {
+        let inner = self.inner.read();
+        (inner.mode(), Uid::new(inner.uid()), Gid::new(inner.gid()))
+    }
+
+    /// Lock-free check returning `false` when this inode definitely carries no POSIX access ACL.
+    pub(in crate::fs::fs_impls::ext2) fn may_have_posix_access_acl(&self) -> bool {
+        self.xattr
+            .as_ref()
+            .is_some_and(|xattr| xattr.may_have_posix_access_acl())
     }
 
     /// Returns the inode type.

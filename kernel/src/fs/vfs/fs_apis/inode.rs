@@ -584,11 +584,34 @@ pub trait Inode: Any + FileOps + Send + Sync {
         Err(Error::new(Errno::EOPNOTSUPP))
     }
 
+    /// Lightweight snapshot of `(mode, uid, gid)` for DAC permission checks.
+    ///
+    /// File systems may override this to avoid constructing a full [`Metadata`].
+    fn mode_uid_gid(&self) -> Result<(InodeMode, Uid, Gid)> {
+        let metadata = self.metadata()?;
+        Ok((metadata.mode, metadata.uid, metadata.gid))
+    }
+
+    /// Conservative fast-path predicate indicating whether this inode might carry
+    /// a `system.posix_acl_access` extended attribute.
+    ///
+    /// Returning `false` guarantees no access ACL is present so permission checks
+    /// can evaluate UNIX mode bits directly without querying xattrs.
+    fn may_have_posix_access_acl(&self) -> bool {
+        matches!(self.type_(), InodeType::File | InodeType::Dir)
+    }
+
     /// Used to check for read/write/execute permissions on a file.
     ///
     /// Similar to Linux, using "fsuid" here allows setting filesystem permissions
     /// without changing the "normal" uids for other tasks.
     fn check_permission(&self, perm: Permission) -> Result<()> {
+        let has_acl = self.may_have_posix_access_acl();
+        let (mode, owner_uid, owner_gid) = self.mode_uid_gid()?;
+        if !has_acl && mode_grants_for_all_classes(mode, perm) {
+            return Ok(());
+        }
+
         let Some(task) = Task::current() else {
             return Ok(());
         };
@@ -602,6 +625,10 @@ pub trait Inode: Any + FileOps + Send + Sync {
             posix_thread,
             self,
             perm,
+            mode,
+            owner_uid,
+            owner_gid,
+            has_acl,
             creds.fsuid(),
             creds.fsgid(),
         )
@@ -614,6 +641,12 @@ pub trait Inode: Any + FileOps + Send + Sync {
     /// without `AT_EACCESS`). As in Linux, the capability check still uses the
     /// effective capability set.
     fn check_permission_with_real_ids(&self, perm: Permission) -> Result<()> {
+        let has_acl = self.may_have_posix_access_acl();
+        let (mode, owner_uid, owner_gid) = self.mode_uid_gid()?;
+        if !has_acl && mode_grants_for_all_classes(mode, perm) {
+            return Ok(());
+        }
+
         let Some(task) = Task::current() else {
             return Ok(());
         };
@@ -622,7 +655,18 @@ pub trait Inode: Any + FileOps + Send + Sync {
         };
 
         let creds = posix_thread.credentials();
-        check_permission_ids(&task, posix_thread, self, perm, creds.ruid(), creds.rgid())
+        check_permission_ids(
+            &task,
+            posix_thread,
+            self,
+            perm,
+            mode,
+            owner_uid,
+            owner_gid,
+            has_acl,
+            creds.ruid(),
+            creds.rgid(),
+        )
     }
 
     /// Checks whether the caller may open the file with `O_NOATIME`.
@@ -652,40 +696,63 @@ pub trait Inode: Any + FileOps + Send + Sync {
     }
 }
 
+/// Returns `true` when `mode` grants `perm` simultaneously for owner, group,
+/// and other classes, making classic UNIX DAC independent of caller UID/GID.
+#[inline]
+fn mode_grants_for_all_classes(mode: InodeMode, perm: Permission) -> bool {
+    let mut required_mask = 0u16;
+    if perm.may_read() {
+        required_mask |= 0o444;
+    }
+    if perm.may_write() {
+        required_mask |= 0o222;
+    }
+    if perm.may_exec() {
+        required_mask |= 0o111;
+    }
+    (mode.bits() & required_mask) == required_mask
+}
+
 /// The core of [`Inode::check_permission`], parameterized by the UID/GID to
 /// check against. Supplementary group membership is honored when checking the
 /// group permission class.
+#[expect(clippy::too_many_arguments)]
 fn check_permission_ids<I: Inode + ?Sized>(
     task: &CurrentTask,
     posix_thread: &PosixThread,
     inode: &I,
     mut perm: Permission,
+    mode: InodeMode,
+    owner_uid: Uid,
+    owner_gid: Gid,
+    has_acl: bool,
     uid: Uid,
     gid: Gid,
 ) -> Result<()> {
-    let metadata = inode.metadata()?;
-    let mode = metadata.mode;
-
-    // If the inode carries a POSIX.1e access ACL (`system.posix_acl_access`),
+    // If the inode might carry a POSIX.1e access ACL (`system.posix_acl_access`),
     // evaluate it directly; otherwise fall back to classic UNIX mode classes.
-    let granted_by_mode = match crate::fs::vfs::xattr::check_posix_acl_permission(
-        inode,
-        metadata.uid,
-        metadata.gid,
-        uid,
-        gid,
-        |group| posix_thread.credentials().groups().contains(&group),
-        perm,
-    ) {
+    let acl_result = if has_acl {
+        crate::fs::vfs::xattr::check_posix_acl_permission(
+            inode,
+            owner_uid,
+            owner_gid,
+            uid,
+            gid,
+            |group| posix_thread.credentials().groups().contains(&group),
+            perm,
+        )
+    } else {
+        None
+    };
+
+    let granted_by_mode = match acl_result {
         Some(granted) => granted,
         None => {
-            if metadata.uid == uid {
+            if owner_uid == uid {
                 (!perm.may_read() || mode.is_owner_readable())
                     && (!perm.may_write() || mode.is_owner_writable())
                     && (!perm.may_exec() || mode.is_owner_executable())
-            } else if metadata.gid == gid
-                || posix_thread.credentials().groups().contains(&metadata.gid)
-            {
+            } else if owner_gid == gid || posix_thread.credentials().groups().contains(&owner_gid) {
                 (!perm.may_read() || mode.is_group_readable())
                     && (!perm.may_write() || mode.is_group_writable())
                     && (!perm.may_exec() || mode.is_group_executable())

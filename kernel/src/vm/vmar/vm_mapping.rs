@@ -430,7 +430,7 @@ impl VmMapping {
         let profile_start = VM_PROFILE.load(Ordering::Relaxed).then(Jiffies::elapsed);
         let mut result = self.handle_page_fault_inner(vm_space, page_fault_info, rss_delta);
         if result.is_ok() {
-            result = sync_instruction_cache_after_fault(page_fault_info.required_perms);
+            result = sync_instruction_cache_after_fault(vm_space, page_fault_info.required_perms);
         }
         if let Some(start) = profile_start {
             record_page_fault_profile(start, page_fault_info.required_perms);
@@ -448,6 +448,14 @@ impl VmMapping {
 
         let page_aligned_addr = page_fault_info.address.align_down(PAGE_SIZE);
         let is_write = page_fault_info.required_perms.contains(VmPerms::WRITE);
+
+        if is_write
+            && matches!(&self.mapped_mem, MappedMemory::Anonymous)
+            && self.perms.contains(VmPerms::READ | VmPerms::WRITE)
+            && self.try_handle_anon_sequential_write_fault(vm_space, page_aligned_addr, rss_delta)
+        {
+            return Ok(());
+        }
 
         if !is_write
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
@@ -718,6 +726,74 @@ impl VmMapping {
         }
     }
 
+    /// Batches sequential forward write faults on anonymous RW mappings (such as
+    /// CPython `pymalloc` arenas and `brk` heaps) into 8-page (32 KiB) segments
+    /// once the immediately preceding page in the VMA is already resident.
+    fn try_handle_anon_sequential_write_fault(
+        &self,
+        vm_space: &VmSpace,
+        page_aligned_addr: Vaddr,
+        rss_delta: &mut RssDelta,
+    ) -> bool {
+        const ANON_WRITE_BATCH_PAGES: usize = 8;
+        const ANON_BATCH_MIN_FREE_BYTES: usize = 64 * 1024 * 1024;
+
+        let map_end = self.map_to_addr + self.map_size.get();
+        if self.map_size.get() < ANON_WRITE_BATCH_PAGES * PAGE_SIZE
+            || page_aligned_addr <= self.map_to_addr
+            || page_aligned_addr + 2 * PAGE_SIZE > map_end
+            || osdk_frame_allocator::load_total_free_size() < ANON_BATCH_MIN_FREE_BYTES
+        {
+            return false;
+        }
+
+        let prev_addr = page_aligned_addr - PAGE_SIZE;
+        let end_addr = min(
+            page_aligned_addr + ANON_WRITE_BATCH_PAGES * PAGE_SIZE,
+            map_end,
+        );
+        let preempt_guard = disable_preempt();
+        let Ok(mut cursor) = vm_space.cursor_mut(&preempt_guard, &(prev_addr..end_addr)) else {
+            return false;
+        };
+
+        let Ok((_, Some(VmQueriedItem::MappedRam { .. }))) = cursor.query() else {
+            return false;
+        };
+
+        let mut empty_pages = 0usize;
+        for idx in 0..((end_addr - page_aligned_addr) / PAGE_SIZE) {
+            let probe_addr = page_aligned_addr + idx * PAGE_SIZE;
+            if cursor.jump(probe_addr).is_err() {
+                break;
+            }
+            match cursor.query() {
+                Ok((_, None)) => empty_pages += 1,
+                _ => break,
+            }
+        }
+        if empty_pages < 2 {
+            return false;
+        }
+
+        let Ok(segment) = FrameAllocOptions::new().alloc_segment(empty_pages) else {
+            return false;
+        };
+        if cursor.jump(page_aligned_addr).is_err() {
+            return false;
+        }
+
+        let mut page_flags = PageFlags::from(self.perms);
+        page_flags.record_access(PageAccess::Write);
+        let map_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
+
+        for frame in segment {
+            cursor.map(frame.into(), map_prop);
+        }
+        rss_delta.add(self.rss_type(), empty_pages as isize);
+        true
+    }
+
     /// Maps already-materialized resident tmpfs pages surrounding a read fault
     /// without allocating sparse holes or materializing uninitialized reservations.
     fn map_resident_tmpfs_pages_around(
@@ -726,7 +802,7 @@ impl VmMapping {
         page_aligned_addr: Vaddr,
         rss_delta: &mut RssDelta,
     ) {
-        const SURROUNDING_PAGE_NUM: usize = 16;
+        const SURROUNDING_PAGE_NUM: usize = 32;
         const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
 
         let Some(vmo) = self.vmo() else {
@@ -778,7 +854,7 @@ impl VmMapping {
         required_perms: VmPerms,
         mut rss_delta: &mut RssDelta,
     ) -> Result<()> {
-        const SURROUNDING_PAGE_NUM: usize = 16;
+        const SURROUNDING_PAGE_NUM: usize = 32;
         const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
 
         let vmo = self.vmo().unwrap();
@@ -861,23 +937,21 @@ impl VmMapping {
     }
 }
 
-fn sync_instruction_cache_after_fault(required_perms: VmPerms) -> Result<()> {
+fn sync_instruction_cache_after_fault(vm_space: &VmSpace, required_perms: VmPerms) -> Result<()> {
     #[cfg(target_arch = "riscv64")]
     if must_sync_instruction_cache(required_perms) {
-        // RISC-V instruction caches are not required to observe bytes written
-        // through the data side.  Keep the mainline all-hart RFENCE behavior
-        // by default; the local-only variant is an explicit diagnostic mode
-        // selected with `asterinas.vm_local_icache=1` so its performance and
-        // correctness can be measured without changing normal boot semantics.
+        // Synchronize the local hart's I-cache and any remote harts currently
+        // running this `VmSpace` (`VmSpace::activate` executes `fence.i` when
+        // another hart later switches into `vm_space`).
         let local_only = VM_LOCAL_ICACHE.load(Ordering::Relaxed);
-        ostd::arch::flush_icache(local_only)?;
+        vm_space.flush_icache(local_only)?;
         if VM_PROFILE.load(Ordering::Relaxed) {
             EXEC_ICACHE_FENCE_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[cfg(not(target_arch = "riscv64"))]
-    let _ = required_perms;
+    let _ = (vm_space, required_perms);
 
     Ok(())
 }
