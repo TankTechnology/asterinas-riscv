@@ -666,22 +666,35 @@ fn check_permission_ids<I: Inode + ?Sized>(
     let metadata = inode.metadata()?;
     let mode = metadata.mode;
 
-    // POSIX grants a permission through exactly one class (owner, group, or
-    // other). Check that class first and only consult capabilities on denial,
-    // matching Linux's `generic_permission()` and avoiding capability/LSM locks
-    // on every path traversal component.
-    let granted_by_mode = if metadata.uid == uid {
-        (!perm.may_read() || mode.is_owner_readable())
-            && (!perm.may_write() || mode.is_owner_writable())
-            && (!perm.may_exec() || mode.is_owner_executable())
-    } else if metadata.gid == gid || posix_thread.credentials().groups().contains(&metadata.gid) {
-        (!perm.may_read() || mode.is_group_readable())
-            && (!perm.may_write() || mode.is_group_writable())
-            && (!perm.may_exec() || mode.is_group_executable())
-    } else {
-        (!perm.may_read() || mode.is_other_readable())
-            && (!perm.may_write() || mode.is_other_writable())
-            && (!perm.may_exec() || mode.is_other_executable())
+    // If the inode carries a POSIX.1e access ACL (`system.posix_acl_access`),
+    // evaluate it directly; otherwise fall back to classic UNIX mode classes.
+    let granted_by_mode = match crate::fs::vfs::xattr::check_posix_acl_permission(
+        inode,
+        metadata.uid,
+        metadata.gid,
+        uid,
+        gid,
+        |group| posix_thread.credentials().groups().contains(&group),
+        perm,
+    ) {
+        Some(granted) => granted,
+        None => {
+            if metadata.uid == uid {
+                (!perm.may_read() || mode.is_owner_readable())
+                    && (!perm.may_write() || mode.is_owner_writable())
+                    && (!perm.may_exec() || mode.is_owner_executable())
+            } else if metadata.gid == gid
+                || posix_thread.credentials().groups().contains(&metadata.gid)
+            {
+                (!perm.may_read() || mode.is_group_readable())
+                    && (!perm.may_write() || mode.is_group_writable())
+                    && (!perm.may_exec() || mode.is_group_executable())
+            } else {
+                (!perm.may_read() || mode.is_other_readable())
+                    && (!perm.may_write() || mode.is_other_writable())
+                    && (!perm.may_exec() || mode.is_other_executable())
+            }
+        }
     };
     if granted_by_mode {
         return Ok(());

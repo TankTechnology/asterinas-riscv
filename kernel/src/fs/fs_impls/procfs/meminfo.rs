@@ -35,20 +35,21 @@ impl ProcFileOps for MemInfoFileOps {
 
         // The total amount of physical memory available to the system.
         let total = crate::vm::mem_total();
-        // An estimation of how much memory is available for starting new
-        // applications, without disk operations.
-        let available = osdk_frame_allocator::load_total_free_size();
+        let free = osdk_frame_allocator::load_total_free_size();
+        let cached = crate::vm::page_cache::backend_pagecache_bytes();
+        let available = free.saturating_add(cached).min(total);
 
         // Convert the values to KiB.
         let total = total / 1024;
+        let free = free / 1024;
+        let cached = cached / 1024;
         let available = available / 1024;
 
-        // Available memory should include both free memory and cached pages that can be
-        // immediately evicted from main memory. Currently, no pages can be evicted when memory is
-        // allocated, resulting in the two values being reported as the same.
         writeln!(printer, "MemTotal:\t{} kB", total)?;
-        writeln!(printer, "MemFree:\t{} kB", available)?;
+        writeln!(printer, "MemFree:\t{} kB", free)?;
         writeln!(printer, "MemAvailable:\t{} kB", available)?;
+        writeln!(printer, "Buffers:\t0 kB")?;
+        writeln!(printer, "Cached:\t{} kB", cached)?;
         writeln!(printer, "SwapTotal:\t0 kB")?;
         writeln!(printer, "SwapFree:\t0 kB")?;
 

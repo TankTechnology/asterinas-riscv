@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use device_id::DeviceId;
@@ -90,6 +90,23 @@ impl LiveFileSystems {
         // Never hold the registry lock while doing filesystem I/O.
         sync_file_systems(self.snapshot())
     }
+
+    fn reclaim_caches(&self, max_pages: usize) -> usize {
+        if max_pages == 0 {
+            return 0;
+        }
+        let mut remaining = max_pages;
+        let mut total_reclaimed = 0usize;
+        for filesystem in self.snapshot() {
+            if remaining == 0 {
+                break;
+            }
+            let reclaimed = filesystem.reclaim_caches(remaining);
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+            remaining = remaining.saturating_sub(reclaimed);
+        }
+        total_reclaimed
+    }
 }
 
 static LIVE_FILE_SYSTEMS: LiveFileSystems = LiveFileSystems::new();
@@ -102,6 +119,77 @@ pub(in crate::fs) fn register_live_file_system(fs: &Arc<dyn FileSystem>) {
 /// Flushes every live filesystem, including those outside the caller's mount namespace.
 pub(crate) fn sync_all_live_file_systems() -> Result<()> {
     LIVE_FILE_SYSTEMS.sync_all()
+}
+
+/// Reclaims up to `max_pages` clean, unmapped page-cache pages across all live filesystems.
+pub(crate) fn reclaim_all_live_file_systems(max_pages: usize) -> usize {
+    LIVE_FILE_SYSTEMS.reclaim_caches(max_pages)
+}
+
+static PAGECACHE_RECLAIM_WQ: WaitQueue = WaitQueue::new();
+static PAGECACHE_RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
+static PAGECACHE_PRESSURE_TICK: AtomicUsize = AtomicUsize::new(0);
+
+fn pagecache_memory_watermarks() -> (usize, usize, usize) {
+    let total = crate::vm::mem_total();
+    let critical = (total / 12).clamp(16 * 1024 * 1024, 768 * 1024 * 1024);
+    let low = (total / 6).clamp(32 * 1024 * 1024, 1536 * 1024 * 1024);
+    let high = (total / 4).clamp(64 * 1024 * 1024, 2560 * 1024 * 1024);
+    (critical, low, high)
+}
+
+/// Checks physical-memory pressure outside filesystem locks; wakes background
+/// reclaim below the low watermark and reclaims synchronously below critical.
+pub(crate) fn maybe_reclaim_page_caches_on_pressure() {
+    let tick = PAGECACHE_PRESSURE_TICK.fetch_add(1, Ordering::Relaxed);
+    if !tick.is_multiple_of(64) {
+        return;
+    }
+
+    let cached_bytes = crate::vm::page_cache::backend_pagecache_bytes();
+    if cached_bytes == 0 {
+        return;
+    }
+
+    let free_bytes = osdk_frame_allocator::load_total_free_size();
+    let (critical, low, high) = pagecache_memory_watermarks();
+    if free_bytes >= low {
+        return;
+    }
+
+    if !PAGECACHE_RECLAIM_PENDING.swap(true, Ordering::AcqRel) {
+        PAGECACHE_RECLAIM_WQ.wake_one();
+    }
+
+    if free_bytes < critical {
+        let target_bytes = high.saturating_sub(free_bytes);
+        let target_pages = (target_bytes / PAGE_SIZE).max(1024);
+        let _ = reclaim_all_live_file_systems(target_pages);
+    }
+}
+
+/// Background kernel-thread loop that reclaims clean unmapped page-cache pages
+/// whenever free RAM falls below the low watermark.
+pub(crate) fn run_pagecache_reclaimer_loop() {
+    loop {
+        PAGECACHE_RECLAIM_WQ.wait_until(|| {
+            PAGECACHE_RECLAIM_PENDING
+                .swap(false, Ordering::AcqRel)
+                .then_some(())
+        });
+
+        let (_, _, high) = pagecache_memory_watermarks();
+        for _ in 0..8 {
+            let free_bytes = osdk_frame_allocator::load_total_free_size();
+            if free_bytes >= high || crate::vm::page_cache::backend_pagecache_bytes() == 0 {
+                break;
+            }
+            let target_pages = (high.saturating_sub(free_bytes) / PAGE_SIZE).clamp(512, 65_536);
+            if reclaim_all_live_file_systems(target_pages) == 0 {
+                break;
+            }
+        }
+    }
 }
 
 /// Flushes all supplied filesystems, reporting the first error after trying the rest.
@@ -136,6 +224,11 @@ pub trait FileSystem: Any + Sync + Send {
 
     /// Syncs the file system.
     fn sync(&self) -> Result<()>;
+
+    /// Best-effort reclamation of up to `max_pages` clean, unmapped page-cache frames.
+    fn reclaim_caches(&self, _max_pages: usize) -> usize {
+        0
+    }
 
     /// Returns the root inode of this file system.
     ///

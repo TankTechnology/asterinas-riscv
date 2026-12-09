@@ -41,7 +41,7 @@ pub fn create_socket_file(path_name: &str) -> Result<Path> {
     let result = (|| {
         let current = Task::current().unwrap();
         let fs_ref = current.as_thread_local().unwrap().borrow_fs();
-        let mode = socket_inode_mode(fs_ref.umask().get());
+        let umask = fs_ref.umask().get();
         let path_resolver = fs_ref.resolver().read();
 
         let fs_path = FsPath::try_from(path_name)?;
@@ -49,6 +49,11 @@ pub fn create_socket_file(path_name: &str) -> Result<Path> {
             .lookup_unresolved_no_follow(&fs_path)?
             .into_parent_and_filename()?;
 
+        let mode = if crate::fs::vfs::xattr::has_default_posix_acl(parent.inode()) {
+            InodeMode::from_bits_truncate(0o777)
+        } else {
+            socket_inode_mode(umask)
+        };
         parent.new_fs_child(&file_name, InodeType::Socket, mode)
     })();
 

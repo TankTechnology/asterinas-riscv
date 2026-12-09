@@ -41,7 +41,7 @@ pub(super) fn exit_process(current_process: &Process) {
     // Move the children to the reaper process and send them signals. The children should see a new
     // parent when they receive the signal.
     let children = move_children_to_reaper_process(current_process);
-    send_parent_death_signal(&children);
+    send_parent_death_signal(current_process, &children);
     drop(children);
 
     // Mark the current process as a zombie. After this point, it may be reaped concurrently and
@@ -196,14 +196,19 @@ fn move_process_children(
 // FIXME: According to the Linux implementation, the signal should be sent when the POSIX thread
 // that created the child exits, not when the whole process exits. For more details, see the
 // "CAVEATS" section in <https://man7.org/linux/man-pages/man2/pr_set_pdeathsig.2const.html>.
-fn send_parent_death_signal(children: &BTreeMap<Pid, Arc<Process>>) {
+fn send_parent_death_signal(parent: &Process, children: &BTreeMap<Pid, Arc<Process>>) {
     for child in children.values() {
         let Some(signum) = child.parent_death_signal() else {
             continue;
         };
 
         // FIXME: Set `si_pid` in the `siginfo_t` argument.
-        let signal = Box::new(KernelSignal::new(signum));
+        let signal = if crate::process::signal::signals::ancestor_forces_init(signum, parent, child)
+        {
+            Box::new(KernelSignal::forced(signum))
+        } else {
+            Box::new(KernelSignal::new(signum))
+        };
         child.enqueue_signal(signal);
     }
 }

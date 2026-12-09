@@ -71,7 +71,10 @@
 //!
 //! See the locking hierarchy documented on `Inode`.
 
-use core::cmp::Ordering;
+use core::{
+    cmp::Ordering,
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+};
 
 use super::{fs::Ext2, inode::Inode, prelude::*};
 use crate::fs::vfs::xattr::{XattrName, XattrNamespace, XattrSetFlags};
@@ -110,6 +113,7 @@ fn hash_entry(name: &[u8], value: &[u8]) -> u32 {
 /// External extended-attribute block state for one inode.
 #[derive(Debug)]
 pub(super) struct Xattr {
+    may_have_xattrs: AtomicBool,
     cache: RwMutex<XattrCache>,
 }
 
@@ -117,6 +121,7 @@ impl Xattr {
     /// Creates a new xattr handle for the block referenced by `InodeDesc.file_acl`.
     pub(super) fn new(bid: Ext2Bid, inode: Weak<Inode>, fs: Weak<Ext2>) -> Self {
         Self {
+            may_have_xattrs: AtomicBool::new(bid != 0),
             cache: RwMutex::new(XattrCache {
                 block_buf: None,
                 entries: Vec::new(),
@@ -155,7 +160,9 @@ impl Xattr {
 
         self.cache
             .write()
-            .set_entry(target_index, target_name, value, flags)
+            .set_entry(target_index, target_name, value, flags)?;
+        self.may_have_xattrs.store(true, AtomicOrdering::Release);
+        Ok(())
     }
 
     /// Reads one extended attribute value.
@@ -164,6 +171,9 @@ impl Xattr {
     /// bytes to userspace.
     pub(super) fn get_xattr(&self, name: XattrName, vm_writer: &mut VmWriter) -> Result<usize> {
         let (target_index, target_name) = Self::parse_target_name(name)?;
+        if !self.may_have_xattrs.load(AtomicOrdering::Acquire) {
+            return_errno_with_message!(Errno::ENODATA, "the target xattr does not exist");
+        }
         self.cache
             .write()
             .get_entry(target_index, &target_name, vm_writer)
@@ -178,6 +188,9 @@ impl Xattr {
         namespace: XattrNamespace,
         list_writer: &mut VmWriter,
     ) -> Result<usize> {
+        if !self.may_have_xattrs.load(AtomicOrdering::Acquire) {
+            return Ok(0);
+        }
         self.cache.write().list_entries(namespace, list_writer)
     }
 
@@ -186,12 +199,26 @@ impl Xattr {
     /// Frees the xattr block if this was the last entry in it.
     pub(super) fn remove_xattr(&self, name: XattrName) -> Result<()> {
         let (target_index, target_name) = Self::parse_target_name(name)?;
-        self.cache.write().remove_entry(target_index, &target_name)
+        if !self.may_have_xattrs.load(AtomicOrdering::Acquire) {
+            return_errno_with_message!(Errno::ENODATA, "the target xattr does not exist");
+        }
+        let mut cache = self.cache.write();
+        cache.remove_entry(target_index, &target_name)?;
+        if cache.bid == 0 && cache.entries.is_empty() {
+            self.may_have_xattrs.store(false, AtomicOrdering::Release);
+        }
+        Ok(())
     }
 
     /// Frees the xattr block entirely (called during inode eviction).
     pub(super) fn delete_xattr_block(&self) -> Result<()> {
-        self.cache.write().free_and_invalidate()
+        if !self.may_have_xattrs.load(AtomicOrdering::Acquire) {
+            return Ok(());
+        }
+        let mut cache = self.cache.write();
+        cache.free_and_invalidate()?;
+        self.may_have_xattrs.store(false, AtomicOrdering::Release);
+        Ok(())
     }
 
     /// Prevents a shared EA from being changed or freed through one owner.

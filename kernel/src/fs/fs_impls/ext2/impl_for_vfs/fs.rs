@@ -35,6 +35,10 @@ impl FileSystem for Ext2 {
         Ok(())
     }
 
+    fn reclaim_caches(&self, max_pages: usize) -> usize {
+        self.reclaim_clean_pages(max_pages)
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root_inode().unwrap()
     }

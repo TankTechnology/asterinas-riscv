@@ -51,6 +51,20 @@ impl Inode {
         self.sync_all()
     }
 
+    /// Best-effort non-blocking eviction of clean, unmapped page-cache frames.
+    pub(in crate::fs::fs_impls::ext2) fn try_reclaim_clean_pages(&self, max_pages: usize) -> usize {
+        if self.type_ != InodeType::File || max_pages == 0 {
+            return 0;
+        }
+        let Some(inner) = self.inner.try_write() else {
+            return 0;
+        };
+        let Some(cache) = inner.page_cache_clone() else {
+            return 0;
+        };
+        cache.try_evict_unmapped_clean_pages(max_pages)
+    }
+
     /// Attempts final reclaim for a deleted inode.
     pub(super) fn try_reclaim_deleted_inode(&self) -> Result<bool> {
         if self.link_count() != 0 {

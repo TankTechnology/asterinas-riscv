@@ -300,6 +300,31 @@ impl BlockGroup {
         self.inode_cache.write().remove(&inode_idx)
     }
 
+    /// Best-effort reclamation of clean, unmapped data pages from cached file inodes.
+    pub(super) fn reclaim_clean_pages(&self, max_pages: usize) -> usize {
+        if max_pages == 0 {
+            return 0;
+        }
+        let inodes: Vec<Arc<Inode>> = self
+            .inode_cache
+            .read()
+            .values()
+            .filter(|inode| inode.inode_type() == InodeType::File)
+            .cloned()
+            .collect();
+        let mut remaining = max_pages;
+        let mut reclaimed_total = 0usize;
+        for inode in inodes {
+            if remaining == 0 {
+                break;
+            }
+            let reclaimed = inode.try_reclaim_clean_pages(remaining);
+            reclaimed_total = reclaimed_total.saturating_add(reclaimed);
+            remaining = remaining.saturating_sub(reclaimed);
+        }
+        reclaimed_total
+    }
+
     pub(super) fn sync_inodes_without_table(&self) -> Result<bool> {
         // Inodes whose metadata is clean contribute no descriptor and no
         // allocation to the pending transaction, so writing their data back

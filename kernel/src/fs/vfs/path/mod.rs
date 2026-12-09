@@ -83,6 +83,17 @@ impl Path {
         Self::new(mount, inner)
     }
 
+    /// Applies `umask` unless this directory carries a `system.posix_acl_default`
+    /// extended attribute (POSIX.1e / Linux `posix_acl_create` behavior).
+    pub fn effective_child_mode(&self, raw_mode: u16, umask: u16) -> InodeMode {
+        let bits = if crate::fs::vfs::xattr::has_default_posix_acl(self.inode()) {
+            raw_mode
+        } else {
+            raw_mode & !umask
+        };
+        InodeMode::from_bits_truncate(bits)
+    }
+
     /// Creates a new `Path` to represent the child directory of a file system.
     pub fn new_fs_child(&self, name: &str, type_: InodeType, mode: InodeMode) -> Result<Self> {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
@@ -112,7 +123,18 @@ impl Path {
     ) -> Result<Self> {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
         self.check_dir_entry_mutation()?;
-        let tmp_inode = self.inode().create_tmpfile(mode, hard_linkability)?;
+        let parent_meta = self.inode().metadata()?;
+        let (effective_mode, inherited_acls) =
+            crate::fs::vfs::xattr::prepare_child_creation_acls(self.inode(), InodeType::File, mode);
+        let tmp_inode = self
+            .inode()
+            .create_tmpfile(effective_mode, hard_linkability)?;
+        if parent_meta.mode.has_set_gid()
+            && tmp_inode.group().is_ok_and(|gid| gid != parent_meta.gid)
+        {
+            let _ = tmp_inode.set_group(parent_meta.gid);
+        }
+        crate::fs::vfs::xattr::apply_inherited_posix_acls(&tmp_inode, inherited_acls);
         let tmp_dentry = Dentry::new_anonymous(tmp_inode, &dir_dentry);
         Ok(Self::new(self.mount.clone(), tmp_dentry))
     }
@@ -326,10 +348,14 @@ impl Path {
         self.check_mount_writable()?;
 
         let Some(task) = ostd::task::Task::current() else {
-            return self.set_mode(mode);
+            self.set_mode(mode)?;
+            crate::fs::vfs::xattr::sync_posix_acl_on_chmod(self.inode(), mode);
+            return Ok(());
         };
         let Some(posix_thread) = task.as_posix_thread() else {
-            return self.set_mode(mode);
+            self.set_mode(mode)?;
+            crate::fs::vfs::xattr::sync_posix_acl_on_chmod(self.inode(), mode);
+            return Ok(());
         };
         let Some(thread_local) = task.as_thread_local() else {
             return_errno_with_message!(Errno::EPERM, "POSIX task has no thread-local state");
@@ -364,7 +390,9 @@ impl Path {
             mode.remove(InodeMode::S_ISGID);
         }
 
-        self.set_mode(mode)
+        self.set_mode(mode)?;
+        crate::fs::vfs::xattr::sync_posix_acl_on_chmod(self.inode(), mode);
+        Ok(())
     }
 
     /// Checks whether a directory entry may be modified in this directory.

@@ -403,7 +403,24 @@ impl DirDentry<'_> {
         mode: InodeMode,
     ) -> Result<Arc<Dentry>> {
         let children = self.validate_child_absent(name)?;
-        let new_inode = self.inode.create(name, type_, mode)?;
+        let parent_meta = self.inode.metadata()?;
+        let mode = if parent_meta.mode.has_set_gid() && type_ == InodeType::Dir {
+            mode | InodeMode::S_ISGID
+        } else {
+            mode
+        };
+        let (effective_mode, inherited_acls) =
+            crate::fs::vfs::xattr::prepare_child_creation_acls(&self.inode, type_, mode);
+        let new_inode = self.inode.create(name, type_, effective_mode)?;
+        if parent_meta.mode.has_set_gid() {
+            if new_inode.group().is_ok_and(|gid| gid != parent_meta.gid) {
+                let _ = new_inode.set_group(parent_meta.gid);
+            }
+            if type_ == InodeType::Dir && new_inode.mode().is_ok_and(|m| !m.has_set_gid()) {
+                let _ = new_inode.set_mode(effective_mode | InodeMode::S_ISGID);
+            }
+        }
+        crate::fs::vfs::xattr::apply_inherited_posix_acls(&new_inode, inherited_acls);
         let mut children = children.upgrade();
         let new_child = Dentry::new(
             new_inode,
@@ -611,7 +628,19 @@ impl DirDentry<'_> {
     ) -> Result<Arc<Dentry>> {
         let children = self.validate_child_absent(name)?;
         Self::check_mknod_capability(&type_)?;
-        let inode = self.inode.mknod(name, mode, type_)?;
+        let parent_meta = self.inode.metadata()?;
+        let child_type = match type_ {
+            MknodType::NamedPipe => InodeType::NamedPipe,
+            MknodType::CharDevice(_) => InodeType::CharDevice,
+            MknodType::BlockDevice(_) => InodeType::BlockDevice,
+        };
+        let (effective_mode, inherited_acls) =
+            crate::fs::vfs::xattr::prepare_child_creation_acls(&self.inode, child_type, mode);
+        let inode = self.inode.mknod(name, effective_mode, type_)?;
+        if parent_meta.mode.has_set_gid() && inode.group().is_ok_and(|gid| gid != parent_meta.gid) {
+            let _ = inode.set_group(parent_meta.gid);
+        }
+        crate::fs::vfs::xattr::apply_inherited_posix_acls(&inode, inherited_acls);
         let new_child = Dentry::new(
             inode,
             DentryOptions::Named((String::from(name), self.this())),

@@ -97,7 +97,9 @@ mod vmo;
 
 pub use cache_page::{CachePage, CachePageExt, CachePageMeta, LockedCachePage};
 pub(crate) use vmo::TmpfsPagePool;
-pub use vmo::{Vmo, VmoCommitError, VmoFlags, VmoOptions, WritableMappingStatus};
+pub use vmo::{
+    Vmo, VmoCommitError, VmoFlags, VmoOptions, WritableMappingStatus, backend_pagecache_bytes,
+};
 
 /// The page cache for a file-like object.
 ///
@@ -332,6 +334,13 @@ impl PageCache {
         };
 
         vmo.evict_up_to_date_pages(&range)
+    }
+
+    /// Best-effort non-blocking eviction of up to `max_pages` clean, unmapped pages.
+    ///
+    /// Callers must hold the filesystem inode lock that excludes concurrent buffered I/O.
+    pub fn try_evict_unmapped_clean_pages(&self, max_pages: usize) -> usize {
+        self.0.try_evict_unmapped_clean_pages(max_pages)
     }
 
     /// Flushes dirty pages and then evicts clean pages in the specified range.

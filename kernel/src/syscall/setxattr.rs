@@ -13,8 +13,9 @@ use crate::{
         vfs::{
             path::{AT_FDCWD, EmptyPathStr, FsPath, Path},
             xattr::{
-                SECURITY_CAPABILITY_XATTR_NAME, XATTR_NAME_MAX_LEN, XATTR_VALUE_MAX_LEN,
-                XattrName, XattrNamespace, XattrSetFlags,
+                POSIX_ACL_ACCESS_XATTR_NAME, SECURITY_CAPABILITY_XATTR_NAME, XATTR_NAME_MAX_LEN,
+                XATTR_VALUE_MAX_LEN, XattrName, XattrNamespace, XattrSetFlags,
+                posix_acl_mode_from_access_xattr,
             },
         },
     },
@@ -122,7 +123,21 @@ fn setxattr(
     let path = lookup_path_for_xattr(&file_ctx, ctx)?;
     path.check_mount_writable()?;
     check_xattr_write_permission(&path, xattr_name, ctx)?;
-    path.set_xattr(xattr_name, &mut value_reader, flags)?;
+    if xattr_name.full_name() == POSIX_ACL_ACCESS_XATTR_NAME {
+        let mut raw_acl = vec![0u8; value_len];
+        if value_len > 0 {
+            value_reader.read_fallible(&mut VmWriter::from(raw_acl.as_mut_slice()))?;
+        }
+        let mut mem_reader = VmReader::from(raw_acl.as_slice()).to_fallible();
+        path.set_xattr(xattr_name, &mut mem_reader, flags)?;
+        if let Ok(current_mode) = path.mode()
+            && let Some(synced_mode) = posix_acl_mode_from_access_xattr(&raw_acl, current_mode)
+        {
+            let _ = path.set_mode(synced_mode);
+        }
+    } else {
+        path.set_xattr(xattr_name, &mut value_reader, flags)?;
+    }
     fs::vfs::notify::on_attr_change(&path);
     Ok(())
 }

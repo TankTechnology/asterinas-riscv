@@ -53,6 +53,7 @@ pub(crate) fn init_in_first_kthread() {
     }
 
     ThreadOptions::new(periodic_writeback_loop).spawn();
+    ThreadOptions::new(crate::fs::vfs::file_system::run_pagecache_reclaimer_loop).spawn();
 }
 
 fn periodic_writeback_loop() {

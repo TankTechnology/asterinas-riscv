@@ -142,6 +142,7 @@ fn alloc_vmo(
         flags,
         pages,
         size: AtomicUsize::new(size),
+        resident_backend_pages: AtomicUsize::new(0),
         writable_mapping_status,
         rmap: Mutex::new(Rmap::new()),
         tmpfs: None,

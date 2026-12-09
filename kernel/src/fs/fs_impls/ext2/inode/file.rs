@@ -32,6 +32,8 @@ impl Inode {
             return Ok(0);
         }
 
+        crate::fs::vfs::file_system::maybe_reclaim_page_caches_on_pressure();
+
         let (read_len, update_atime) = {
             let inner = self.inner.read();
             let read_len = inner.read_at(offset, writer)?;
@@ -64,6 +66,8 @@ impl Inode {
         if write_len == 0 {
             return Ok(0);
         }
+
+        crate::fs::vfs::file_system::maybe_reclaim_page_caches_on_pressure();
 
         let fs = self.fs()?;
         let mut inner = self.inner.write();

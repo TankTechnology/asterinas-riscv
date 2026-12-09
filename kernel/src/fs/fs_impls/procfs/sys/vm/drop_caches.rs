@@ -45,7 +45,10 @@ impl ProcFileOps for DropCachesFileOps {
             return_errno_with_message!(Errno::EINVAL, "invalid drop_caches value");
         }
 
-        // No-op: dropping caches must never change the observable state.
+        if val == 1 || val == 3 {
+            let _ = crate::fs::vfs::file_system::reclaim_all_live_file_systems(usize::MAX);
+        }
+
         Ok(read_bytes)
     }
 }

@@ -582,6 +582,30 @@ impl OverlayInode {
     pub fn set_owner(&self, uid: Uid) -> Result<()>;
     pub fn set_group(&self, gid: Gid) -> Result<()>;
     pub fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()>;
+    pub fn set_xattr(
+        &self,
+        name: XattrName,
+        value_reader: &mut VmReader,
+        flags: XattrSetFlags,
+    ) -> Result<()>;
+}
+
+impl OverlayInode {
+    pub fn remove_xattr(&self, name: XattrName) -> Result<()> {
+        if self.upper().is_none()
+            && let Some(lower) = self.get_top_valid_lower_inode()
+        {
+            match lower.get_xattr(name, &mut VmWriter::from([].as_mut_slice()).to_fallible()) {
+                Err(err) if matches!(err.error(), Errno::ENODATA | Errno::EOPNOTSUPP) => {
+                    return Err(err);
+                }
+                _ => {}
+            }
+        }
+
+        let upper = self.build_upper_recursively_if_needed()?;
+        upper.remove_xattr(name)
+    }
 }
 
 #[inherit_methods(from = "self.build_upper_recursively_if_needed().unwrap()")]
@@ -887,10 +911,14 @@ impl OverlayInode {
     fn copy_up_xattr(lower: &Arc<dyn Inode>, upper: &Arc<dyn Inode>) -> Result<()> {
         debug_assert!(lower.type_() == upper.type_());
 
-        let list_len = lower.list_xattr(
+        let list_len = match lower.list_xattr(
             XattrNamespace::Trusted,
             &mut VmWriter::from([].as_mut_slice()).to_fallible(),
-        )?;
+        ) {
+            Ok(len) => len,
+            Err(err) if err.error() == Errno::EOPNOTSUPP => return Ok(()),
+            Err(err) => return Err(err),
+        };
         if list_len == 0 {
             return Ok(());
         }
@@ -1658,5 +1686,38 @@ mod tests {
             link.read_link().unwrap(),
             SymbolicLink::Plain(s) if s == link_str
         ));
+    }
+
+    #[ktest]
+    fn xattr_and_killpriv_copy_up() {
+        let fs = create_overlay_fs();
+        let root = fs.root_inode();
+        let f1 = root.lookup("f1").unwrap();
+
+        // Removing a non-existent capability xattr before copy-up must return ENODATA
+        // cleanly instead of infinitely recursing on `<OverlayInode as Inode>::remove_xattr`.
+        let cap_name =
+            crate::fs::vfs::xattr::XattrName::try_from_full_name("security.capability").unwrap();
+        assert_eq!(
+            f1.remove_xattr(cap_name).unwrap_err().error(),
+            Errno::ENODATA
+        );
+
+        let user_name = crate::fs::vfs::xattr::XattrName::try_from_full_name("user.test").unwrap();
+        f1.set_xattr(
+            user_name,
+            &mut VmReader::from(b"val".as_slice()).to_fallible(),
+            crate::fs::vfs::xattr::XattrSetFlags::CREATE_OR_REPLACE,
+        )
+        .unwrap();
+        let mut buf = [0u8; 8];
+        let len = f1
+            .get_xattr(
+                user_name,
+                &mut VmWriter::from(buf.as_mut_slice()).to_fallible(),
+            )
+            .unwrap();
+        assert_eq!(&buf[..len], b"val");
+        f1.remove_xattr(user_name).unwrap();
     }
 }

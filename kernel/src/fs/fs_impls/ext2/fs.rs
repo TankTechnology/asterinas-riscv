@@ -19,7 +19,7 @@
 //! no two writers touch the same bytes. `next_generation` is an `AtomicU32`
 //! incremented once per newly allocated inode.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use aster_block::bio::BioCompleteFn;
 use device_id::DeviceId;
@@ -111,6 +111,8 @@ pub struct Ext2 {
     ordered_reclaim_failed: AtomicBool,
     /// Metadata blocks staged by inode/extent writeback until filesystem sync.
     pending_metadata: Mutex<Vec<(Ext2Bid, Vec<u8>)>>,
+    /// Round-robin block-group cursor for page-cache reclamation sweeps.
+    reclaim_group_cursor: AtomicUsize,
     /// Weak self reference for inode back-pointers.
     self_ref: Weak<Ext2>,
 }
@@ -276,6 +278,7 @@ impl Ext2 {
             reclaim_capture_lock: Mutex::new(()),
             ordered_reclaim_failed: AtomicBool::new(false),
             pending_metadata: Mutex::new(Vec::new()),
+            reclaim_group_cursor: AtomicUsize::new(0),
             self_ref: weak_self.clone(),
         });
 
@@ -1005,6 +1008,7 @@ impl Ext2 {
         parent_ino: Ext2Ino,
         inode_type: InodeType,
         perm: FilePerm,
+        inherited_gid: Option<u32>,
     ) -> Result<Arc<Inode>> {
         if inode_type == InodeType::Unknown {
             return_errno_with_message!(Errno::EINVAL, "cannot create inode with unknown type");
@@ -1012,7 +1016,7 @@ impl Ext2 {
 
         let ino = self.alloc_ino(parent_ino, inode_type)?;
         let link_count = if inode_type.is_directory() { 2 } else { 1 };
-        let (uid, gid) = Thread::current()
+        let (uid, caller_gid) = Thread::current()
             .and_then(|thread| {
                 thread
                     .as_posix_thread()
@@ -1025,6 +1029,7 @@ impl Ext2 {
                 )
             })
             .unwrap_or((0, 0));
+        let gid = inherited_gid.unwrap_or(caller_gid);
         let now = utils::now();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let inode_desc = InodeDesc::new(inode_type, perm, uid, gid, link_count, generation, now);
@@ -1055,6 +1060,31 @@ impl Ext2 {
 
     pub(super) fn stage_inode_desc(&self, ino: Ext2Ino, raw_inode: &RawInode) -> Result<()> {
         self.write_back_inode_desc(ino, raw_inode)
+    }
+
+    /// Reclaims up to `max_pages` clean, unmapped regular-file data pages across block groups.
+    pub(super) fn reclaim_clean_pages(&self, max_pages: usize) -> usize {
+        let nr_groups = self.block_groups.len();
+        if nr_groups == 0 || max_pages == 0 {
+            return 0;
+        }
+        let start = self.reclaim_group_cursor.load(Ordering::Relaxed) % nr_groups;
+        let mut remaining = max_pages;
+        let mut total_reclaimed = 0usize;
+        let mut next_cursor = start;
+        for step in 0..nr_groups {
+            if remaining == 0 {
+                break;
+            }
+            let group_idx = (start + step) % nr_groups;
+            next_cursor = (group_idx + 1) % nr_groups;
+            let reclaimed = self.block_groups[group_idx].reclaim_clean_pages(remaining);
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+            remaining = remaining.saturating_sub(reclaimed);
+        }
+        self.reclaim_group_cursor
+            .store(next_cursor, Ordering::Relaxed);
+        total_reclaimed
     }
 
     /// Frees an inode by number.

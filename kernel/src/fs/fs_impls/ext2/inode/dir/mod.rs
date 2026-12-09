@@ -148,7 +148,20 @@ impl Inode {
         // concurrent `create` / `lookup_via_fs` on this directory.
         // So the concurrent `lookup_via_fs` won't create a new `Arc<Inode>`
         // from Inode desc and then insert it into inode cache.
-        let child = fs.create_inode(self.ino, type_, perm)?;
+        let (inherited_gid, perm) = if parent_inner.mode().has_set_gid() {
+            let child_perm = if is_dir {
+                FilePerm::from_bits_truncate(
+                    perm.bits() | crate::fs::file::InodeMode::S_ISGID.bits(),
+                )
+            } else {
+                perm
+            };
+            (Some(parent_inner.gid()), child_perm)
+        } else {
+            (None, perm)
+        };
+
+        let child = fs.create_inode(self.ino, type_, perm, inherited_gid)?;
         let child_ino = child.ino();
 
         let result = if is_dir {

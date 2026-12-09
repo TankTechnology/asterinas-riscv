@@ -47,6 +47,14 @@ pub(crate) use tmpfs::TmpfsPagePool;
 use tmpfs::TmpfsPages;
 
 static PAGECACHE_PROFILE: AtomicBool = AtomicBool::new(false);
+static BACKEND_PAGECACHE_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Total bytes currently resident in backend-backed [`Vmo`] page caches.
+pub fn backend_pagecache_bytes() -> usize {
+    BACKEND_PAGECACHE_PAGES
+        .load(Ordering::Relaxed)
+        .saturating_mul(PAGE_SIZE)
+}
 static PAGECACHE_READ_COUNT: AtomicU64 = AtomicU64::new(0);
 static PAGECACHE_READ_JIFFIES: AtomicU64 = AtomicU64::new(0);
 const PAGECACHE_PROFILE_PID_SLOTS: usize = 256;
@@ -211,6 +219,8 @@ pub struct Vmo {
     /// the latest resize performed under the required higher-level file-size
     /// synchronization.
     pub(super) size: AtomicUsize,
+    /// Count of pages currently stored in `pages` for a backend-backed VMO.
+    pub(super) resident_backend_pages: AtomicUsize,
     /// The status of writable mappings of the VMO.
     //
     // TODO: This field is used only by VMOs belonging to memfd (i.e., `MemfdInode`). But VMOs do
@@ -560,6 +570,75 @@ impl Vmo {
     /// Returns whether this VMO has a backend.
     pub(crate) fn has_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    /// Returns the number of resident pages tracked in this backend VMO.
+    pub fn resident_backend_pages(&self) -> usize {
+        self.resident_backend_pages.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note_backend_page_added(&self) {
+        self.resident_backend_pages.fetch_add(1, Ordering::Relaxed);
+        BACKEND_PAGECACHE_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_backend_pages_removed(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.resident_backend_pages
+            .fetch_sub(count, Ordering::Relaxed);
+        BACKEND_PAGECACHE_PAGES.fetch_sub(count, Ordering::Relaxed);
+    }
+
+    /// Best-effort non-blocking eviction of up to `max_pages` clean (`UpToDate`),
+    /// unlocked, non-writing-back pages when this VMO has no active VM mappings.
+    ///
+    /// Callers must hold the filesystem's inode lock that excludes concurrent
+    /// buffered reads, writes, and resizes on this VMO.
+    pub fn try_evict_unmapped_clean_pages(&self, max_pages: usize) -> usize {
+        if !self.has_backend() || max_pages == 0 || self.resident_backend_pages() == 0 {
+            return 0;
+        }
+        let Some(rmap) = self.rmap.try_lock() else {
+            return 0;
+        };
+        if !rmap.is_empty() {
+            return 0;
+        }
+        let mut locked_pages = self.pages.lock();
+        let mut cursor = locked_pages.cursor_mut(0);
+        let mut evicted = 0usize;
+        loop {
+            let can_evict = cursor.load().is_some_and(|page| {
+                page.is_up_to_date()
+                    && !page.is_writing_back()
+                    && page
+                        .try_lock_guard()
+                        .is_some_and(|guard| guard.is_up_to_date() && !guard.is_writing_back())
+            });
+            if can_evict && cursor.remove().is_some() {
+                evicted += 1;
+            }
+            if evicted >= max_pages || cursor.next_present().is_none() {
+                break;
+            }
+        }
+        drop(locked_pages);
+        drop(rmap);
+        self.note_backend_pages_removed(evicted);
+        evicted
+    }
+}
+
+impl Drop for Vmo {
+    fn drop(&mut self) {
+        if self.has_backend() {
+            let remaining = self.resident_backend_pages.swap(0, Ordering::Relaxed);
+            if remaining > 0 {
+                BACKEND_PAGECACHE_PAGES.fetch_sub(remaining, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1003,6 +1082,7 @@ impl<'a> BackedVmo<'a> {
                         new_locked_pages.push((index, locked_page));
                     }
                     cursor.store(page.clone());
+                    self.vmo.note_backend_page_added();
                     page
                 };
                 pages.push((index, page));
@@ -1120,6 +1200,7 @@ impl<'a> BackedVmo<'a> {
         // The page is within the file bounds - need to allocate a cache page.
         let uninit_page = CachePage::alloc_uninit()?;
         cursor.store(uninit_page.clone());
+        self.vmo.note_backend_page_added();
         drop(locked_pages);
 
         if commit_mode.skips_backend_read() {
@@ -1232,7 +1313,9 @@ impl<'a> BackedVmo<'a> {
                     .load()
                     .is_some_and(|current_page| current_page.paddr() == page.paddr())
             );
-            cursor.remove();
+            if cursor.remove().is_some() {
+                self.vmo.note_backend_pages_removed(1);
+            }
         }
     }
 }

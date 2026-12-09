@@ -30,7 +30,7 @@ pub trait Signal: Send + Sync + Debug + Any {
     fn to_info(&self) -> siginfo_t;
 }
 
-fn ancestor_forces_init(
+pub(in crate::process) fn ancestor_forces_init(
     number: SigNum,
     sender: &crate::process::Process,
     receiver: &crate::process::Process,

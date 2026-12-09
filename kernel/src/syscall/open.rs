@@ -35,7 +35,14 @@ pub fn sys_openat(
     mode: u16,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    openat_with_resolve(dirfd, path_addr, flags, mode, OpenResolveOpts::default(), ctx)
+    openat_with_resolve(
+        dirfd,
+        path_addr,
+        flags,
+        mode,
+        OpenResolveOpts::default(),
+        ctx,
+    )
 }
 
 pub(super) fn openat_with_resolve(
@@ -55,15 +62,24 @@ pub(super) fn openat_with_resolve(
                 dirfd, path, flags, mode
             );
             let fs_ref = ctx.thread_local.borrow_fs();
-            let mask_mode = mode & !fs_ref.umask().get();
-            let inode_mode = InodeMode::from_bits_truncate(mask_mode);
+            let umask = fs_ref.umask().get();
 
             let path_resolver = fs_ref.resolver().read();
             let res = if resolve.in_root || resolve.beneath || resolve.no_xdev {
-                do_open_scoped(&path_resolver, dirfd, path, flags, inode_mode, policy, resolve, ctx)
+                do_open_scoped(
+                    &path_resolver,
+                    dirfd,
+                    path,
+                    flags,
+                    mode,
+                    umask,
+                    policy,
+                    resolve,
+                    ctx,
+                )
             } else {
                 let fs_path = FsPath::from_fd_at(dirfd, path, EmptyPathStr::Reject)?;
-                do_open(&path_resolver, &fs_path, flags, inode_mode, policy)
+                do_open(&path_resolver, &fs_path, flags, mode, umask, policy)
             };
             res.map_err(|err| match err.error() {
                 Errno::EINTR => Error::new(Errno::ERESTARTSYS),
@@ -101,14 +117,16 @@ fn do_open(
     path_resolver: &PathResolver,
     fs_path: &FsPath,
     flags: u32,
-    mode: InodeMode,
+    raw_mode: u16,
+    umask: u16,
     policy: SymlinkPolicy,
 ) -> Result<Arc<dyn FileLike>> {
-    let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
+    let masked_mode = InodeMode::from_bits_truncate(raw_mode & !umask);
+    let open_args = OpenArgs::from_flags_and_mode(flags, masked_mode)?;
 
     let lookup_res =
         path_resolver.lookup_with_policy(fs_path, open_args.follow_tail_link(), policy)?;
-    finish_open_lookup(lookup_res, open_args)
+    finish_open_lookup(lookup_res, open_args, raw_mode, umask)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -117,7 +135,8 @@ fn do_open_scoped(
     dirfd: RawFileDesc,
     raw_path: &str,
     flags: u32,
-    mode: InodeMode,
+    raw_mode: u16,
+    umask: u16,
     policy: SymlinkPolicy,
     resolve: OpenResolveOpts,
     ctx: &Context,
@@ -143,7 +162,8 @@ fn do_open_scoped(
     if !rel.is_empty() && base_root.type_() != InodeType::Dir {
         return_errno_with_message!(Errno::ENOTDIR, "openat2 base fd is not a directory");
     }
-    let open_args = OpenArgs::from_flags_and_mode(flags, mode)?;
+    let masked_mode = InodeMode::from_bits_truncate(raw_mode & !umask);
+    let open_args = OpenArgs::from_flags_and_mode(flags, masked_mode)?;
     let scoped = PathResolver::with_scoped_root(base_root);
     let lookup_res = scoped.lookup_scoped(
         rel,
@@ -152,12 +172,17 @@ fn do_open_scoped(
         resolve.beneath,
         resolve.no_xdev,
     )?;
-    finish_open_lookup(lookup_res, open_args)
+    finish_open_lookup(lookup_res, open_args, raw_mode, umask)
 }
 
-fn finish_open_lookup(lookup_res: LookupResult, open_args: OpenArgs) -> Result<Arc<dyn FileLike>> {
+fn finish_open_lookup(
+    lookup_res: LookupResult,
+    open_args: OpenArgs,
+    raw_mode: u16,
+    umask: u16,
+) -> Result<Arc<dyn FileLike>> {
     if open_args.is_tmpfile() {
-        return do_open_tmpfile(lookup_res.into_path()?, &open_args);
+        return do_open_tmpfile(lookup_res.into_path()?, &open_args, raw_mode, umask);
     }
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
@@ -176,8 +201,8 @@ fn finish_open_lookup(lookup_res: LookupResult, open_args: OpenArgs) -> Result<A
             }
 
             let (parent, tail_name) = result.into_parent_and_basename();
-            let new_path =
-                parent.new_fs_child(&tail_name, InodeType::File, open_args.inode_mode)?;
+            let create_mode = parent.effective_child_mode(raw_mode, umask);
+            let new_path = parent.new_fs_child(&tail_name, InodeType::File, create_mode)?;
             fs::vfs::notify::on_create(&parent, || tail_name.clone());
 
             // Don't check access mode for newly created file.
@@ -192,7 +217,12 @@ fn finish_open_lookup(lookup_res: LookupResult, open_args: OpenArgs) -> Result<A
     Ok(file_handle)
 }
 
-fn do_open_tmpfile(dir_path: Path, open_args: &OpenArgs) -> Result<Arc<dyn FileLike>> {
+fn do_open_tmpfile(
+    dir_path: Path,
+    open_args: &OpenArgs,
+    raw_mode: u16,
+    umask: u16,
+) -> Result<Arc<dyn FileLike>> {
     // `O_EXCL` with `O_TMPFILE` is allowed by Linux, but it prevents the tmpfile
     // from being linked later by `linkat(..., AT_EMPTY_PATH)`.
     // Reference: <https://man7.org/linux/man-pages/man2/open.2.html>.
@@ -201,7 +231,8 @@ fn do_open_tmpfile(dir_path: Path, open_args: &OpenArgs) -> Result<Arc<dyn FileL
     } else {
         HardLinkability::Linkable
     };
-    let tmpfile_path = dir_path.create_tmpfile(open_args.inode_mode, hard_linkability)?;
+    let create_mode = dir_path.effective_child_mode(raw_mode, umask);
+    let tmpfile_path = dir_path.create_tmpfile(create_mode, hard_linkability)?;
 
     Ok(Arc::new(InodeHandle::new_unchecked_access(
         tmpfile_path,

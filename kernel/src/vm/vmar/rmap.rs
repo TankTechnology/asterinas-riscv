@@ -36,6 +36,11 @@ impl Rmap {
         }
     }
 
+    /// Returns whether this VMO currently has zero active reverse mappings.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Inserts a new reverse mapping entry.
     pub fn insert(&mut self, vmar: Weak<Vmar>, entry: RmapEntry) {
         self.entries
