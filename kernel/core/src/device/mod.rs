@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod cpu_sysfs;
 #[cfg(target_arch = "riscv64")]
 mod dri;
 mod evdev;
@@ -69,6 +70,7 @@ pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
 
 pub(crate) fn init_in_first_kthread() {
     model::init_in_first_kthread();
+    cpu_sysfs::init_in_first_kthread();
     registry::init_in_first_kthread();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();

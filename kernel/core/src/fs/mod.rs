@@ -44,16 +44,16 @@ pub(crate) fn init_in_first_process(ctx: &Context) {
     let fs = ctx.thread_local.borrow_fs();
     let path_resolver = fs.resolver().read();
 
-    if init::booted_from_rootfs() {
-        let dev_path = lookup_or_create_dev(&path_resolver).unwrap();
-        dev_path
-            .mount(
-                FsAndRoot::new(devtmpfs::singleton().clone()),
-                PerMountFlags::default(),
-                Some("devtmpfs".to_string()),
-                ctx,
-            )
-            .unwrap();
+    let dev_path = lookup_or_create_dev(&path_resolver).unwrap();
+    dev_path
+        .mount(
+            FsAndRoot::new(devtmpfs::singleton().clone()),
+            PerMountFlags::default(),
+            Some("devtmpfs".to_string()),
+            ctx,
+        )
+        .unwrap();
+    if init::booted_from_rootfs() || cfg!(target_arch = "riscv64") {
         crate::device::pty::init_in_first_process(&path_resolver, ctx).unwrap();
         crate::device::shm::init_in_first_process(&path_resolver, ctx).unwrap();
     }

@@ -3,6 +3,10 @@
 use alloc::borrow::ToOwned;
 
 use aster_block::{BLOCK_SIZE, BlockDevice, SECTOR_SIZE, bio::BioStatus};
+use aster_device::{
+    class::{self, Class, ClassDevice},
+    common::{Attr, DevNum, DeviceType as SysDeviceType},
+};
 use aster_nvme::NvmeBlockDevice;
 use aster_virtio::device::block::device::BlockDevice as VirtIoBlockDevice;
 use device_id::DeviceId;
@@ -14,7 +18,7 @@ use crate::{
     dispatch_ioctl,
     events::IoEvents,
     fs::{
-        devtmpfs::{self, DevtmpfsNode, DevtmpfsNodeMeta},
+        devtmpfs::DevtmpfsNodeMeta,
         file::{PerOpenFileOps, SettableStatusFlags, StatusFlags, SyncMode},
         vfs::{inode::FileOps, path::Path},
     },
@@ -61,12 +65,79 @@ pub(super) fn init_in_first_kthread() {
     aster_block::scan_partitions();
 }
 
+struct BlockSysClass;
+
+const BLOCK_SYS_ATTRS: &[Attr<ClassDevice<BlockSysClass>>] = &[
+    Attr::ro("size", |dev, w| {
+        writeln!(w, "{}", dev.payload().metadata().nr_sectors)?;
+        Ok(())
+    }),
+    Attr::ro("ro", |_, w| {
+        writeln!(w, "0")?;
+        Ok(())
+    }),
+];
+
+static BLOCK_DISK_TYPE: SysDeviceType<ClassDevice<BlockSysClass>> = SysDeviceType::named("disk");
+static BLOCK_PART_TYPE: SysDeviceType<ClassDevice<BlockSysClass>> =
+    SysDeviceType::named("partition");
+
+impl Class for BlockSysClass {
+    const NAME: &'static str = "block";
+    type Device = Arc<dyn BlockDevice>;
+
+    fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
+        BLOCK_SYS_ATTRS
+    }
+
+    fn append_uevent_vars(
+        &self,
+        _dev: &ClassDevice<Self>,
+        _vars: &mut aster_device::uevent::UeventVars,
+    ) -> aster_device::common::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn init_in_first_process() -> Result<()> {
-    for device in aster_block::collect_all() {
-        let device: Arc<dyn Device> = Arc::new(BlockFile::new(device));
-        if let Some(meta) = device.devtmpfs_meta() {
-            devtmpfs::create_node(DevtmpfsNode::new(device.type_(), device.id(), meta))?;
+    let block_class = class::register(BlockSysClass)
+        .map_err(|_| errno!(EEXIST, "failed to register block class"))?;
+    let all_devices = aster_block::collect_all();
+    let mut disks: Vec<(Arc<dyn BlockDevice>, Arc<ClassDevice<BlockSysClass>>)> = Vec::new();
+
+    for device in &all_devices {
+        if device.is_partition() {
+            continue;
         }
+        let sys_dev = ClassDevice::builder(&block_class, device.name().to_owned(), device.clone())
+            .dev_type(&BLOCK_DISK_TYPE)
+            .devnum(DevNum::block(device.id()))
+            .build();
+        aster_device::add_device(&sys_dev)
+            .map_err(|_| errno!(EIO, "failed to register block disk in sysfs"))?;
+        disks.push((device.clone(), sys_dev));
+    }
+
+    for device in &all_devices {
+        if !device.is_partition() {
+            continue;
+        }
+        let parent_sys = disks
+            .iter()
+            .find(|(disk, _)| {
+                disk.id().major() == device.id().major() && device.name().starts_with(disk.name())
+            })
+            .map(|(_, sys_dev)| sys_dev.clone());
+        let mut builder =
+            ClassDevice::builder(&block_class, device.name().to_owned(), device.clone())
+                .dev_type(&BLOCK_PART_TYPE)
+                .devnum(DevNum::block(device.id()));
+        if let Some(parent_sys) = parent_sys {
+            builder = builder.parent(parent_sys);
+        }
+        let sys_dev = builder.build();
+        aster_device::add_device(&sys_dev)
+            .map_err(|_| errno!(EIO, "failed to register block partition in sysfs"))?;
     }
 
     Ok(())

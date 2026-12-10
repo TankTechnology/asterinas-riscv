@@ -71,6 +71,12 @@ pub fn register_legacy_virtual_node(class: &str, node: Arc<dyn SysObj>) -> Resul
     Ok(())
 }
 
+/// Attaches a permanent legacy sysfs subtree directly under `/devices`.
+pub fn register_legacy_devices_node(node: Arc<dyn SysObj>) -> Result<()> {
+    registry::get().devices_root().attach_child(node)?;
+    Ok(())
+}
+
 /// A builder for a bus or class device.
 ///
 /// Obtained from [`BusDevice::builder`] or [`ClassDevice::builder`].

@@ -44,7 +44,8 @@ pub mod uevent;
 use component::{ComponentInitError, init_component};
 
 pub use self::common::registration::{
-    add as add_device, register_legacy_virtual_node, remove as remove_device,
+    add as add_device, register_legacy_devices_node, register_legacy_virtual_node,
+    remove as remove_device,
 };
 use self::common::registry;
 

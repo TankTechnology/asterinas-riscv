@@ -6,6 +6,10 @@
 //!
 //! Reference: <https://www.kernel.org/doc/html/latest/admin-guide/devices.html>
 
+use aster_device::{
+    class::{self, Class, ClassDevice},
+    common::Attr,
+};
 use device_id::{DeviceId, MajorId, MinorId};
 use spin::Once;
 
@@ -132,10 +136,56 @@ impl Device for SystemConsole {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TtySysKind {
+    Tty0,
+    Console,
+}
+
+struct TtySysClass;
+
+const TTY_SYS_ATTRS: &[Attr<ClassDevice<TtySysClass>>] = &[Attr::ro("active", |dev, w| {
+    match dev.payload() {
+        TtySysKind::Tty0 => writeln!(w, "tty{}", active_vt().index())?,
+        TtySysKind::Console => {
+            let console_name = CONSOLES
+                .get()
+                .and_then(|consoles| consoles.first().map(|s| s.as_str()))
+                .unwrap_or("tty0");
+            writeln!(w, "{}", console_name)?;
+        }
+    }
+    Ok(())
+})];
+
+impl Class for TtySysClass {
+    const NAME: &'static str = "tty";
+    type Device = TtySysKind;
+
+    fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
+        TTY_SYS_ATTRS
+    }
+
+    fn append_uevent_vars(
+        &self,
+        _dev: &ClassDevice<Self>,
+        _vars: &mut aster_device::uevent::UeventVars,
+    ) -> aster_device::common::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn init_in_first_process() -> Result<()> {
     char::register(Arc::new(Tty0Device))?;
     char::register(Arc::new(TtyDevice))?;
     char::register(SystemConsole::singleton().clone())?;
+
+    if let Ok(tty_class) = class::register(TtySysClass) {
+        let tty0_sys = ClassDevice::builder(&tty_class, "tty0", TtySysKind::Tty0).build();
+        let _ = aster_device::add_device(&tty0_sys);
+        let console_sys = ClassDevice::builder(&tty_class, "console", TtySysKind::Console).build();
+        let _ = aster_device::add_device(&console_sys);
+    }
 
     Ok(())
 }
