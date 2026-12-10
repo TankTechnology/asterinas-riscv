@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use aster_rights::ReadOp;
+
 use crate::{
     prelude::*,
-    process::{Gid, Uid},
+    process::{Credentials, Gid, Uid},
 };
 
 mod ipc_ids;
 mod ipc_ns;
 pub(crate) mod semaphore;
+pub(crate) mod shared_memory;
 
 pub(crate) use ipc_ids::IpcId;
 pub(crate) use ipc_ns::IpcNamespace;
@@ -55,6 +58,23 @@ pub(crate) enum IpcControlCmd {
     // SEM_SETALL = 17,
 }
 
+#[padding_struct]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+pub(crate) struct IpcPerm {
+    pub(crate) key: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) cuid: u32,
+    pub(crate) cgid: u32,
+    pub(crate) mode: u16,
+    pub(crate) _pad1: u16,
+    pub(crate) seq: u16,
+    pub(crate) _pad2: u16,
+    pub(crate) _unused1: u64,
+    pub(crate) _unused2: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct IpcPermission {
     key: IpcKey,
@@ -100,7 +120,37 @@ impl IpcPermission {
         self.mode
     }
 
+    pub(crate) fn allows(&self, required_mode: u16, credentials: &Credentials<ReadOp>) -> bool {
+        let granted_mode = if credentials.euid() == self.cuid || credentials.euid() == self.uid {
+            self.mode >> 6
+        } else {
+            let groups = credentials.groups();
+            if credentials.egid() == self.cguid
+                || credentials.egid() == self.gid
+                || groups.contains(&self.cguid)
+                || groups.contains(&self.gid)
+            {
+                self.mode >> 3
+            } else {
+                self.mode
+            }
+        };
+
+        required_mode & !granted_mode & 0o7 == 0
+    }
+
     pub(self) fn new_sem_perm(key: IpcKey, uid: Uid, gid: Gid, mode: u16) -> Self {
+        Self {
+            key,
+            uid,
+            gid,
+            cuid: uid,
+            cguid: gid,
+            mode,
+        }
+    }
+
+    pub(self) fn new_shm_perm(key: IpcKey, uid: Uid, gid: Gid, mode: u16) -> Self {
         Self {
             key,
             uid,

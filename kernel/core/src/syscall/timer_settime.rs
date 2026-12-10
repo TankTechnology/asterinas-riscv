@@ -86,3 +86,10 @@ pub(super) fn sys_timer_gettime(
 
     Ok(SyscallReturn::Return(0))
 }
+
+pub(super) fn sys_timer_getoverrun(timer_id: timer_t, ctx: &Context) -> Result<SyscallReturn> {
+    let Some(_timer) = ctx.process.timer_manager().find_posix_timer(timer_id) else {
+        return Err(errno!(EINVAL, "invalid timer ID"));
+    };
+    Ok(SyscallReturn::Return(0))
+}

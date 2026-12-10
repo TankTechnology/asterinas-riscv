@@ -173,6 +173,145 @@ pub(crate) fn futex_wake_bitset(
     Ok(res)
 }
 
+/// One validated futex target for `futex_waitv(2)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FutexWaitvTarget {
+    pub addr: Vaddr,
+    pub val: u32,
+    pub visibility: FutexVisibility,
+}
+
+/// Waits on multiple 32-bit futexes simultaneously, returning the index of the
+/// futex that woke the caller.
+pub(crate) fn futex_wait_multiple(
+    targets: &[FutexWaitvTarget],
+    timeout: Option<ManagedTimeout>,
+    ctx: &Context,
+) -> Result<usize> {
+    let user_space = ctx.user_space();
+    let mut keys = Vec::with_capacity(targets.len());
+    for target in targets {
+        keys.push(FutexKey::new(
+            target.addr,
+            FUTEX_BITSET_MATCH_ANY,
+            &user_space,
+            target.visibility,
+        )?);
+    }
+
+    loop {
+        let (waiter, waker) = Waiter::new_pair();
+        let mut added_count = 0usize;
+        let mut fault_addr: Option<Vaddr> = None;
+        let mut mismatch = false;
+
+        for (target, key) in targets.iter().zip(keys.iter()) {
+            let (_, futex_bucket_ref) = get_futex_bucket(key);
+            let mut futex_bucket = futex_bucket_ref.lock();
+            let pf_result = ctx
+                .thread_local
+                .with_page_fault_disabled(|| user_space.atomic_load::<u32>(target.addr));
+            let Some(load_res) = pf_result else {
+                drop(futex_bucket);
+                fault_addr = Some(target.addr);
+                break;
+            };
+            let val = match load_res {
+                Ok(val) => val,
+                Err(err) => {
+                    drop(futex_bucket);
+                    let mut woken_idx = None;
+                    for (j, prev_key) in keys[..added_count].iter().enumerate() {
+                        let (_, b_ref) = get_futex_bucket(prev_key);
+                        if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
+                            woken_idx = Some(j);
+                        }
+                    }
+                    if let Some(j) = woken_idx {
+                        return Ok(j);
+                    }
+                    return Err(err);
+                }
+            };
+            if val != target.val {
+                drop(futex_bucket);
+                mismatch = true;
+                break;
+            }
+
+            futex_bucket.add_item(FutexItem {
+                key: key.clone(),
+                waker: waker.clone(),
+            });
+            drop(futex_bucket);
+            added_count += 1;
+        }
+
+        if let Some(addr) = fault_addr {
+            let mut woken_idx = None;
+            for (j, prev_key) in keys[..added_count].iter().enumerate() {
+                let (_, b_ref) = get_futex_bucket(prev_key);
+                if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
+                    woken_idx = Some(j);
+                }
+            }
+            if let Some(j) = woken_idx {
+                return Ok(j);
+            }
+            user_space
+                .vmar()
+                .handle_page_fault(&PageFaultInfo::new(addr, VmPerms::READ))
+                .map_err(|_| {
+                    errno!(
+                        EFAULT,
+                        "the page fault of the futex word cannot be resolved",
+                    )
+                })?;
+            continue;
+        }
+
+        if mismatch {
+            let mut woken_idx = None;
+            for (j, prev_key) in keys[..added_count].iter().enumerate() {
+                let (_, b_ref) = get_futex_bucket(prev_key);
+                if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
+                    woken_idx = Some(j);
+                }
+            }
+            if let Some(j) = woken_idx {
+                return Ok(j);
+            }
+            return Err(errno!(
+                EAGAIN,
+                "a futex word does not contain the expected value"
+            ));
+        }
+
+        let has_timeout = timeout.is_some();
+        let result = waiter
+            .pause_timeout(&timeout.into())
+            .map_err(|err| match err.error() {
+                Errno::ERESTARTSYS if has_timeout => errno!(EINTR, "futex_waitv was interrupted"),
+                _ => err,
+            });
+
+        let mut woken_idx = None;
+        for (idx, key) in keys.iter().enumerate() {
+            let (_, b_ref) = get_futex_bucket(key);
+            if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
+                woken_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = woken_idx {
+            return Ok(idx);
+        }
+        if let Err(err) = result {
+            return Err(err);
+        }
+        return Err(errno!(EINTR, "a spurious wakeup occurs on futex_waitv"));
+    }
+}
+
 /// This struct encodes the operation and comparison that are to be performed during
 /// the futex operation with `FUTEX_WAKE_OP`.
 ///

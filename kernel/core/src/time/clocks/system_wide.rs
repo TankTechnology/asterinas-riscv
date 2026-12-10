@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::sync::Arc;
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
-use aster_time::{read_monotonic_time, read_start_time, read_system_time};
+use aster_time::{read_monotonic_time, read_system_time};
 use ostd::{cpu::PinCurrentCpu, cpu_local, sync::SpinLock, task::disable_preempt, timer::Jiffies};
 use paste::paste;
 use spin::Once;
@@ -20,7 +23,33 @@ pub(crate) struct RealTimeClock {
     _private: (),
 }
 
+/// Wall-clock adjustment in signed nanoseconds applied by `clock_settime` / `adjtimex`.
+static WALL_CLOCK_ADJUST_NANOS: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn apply_wall_clock_adjust(raw: Duration) -> Duration {
+    let adjust_nanos = WALL_CLOCK_ADJUST_NANOS.load(Ordering::Acquire);
+    if adjust_nanos == 0 {
+        return raw;
+    }
+    if adjust_nanos > 0 {
+        raw.saturating_add(Duration::from_nanos(adjust_nanos as u64))
+    } else {
+        raw.saturating_sub(Duration::from_nanos(adjust_nanos.unsigned_abs()))
+    }
+}
+
 impl RealTimeClock {
+    /// Sets the wall clock (`CLOCK_REALTIME`) to `target` duration since the Unix epoch.
+    pub(crate) fn set_time(target: Duration) {
+        let raw = read_system_time().since_epoch();
+        let adjust = (target.as_nanos() as i128) - (raw.as_nanos() as i128);
+        let adjust_i64 = adjust.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        WALL_CLOCK_ADJUST_NANOS.store(adjust_i64, Ordering::Release);
+
+        update_coarse_clock();
+        #[cfg(not(target_arch = "loongarch64"))]
+        crate::vdso::on_wall_clock_change();
+    }
     /// Gets the singleton of this clock.
     pub(crate) fn get() -> &'static Arc<RealTimeClock> {
         CLOCK_REALTIME_INSTANCE.get().unwrap()
@@ -98,6 +127,12 @@ impl MonotonicCoarseClock {
     pub(crate) fn get() -> &'static Arc<MonotonicCoarseClock> {
         CLOCK_MONOTONIC_COARSE_INSTANCE.get().unwrap()
     }
+
+    fn current_ref() -> &'static Once<SpinLock<Duration>> {
+        static CURRENT: Once<SpinLock<Duration>> = Once::new();
+
+        &CURRENT
+    }
 }
 
 /// A clock that provides raw monotonic time that is not influenced by NTP corrections.
@@ -148,7 +183,7 @@ impl Clock for JiffiesClock {
 
 impl Clock for RealTimeClock {
     fn read_time(&self) -> Duration {
-        read_system_time().since_epoch()
+        apply_wall_clock_adjust(read_system_time().since_epoch())
     }
 }
 
@@ -166,7 +201,7 @@ impl Clock for RealTimeCoarseClock {
 
 impl Clock for MonotonicCoarseClock {
     fn read_time(&self) -> Duration {
-        RealTimeCoarseClock::get().read_time() - read_start_time().since_epoch()
+        *Self::current_ref().get().unwrap().disable_irq().lock()
     }
 }
 
@@ -279,13 +314,20 @@ fn init_jiffies_clock_manager() {
 
 fn update_coarse_clock() {
     let real_time = RealTimeClock::get().read_time();
-    let current = RealTimeCoarseClock::current_ref().get().unwrap();
-    *current.disable_irq().lock() = real_time;
+    if let Some(current) = RealTimeCoarseClock::current_ref().get() {
+        *current.disable_irq().lock() = real_time;
+    }
+    let mono_time = MonotonicClock::get().read_time();
+    if let Some(current) = MonotonicCoarseClock::current_ref().get() {
+        *current.disable_irq().lock() = mono_time;
+    }
 }
 
 fn init_coarse_clock() {
     let real_time = RealTimeClock::get().read_time();
     RealTimeCoarseClock::current_ref().call_once(|| SpinLock::new(real_time));
+    let mono_time = MonotonicClock::get().read_time();
+    MonotonicCoarseClock::current_ref().call_once(|| SpinLock::new(mono_time));
     time::softirq::register_callback(update_coarse_clock);
 }
 

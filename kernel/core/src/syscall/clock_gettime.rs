@@ -34,6 +34,24 @@ pub(super) fn sys_clock_gettime(
     Ok(SyscallReturn::Return(0))
 }
 
+pub(super) fn sys_clock_getres(
+    clockid: clockid_t,
+    timespec_addr: Vaddr,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let _ = read_clock(clockid, ctx)?;
+    if timespec_addr != 0 {
+        let res = match ClockId::try_from(clockid) {
+            Ok(ClockId::CLOCK_REALTIME_COARSE | ClockId::CLOCK_MONOTONIC_COARSE) => {
+                timespec_t::from(Duration::from_millis(4))
+            }
+            _ => timespec_t { sec: 0, nsec: 1 },
+        };
+        ctx.user_space().write_val(timespec_addr, &res)?;
+    }
+    Ok(SyscallReturn::Return(0))
+}
+
 // The hard-coded clock IDs.
 #[expect(non_camel_case_types)]
 #[repr(i32)]

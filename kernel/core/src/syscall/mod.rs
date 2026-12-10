@@ -25,10 +25,12 @@ mod arch;
 
 mod accept;
 mod access;
+mod adjtimex;
 mod alarm;
 #[cfg(target_arch = "x86_64")]
 mod arch_prctl;
 mod bind;
+mod bpf;
 mod brk;
 mod capget;
 mod capset;
@@ -37,10 +39,12 @@ mod chmod;
 mod chown;
 mod chroot;
 mod clock_gettime;
+mod clock_settime;
 mod clone;
 mod close;
 mod connect;
 mod constants;
+mod copy_file_range;
 mod dup;
 mod epoll;
 mod eventfd;
@@ -84,16 +88,22 @@ mod getuid;
 mod getxattr;
 mod inotify;
 mod ioctl;
+mod kcmp;
+mod keyctl;
 mod kill;
+mod landlock;
 mod link;
 mod listen;
 mod listmount;
 mod listxattr;
 mod lseek;
 mod madvise;
+mod membarrier;
 mod memfd_create;
+mod mincore;
 mod mkdir;
 mod mknod;
+mod mlock;
 mod mmap;
 mod mount;
 mod move_mount;
@@ -103,6 +113,7 @@ mod msync;
 mod munmap;
 mod nanosleep;
 mod open;
+mod openat2;
 mod pause;
 mod personality;
 mod pidfd_getfd;
@@ -116,18 +127,26 @@ mod prctl;
 mod pread64;
 mod preadv;
 mod prlimit64;
+mod process_madvise;
 mod pselect6;
 mod ptrace;
 mod pwrite64;
 mod pwritev;
+mod quotactl;
 mod read;
+mod readahead;
 mod readlink;
 mod reboot;
 mod recvfrom;
 mod recvmsg;
 mod removexattr;
 mod rename;
+#[cfg(target_arch = "riscv64")]
+mod riscv_flush_icache;
+#[cfg(target_arch = "riscv64")]
+mod riscv_hwprobe;
 mod rmdir;
+mod rseq;
 mod rt_sigaction;
 mod rt_sigpending;
 mod rt_sigprocmask;
@@ -144,6 +163,7 @@ mod sched_setattr;
 mod sched_setparam;
 mod sched_setscheduler;
 mod sched_yield;
+mod seccomp;
 mod select;
 mod semctl;
 mod semget;
@@ -171,8 +191,13 @@ mod setresuid;
 mod setreuid;
 mod setsid;
 mod setsockopt;
+mod settimeofday;
 mod setuid;
 mod setxattr;
+mod shmat;
+mod shmctl;
+mod shmdt;
+mod shmget;
 mod shutdown;
 mod sigaltstack;
 mod signalfd;
@@ -341,7 +366,7 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
                     }
                 )*
                 _ => {
-                    ostd::warn!("Unimplemented syscall number: {}", syscall_number);
+                    ostd::debug!("Unimplemented syscall number: {}", syscall_number);
                     Err($crate::errno!(
                         ENOSYS,
                         "syscall was unimplemented"

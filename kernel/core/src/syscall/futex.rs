@@ -7,8 +7,9 @@ use ostd::mm::VmIo;
 use crate::{
     prelude::*,
     process::posix_thread::futex::{
-        FutexFlags, FutexOp, FutexVisibility, futex_op_and_flags_from_u32, futex_requeue,
-        futex_wait, futex_wait_bitset, futex_wake, futex_wake_bitset, futex_wake_op,
+        FutexFlags, FutexOp, FutexVisibility, FutexWaitvTarget, futex_op_and_flags_from_u32,
+        futex_requeue, futex_wait, futex_wait_bitset, futex_wait_multiple, futex_wake,
+        futex_wake_bitset, futex_wake_op,
     },
     syscall::SyscallReturn,
     time::{
@@ -45,11 +46,6 @@ pub(super) fn sys_futex(
         };
 
         let is_real_time = futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME);
-        if is_real_time && futex_op == FutexOp::FUTEX_WAIT {
-            // Reference:
-            // <https://github.com/torvalds/linux/commit/4fbf5d6837bf81fd7a27d771358f4ee6c4f243f8>
-            return Err(errno!(ENOSYS, "FUTEX_WAIT cannot use CLOCK_REALTIME"));
-        }
 
         let timeout = {
             // For `FUTEX_WAIT`, `timeout` is interpreted as a relative value. This differs from
@@ -150,4 +146,97 @@ fn futex_val_to_max_count(futex_val: u32) -> usize {
     // consistent with Linux, we set `max_count` to 1 if it is 0 or negative.
     // Reference: <https://elixir.bootlin.com/linux/v7.2/source/kernel/futex/waitwake.c#L219>
     (futex_val as i32).max(1) as usize
+}
+
+const FUTEX_WAITV_MAX: u32 = 128;
+const FUTEX2_SIZE_U32: u32 = 0x02;
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+const FUTEX2_PRIVATE: u32 = 128;
+const CLOCK_REALTIME_ID: i32 = 0;
+const CLOCK_MONOTONIC_ID: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+struct FutexWaitvEntry {
+    val: u64,
+    uaddr: u64,
+    flags: u32,
+    __reserved: u32,
+}
+
+pub(super) fn sys_futex_waitv(
+    waiters_addr: Vaddr,
+    nr_futexes: u32,
+    flags: u32,
+    timeout_addr: Vaddr,
+    clockid: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    if flags != 0 {
+        return Err(errno!(EINVAL, "futex_waitv flags must be zero"));
+    }
+    if nr_futexes == 0 || nr_futexes > FUTEX_WAITV_MAX {
+        return Err(errno!(EINVAL, "invalid nr_futexes in futex_waitv"));
+    }
+    if waiters_addr == 0 {
+        return Err(errno!(EINVAL, "null waiters pointer in futex_waitv"));
+    }
+
+    let user_space = ctx.user_space();
+    let managed_timeout = if timeout_addr != 0 {
+        let timer_manager = match clockid {
+            CLOCK_REALTIME_ID => RealTimeClock::timer_manager(),
+            CLOCK_MONOTONIC_ID => MonotonicClock::timer_manager(),
+            _ => return Err(errno!(EINVAL, "unsupported clockid in futex_waitv")),
+        };
+        let ts: timespec_t = user_space.read_val(timeout_addr)?;
+        let abs = Duration::try_from(ts)?;
+        Some(ManagedTimeout::new_with_manager(
+            Timeout::When(abs),
+            timer_manager,
+        ))
+    } else {
+        None
+    };
+
+    let mut targets = Vec::with_capacity(nr_futexes as usize);
+    for i in 0..(nr_futexes as usize) {
+        let entry_addr = i
+            .checked_mul(size_of::<FutexWaitvEntry>())
+            .and_then(|off| waiters_addr.checked_add(off))
+            .ok_or_else(|| errno!(EFAULT, "futex_waitv address overflow"))?;
+        let entry: FutexWaitvEntry = user_space.read_val(entry_addr)?;
+        if entry.__reserved != 0 {
+            return Err(errno!(EINVAL, "futex_waitv reserved field must be zero"));
+        }
+        if entry.flags & !(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE) != 0 {
+            return Err(errno!(EINVAL, "unsupported futex_waitv entry flags"));
+        }
+        if (entry.flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 {
+            return Err(errno!(EINVAL, "futex_waitv requires FUTEX_32"));
+        }
+        let addr = usize::try_from(entry.uaddr)
+            .map_err(|_| errno!(EINVAL, "invalid futex_waitv uaddr"))?;
+        if addr == 0 {
+            return Err(errno!(EINVAL, "null futex_waitv uaddr"));
+        }
+        let visibility = if entry.flags & FUTEX2_PRIVATE != 0 {
+            FutexVisibility::Private
+        } else {
+            FutexVisibility::Shared
+        };
+        targets.push(FutexWaitvTarget {
+            addr,
+            val: entry.val as u32,
+            visibility,
+        });
+    }
+
+    let woken_idx =
+        futex_wait_multiple(&targets, managed_timeout, ctx).map_err(|err| match err.error() {
+            Errno::ETIME => errno!(ETIMEDOUT),
+            _ => err,
+        })?;
+
+    Ok(SyscallReturn::Return(woken_idx as _))
 }

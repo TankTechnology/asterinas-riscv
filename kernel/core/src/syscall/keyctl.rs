@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use super::SyscallReturn;
+use crate::{prelude::*, syscall::constants::MAX_FILENAME_LEN};
+
+static NEXT_KEY_SERIAL: AtomicU32 = AtomicU32::new(1);
+static SESSION_KEYRING_SERIAL: AtomicU32 = AtomicU32::new(0);
+
+fn alloc_serial() -> u32 {
+    NEXT_KEY_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
+fn session_keyring_serial() -> u32 {
+    let serial = SESSION_KEYRING_SERIAL.load(Ordering::Relaxed);
+    if serial != 0 {
+        return serial;
+    }
+    let candidate = alloc_serial();
+    match SESSION_KEYRING_SERIAL.compare_exchange(
+        0,
+        candidate,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => candidate,
+        Err(existing) => existing,
+    }
+}
+
+const KEYCTL_GET_KEYRING_ID: i32 = 0;
+const KEYCTL_JOIN_SESSION_KEYRING: i32 = 1;
+const KEYCTL_UPDATE: i32 = 2;
+const KEYCTL_REVOKE: i32 = 3;
+const KEYCTL_CHOWN: i32 = 4;
+const KEYCTL_SETPERM: i32 = 5;
+const KEYCTL_CLEAR: i32 = 7;
+const KEYCTL_LINK: i32 = 8;
+const KEYCTL_UNLINK: i32 = 9;
+const KEYCTL_SEARCH: i32 = 10;
+const KEYCTL_SESSION_TO_PARENT: i32 = 18;
+
+pub(super) fn sys_add_key(
+    type_addr: Vaddr,
+    desc_addr: Vaddr,
+    _payload_addr: Vaddr,
+    _plen: usize,
+    _keyring: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let _ = ctx.user_space().read_cstring(type_addr, MAX_FILENAME_LEN)?;
+    let _ = ctx.user_space().read_cstring(desc_addr, MAX_FILENAME_LEN)?;
+    Ok(SyscallReturn::Return(alloc_serial() as isize))
+}
+
+pub(super) fn sys_request_key(
+    type_addr: Vaddr,
+    desc_addr: Vaddr,
+    _callout_info: Vaddr,
+    _dest_ringid: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let _ = ctx.user_space().read_cstring(type_addr, MAX_FILENAME_LEN)?;
+    let _ = ctx.user_space().read_cstring(desc_addr, MAX_FILENAME_LEN)?;
+    Err(errno!(ENOKEY, "no matching key"))
+}
+
+pub(super) fn sys_keyctl(
+    option: i32,
+    _arg2: u64,
+    _arg3: u64,
+    _arg4: u64,
+    _arg5: u64,
+    _ctx: &Context,
+) -> Result<SyscallReturn> {
+    match option {
+        KEYCTL_GET_KEYRING_ID | KEYCTL_JOIN_SESSION_KEYRING => {
+            Ok(SyscallReturn::Return(session_keyring_serial() as isize))
+        }
+        KEYCTL_REVOKE
+        | KEYCTL_UPDATE
+        | KEYCTL_CHOWN
+        | KEYCTL_SETPERM
+        | KEYCTL_CLEAR
+        | KEYCTL_LINK
+        | KEYCTL_UNLINK
+        | KEYCTL_SESSION_TO_PARENT => Ok(SyscallReturn::Return(0)),
+        KEYCTL_SEARCH => Err(errno!(ENOKEY, "no matching key")),
+        _ => Err(errno!(EOPNOTSUPP, "keyctl command is not supported")),
+    }
+}

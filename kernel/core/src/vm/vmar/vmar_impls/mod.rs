@@ -12,7 +12,7 @@ mod unmap;
 use core::{
     array,
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use align_ext::AlignExt;
@@ -51,6 +51,8 @@ pub(crate) struct Vmar {
     process_vm: ProcessVm,
     /// The number of handles that this `Vmar` has (see [`super::VmarHandle`])
     num_handles: AtomicUsize,
+    /// `membarrier(2)` registrations on this address space.
+    membarrier_registrations: AtomicU32,
     /// Weak self reference
     weak_self: Weak<Self>,
 }
@@ -69,8 +71,18 @@ impl Vmar {
             rss_counters,
             process_vm,
             num_handles: AtomicUsize::new(1),
+            membarrier_registrations: AtomicU32::new(0),
             weak_self: weak_self.clone(),
         })
+    }
+
+    pub(crate) fn membarrier_registrations(&self) -> u32 {
+        self.membarrier_registrations.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_membarrier(&self, mask: u32) {
+        self.membarrier_registrations
+            .fetch_or(mask, Ordering::Release);
     }
 
     /// Returns the current RSS count for the given RSS type.

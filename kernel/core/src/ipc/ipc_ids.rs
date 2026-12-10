@@ -65,6 +65,27 @@ impl<T> IpcIds<T> {
         Ok(())
     }
 
+    /// Conditionally removes the object identified by `id` if `should_remove` returns `Ok(true)`.
+    pub(super) fn remove_if<F>(&self, id: IpcId, should_remove: F) -> Result<()>
+    where
+        F: FnOnce(&T) -> Result<bool>,
+    {
+        use alloc::collections::btree_map::Entry;
+
+        let mut objects = self.objects.write();
+
+        let Entry::Occupied(entry) = objects.entry(id) else {
+            return Err(errno!(EINVAL, "the ID does not exist"));
+        };
+
+        if should_remove(entry.get())? {
+            entry.remove();
+            self.id_allocator.lock().free(id.get() as usize);
+        }
+
+        Ok(())
+    }
+
     /// Inserts a new object with an automatically allocated ID.
     pub(super) fn insert_auto<F>(&self, new_object_fn: F) -> Result<IpcId>
     where

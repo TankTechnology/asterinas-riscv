@@ -19,12 +19,18 @@ use super::{
         PermissionMode,
         sem_set::{SEMMNI, SemaphoreSet},
     },
+    shared_memory::{
+        PermissionMode as ShmPermissionMode,
+        shm_set::{SHMMNI, ShmSet},
+    },
 };
 use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
     process::{
-        Credentials, UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread,
+        Credentials, Pid, UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::{AsPosixThread, PosixThread},
     },
     security::lsm::hooks as lsm_hooks,
 };
@@ -41,6 +47,10 @@ use crate::{
 pub(crate) struct IpcNamespace {
     /// Semaphore sets within this namespace.
     sem_ids: IpcIds<SemaphoreSet>,
+    /// Shared memory segments within this namespace.
+    shm_ids: IpcIds<ShmSet>,
+    shm_keys: RwMutex<BTreeMap<IpcKey, IpcId>>,
+    shm_attachments: RwMutex<BTreeMap<(Pid, Vaddr), IpcId>>,
     /// Owner user namespace.
     owner: Arc<UserNamespace>,
     /// Stashed dentry for nsfs.
@@ -63,12 +73,20 @@ impl IpcNamespace {
             assert!(SEMMNI <= u32::MAX as usize);
             IpcId::new(SEMMNI as u32)
         };
+        const MAX_SHM_ID: IpcId = {
+            assert!(SHMMNI <= u32::MAX as usize);
+            IpcId::new(SHMMNI as u32)
+        };
 
         let sem_ids = IpcIds::new(MAX_SEM_ID);
+        let shm_ids = IpcIds::new(MAX_SHM_ID);
         let stashed_dentry = StashedDentry::new();
 
         Arc::new(Self {
             sem_ids,
+            shm_ids,
+            shm_keys: RwMutex::new(BTreeMap::new()),
+            shm_attachments: RwMutex::new(BTreeMap::new()),
             owner,
             stashed_dentry,
         })
@@ -214,6 +232,131 @@ impl IpcNamespace {
     ) -> Result<IpcId> {
         self.sem_ids
             .insert_auto(|_| SemaphoreSet::new(IPC_PRIVATE, num_sems, mode, &credentials))
+    }
+
+    pub(crate) fn owner(&self) -> &Arc<UserNamespace> {
+        &self.owner
+    }
+
+    pub(crate) fn with_shm_set<T, F>(
+        &self,
+        shmid: IpcId,
+        required_perm: ShmPermissionMode,
+        op: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&ShmSet) -> Result<T>,
+    {
+        self.shm_ids.with(shmid, |shm_set| {
+            self.validate_shm_set(shm_set, required_perm)?;
+            op(shm_set)
+        })?
+    }
+
+    pub(crate) fn mark_shm_set_for_removal<F>(&self, shmid: IpcId, may_remove: F) -> Result<()>
+    where
+        F: FnOnce(&ShmSet) -> Result<()>,
+    {
+        let mut shm_keys = self.shm_keys.write();
+        let mut removed_key = None;
+        self.shm_ids.remove_if(shmid, |shm_set| {
+            may_remove(shm_set)?;
+            if shm_set.is_marked_for_removal() {
+                return Err(errno!(EINVAL, "the segment is already removed"));
+            }
+            removed_key = Some(shm_set.permission().key());
+            Ok(shm_set.mark_for_removal())
+        })?;
+        if let Some(key) = removed_key.filter(|key| *key != IPC_PRIVATE) {
+            let removed_shmid = shm_keys.remove(&key);
+            debug_assert_eq!(removed_shmid, Some(shmid));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_or_create_shm_set(
+        &self,
+        key: IpcKey,
+        size: usize,
+        flags: IpcFlags,
+        mode: u16,
+        creator_pid: Pid,
+        credentials: Credentials<ReadOp>,
+    ) -> Result<IpcId> {
+        if key == IPC_PRIVATE {
+            return self
+                .shm_ids
+                .insert_auto(|_| ShmSet::new(IPC_PRIVATE, size, mode, creator_pid, &credentials));
+        }
+
+        let mut shm_keys = self.shm_keys.write();
+        if let Some(&shmid) = shm_keys.get(&key) {
+            return self.shm_ids.with(shmid, |shm_set| {
+                self.validate_shm_set(shm_set, ShmPermissionMode::from_requested_mode(mode))?;
+
+                if flags.contains(IpcFlags::IPC_CREAT | IpcFlags::IPC_EXCL) {
+                    return Err(errno!(EEXIST, "the segment already exists with IPC_EXCL"));
+                }
+
+                if shm_set.size() < size {
+                    return Err(errno!(EINVAL, "the segment is too small"));
+                }
+
+                Ok(shmid)
+            })?;
+        }
+        if !flags.contains(IpcFlags::IPC_CREAT) {
+            return Err(errno!(ENOENT, "the key does not exist"));
+        }
+
+        let shmid = self
+            .shm_ids
+            .insert_auto(|_| ShmSet::new(key, size, mode, creator_pid, &credentials))?;
+        let previous = shm_keys.insert(key, shmid);
+        debug_assert!(previous.is_none());
+        Ok(shmid)
+    }
+
+    fn validate_shm_set(&self, shm_set: &ShmSet, required_perm: ShmPermissionMode) -> Result<()> {
+        if required_perm.is_empty() {
+            return Ok(());
+        }
+
+        let current = current_thread!();
+        let posix_thread = current.as_posix_thread().unwrap();
+        if shm_set
+            .permission()
+            .allows(required_perm.bits(), &posix_thread.credentials())
+            || lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                self.owner.as_ref(),
+                posix_thread,
+                CapSet::IPC_OWNER,
+            ))
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        Err(errno!(
+            EACCES,
+            "the process does not have permission to access the shared memory segment"
+        ))
+    }
+
+    pub(crate) fn record_shm_attachment(&self, pid: Pid, addr: Vaddr, shmid: IpcId) {
+        self.shm_attachments.write().insert((pid, addr), shmid);
+    }
+
+    pub(crate) fn take_shm_attachment(&self, pid: Pid, addr: Vaddr) -> Option<IpcId> {
+        self.shm_attachments.write().remove(&(pid, addr))
+    }
+
+    pub(crate) fn release_shm_attachment(&self, shmid: IpcId, pid: Pid) -> Result<()> {
+        self.shm_ids.remove_if(shmid, |shm_set| {
+            let is_last = shm_set.detach(pid);
+            Ok(is_last && shm_set.is_marked_for_removal())
+        })?;
+        Ok(())
     }
 }
 

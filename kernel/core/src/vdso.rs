@@ -190,8 +190,23 @@ impl VdsoData {
         #[cfg(ktest)]
         let start_offset = test::TEST_START_OFFSET;
 
-        start_offset + Duration::new(instant.secs(), instant.nanos())
+        crate::time::clocks::apply_wall_clock_adjust(
+            start_offset + Duration::new(instant.secs(), instant.nanos()),
+        )
     }
+}
+
+/// Immediately refreshes the vDSO data page after `clock_settime` or `adjtimex`.
+pub(crate) fn on_wall_clock_change() {
+    let Some(vdso) = VDSO.get() else {
+        return;
+    };
+    let (instant, instant_cycles) = {
+        let _irq_guard = ostd::irq::disable_local();
+        (Instant::from(read_monotonic_time()), ostd::arch::read_tsc())
+    };
+    vdso.update_high_res_instant(instant, instant_cycles);
+    vdso.update_coarse_res_instant(instant);
 }
 
 macro_rules! vdso_data_field_offset {
