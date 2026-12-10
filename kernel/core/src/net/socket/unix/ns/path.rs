@@ -4,7 +4,7 @@ use ostd::task::Task;
 
 use crate::{
     fs::{
-        file::{InodeType, Permission, mkmod},
+        file::{InodeType, Permission},
         vfs::path::{FsPath, Path},
     },
     prelude::*,
@@ -21,10 +21,10 @@ pub(crate) fn lookup_socket_file(path: &str) -> Result<Path> {
 
     if path
         .inode()
-        .check_permission(Permission::MAY_READ | Permission::MAY_WRITE)
+        .check_permission(Permission::MAY_WRITE)
         .is_err()
     {
-        return Err(errno!(EACCES, "the socket file cannot be read or written"));
+        return Err(errno!(EACCES, "the socket file cannot be written"));
     }
 
     if path.type_() != InodeType::Socket {
@@ -41,6 +41,7 @@ pub(crate) fn create_socket_file(path_name: &str) -> Result<Path> {
     let result = (|| {
         let current = Task::current().unwrap();
         let fs_ref = current.as_thread_local().unwrap().borrow_fs();
+        let umask = fs_ref.umask().get();
         let path_resolver = fs_ref.resolver().read();
 
         let fs_path = FsPath::try_from(path_name)?;
@@ -48,7 +49,8 @@ pub(crate) fn create_socket_file(path_name: &str) -> Result<Path> {
             .lookup_unresolved_no_follow(&fs_path)?
             .into_parent_and_filename()?;
 
-        parent.new_child(&file_name, InodeType::Socket, mkmod!(u+rw))
+        let mode = parent.effective_child_mode(0o777, umask);
+        parent.new_child(&file_name, InodeType::Socket, mode)
     })();
 
     result.map_err(|err| {
