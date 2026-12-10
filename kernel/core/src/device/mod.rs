@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(target_arch = "riscv64")]
+mod dri;
 mod evdev;
 mod fb;
 pub(crate) mod kmsg;
@@ -54,6 +56,17 @@ pub enum DeviceType {
     Block,
 }
 
+pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        dri::firmware_snapshot_line()
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        None
+    }
+}
+
 pub(crate) fn init_in_first_kthread() {
     model::init_in_first_kthread();
     registry::init_in_first_kthread();
@@ -61,6 +74,8 @@ pub(crate) fn init_in_first_kthread() {
     mem::init_in_first_kthread();
     misc::init_in_first_kthread();
     evdev::init_in_first_kthread();
+    #[cfg(target_arch = "riscv64")]
+    dri::init_in_first_kthread();
     // TODO: Transfer ownership of the boot framebuffer to DRM and skip registering the
     // legacy framebuffer device once DRM has initialized successfully.
     fb::init_in_first_kthread();

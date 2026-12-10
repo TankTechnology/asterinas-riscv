@@ -2,10 +2,10 @@
 
 //! Options for allocating root and child VMOs.
 
-use core::sync::atomic::AtomicUsize;
+use core::{ops::Range, sync::atomic::AtomicUsize};
 
 use align_ext::AlignExt;
-use ostd::mm::{FrameAllocOptions, Segment};
+use ostd::mm::{FrameAllocOptions, Paddr, Segment};
 use xarray::XArray;
 
 use super::{Vmo, VmoFlags, WritableMappingStatus};
@@ -99,7 +99,21 @@ impl VmoOptions {
             backend,
             ..
         } = self;
-        let vmo = alloc_vmo(size, flags, backend)?;
+        let vmo = alloc_vmo(size, flags, backend, None)?;
+        Ok(Arc::new(vmo))
+    }
+
+    /// Allocates a physically contiguous VMO wholly inside `paddr_range`.
+    pub(crate) fn alloc_contiguous_in(self, paddr_range: Range<Paddr>) -> Result<Arc<Vmo>> {
+        if self.flags.contains(VmoFlags::RESIZABLE) || self.backend.is_some() {
+            return Err(errno!(EINVAL, "bounded VMO must be fixed and anonymous"));
+        }
+        let vmo = alloc_vmo(
+            self.size,
+            self.flags | VmoFlags::CONTIGUOUS,
+            self.backend,
+            Some(paddr_range),
+        )?;
         Ok(Arc::new(vmo))
     }
 }
@@ -108,9 +122,10 @@ fn alloc_vmo(
     size: usize,
     flags: VmoFlags,
     backend: Option<Weak<dyn PageCacheBackend>>,
+    paddr_range: Option<Range<Paddr>>,
 ) -> Result<Vmo> {
     let size = size.align_up(PAGE_SIZE);
-    let pages = committed_pages_if_continuous(flags, size)?;
+    let pages = committed_pages_if_continuous(flags, size, paddr_range)?;
     let writable_mapping_status = WritableMappingStatus::default();
     let rmap = Rmap::new();
     Ok(Vmo {
@@ -123,12 +138,22 @@ fn alloc_vmo(
     })
 }
 
-fn committed_pages_if_continuous(flags: VmoFlags, size: usize) -> Result<XArray<CachePage>> {
+fn committed_pages_if_continuous(
+    flags: VmoFlags,
+    size: usize,
+    paddr_range: Option<Range<Paddr>>,
+) -> Result<XArray<CachePage>> {
     if flags.contains(VmoFlags::CONTIGUOUS) {
         // if the vmo is continuous, we need to allocate frames for the vmo
         let frames_num = size / PAGE_SIZE;
-        let segment: Segment<CachePageMeta> = FrameAllocOptions::new()
-            .alloc_segment_with(frames_num, |_| CachePageMeta::default())?;
+        let segment: Segment<CachePageMeta> = match paddr_range {
+            Some(range) => {
+                FrameAllocOptions::new()
+                    .alloc_segment_with_in(frames_num, range, |_| CachePageMeta::default())?
+            }
+            None => FrameAllocOptions::new()
+                .alloc_segment_with(frames_num, |_| CachePageMeta::default())?,
+        };
         let committed_pages = XArray::new();
         let mut locked_pages = committed_pages.lock();
         let mut cursor = locked_pages.cursor_mut(0);

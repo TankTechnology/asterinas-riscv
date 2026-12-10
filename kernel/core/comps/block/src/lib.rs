@@ -58,7 +58,7 @@ use self::{
 };
 pub use self::{
     device_id::{MAX_MAJOR, MajorIdOwner, acquire_major, allocate_major},
-    partition::PartitionManager,
+    partition::{PartitionInfo, PartitionManager},
 };
 
 pub const BLOCK_SIZE: usize = ostd::mm::PAGE_SIZE;
@@ -97,6 +97,9 @@ pub trait BlockDevice: Send + Sync + Any + Debug {
     fn partition_manager(&self) -> Option<&PartitionManager> {
         None
     }
+
+    /// Notifies the device of parsed partition entries before partition nodes are updated.
+    fn on_partitions_parsed(&self, _infos: &[Option<PartitionInfo>]) {}
 }
 
 /// Metadata for a block device.
@@ -185,6 +188,7 @@ pub fn scan_partitions() {
             continue;
         };
 
+        device.on_partitions_parsed(&partition_infos);
         partition_manager.update(&device, partition_infos);
     }
 }

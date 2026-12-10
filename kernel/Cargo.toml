@@ -10,9 +10,15 @@ ostd.workspace = true
 # High-level component crates.
 #
 # Keep this list in sync with the `extern crate` declarations in `src/lib.rs`.
+aster-uart.workspace = true
+
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
 aster-drm.workspace = true
 aster-simpledrm.workspace = true
-aster-uart.workspace = true
+
+[target.riscv64imac-unknown-none-elf.dependencies]
+aster-dwmac.workspace = true
+aster-mmc.workspace = true
 
 [target.x86_64-unknown-none.dependencies]
 aster-i8042.workspace = true

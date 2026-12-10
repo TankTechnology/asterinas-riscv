@@ -14,7 +14,7 @@ use io_util::{
 use ostd::{
     Error, irq,
     mm::{
-        HasSize, Infallible, USegment, VmReader, VmWriter,
+        FallibleVmRead, HasSize, Infallible, USegment, VmIo, VmReader, VmWriter,
         dma::{DmaStream, FromAndToDevice},
         io::util::{HasVmReaderWriter, VmReaderWriterResult},
     },
@@ -518,6 +518,39 @@ impl BioSegment {
     /// Returns the DMA slice.
     pub fn dma_slice(&self) -> &Slice<DmaBuffer<FromAndToDevice>> {
         self.inner.dma_slice()
+    }
+
+    /// Copies PIO bytes produced by a block device into a read BIO segment.
+    pub fn write_from_device(&self, offset: usize, buf: &[u8]) -> Result<(), Error> {
+        if self.inner.direction != BioDirection::FromDevice {
+            return Err(Error::AccessDenied);
+        }
+        self.inner.dma_slice().write_bytes(offset, buf)
+    }
+
+    /// Copies device-produced bytes from `reader` into this read BIO segment.
+    pub fn write_from_device_reader(
+        &self,
+        reader: &mut VmReader<'_, Infallible>,
+    ) -> Result<(), Error> {
+        if self.inner.direction != BioDirection::FromDevice {
+            return Err(Error::AccessDenied);
+        }
+        if reader.remain() < self.nbytes() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut writer = self.inner.dma_slice().writer()?.to_fallible();
+        let copied_len = reader.read_fallible(&mut writer).map_err(|(err, _)| err)?;
+        debug_assert_eq!(copied_len, self.nbytes());
+        Ok(())
+    }
+
+    /// Copies bytes from a write BIO segment into a PIO device buffer.
+    pub fn read_for_device(&self, offset: usize, buf: &mut [u8]) -> Result<(), Error> {
+        if self.inner.direction != BioDirection::ToDevice {
+            return Err(Error::AccessDenied);
+        }
+        self.inner.dma_slice().read_bytes(offset, buf)
     }
 }
 

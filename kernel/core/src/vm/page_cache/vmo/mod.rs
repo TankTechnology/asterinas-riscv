@@ -24,7 +24,7 @@ use core::{
 use align_ext::AlignExt;
 use io_util::batch::IoBatch;
 use ostd::{
-    mm::{HasPaddr, io::util::HasVmReaderWriter},
+    mm::{HasPaddr, Paddr, io::util::HasVmReaderWriter},
     task::disable_preempt,
 };
 use xarray::{Cursor, LockedXArray, XArray};
@@ -314,6 +314,11 @@ impl Vmo {
         Ok(())
     }
 
+    /// Commits and returns the page at `page_idx`.
+    pub(crate) fn commit_page(&self, page_idx: usize) -> Result<CachePage> {
+        self.commit_on_internal(page_idx, CommitMode::Read)
+    }
+
     fn commit_on_internal(&self, page_idx: usize, commit_mode: CommitMode) -> Result<CachePage> {
         if let Some(backed_vmo) = self.as_backed_vmo() {
             return backed_vmo.commit_on_internal(page_idx, commit_mode);
@@ -575,6 +580,15 @@ impl Vmo {
     /// Returns whether this VMO has a backend.
     fn has_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    /// Returns the starting physical address of a contiguous VMO.
+    pub(crate) fn paddr(&self) -> Option<Paddr> {
+        if !self.flags.contains(VmoFlags::CONTIGUOUS) {
+            return None;
+        }
+        let pages = self.pages.lock();
+        pages.cursor(0).load().map(|page| page.paddr())
     }
 }
 

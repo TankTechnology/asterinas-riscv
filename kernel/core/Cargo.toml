@@ -70,6 +70,7 @@ tdx-guest = { workspace = true, optional = true }
 x86_64.workspace = true
 
 [target.riscv64imac-unknown-none-elf.dependencies]
+aster-usb.workspace = true
 riscv.workspace = true
 
 [target.loongarch64-unknown-none-softfloat.dependencies]

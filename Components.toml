@@ -6,11 +6,13 @@ console = { name = "aster-console" }
 core = { name = "aster-core" }
 device = { name = "aster-device" }
 drm = { name = "aster-drm" }
+dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
 i8042 = { name = "aster-i8042" }
 input = { name = "aster-input" }
 logger = { name = "aster-logger" }
 mlsdisk = { name = "aster-mlsdisk" }
+mmc = { name = "aster-mmc" }
 network = { name = "aster-network" }
 nvme = { name = "aster-nvme" }
 pci = { name = "aster-pci" }
@@ -19,6 +21,7 @@ softirq = { name = "aster-softirq" }
 systree = { name = "aster-systree" }
 time = { name = "aster-time" }
 uart = { name = "aster-uart" }
+usb = { name = "aster-usb" }
 virtio = { name = "aster-virtio" }
 
 [whitelist]

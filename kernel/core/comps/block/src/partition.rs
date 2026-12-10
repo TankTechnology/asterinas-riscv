@@ -15,24 +15,32 @@ use crate::{
 };
 
 /// Represents a partition entry.
+#[expect(private_interfaces)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PartitionInfo {
+pub enum PartitionInfo {
     Mbr(MbrEntry),
     Gpt(GptEntry),
 }
 
 impl PartitionInfo {
-    fn start_sector(&self) -> u64 {
+    pub fn start_sector(&self) -> u64 {
         match self {
             PartitionInfo::Mbr(entry) => entry.start_sector as u64,
             PartitionInfo::Gpt(entry) => entry.start_lba,
         }
     }
 
-    fn total_sectors(&self) -> u64 {
+    pub fn total_sectors(&self) -> u64 {
         match self {
             PartitionInfo::Mbr(entry) => entry.total_sectors as u64,
             PartitionInfo::Gpt(entry) => entry.end_lba - entry.start_lba + 1,
+        }
+    }
+
+    pub fn gpt_sector_range(&self) -> Option<Range<u64>> {
+        match self {
+            PartitionInfo::Mbr(_) => None,
+            PartitionInfo::Gpt(entry) => Some(entry.start_lba..entry.end_lba + 1),
         }
     }
 }

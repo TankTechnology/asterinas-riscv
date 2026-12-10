@@ -14,6 +14,7 @@ spin.workspace = true
 uart_16550.workspace = true
 
 [target.riscv64imac-unknown-none-elf.dependencies]
+aster-softirq.workspace = true
 aster-util.workspace = true
 fdt.workspace = true
 fdt-util.workspace = true

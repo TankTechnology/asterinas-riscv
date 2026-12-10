@@ -23,12 +23,20 @@ pub fn register_device(
     name: String,
     device: Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>,
 ) {
+    register_device_with_link(name, true, device);
+}
+
+pub fn register_device_with_link(
+    name: String,
+    is_link_up: bool,
+    device: Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>,
+) {
     COMPONENT
         .get()
         .unwrap()
         .network_device_table
         .lock()
-        .insert(name, NetworkDeviceIrqCallbackSet::new(device));
+        .insert(name, NetworkDeviceIrqCallbackSet::new(device, is_link_up));
 }
 
 pub fn get_device(str: &str) -> Option<Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>> {
@@ -119,6 +127,14 @@ pub fn all_devices() -> Vec<(String, NetworkDeviceRef)> {
         .collect()
 }
 
+pub fn all_devices_with_link() -> Vec<(String, bool, NetworkDeviceRef)> {
+    let network_devs = COMPONENT.get().unwrap().network_device_table.lock();
+    network_devs
+        .iter()
+        .map(|(name, callbacks)| (name.clone(), callbacks.is_link_up, callbacks.device.clone()))
+        .collect()
+}
+
 static COMPONENT: Once<Component> = Once::new();
 
 #[init_component]
@@ -144,14 +160,16 @@ struct Component {
 /// The send callbacks and recv callbacks for a network device
 struct NetworkDeviceIrqCallbackSet {
     device: NetworkDeviceRef,
+    is_link_up: bool,
     recv_callbacks: NetDeviceCallbackListRef,
     send_callbacks: NetDeviceCallbackListRef,
 }
 
 impl NetworkDeviceIrqCallbackSet {
-    fn new(device: NetworkDeviceRef) -> Self {
+    fn new(device: NetworkDeviceRef, is_link_up: bool) -> Self {
         Self {
             device,
+            is_link_up,
             recv_callbacks: Arc::new(SpinLock::new(Vec::new())),
             send_callbacks: Arc::new(SpinLock::new(Vec::new())),
         }

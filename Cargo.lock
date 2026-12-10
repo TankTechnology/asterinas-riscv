@@ -185,6 +185,7 @@ dependencies = [
  "aster-softirq",
  "aster-systree",
  "aster-time",
+ "aster-usb",
  "aster-util",
  "aster-virtio",
  "atomic-integer-wrapper",
@@ -259,6 +260,24 @@ dependencies = [
  "ostd",
  "ostd-pod",
  "sparse-id-alloc",
+ "spin 0.9.9",
+ "zerocopy",
+]
+
+[[package]]
+name = "aster-dwmac"
+version = "0.1.0"
+dependencies = [
+ "aster-bigtcp",
+ "aster-logger",
+ "aster-network",
+ "aster-softirq",
+ "aster-time",
+ "component",
+ "dma-pool",
+ "fdt",
+ "ostd",
+ "ostd-pod",
  "spin 0.9.9",
  "zerocopy",
 ]
@@ -342,6 +361,20 @@ dependencies = [
  "postcard",
  "serde",
  "zerocopy",
+]
+
+[[package]]
+name = "aster-mmc"
+version = "0.1.0"
+dependencies = [
+ "aster-block",
+ "aster-cmdline",
+ "aster-logger",
+ "component",
+ "device-id",
+ "fdt",
+ "ostd",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -458,6 +491,7 @@ name = "aster-uart"
 version = "0.1.0"
 dependencies = [
  "aster-console",
+ "aster-softirq",
  "aster-util",
  "component",
  "fdt",
@@ -466,6 +500,18 @@ dependencies = [
  "ostd",
  "spin 0.9.9",
  "uart_16550",
+]
+
+[[package]]
+name = "aster-usb"
+version = "0.1.0"
+dependencies = [
+ "aster-input",
+ "aster-logger",
+ "component",
+ "fdt",
+ "ostd",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -523,7 +569,9 @@ version = "0.1.0"
 dependencies = [
  "aster-core",
  "aster-drm",
+ "aster-dwmac",
  "aster-i8042",
+ "aster-mmc",
  "aster-simpledrm",
  "aster-uart",
  "ostd",

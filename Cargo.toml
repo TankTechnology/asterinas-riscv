@@ -28,7 +28,9 @@ members = [
     "ostd/libs/padding-struct",
     "kernel",
     "kernel/comps/drm",
+    "kernel/comps/dwmac",
     "kernel/comps/i8042",
+    "kernel/comps/mmc",
     "kernel/comps/simpledrm",
     "kernel/comps/uart",
     "kernel/core",
@@ -46,6 +48,7 @@ members = [
     "kernel/core/comps/softirq",
     "kernel/core/comps/systree",
     "kernel/core/comps/time",
+    "kernel/core/comps/usb",
     "kernel/core/comps/virtio",
     "kernel/libs/aster-bigtcp",
     "kernel/libs/aster-fuse",
@@ -83,7 +86,9 @@ default-members = [
     "ostd",
     "kernel",
     "kernel/comps/drm",
+    "kernel/comps/dwmac",
     "kernel/comps/i8042",
+    "kernel/comps/mmc",
     "kernel/comps/simpledrm",
     "kernel/comps/uart",
     "kernel/core",
@@ -101,6 +106,7 @@ default-members = [
     "kernel/core/comps/softirq",
     "kernel/core/comps/systree",
     "kernel/core/comps/time",
+    "kernel/core/comps/usb",
     "kernel/core/comps/virtio",
     "kernel/libs/aster-bigtcp",
     "kernel/libs/aster-fuse",
@@ -169,7 +175,9 @@ aster-core = { path = "kernel/core", default-features = false }
 
 # Crates under kernel/comps
 aster-drm = { path = "kernel/comps/drm" }
+aster-dwmac = { path = "kernel/comps/dwmac" }
 aster-i8042 = { path = "kernel/comps/i8042" }
+aster-mmc = { path = "kernel/comps/mmc" }
 aster-simpledrm = { path = "kernel/comps/simpledrm" }
 aster-uart = { path = "kernel/comps/uart" }
 
@@ -187,6 +195,7 @@ aster-pci = { path = "kernel/core/comps/pci" }
 aster-softirq = { path = "kernel/core/comps/softirq" }
 aster-systree = { path = "kernel/core/comps/systree" }
 aster-time = { path = "kernel/core/comps/time" }
+aster-usb = { path = "kernel/core/comps/usb" }
 aster-virtio = { path = "kernel/core/comps/virtio" }
 
 # Crates under kernel/libs

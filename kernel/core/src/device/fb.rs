@@ -648,8 +648,7 @@ pub(super) fn init_in_first_kthread() {
     let parent = PlatformDevice::builder(&platform_class, "framebuffer", ()).build();
     aster_device::add_device(&parent).expect("failed to register framebuffer parent");
 
-    let graphics_class =
-        class::register(GraphicsClass).expect("failed to register graphics class");
+    let graphics_class = class::register(GraphicsClass).expect("failed to register graphics class");
     let device = GraphicsDevice::builder(&graphics_class, "fb0", ())
         .parent(parent)
         .devnum(DevNum::char(DeviceId::new(

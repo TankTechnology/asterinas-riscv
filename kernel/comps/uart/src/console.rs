@@ -41,12 +41,24 @@ impl<U: Uart> UartConsole<U> {
 
     // Triggers the registered input callbacks.
     pub(super) fn trigger_input_callbacks(&self) {
+        let _ = self.trigger_input_callbacks_bounded(usize::MAX);
+    }
+
+    // Triggers the registered input callbacks without monopolizing an interrupt handler.
+    #[cfg_attr(not(target_arch = "riscv64"), expect(dead_code))]
+    #[must_use]
+    pub(super) fn trigger_input_callbacks_bounded(&self, batch_budget: usize) -> bool {
+        if batch_budget == 0 {
+            return true;
+        }
+
         let mut buf = [0; 16];
+        let mut remaining_batches = batch_budget;
 
         loop {
             let num_rcv = self.uart.recv(&mut buf);
             if num_rcv == 0 {
-                break;
+                return false;
             }
 
             let reader = VmReader::from(&buf[..num_rcv]);
@@ -55,7 +67,12 @@ impl<U: Uart> UartConsole<U> {
             }
 
             if num_rcv < buf.len() {
-                break;
+                return false;
+            }
+
+            remaining_batches -= 1;
+            if remaining_batches == 0 {
+                return true;
             }
         }
     }
