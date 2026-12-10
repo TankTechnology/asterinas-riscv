@@ -3,7 +3,7 @@
 //! Handle address-related requests.
 
 use alloc::borrow::ToOwned;
-use core::{net::IpAddr, num::NonZeroU32};
+use core::net::IpAddr;
 
 use aster_bigtcp::{iface::InterfaceFlags, wire::IpCidr};
 
@@ -108,6 +108,49 @@ fn validate_getaddr_request(request_segment: &AddrSegment, strict_check: bool) -
         ));
     }
     Ok(())
+}
+
+/// Handles an `RTM_NEWADDR` request.
+///
+/// The interface address set is currently fixed, so adding an address that is
+/// already configured reports `EEXIST` like Linux, and any other address
+/// reports `EOPNOTSUPP`.
+pub(super) fn do_new_addr(request_segment: &AddrSegment) -> Result<Vec<RtnlSegment>> {
+    let body = request_segment.body();
+
+    if body.index == 0 {
+        return Err(errno!(ENODEV, "no interface index specified"));
+    }
+
+    let iface = iter_all_ifaces()
+        .find(|iface| iface.index() == body.index)
+        .ok_or_else(|| errno!(ENODEV, "no link found"))?;
+
+    let Some(requested) = request_segment.attrs().iter().find_map(|attr| match attr {
+        AddrAttr::Local(address) | AddrAttr::Address(address) => Some(*address),
+        _ => None,
+    }) else {
+        return Err(errno!(EINVAL, "no address attribute specified"));
+    };
+
+    let exists = match requested {
+        IpAddr::V4(_) => iface.ipv4_cidr().is_some_and(|cidr| {
+            let existing: IpAddr = cidr.address().into();
+            existing == requested && cidr.prefix_len() == body.prefix_len
+        }),
+        IpAddr::V6(_) => iface.ipv6_cidr().is_some_and(|cidr| {
+            let existing: IpAddr = cidr.address().into();
+            existing == requested && cidr.prefix_len() == body.prefix_len
+        }),
+    };
+    if exists {
+        return Err(errno!(EEXIST, "the address already exists"));
+    }
+
+    Err(errno!(
+        EOPNOTSUPP,
+        "adding addresses to an interface is not supported"
+    ))
 }
 
 fn iface_to_new_addrs(

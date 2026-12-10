@@ -70,7 +70,8 @@ impl datagram_common::Bound for BoundNetlinkRoute {
                 Ok(ContinueRead::Parsed(seg)) => seg,
                 // There is at least a valid segment header, so we can create an error segment to
                 // report any errors found while parsing the segment body or attributes.
-                Ok(ContinueRead::SkippedInvalid(err_segment)) => {
+                Ok(ContinueRead::SkippedInvalid(mut err_segment)) => {
+                    err_segment.set_reply_pid(local_port);
                     rtnl_kernel.report_error(err_segment, local_port);
                     continue;
                 }
