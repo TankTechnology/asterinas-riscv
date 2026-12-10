@@ -183,6 +183,7 @@ dependencies = [
  "toml",
  "which",
  "whoami",
+ "xmas-elf",
 ]
 
 [[package]]

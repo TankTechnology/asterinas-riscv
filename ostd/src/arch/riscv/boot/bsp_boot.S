@@ -25,6 +25,15 @@ KERNEL_VMA_OFFSET      = 0xffffffff00000000
 # The Sv39 boot page table identity-maps the first 128 GiB.
 BOOT_IDENTITY_MAP_SIZE = 128 << 30
 
+RISCV_IMAGE_ENTRY_JUMP     = 0x0400006f
+RISCV_IMAGE_HEADER_VERSION = 2
+RISCV_IMAGE_TEXT_OFFSET    = 0x200000
+RISCV_IMAGE_MAGIC          = 0x5643534952
+RISCV_IMAGE_MAGIC2         = 0x05435352
+
+# The Linux RISC-V Image header is part of the kernel image. U-Boot booti
+# validates this 64-byte header before jumping to bsp_boot_entry.
+# Reference: <https://docs.kernel.org/arch/riscv/boot-image-header.html>.
 .section ".boot", "awx", @progbits
 
 # Disable relaxation until GP is initialized.
@@ -32,8 +41,23 @@ BOOT_IDENTITY_MAP_SIZE = 128 << 30
 .option norelax
 
 # `_start` is also the entrypoint specified in the linker script.
+.balign 8
 .global _start
 _start:
+    .4byte RISCV_IMAGE_ENTRY_JUMP
+    .4byte 0                              # Reserved
+    .8byte RISCV_IMAGE_TEXT_OFFSET        # Standard 2-MiB payload offset
+    .8byte 0                              # Image size, filled by the packager
+    .8byte 0                              # Flags
+    .4byte RISCV_IMAGE_HEADER_VERSION
+    .4byte 0                              # Reserved
+    .8byte 0                              # Reserved
+    .8byte RISCV_IMAGE_MAGIC
+    .4byte RISCV_IMAGE_MAGIC2
+    .4byte 0                              # PE/COFF offset
+
+.global bsp_boot_entry
+bsp_boot_entry:
     # Arguments passed from SBI:
     #   a0 = hart id
     #   a1 = device tree paddr
@@ -100,30 +124,25 @@ bsp_map_kernel:
     # Make the newly written page tables visible to the page-table walker.
     sfence.vma
 
-    # Try loading the Sv48 page table.
+    # Load the page table mode selected by the Rust build. Probing Sv48 first
+    # is incorrect for an Sv39 build on hardware that implements both modes:
+    # Rust uses the Sv39 linear-map base while the active table would be Sv48.
     lla    t0, sv48_boot_l4pt
-    li     t1, SATP_MODE_SV48
+    li     t1, {SATP_MODE}
+    li     t2, SATP_MODE_SV39
+    bne    t1, t2, bsp_write_satp
+    lla    t0, sv39_boot_l3pt
+bsp_write_satp:
     srli   t0, t0, PAGE_SHIFT - SATP_PPN_SHIFT
     or     t0, t0, t1
     csrw   satp, t0
 
-    # Check if the write to satp succeeds. If not, try Sv39.
+    # Check if the write to satp succeeds.
     # Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#satp>.
     csrr   t1, satp
     beq    t0, t1, bsp_flush_tlb
 
-    # Try loading the Sv39 page table.
-    lla    t0, sv39_boot_l3pt
-    li     t1, SATP_MODE_SV39
-    srli   t0, t0, PAGE_SHIFT - SATP_PPN_SHIFT
-    or     t0, t0, t1
-    csrw   satp, t0
-
-    # Check again if the write to satp succeeds.
-    csrr   t1, satp
-    beq    t0, t1, bsp_flush_tlb
-
-    # If the CPU doesn't support either Sv48 or Sv39 this is actually reachable.
+    # Stop if the hart does not implement the compiled paging mode.
 bsp_unreachable_pa:
     j      bsp_unreachable_pa
 
