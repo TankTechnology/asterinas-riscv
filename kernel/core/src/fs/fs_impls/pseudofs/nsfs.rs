@@ -20,7 +20,7 @@ use crate::{
         vfs::{
             file_system::FileSystem,
             inode::{Extension, FileOps, Inode, Metadata},
-            path::{Dentry, Mount, Path},
+            path::{Dentry, Mount, MountNamespace, Path},
         },
     },
     prelude::*,
@@ -217,6 +217,18 @@ impl<T: NsCommonOps> PerOpenFileOps for NsFile<T> {
             _cmd @ GetType => {
                 let clone_flags = CloneFlags::from(T::TYPE);
                 Ok(clone_flags.bits().cast_signed())
+            }
+            cmd @ GetMntNsId => {
+                let ns = (self.ns.as_ref() as &dyn Any)
+                    .downcast_ref::<MountNamespace>()
+                    .ok_or_else(|| {
+                        errno!(
+                            EINVAL,
+                            "the ns file does not correspond to a mount namespace"
+                        )
+                    })?;
+                cmd.write(&ns.stat_id())?;
+                Ok(0)
             }
             cmd @ GetOwnerUid => {
                 let ns = self.ns.as_ref() as &dyn Any;
@@ -448,7 +460,6 @@ mod ioctl_defs {
     // Modern encoding ioctl commands
 
     /// Gets the ID of the mount namespace.
-    #[expect(unused)]
     pub(crate) type GetMntNsId      = ioc!(NS_GET_MNTNS_ID,        0xb7, 0x5, OutData<u64>);
     /// Translates a thread ID from the target PID namespace into the caller's PID namespace.
     #[expect(unused)]

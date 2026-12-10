@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::mm::VmIo;
-
-use super::SyscallReturn;
+use super::{SyscallReturn, statmount::read_mnt_id_req};
 use crate::{fs::vfs::path::MNT_UNIQUE_ID_MIN, prelude::*};
-
-/// Size in bytes of the first published `mnt_id_req` layout; the only
-/// size currently accepted.
-const MNT_ID_REQ_SIZE_VER0: u32 = 24;
 
 /// Sentinel for `mnt_id_req::mnt_id` requesting the namespace root.
 const LSMT_ROOT: u64 = u64::MAX;
@@ -18,24 +12,6 @@ const LISTMOUNT_REVERSE: u32 = 1 << 0;
 /// Upper bound on `nr_mnt_ids`.
 /// Reference: <https://elixir.bootlin.com/linux/v6.17/source/fs/namespace.c#L6036>
 const LISTMOUNT_NR_LIMIT: usize = 1_000_000;
-
-/// Linux's `struct mnt_id_req`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
-struct MntIdReq {
-    /// Caller-side `sizeof(struct mnt_id_req)`.
-    size: u32,
-    /// Reserved; must be zero.
-    spare: u32,
-    /// Parent mount's `unique_id`, or [`LSMT_ROOT`] for the namespace
-    /// root.
-    mnt_id: u64,
-    /// Pagination cursor: only descendants with `unique_id > param`
-    /// (or `<` in reverse) are returned. `0` starts from the beginning.
-    param: u64,
-}
-
-const _: () = assert!(size_of::<MntIdReq>() as u32 == MNT_ID_REQ_SIZE_VER0);
 
 pub(super) fn sys_listmount(
     req_ptr: Vaddr,
@@ -64,22 +40,13 @@ pub(super) fn sys_listmount(
     // as `EFAULT` before any namespace work is done.
     let mut mnt_ids_writer = user_space.writer(mnt_ids_ptr, nr_mnt_ids * size_of::<u64>())?;
 
-    let req: MntIdReq = user_space.read_val(req_ptr)?;
-    if req.size != MNT_ID_REQ_SIZE_VER0 {
-        return Err(errno!(EINVAL, "unsupported mnt_id_req size"));
-    }
-    if req.spare != 0 {
-        return Err(errno!(EINVAL, "non-zero spare field"));
-    }
+    let (req, mnt_ns) = read_mnt_id_req(req_ptr, ctx)?;
     if req.mnt_id != LSMT_ROOT && req.mnt_id < MNT_UNIQUE_ID_MIN {
         return Err(errno!(EINVAL, "mnt_id is not a valid unique mount ID"));
     }
     if req.param != 0 && req.param < MNT_UNIQUE_ID_MIN {
         return Err(errno!(EINVAL, "param is not a valid unique mount ID"));
     }
-
-    let ns_proxy = ctx.thread_local.borrow_ns_proxy();
-    let mnt_ns = ns_proxy.mnt_ns();
 
     let parent_mount = if req.mnt_id == LSMT_ROOT {
         mnt_ns.root().clone()

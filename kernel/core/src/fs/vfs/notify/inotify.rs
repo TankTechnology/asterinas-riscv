@@ -557,7 +557,7 @@ impl FsEventSubscriber for InotifySubscriber {
 
 /// Checks if the event matches the subscriber's interesting events.
 fn is_interesting(interesting: InotifyEvents, event: FsEvents) -> bool {
-    interesting.bits() & event.bits() != 0
+    (interesting & InotifyEvents::ALL_EVENTS).bits() & event.bits() != 0
 }
 
 /// Represents an inotify event that can be read by users.
@@ -652,6 +652,7 @@ bitflags! {
         const UNMOUNT       = 1 << 13; // Backing fs was unmounted
         const Q_OVERFLOW    = 1 << 14; // Event queue overflowed
         const IGNORED       = 1 << 15; // File was ignored
+        const ISDIR         = 1 << 30; // Event occurred against a directory
         const CLOSE         = Self::CLOSE_WRITE.bits() | Self::CLOSE_NOWRITE.bits(); // Close events
         const MOVE          = Self::MOVED_FROM.bits() | Self::MOVED_TO.bits();       // Move events
         const ALL_EVENTS    = Self::ACCESS.bits() | Self::MODIFY.bits() | Self::ATTRIB.bits() |

@@ -104,6 +104,7 @@ bitflags! {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CloneArgs {
     pub flags: CloneFlags,
+    pub clear_sighand: bool,
     pub pidfd: Option<Vaddr>,
     pub child_tid: Vaddr,
     pub parent_tid: Option<Vaddr>,
@@ -313,11 +314,15 @@ pub(crate) fn clone_child(
         // This enforces `pids.max` at fork time per cgroupv2 semantics.
         // The charge must happen before process creation so that on failure
         // we can return EAGAIN without leaving an orphaned process.
+        let explicit_into_cgroup = clone_args.cgroup.is_some();
         let target_cgroup = if let Some(cgroup_fd) = clone_args.cgroup {
-            Some(cgroup_node_from_fd(cgroup_fd, ctx)?)
+            cgroup_node_from_fd(cgroup_fd, ctx)?
         } else {
             ctx.process.cgroup().get().map(|cgroup| cgroup.clone())
         };
+        if explicit_into_cgroup && let Some(ref cgroup) = target_cgroup {
+            cgroup.check_can_bind_process(&cgroup_read_guard)?;
+        }
         let pids_charge = if let Some(ref cgroup) = target_cgroup {
             let pids_charge = cgroup
                 .controller()
@@ -527,7 +532,11 @@ fn clone_child_process(
     let child_fs = clone_fs(&thread_local.borrow_fs(), clone_flags);
 
     // Clone signal dispositions
-    let child_sig_dispositions = clone_sighand(process.sig_dispositions(), clone_flags);
+    let child_sig_dispositions = clone_sighand(
+        process.sig_dispositions(),
+        clone_flags,
+        clone_args.clear_sighand,
+    );
 
     // Clone System V semaphore
     clone_sysvsem(clone_flags)?;
@@ -750,6 +759,7 @@ fn clone_files(parent_file_table: &RwArc<FileTable>, clone_flags: CloneFlags) ->
 fn clone_sighand(
     parent_sig_dispositions: &Mutex<Arc<Mutex<SigDispositions>>>,
     clone_flags: CloneFlags,
+    clear_sighand: bool,
 ) -> Arc<Mutex<SigDispositions>> {
     // If CLONE_SIGHAND is set, the child and parent shares the same signal handlers.
     // Otherwise, the child has a copy of the parent's signal handlers.
@@ -757,8 +767,11 @@ fn clone_sighand(
         parent_sig_dispositions.lock().clone()
     } else {
         let sig_dispositions = parent_sig_dispositions.lock();
-        let sig_dispositions = sig_dispositions.lock();
-        Arc::new(Mutex::new(*sig_dispositions))
+        let mut sig_dispositions = *sig_dispositions.lock();
+        if clear_sighand {
+            sig_dispositions.inherit();
+        }
+        Arc::new(Mutex::new(sig_dispositions))
     }
 }
 

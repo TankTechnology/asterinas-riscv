@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::sync::UniqueArc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
 
@@ -11,6 +12,7 @@ use super::{
     try_get_mnt_ns_inode,
 };
 use crate::{
+    events::IoEvents,
     fs::{
         fs_impls::ramfs::RamFs,
         pseudofs::{NsCommonOps, NsType, NullFs, StashedDentry},
@@ -20,7 +22,12 @@ use crate::{
         },
     },
     prelude::*,
-    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},
+    process::{
+        UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::PosixThread,
+        signal::{PollHandle, Pollee},
+    },
     security::lsm::hooks as lsm_hooks,
 };
 
@@ -41,10 +48,14 @@ pub(crate) struct MountNamespace {
     root: Option<Arc<Mount>>,
     /// The user namespace that owns this mount namespace.
     owner: Arc<UserNamespace>,
+    stat_id: u64,
     /// The stashed dentry in nsfs.
     stashed_dentry: StashedDentry,
     /// Live mounts that belong to this namespace, keyed by [`Mount::unique_id`].
     mounts: SpinLock<BTreeMap<UniqueMountId, Weak<Mount>>>,
+    /// Sequence number and wait queue for `/proc/*/mountinfo` pollers.
+    mount_event: AtomicU64,
+    mount_pollee: Pollee,
 }
 
 impl PartialEq for MountNamespace {
@@ -67,7 +78,27 @@ impl Ord for MountNamespace {
     }
 }
 
+// The index must not keep mount namespaces or their mounts alive.
+static MOUNT_NAMESPACES: SpinLock<BTreeMap<u64, Weak<MountNamespace>>> =
+    SpinLock::new(BTreeMap::new());
+
 impl MountNamespace {
+    pub(crate) fn lookup_stat_id(id: u64) -> Option<Arc<Self>> {
+        MOUNT_NAMESPACES.lock().get(&id).and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn stat_id(&self) -> u64 {
+        self.stat_id
+    }
+
+    pub(crate) fn check_admin(&self, caller: &PosixThread) -> Result<()> {
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            &self.owner,
+            caller,
+            CapSet::SYS_ADMIN,
+        ))
+    }
+
     /// Creates a new `MountNamespace` whose root mount is built by `build_root_fn`.
     ///
     /// The closure receives a `Weak<Self>` so that mounts in the new tree can
@@ -77,11 +108,18 @@ impl MountNamespace {
     where
         F: FnOnce(&Weak<Self>) -> Result<Arc<Mount>>,
     {
+        // Linux starts mount namespace IDs above `MNT_NS_INO_OFFSET` (0x1_0000_0000) or 1.
+        static NEXT_STAT_ID: AtomicU64 = AtomicU64::new(1);
         let mut new_ns = UniqueArc::new(Self {
             root: None,
             owner,
+            stat_id: NEXT_STAT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| errno!(ENOSPC, "mount namespace ID space exhausted"))?,
             stashed_dentry: StashedDentry::new(),
             mounts: SpinLock::new(BTreeMap::new()),
+            mount_event: AtomicU64::new(0),
+            mount_pollee: Pollee::new(),
         });
         let root = build_root_fn(&UniqueArc::downgrade(&new_ns))?;
         new_ns.root = Some(root);
@@ -90,6 +128,9 @@ impl MountNamespace {
         // `UniqueArc`, whose `upgrade` returns `None`; they could not
         // self-register at construction. Register the finished tree.
         ns.register_existing_mount_tree();
+        MOUNT_NAMESPACES
+            .lock()
+            .insert(ns.stat_id, Arc::downgrade(&ns));
         Ok(ns)
     }
 
@@ -178,11 +219,49 @@ impl MountNamespace {
         self.mounts
             .lock()
             .insert(mount.unique_id(), Arc::downgrade(mount));
+        self.notify_mount_change();
     }
 
     /// Removes `unique_id` from this namespace's lookup table.
     pub(super) fn deregister_mount(&self, unique_id: UniqueMountId) {
         self.mounts.lock().remove(&unique_id);
+        self.notify_mount_change();
+    }
+
+    /// Returns the current mount-topology event sequence.
+    pub(in crate::fs) fn mount_event(&self) -> u64 {
+        self.mount_event.load(Ordering::Acquire)
+    }
+
+    /// Polls mount-topology changes relative to one open procfs file.
+    ///
+    /// This mirrors Linux's per-open `poll_event` comparison in `mounts_poll`.
+    /// See <https://github.com/torvalds/linux/blob/master/fs/proc_namespace.c>.
+    pub(in crate::fs) fn poll_mount_changes(
+        &self,
+        observed_event: &AtomicU64,
+        mask: IoEvents,
+        poller: Option<&mut PollHandle>,
+    ) -> IoEvents {
+        if let Some(poller) = poller {
+            self.mount_pollee
+                .register_poller(poller, mask | IoEvents::ALWAYS_POLL);
+        }
+
+        let current_event = self.mount_event();
+        let previous_event = observed_event.swap(current_event, Ordering::AcqRel);
+        let mut events = IoEvents::IN | IoEvents::RDNORM;
+        if previous_event != current_event {
+            events |= IoEvents::ERR | IoEvents::PRI;
+        }
+        events & (mask | IoEvents::ALWAYS_POLL)
+    }
+
+    /// Notifies procfs pollers after a mount-topology mutation commits.
+    pub(super) fn notify_mount_change(&self) {
+        self.mount_event.fetch_add(1, Ordering::Release);
+        self.mount_pollee
+            .notify(IoEvents::IN | IoEvents::RDNORM | IoEvents::ERR | IoEvents::PRI);
     }
 
     /// Looks up a live mount in this namespace by its unique 64-bit ID.
@@ -190,14 +269,17 @@ impl MountNamespace {
     /// No recyclable-`id` counterpart exists: the 32-bit ID space is reused
     /// on drop, so a keyed lookup would race the next allocation.
     pub(crate) fn lookup_by_unique_id(&self, unique_id: UniqueMountId) -> Option<Arc<Mount>> {
-        let mount = {
-            let mounts = self.mounts.lock();
-            mounts.get(&unique_id).and_then(Weak::upgrade)?
-        };
+        self.lookup_live_mount(unique_id, &MountTopology::read_lock())
+    }
 
-        let topology_guard = MountTopology::read_lock();
+    pub(super) fn lookup_live_mount(
+        &self,
+        id: UniqueMountId,
+        topology: &MountTopology,
+    ) -> Option<Arc<Mount>> {
+        let mount = self.mounts.lock().get(&id).and_then(Weak::upgrade)?;
         mount
-            .is_equal_or_descendant_of(self.root(), &topology_guard)
+            .is_equal_or_descendant_of(self.root(), topology)
             .then_some(mount)
     }
 
@@ -312,6 +394,7 @@ impl MountNamespace {
 // detached from their parents and cleared of their mountpoints.
 impl Drop for MountNamespace {
     fn drop(&mut self) {
+        MOUNT_NAMESPACES.lock().remove(&self.stat_id);
         let Some(root) = self.root.as_ref() else {
             // The constructor must be incomplete
             // and thus the subsequent cleanup logic can be skipped.

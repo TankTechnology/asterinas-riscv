@@ -17,8 +17,9 @@ use crate::{
 
 /// Resolves a cgroup-v2 directory file descriptor (as passed to `clone3`'s
 /// `CLONE_INTO_CGROUP` via its `cgroup` field) to the corresponding
-/// [`CgroupNode`].
-pub(crate) fn cgroup_node_from_fd(fd: u64, ctx: &Context) -> Result<Arc<CgroupNode>> {
+/// [`CgroupNode`], or `Ok(None)` when the descriptor refers to the root
+/// cgroup (`/sys/fs/cgroup`).
+pub(crate) fn cgroup_node_from_fd(fd: u64, ctx: &Context) -> Result<Option<Arc<CgroupNode>>> {
     let raw_fd =
         RawFileDesc::try_from(fd).map_err(|_| errno!(EBADF, "invalid cgroup file descriptor"))?;
 
@@ -35,9 +36,13 @@ pub(crate) fn cgroup_node_from_fd(fd: u64, ctx: &Context) -> Result<Arc<CgroupNo
     let SysTreeNodeKind::Branch(branch_node) = cgroup_inode.node_kind() else {
         return Err(errno!(EINVAL, "the cgroup inode is not a directory node"));
     };
-    let branch_node = branch_node.clone();
-    Arc::downcast::<CgroupNode>(branch_node)
-        .map_err(|_| errno!(EINVAL, "cannot resolve the cgroup node"))
+    if let Ok(cgroup_node) = Arc::downcast::<CgroupNode>(branch_node.clone()) {
+        return Ok(Some(cgroup_node));
+    }
+    if Arc::downcast::<CgroupSystem>(branch_node.clone()).is_ok() {
+        return Ok(None);
+    }
+    Err(errno!(EINVAL, "cannot resolve the cgroup node"))
 }
 
 // Set this module's log prefix for `ostd::log`.

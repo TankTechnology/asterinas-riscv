@@ -111,6 +111,7 @@ impl TryFrom<Clone3Args> for CloneArgs {
     type Error = Error;
 
     fn try_from(value: Clone3Args) -> Result<Self> {
+        const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
         const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
         if value.set_tid != 0 || value.set_tid_size != 0 {
@@ -119,13 +120,20 @@ impl TryFrom<Clone3Args> for CloneArgs {
 
         // This checks arguments only for the `clone3()` system call.
         // Reference: <https://elixir.bootlin.com/linux/v6.16.9/source/kernel/fork.c#L2843-L2869>.
+        let clear_sighand = (value.flags & CLONE_CLEAR_SIGHAND) != 0;
         let into_cgroup = (value.flags & CLONE_INTO_CGROUP) != 0;
-        let raw_flags = value.flags & !CLONE_INTO_CGROUP;
+        let raw_flags = value.flags & !(CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP);
         if (raw_flags >> 32) != 0 {
             return Err(errno!(EINVAL, "invalid clone flags"));
         }
         let flags = CloneFlags::from_bits(raw_flags as u32)
             .ok_or_else(|| errno!(EINVAL, "invalid clone flags"))?;
+        if clear_sighand && flags.contains(CloneFlags::CLONE_SIGHAND) {
+            return Err(errno!(
+                EINVAL,
+                "`CLONE_CLEAR_SIGHAND` and `CLONE_SIGHAND` cannot be specified together"
+            ));
+        }
         let cgroup = into_cgroup.then_some(value.cgroup);
         let exit_signal = if value.exit_signal == 0 {
             None
@@ -168,6 +176,7 @@ impl TryFrom<Clone3Args> for CloneArgs {
 
         Ok(Self {
             flags,
+            clear_sighand,
             pidfd: Some(value.pidfd as Vaddr),
             child_tid: value.child_tid as _,
             parent_tid: Some(value.parent_tid as _),

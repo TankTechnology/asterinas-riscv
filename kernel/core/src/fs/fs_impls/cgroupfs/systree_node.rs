@@ -544,6 +544,25 @@ impl CgroupNode {
 
         Ok(())
     }
+
+    /// Verifies that a newly forked process (`CLONE_INTO_CGROUP`) can be bound
+    /// directly to this non-root cgroup node under cgroup-v2's
+    /// "no internal processes" rule.
+    pub(crate) fn check_can_bind_process(
+        &self,
+        _membership: &CgroupMembership,
+    ) -> crate::prelude::Result<()> {
+        if !self.controller.active_set().is_empty() {
+            return Err(errno!(
+                EBUSY,
+                "cannot bind a process to a non-root cgroup with active sub-controllers"
+            ));
+        }
+        if self.with_inner(|_| ()).is_none() {
+            return Err(errno!(ENODEV, "the target cgroup node has been removed"));
+        }
+        Ok(())
+    }
 }
 
 inherit_sys_branch_node!(CgroupSystem, fields, {

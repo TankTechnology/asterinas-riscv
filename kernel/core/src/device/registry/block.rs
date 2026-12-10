@@ -78,9 +78,26 @@ const BLOCK_SYS_ATTRS: &[Attr<ClassDevice<BlockSysClass>>] = &[
     }),
 ];
 
+const BLOCK_PART_ATTRS: &[Attr<ClassDevice<BlockSysClass>>] = &[Attr::ro("partition", |dev, w| {
+    let name = dev.payload().name();
+    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let part_num = &name[prefix.len()..];
+    if part_num.is_empty() {
+        writeln!(w, "{}", dev.payload().id().minor().get())?;
+    } else {
+        writeln!(w, "{}", part_num)?;
+    }
+    Ok(())
+})];
+
 static BLOCK_DISK_TYPE: SysDeviceType<ClassDevice<BlockSysClass>> = SysDeviceType::named("disk");
-static BLOCK_PART_TYPE: SysDeviceType<ClassDevice<BlockSysClass>> =
-    SysDeviceType::named("partition");
+static BLOCK_PART_TYPE: SysDeviceType<ClassDevice<BlockSysClass>> = SysDeviceType {
+    name: "partition",
+    attrs: BLOCK_PART_ATTRS,
+    devnode: None,
+    has_device_link: false,
+    append_uevent_vars_fn: None,
+};
 
 impl Class for BlockSysClass {
     const NAME: &'static str = "block";

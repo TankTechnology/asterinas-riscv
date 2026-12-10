@@ -181,6 +181,7 @@ macro_rules! import_generic_syscall_entries {
             socketpair::sys_socketpair,
             stat::{sys_fstat, sys_fstatat},
             statfs::{sys_fstatfs, sys_statfs},
+            statmount::sys_statmount,
             statx::sys_statx,
             symlink::sys_symlinkat,
             sync::{sys_sync, sys_syncfs},
@@ -473,6 +474,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_PROCESS_MRELEASE = 448       => sys_process_mrelease(args[..2]);
             SYS_FUTEX_WAITV = 449            => sys_futex_waitv(args[..5]);
             SYS_FCHMODAT2 = 452              => sys_fchmodat2(args[..4]);
+            SYS_STATMOUNT = 457              => sys_statmount(args[..4]);
             SYS_LISTMOUNT = 458              => sys_listmount(args[..4]);
             // Architecture-specific syscalls
             $( $name = $num => $handler $args );*
