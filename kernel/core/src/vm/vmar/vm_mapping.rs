@@ -404,8 +404,9 @@ impl VmMapping {
                 page_fault_info.required_perms,
                 rss_delta,
             )?;
-            return sync_instruction_cache_after_fault(
+            return sync_arch_caches_after_fault(
                 vm_space,
+                page_aligned_addr,
                 page_fault_info.required_perms,
                 self.perms,
             );
@@ -416,9 +417,14 @@ impl VmMapping {
                 rss_delta,
             };
 
-            let res = mapped_obj.handle_page_fault(page_aligned_addr - self.map_to_addr(), handle);
+            mapped_obj.handle_page_fault(page_aligned_addr - self.map_to_addr(), handle)?;
 
-            return res;
+            return sync_arch_caches_after_fault(
+                vm_space,
+                page_aligned_addr,
+                page_fault_info.required_perms,
+                self.perms,
+            );
         }
 
         if is_write
@@ -426,7 +432,12 @@ impl VmMapping {
             && !self.perms.contains(VmPerms::EXEC)
             && self.try_handle_anon_sequential_write_fault(vm_space, page_aligned_addr, rss_delta)
         {
-            return Ok(());
+            return sync_arch_caches_after_fault(
+                vm_space,
+                page_aligned_addr,
+                page_fault_info.required_perms,
+                self.perms,
+            );
         }
 
         self.handle_single_page_fault(
@@ -435,7 +446,12 @@ impl VmMapping {
             page_fault_info.required_perms,
             rss_delta,
         )?;
-        sync_instruction_cache_after_fault(vm_space, page_fault_info.required_perms, self.perms)
+        sync_arch_caches_after_fault(
+            vm_space,
+            page_aligned_addr,
+            page_fault_info.required_perms,
+            self.perms,
+        )
     }
 
     fn readahead_on_fault(&self, vm_space: &VmSpace, page_aligned_addr: Vaddr) -> Result<()> {
@@ -816,18 +832,31 @@ impl VmMapping {
     }
 }
 
-fn sync_instruction_cache_after_fault(
+/// Orders newly written page-table entries and invalidates local negative TLB
+/// translations on RISC-V before returning from a resolved user page fault,
+/// and synchronizes instruction caches when an executable mapping is faulted.
+fn sync_arch_caches_after_fault(
     vm_space: &VmSpace,
+    page_aligned_addr: Vaddr,
     required_perms: VmPerms,
     mapping_perms: VmPerms,
 ) -> Result<()> {
     #[cfg(target_arch = "riscv64")]
-    if required_perms.contains(VmPerms::EXEC) || mapping_perms.contains(VmPerms::EXEC) {
-        vm_space.flush_icache(false)?;
+    {
+        // Under the RISC-V privileged architecture, explicit stores to leaf
+        // PTEs are not guaranteed to be visible to implicit hardware page-table
+        // walks until `sfence.vma` executes, and implementations such as SiFive
+        // P550 cache negative D-TLB translations across demand faults.
+        TlbFlushOp::for_range(page_aligned_addr..page_aligned_addr + PAGE_SIZE)
+            .perform_on_current();
+
+        if required_perms.contains(VmPerms::EXEC) || mapping_perms.contains(VmPerms::EXEC) {
+            vm_space.flush_icache(false)?;
+        }
     }
 
     #[cfg(not(target_arch = "riscv64"))]
-    let _ = (vm_space, required_perms, mapping_perms);
+    let _ = (vm_space, page_aligned_addr, required_perms, mapping_perms);
 
     Ok(())
 }
@@ -1108,6 +1137,14 @@ impl MappedVmo {
     /// a page from the underlying page cache.
     pub(crate) fn commit_on(&self, page_idx: usize, map_mode: VmoMapMode) -> Result<()> {
         self.vmo.commit_on(page_idx, map_mode)
+    }
+
+    pub(crate) fn commit_range_on(
+        &self,
+        page_idx_range: Range<usize>,
+        map_mode: VmoMapMode,
+    ) -> Result<()> {
+        self.vmo.commit_range_on(page_idx_range, map_mode)
     }
 
     /// Traverses the indices within a specified range of a VMO sequentially.
