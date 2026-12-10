@@ -71,7 +71,9 @@ pub fn do_execve(
     let program_to_load =
         ProgramToLoad::build_from_file(elf_file.clone(), script_path, &path_resolver, argv, envp)?;
 
-    let new_vmar = VmarHandle::new(ProcessVm::new(elf_file.clone()));
+    // `/proc/self/exe` must name the ELF binary that the kernel actually loaded.
+    // For a shebang script that is its resolved interpreter, not the script itself.
+    let new_vmar = VmarHandle::new(ProcessVm::new(program_to_load.elf_file().clone()));
     let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver)?;
 
     // Ensure no other thread is concurrently performing exit_group or execve.
@@ -326,7 +328,10 @@ fn apply_caps_from_exec(
     let elf_inode = elf_file.inode();
     let mode = elf_inode.mode()?;
     let allow_privs = !credentials.no_new_privs()
-        && !elf_file.mount_node().flags().contains(PerMountFlags::NOSUID);
+        && !elf_file
+            .mount_node()
+            .flags()
+            .contains(PerMountFlags::NOSUID);
     let set_uid = if mode.has_set_uid() && allow_privs {
         Some(elf_inode.owner()?)
     } else {

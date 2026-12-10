@@ -92,6 +92,11 @@ impl ProgramToLoad {
         })
     }
 
+    /// Returns the resolved ELF executable path (for a shebang script, its interpreter).
+    pub(super) fn elf_file(&self) -> &Path {
+        &self.elf_file
+    }
+
     /// Loads the executable into the specified virtual memory space.
     ///
     /// Returns the information about the ELF loading process.

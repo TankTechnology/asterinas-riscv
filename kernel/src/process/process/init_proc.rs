@@ -91,10 +91,19 @@ fn create_init_process(
         ThreadFsInfo::new(fs_resolver)
     };
     let fs_path = FsPath::try_from(executable_path)?;
-    let elf_path = fs.resolver().read().lookup(&fs_path)?;
+    let (program_to_load, elf_abs_path) = {
+        let path_resolver = fs.resolver().read();
+        let elf_path = path_resolver.lookup(&fs_path)?;
+        let elf_abs_path = path_resolver.make_abs_path(&elf_path).into_string();
+        let script_path = CString::new(elf_abs_path.as_str())
+            .map_err(|_| Error::with_message(Errno::EINVAL, "init path contains a nul byte"))?;
+        let program_to_load =
+            ProgramToLoad::build_from_file(elf_path, script_path, &path_resolver, argv, envp)?;
+        (program_to_load, elf_abs_path)
+    };
 
     let pid = allocate_posix_tid()?;
-    let vmar = VmarHandle::new(ProcessVm::new(elf_path.clone()));
+    let vmar = VmarHandle::new(ProcessVm::new(program_to_load.elf_file().clone()));
     let resource_limits = new_resource_limits_for_init();
     let oom_score_adj = 0;
     let sig_dispositions = Arc::new(Mutex::new(SigDispositions::default()));
@@ -113,7 +122,7 @@ fn create_init_process(
         pid_ns_reservation,
     );
 
-    let init_task = create_init_task(pid, &init_proc, fs, vmar, elf_path, argv, envp)?;
+    let init_task = create_init_task(pid, &init_proc, fs, vmar, program_to_load, &elf_abs_path)?;
     init_proc.tasks().lock().insert(init_task).unwrap();
 
     Ok(init_proc)
@@ -139,36 +148,22 @@ fn create_init_task(
     process: &Arc<Process>,
     fs: ThreadFsInfo,
     vmar: VmarHandle,
-    elf_path: Path,
-    argv: Vec<CString>,
-    envp: Vec<CString>,
+    program_to_load: ProgramToLoad,
+    elf_abs_path: &str,
 ) -> Result<Arc<Task>> {
     let credentials = Credentials::new_root();
 
-    let (elf_load_info, elf_abs_path) = {
+    let elf_load_info = {
         let path_resolver = fs.resolver().read();
-
-        let elf_abs_path = path_resolver.make_abs_path(&elf_path).into_string();
-        let script_path = CString::new(elf_abs_path.as_str())
-            .map_err(|_| Error::with_message(Errno::EINVAL, "init path contains a nul byte"))?;
-        let program_to_load = ProgramToLoad::build_from_file(
-            elf_path.clone(),
-            script_path,
-            &path_resolver,
-            argv,
-            envp,
-        )?;
         let vmar = process.lock_vmar();
-        let elf_load_info = program_to_load.load_to_vmar(vmar.unwrap(), &path_resolver)?;
-
-        (elf_load_info, elf_abs_path)
+        program_to_load.load_to_vmar(vmar.unwrap(), &path_resolver)?
     };
 
     let mut user_ctx = UserContext::default();
     user_ctx.set_instruction_pointer(elf_load_info.entry_point as _);
     user_ctx.set_stack_pointer(elf_load_info.user_stack_top as _);
 
-    let thread_name = ThreadName::new_from_executable_path(&elf_abs_path);
+    let thread_name = ThreadName::new_from_executable_path(elf_abs_path);
 
     let thread_builder =
         PosixThreadBuilder::new(tid, thread_name, Box::new(user_ctx), credentials, vmar)
