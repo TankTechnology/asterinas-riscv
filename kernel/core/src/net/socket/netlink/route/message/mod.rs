@@ -14,11 +14,13 @@ pub(super) use attr::{
     AddrAttrClass, LinkAttrClass,
     addr::{AddrAttr, AddrProtocol},
     link::LinkAttr,
+    route::RouteAttr,
 };
 pub(super) use segment::{
     RtnlSegment,
     addr::{AddrMessageFlags, AddrSegment, CIfaddrMsg, RtScope},
     link::{CIfinfoMsg, LinkSegment},
+    route::{CRtMsg, RouteSegment},
 };
 
 use crate::net::socket::netlink::message::Message;

@@ -17,6 +17,7 @@ use crate::{
 
 mod addr;
 mod link;
+mod route;
 mod util;
 
 pub(super) struct NetlinkRouteKernelSocket {
@@ -50,6 +51,8 @@ impl NetlinkRouteKernelSocket {
             RtnlSegment::GetAddr(request_segment) => {
                 addr::do_get_addr(request_segment, strict_check)
             }
+            RtnlSegment::GetRoute(request_segment) => route::do_get_route(request_segment),
+            RtnlSegment::NewRoute(request_segment) => route::do_new_route(request_segment),
             _ => Err(errno!(
                 EOPNOTSUPP,
                 "the netlink route request is not supported",

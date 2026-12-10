@@ -100,26 +100,46 @@ impl Attribute for AddrAttr {
         Self: Sized,
     {
         let payload_len = header.payload_len();
-        reader.skip_some(payload_len);
-
-        // We currently support only GETADDR dump requests.
-        // Attributes are ignored unless strict checking is enabled,
-        // but we still need to inspect them to reject malformed or unsupported attributes
-        // when strict checking is enabled.
-        // TODO: Parse and validate the remaining attributes.
 
         let Ok(class) = AddrAttrClass::try_from(header.type_()) else {
             // Unknown attributes should be ignored.
             // Reference: <https://docs.kernel.org/userspace-api/netlink/intro.html#unknown-attributes>.
+            reader.skip_some(payload_len);
             return Ok(ContinueAttrRead::SkippedUnsupported);
         };
 
         match (class, payload_len) {
+            (AddrAttrClass::ADDRESS, 4) => {
+                let bytes = reader.read_val_opt::<[u8; 4]>()?.unwrap();
+                Ok(ContinueAttrRead::Parsed(Self::Address(IpAddr::V4(
+                    Ipv4Addr::from(bytes),
+                ))))
+            }
+            (AddrAttrClass::ADDRESS, 16) => {
+                let bytes = reader.read_val_opt::<[u8; 16]>()?.unwrap();
+                Ok(ContinueAttrRead::Parsed(Self::Address(IpAddr::V6(
+                    core::net::Ipv6Addr::from(bytes),
+                ))))
+            }
+            (AddrAttrClass::LOCAL, 4) => {
+                let bytes = reader.read_val_opt::<[u8; 4]>()?.unwrap();
+                Ok(ContinueAttrRead::Parsed(Self::Local(IpAddr::V4(
+                    Ipv4Addr::from(bytes),
+                ))))
+            }
+            (AddrAttrClass::LOCAL, 16) => {
+                let bytes = reader.read_val_opt::<[u8; 16]>()?.unwrap();
+                Ok(ContinueAttrRead::Parsed(Self::Local(IpAddr::V6(
+                    core::net::Ipv6Addr::from(bytes),
+                ))))
+            }
             (AddrAttrClass::TARGET_NETNSID, 4) => {
+                reader.skip_some(payload_len);
                 // TODO: Parse the network namespace ID once we support network namespaces.
                 Ok(ContinueAttrRead::SkippedUnsupported)
             }
-            (AddrAttrClass::TARGET_NETNSID, _) => {
+            (AddrAttrClass::TARGET_NETNSID | AddrAttrClass::ADDRESS | AddrAttrClass::LOCAL, _) => {
+                reader.skip_some(payload_len);
                 warn!("address attribute `{:?}` contains invalid payload", class);
                 Ok(ContinueAttrRead::SkippedInvalid(errno!(
                     ERANGE,
@@ -127,6 +147,7 @@ impl Attribute for AddrAttr {
                 )))
             }
             _ => {
+                reader.skip_some(payload_len);
                 warn!("address attribute `{:?}` is not supported", class);
                 Ok(ContinueAttrRead::SkippedUnsupported)
             }
