@@ -136,8 +136,10 @@ impl VmSpace {
         }
 
         // Record ourselves in the CPU set and the activated VM space pointer.
-        // `Acquire` to ensure the modification to the PT is visible by this CPU.
-        self.cpus.add(cpu, Ordering::Acquire);
+        // `SeqCst` pairs with `VmSpace::flush_icache` so either a concurrent
+        // executable fault observes this CPU in `self.cpus` (and sends SBI
+        // RFENCE) or the local `fence.i` below runs after the fault's stores.
+        self.cpus.add(cpu, Ordering::SeqCst);
 
         let self_ptr = Arc::into_raw(Arc::clone(self)) as *mut VmSpace;
         ACTIVATED_VM_SPACE.store(CpuLocalPtr::new(self_ptr));
@@ -151,6 +153,40 @@ impl VmSpace {
         }
 
         self.pt.activate(irq_guard);
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: `fence.i` only synchronizes the local instruction stream with
+        // prior data stores when switching into this address space.
+        unsafe {
+            core::arch::asm!("fence.i", options(nostack));
+        }
+    }
+
+    /// Synchronizes instruction caches on harts actively executing this `VmSpace`.
+    ///
+    /// Because [`Self::activate`] executes a local `fence.i` after recording a
+    /// CPU in `self.cpus` with `SeqCst` ordering, harts not currently in
+    /// `self.cpus` will automatically synchronize their instruction caches
+    /// before executing user instructions from this address space.
+    #[cfg(target_arch = "riscv64")]
+    pub fn flush_icache(&self, local_only: bool) -> Result<()> {
+        let preempt_guard = disable_preempt();
+        let current_cpu = preempt_guard.current_cpu();
+
+        // SAFETY: Executing `fence.i` is always safe.
+        unsafe { core::arch::asm!("fence.i", options(nostack)) };
+
+        if !local_only && let Some(hw_cpu_ids) = crate::smp::hw_cpu_id_mapping() {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let mut remote_cpus = self.cpus.load(Ordering::Relaxed);
+            remote_cpus.remove(current_cpu);
+            if !remote_cpus.is_empty() {
+                // SAFETY: `fence w, o` only orders prior stores before SBI RFENCE.
+                unsafe { core::arch::asm!("fence w, o", options(nostack)) };
+                crate::arch::irq::remote_fence_i_cpuset(&remote_cpus, hw_cpu_ids)?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Creates a reader to read data from the user space of the current task.
@@ -236,6 +272,45 @@ impl Default for VmSpace {
 }
 
 impl VmSpace {
+    /// Makes writes to user mappings backed by I/O memory visible to the device.
+    ///
+    /// `mmap(2)` users of device files have no file-backed inode for
+    /// `msync(2)` to flush. Walk the page-table mappings instead and use the
+    /// retained [`IoMem`] capability for each mapped device range. Ordinary
+    /// RAM mappings are deliberately ignored here; their writeback is owned by
+    /// the file and page-cache paths.
+    pub fn sync_iomem_to_device(&self, range: Range<Vaddr>) -> Result<()> {
+        if range.start >= range.end {
+            return Ok(());
+        }
+        if !range.start.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::InvalidArgs);
+        }
+
+        let preempt_guard = disable_preempt();
+        let mut cursor = self.cursor(&preempt_guard, &range)?;
+        loop {
+            let (mapped_range, item) = cursor.query()?;
+            let item = item.ok_or(Error::AccessDenied)?;
+            let start = mapped_range.start.max(range.start);
+            let end = mapped_range.end.min(range.end);
+
+            if let VmQueriedItem::MappedIoMem { paddr, .. } = item {
+                let (io_mem, offset) =
+                    self.find_iomem_by_paddr(paddr).ok_or(Error::AccessDenied)?;
+                let relative_start = start - mapped_range.start;
+                let relative_end = end - mapped_range.start;
+                io_mem.sync_to_device((offset + relative_start)..(offset + relative_end))?;
+            }
+
+            if end >= range.end {
+                break;
+            }
+            cursor.jump(end)?;
+        }
+        Ok(())
+    }
+
     /// Finds the [`IoMem`] that contains the given physical address.
     ///
     /// It is a private method for internal use only. Please refer to
@@ -585,6 +660,37 @@ cpu_local_cell! {
     // CPU, rather than merely the activated `VmSpace`. When ASID is enabled,
     // the non-active `VmSpace`s can still have their TLB entries in the CPU!
     static ACTIVATED_VM_SPACE: CpuLocalPtr<VmSpace> = CpuLocalPtr::null();
+}
+
+/// Clears a window in one normal RAM page of the active user address space.
+#[cfg(target_arch = "riscv64")]
+pub(super) fn try_clear_user_ram(vaddr: Vaddr, len: usize) -> Option<usize> {
+    let page = vaddr & !(PAGE_SIZE - 1);
+    let offset = vaddr - page;
+    debug_assert!(super::is_in_user_space(vaddr, len) && len <= PAGE_SIZE - offset);
+
+    let guard = disable_preempt();
+    let active = ACTIVATED_VM_SPACE.load().as_ptr();
+    // SAFETY: The current CPU owns an Arc to the activated space. With
+    // preemption disabled it cannot switch tasks and drop that reference.
+    let vm_space = unsafe { active.as_ref() }?;
+    if current_page_table_paddr() != vm_space.pt.root_paddr() {
+        return None;
+    }
+    let mut cursor = vm_space.cursor(&guard, &(page..page + PAGE_SIZE)).ok()?;
+    let (_, Some(VmQueriedItem::MappedRam { frame, prop })) = cursor.query().ok()? else {
+        return None;
+    };
+    if !prop.priv_flags.contains(PrivilegedPageFlags::USER)
+        || !prop.flags.contains(PageFlags::RW)
+        || prop.cache != CachePolicy::Writeback
+    {
+        // Leave permission and COW faults to the ordinary user access.
+        return None;
+    }
+    // The cursor keeps the translation stable. Its frame is ordinary RAM,
+    // so clearing through the direct-map alias requires no user access fault.
+    frame.fill_zeros_aligned(offset, len).ok()
 }
 
 #[cfg(ktest)]

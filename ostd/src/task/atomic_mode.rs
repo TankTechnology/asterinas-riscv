@@ -29,6 +29,11 @@
 
 use core::sync::atomic::Ordering;
 
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn in_atomic_mode() -> bool {
+    super::preempt::cpu_local::get_guard_count() != 0 || !crate::arch::irq::is_local_enabled()
+}
+
 /// Marks a function as one that might sleep.
 ///
 /// # Panics

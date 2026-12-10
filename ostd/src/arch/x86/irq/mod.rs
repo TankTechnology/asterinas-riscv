@@ -49,6 +49,12 @@ impl HwIrqLine {
         self.irq_num
     }
 
+    pub(crate) fn phased_callback_snapshot(&self) -> &crate::irq::PhasedCallbackSnapshot {
+        const EMPTY: crate::irq::PhasedCallbackSnapshot =
+            crate::irq::PhasedCallbackSnapshot::empty();
+        &EMPTY
+    }
+
     pub(crate) fn ack(&self) {
         debug_assert!(!cpu::context::CpuException::is_cpu_exception(
             self.irq_num as usize

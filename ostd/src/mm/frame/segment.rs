@@ -5,7 +5,7 @@
 use core::{fmt::Debug, mem::ManuallyDrop, ops::Range};
 
 use super::{
-    Frame, inc_frame_ref_count,
+    Frame, allocator, inc_frame_ref_count,
     meta::{AnyFrameMeta, GetFrameError},
 };
 use crate::mm::{AnyUFrameMeta, HasPaddr, HasSize, PAGE_SIZE, Paddr, Split};
@@ -62,9 +62,34 @@ impl<M: AnyFrameMeta + ?Sized> Drop for Segment<M> {
 /// The caller must ensure that it owns and can drop the frames in `range`
 /// and that the metadata type of those frames is `M`.
 unsafe fn release_frames<M: AnyFrameMeta + ?Sized>(range: &Range<Paddr>) {
+    let mut run: Option<Range<Paddr>> = None;
+
     for paddr in range.clone().step_by(PAGE_SIZE) {
         // SAFETY: The safety is upheld by the caller.
-        drop(unsafe { Frame::<M>::from_raw(paddr) });
+        let released = unsafe { Frame::<M>::release_ref(paddr) };
+        if !released {
+            continue;
+        }
+
+        match run.as_mut() {
+            Some(run) if run.end == paddr => run.end = paddr + PAGE_SIZE,
+            Some(run) => {
+                let finished = core::mem::replace(run, paddr..paddr + PAGE_SIZE);
+                dealloc_range(finished);
+            }
+            None => run = Some(paddr..paddr + PAGE_SIZE),
+        }
+    }
+
+    if let Some(run) = run {
+        dealloc_range(run);
+    }
+}
+
+fn dealloc_range(range: Range<Paddr>) {
+    let size = range.end - range.start;
+    if size > 0 {
+        allocator::get_global_frame_allocator().dealloc(range.start, size);
     }
 }
 

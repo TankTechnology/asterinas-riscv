@@ -37,10 +37,7 @@ fn parse_node(node: FdtNode<'_, '_>) -> Option<BootloaderFramebufferArg> {
         _ => return None,
     };
 
-    let minimum_size = width
-        .checked_mul(height)?
-        .checked_mul(bpp)?
-        .div_ceil(8);
+    let minimum_size = width.checked_mul(height)?.checked_mul(bpp)?.div_ceil(8);
     if address == 0 || width == 0 || height == 0 || size < minimum_size {
         return None;
     }

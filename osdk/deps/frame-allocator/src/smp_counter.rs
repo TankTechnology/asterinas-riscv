@@ -2,9 +2,9 @@
 
 //! A fast and scalable SMP counter.
 
-use ostd::cpu::{CpuId, all_cpus, local::StaticCpuLocal};
-
 use core::sync::atomic::{AtomicIsize, Ordering};
+
+use ostd::cpu::{CpuId, all_cpus, local::StaticCpuLocal};
 
 /// Defines a static fast SMP counter.
 //
@@ -91,7 +91,7 @@ mod test {
     fn per_cpu_counter() {
         fast_smp_counter! {
             /// The total size of free memory.
-            pub(crate) static FREE_SIZE_COUNTER: usize;
+            pub static FREE_SIZE_COUNTER: usize;
         }
 
         let guard = irq::disable_local();

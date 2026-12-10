@@ -101,3 +101,28 @@ macro_rules! impl_untyped_for {
 
 impl_untyped_for!(Frame);
 impl_untyped_for!(Segment);
+
+#[cfg(target_arch = "riscv64")]
+impl<UM: AnyUFrameMeta + ?Sized> Frame<UM> {
+    /// Zeros at most `len` bytes of this RAM frame, starting at `offset`.
+    ///
+    /// The direct map guarantees ordinary memory here. Use byte stores to
+    /// reach a word boundary and to finish a partial word.
+    pub fn fill_zeros_aligned(&self, offset: usize, len: usize) -> crate::Result<usize> {
+        let mut writer = self.writer();
+        if offset > writer.avail() {
+            return Err(crate::Error::InvalidArgs);
+        }
+        writer.skip(offset);
+        let len = len.min(writer.avail());
+        const WORD_SIZE: usize = size_of::<u64>();
+        let prefix = (offset.next_multiple_of(WORD_SIZE) - offset).min(len);
+        writer.fill_zeros(prefix);
+        let remaining = len - prefix;
+        for _ in 0..remaining / WORD_SIZE {
+            writer.write_once(&0u64)?;
+        }
+        writer.fill_zeros(remaining % WORD_SIZE);
+        Ok(len)
+    }
+}

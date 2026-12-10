@@ -2,8 +2,8 @@
 
 //! The RISC-V boot module defines the entrypoints of Asterinas.
 
-pub(crate) mod smp;
 mod simple_framebuffer;
+pub(crate) mod smp;
 
 use core::arch::global_asm;
 

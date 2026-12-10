@@ -41,6 +41,12 @@ impl HwIrqLine {
         self.irq_num
     }
 
+    pub(crate) fn phased_callback_snapshot(&self) -> &crate::irq::PhasedCallbackSnapshot {
+        const EMPTY: crate::irq::PhasedCallbackSnapshot =
+            crate::irq::PhasedCallbackSnapshot::empty();
+        &EMPTY
+    }
+
     pub(crate) fn ack(&self) {
         match self.source {
             InterruptSource::Timer => loongArch64::register::ticlr::clear_timer_interrupt(),

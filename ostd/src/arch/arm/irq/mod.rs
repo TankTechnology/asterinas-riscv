@@ -36,6 +36,12 @@ impl HwIrqLine {
         self.irq_num
     }
 
+    pub(crate) fn phased_callback_snapshot(&self) -> &crate::irq::PhasedCallbackSnapshot {
+        const EMPTY: crate::irq::PhasedCallbackSnapshot =
+            crate::irq::PhasedCallbackSnapshot::empty();
+        &EMPTY
+    }
+
     pub(crate) fn ack(&self) {
         IRQ_CHIP.get().unwrap().complete_interrupt(self.source);
     }

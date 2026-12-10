@@ -182,6 +182,12 @@ pub(super) fn init() {
     });
 }
 
+/// Returns the hardware CPU ID mapping used for inter-processor calls.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn hw_cpu_id_mapping() -> Option<&'static [HwCpuId]> {
+    IPI_SENDER.get().map(|sender| &*sender.hw_cpu_ids)
+}
+
 #[cfg(ktest)]
 mod test {
     use core::sync::atomic::{AtomicUsize, Ordering};

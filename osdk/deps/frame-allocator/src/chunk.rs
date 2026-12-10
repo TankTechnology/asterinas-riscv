@@ -252,9 +252,10 @@ impl FreeChunk {
 
 #[cfg(ktest)]
 mod test {
+    use ostd::prelude::ktest;
+
     use super::*;
     use crate::test::MockMemoryRegion;
-    use ostd::prelude::ktest;
 
     #[ktest]
     fn greater_order_of_works() {

@@ -28,7 +28,7 @@
 #[cfg(ktest)]
 extern crate alloc;
 
-use core::alloc::Layout;
+use core::{alloc::Layout, ops::Range};
 
 use ostd::{
     cpu::PinCurrentCpu,
@@ -55,6 +55,11 @@ pub fn load_total_free_size() -> usize {
     TOTAL_FREE_SIZE.get()
 }
 
+/// Counts free chunks per order in the CPU-local and global pools.
+pub fn load_free_chunks_by_order() -> [usize; pools::MAX_BUDDY_ORDER] {
+    pools::count_free_chunks_by_order()
+}
+
 /// The global frame allocator provided by OSDK.
 ///
 /// It is a singleton that provides frame allocation for the kernel. If
@@ -66,6 +71,15 @@ impl GlobalFrameAllocator for FrameAllocator {
     fn alloc(&self, layout: Layout) -> Option<Paddr> {
         let guard = irq::disable_local();
         let res = cache::alloc(&guard, layout);
+        if res.is_some() {
+            TOTAL_FREE_SIZE.sub(guard.current_cpu(), layout.size());
+        }
+        res
+    }
+
+    fn alloc_in(&self, layout: Layout, paddr_range: Range<Paddr>) -> Option<Paddr> {
+        let guard = irq::disable_local();
+        let res = cache::alloc_in(&guard, layout, paddr_range);
         if res.is_some() {
             TOTAL_FREE_SIZE.sub(guard.current_cpu(), layout.size());
         }

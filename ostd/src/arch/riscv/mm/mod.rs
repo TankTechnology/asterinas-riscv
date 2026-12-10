@@ -5,15 +5,19 @@ use core::ops::Range;
 use spin::Once;
 pub(crate) use util::{
     __atomic_cmpxchg_fallible, __atomic_load_fallible, __memcpy_fallible, __memset_fallible,
+    __riscv_zero_frame,
 };
 
 use crate::{
+    Error, Result,
     arch::{
         boot::smp::usable_harts,
         cpu::extension::{IsaExtensions, has_extensions},
     },
+    io::IoMem,
     mm::{
         PAGE_SIZE, Paddr, PagingConstsTrait, PagingLevel, PodOnce, Vaddr,
+        dma::{DmaDirection, ToDevice},
         page_prop::{
             CachePolicy, PageFlags, PageProperty, PageTableFlags, PrivilegedPageFlags as PrivFlags,
         },
@@ -21,7 +25,78 @@ use crate::{
     },
 };
 
+mod eic7700_cache;
 mod util;
+
+pub(super) fn init_platform_cache(io_mem_builder: &crate::io::IoMemAllocatorBuilder) {
+    eic7700_cache::init(io_mem_builder);
+}
+
+pub(crate) fn sync_io_mem_to_device(
+    physical_range: Range<Paddr>,
+    virtual_range: Range<Vaddr>,
+    cache_policy: CachePolicy,
+) -> Result<()> {
+    if matches!(
+        cache_policy,
+        CachePolicy::Uncacheable | CachePolicy::WriteCombining
+    ) && has_extensions(IsaExtensions::SVPBMT)
+    {
+        crate::arch::device::io_mem::fence();
+        return Ok(());
+    }
+
+    if has_extensions(IsaExtensions::ZICBOM) {
+        // SAFETY: The caller supplies the mapped virtual range corresponding to
+        // the I/O memory being synchronized, and Zicbom was detected above.
+        unsafe { sync_dma_range::<ToDevice>(virtual_range) };
+        return Ok(());
+    }
+
+    eic7700_cache::sync_to_device(physical_range)
+}
+
+pub(crate) fn sync_eic7700_dram_to_device(physical_range: Range<Paddr>) -> Result<()> {
+    eic7700_cache::sync_to_device(physical_range)
+}
+
+pub(crate) fn sync_eic7700_dram_rect_to_device(
+    first_row_start: Paddr,
+    pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<()> {
+    eic7700_cache::sync_rect_to_device(first_row_start, pitch, row_bytes, rows)
+}
+
+pub(crate) fn has_uncached_dram_alias() -> bool {
+    eic7700_cache::has_uncached_dram_alias()
+}
+
+pub(crate) fn create_uncached_dma_alias(physical_range: Range<Paddr>) -> Result<Option<IoMem>> {
+    use eic7700_cache::UncachedDmaPath;
+
+    let path = eic7700_cache::select_uncached_dma_path(
+        has_extensions(IsaExtensions::SVPBMT),
+        eic7700_cache::has_uncached_dram_alias(),
+    )
+    .ok_or(Error::AccessDenied)?;
+
+    match path {
+        UncachedDmaPath::PageBased => Ok(None),
+        UncachedDmaPath::PlatformAlias => {
+            eic7700_cache::sync_to_device(physical_range.clone())?;
+            let alias_range =
+                eic7700_cache::uncached_alias_range(physical_range).ok_or(Error::InvalidArgs)?;
+
+            // SAFETY: `alias_range` is the checked EIC7700 non-cacheable
+            // system-port view of the allocated Die 0 DRAM range.
+            Ok(Some(unsafe {
+                IoMem::new(alias_range, PageFlags::RW, CachePolicy::Uncacheable)
+            }))
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PagingConsts {}
@@ -119,7 +194,7 @@ pub(crate) fn can_sync_dma() -> bool {
 ///  - the virtual address range and DMA direction correspond correctly to a
 ///    DMA region;
 ///  - `can_sync_dma()` is `true`.
-pub(crate) unsafe fn sync_dma_range(mut range: Range<Vaddr>, is_from_device: bool) {
+pub(crate) unsafe fn sync_dma_range<D: DmaDirection>(mut range: Range<Vaddr>) {
     use core::arch::asm;
 
     debug_assert!(can_sync_dma());
@@ -142,19 +217,21 @@ pub(crate) unsafe fn sync_dma_range(mut range: Range<Vaddr>, is_from_device: boo
     range.start &= !(cmo_management_block_size - 1);
 
     for addr in range.step_by(cmo_management_block_size) {
-        // Performing cache maintenance operations is required for correctness
-        // on systems with non-coherent DMA.
         // SAFETY: The caller ensures that the virtual address range corresponds
         // to a DMA region. So the underlying memory is untyped and the operations
         // are safe to perform.
         unsafe {
-            if is_from_device {
-                asm!("cbo.inval ({})", in(reg) addr, options(nostack, preserves_flags));
-            } else {
-                asm!("cbo.clean ({})", in(reg) addr, options(nostack, preserves_flags));
+            match (D::CAN_READ_FROM_DEVICE, D::CAN_WRITE_TO_DEVICE) {
+                (false, true) => asm!("cbo.clean ({})", in(reg) addr, options(nostack)),
+                (true, false) => asm!("cbo.inval ({})", in(reg) addr, options(nostack)),
+                (true, true) => asm!("cbo.flush ({})", in(reg) addr, options(nostack)),
+                _ => unreachable!(),
             }
         }
     }
+
+    // SAFETY: Performing a memory fence is always safe.
+    unsafe { asm!("fence rw, rw", options(nostack)) };
 }
 
 /// Activates the given root-level page table.
@@ -262,11 +339,14 @@ impl PageTableEntry {
             | parse_flags!(prop.priv_flags.bits(), PrivFlags::AVAIL1, PteFlags::RSV1)
             | parse_flags!(prop.flags.bits(), PageFlags::AVAIL2, PteFlags::RSV2);
 
-        if has_extensions(IsaExtensions::SVADE) {
-            // TODO: With Svade, these bits must be managed by software, but
-            // that is not yet supported. For now, set them to 1 to avoid
-            // page fault exceptions.
-            flags |= (PteFlags::ACCESSED | PteFlags::DIRTY).bits();
+        // Preset A on all valid leaf PTEs and D on writable leaf PTEs:
+        // RISC-V cores that implement Svade behavior without advertising
+        // `svade` in legacy vendor DTBs (e.g., SiFive P550 on EIC7700X) trap
+        // whenever A=0 or (on store) D=0, while read-only / COW leaves keep
+        // W=0, D=0 so store faults still trigger cleanly.
+        flags |= PteFlags::ACCESSED.bits();
+        if prop.flags.contains(PageFlags::W) || has_extensions(IsaExtensions::SVADE) {
+            flags |= PteFlags::DIRTY.bits();
         }
 
         match prop.cache {

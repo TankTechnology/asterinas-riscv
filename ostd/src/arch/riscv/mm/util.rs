@@ -8,7 +8,18 @@ core::arch::global_asm!(include_str!("memset_fallible.S"), SSTATUS_SUM = const S
 core::arch::global_asm!(include_str!("atomic_load_fallible.S"), SSTATUS_SUM = const SSTATUS_SUM);
 core::arch::global_asm!(include_str!("atomic_cmpxchg_fallible.S"), SSTATUS_SUM = const SSTATUS_SUM);
 
+// The assembly loop clears eight 64-bit words per iteration.
+const _: () = assert!(crate::mm::PAGE_SIZE % 64 == 0);
+core::arch::global_asm!(include_str!("zero_frame.S"), page_size = const crate::mm::PAGE_SIZE);
+
 unsafe extern "C" {
+    /// Clears one base page.
+    ///
+    /// # Safety
+    ///
+    /// The caller must own a writable, page-aligned RAM frame at `dst`.
+    pub(crate) fn __riscv_zero_frame(dst: *mut u8);
+
     /// Copies `size` bytes from `src` to `dst`. This function works with exception handling
     /// and can recover from page fault.
     /// Returns number of bytes that failed to copy.
