@@ -6,7 +6,7 @@ use aster_bigtcp::socket::ReceiveBehavior;
 use aster_rights::ReadOp;
 use ostd::task::Task;
 
-use super::{CUserCred, UnixStreamSocket, cred::SocketCred};
+use super::{CUserCred, cred::SocketCred};
 use crate::{
     fs::file::{
         FileLike,
@@ -14,8 +14,6 @@ use crate::{
     },
     net::socket::util::{CControlHeader, ControlMessage, RecvFlags},
     prelude::*,
-    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
-    security::lsm::hooks as lsm_hooks,
     util::net::CSocketOptionLevel,
 };
 
@@ -87,14 +85,14 @@ impl FileMessage {
     fn read_from(header: &CControlHeader, reader: &mut VmReader) -> Result<Self> {
         let payload_len = header.payload_len();
         if !payload_len.is_multiple_of(size_of::<i32>()) {
-            return Err(errno!(EINVAL, "the SCM_RIGHTS message is invalid"));
+            return Err(errno!(EINVAL, "the SCM_RIGHTS message is invalid")));
         }
         let nfiles = payload_len / size_of::<i32>();
 
         // "Attempting to send an array larger than this limit causes sendmsg(2) to fail with the
         // error EINVAL." -- Reference: <https://man7.org/linux/man-pages/man7/unix.7.html>.
         if nfiles > MAX_NR_FILES {
-            return Err(errno!(EINVAL, "the SCM_RIGHTS message is too large"));
+            return Err(errno!(EINVAL, "the SCM_RIGHTS message is too large")));
         }
         // TODO: "[the ETOOMANYREFS error] occurs if the number of "in-flight" file descriptors
         // exceeds the RLIMIT_NOFILE resource limit and the caller does not have the
@@ -119,7 +117,7 @@ impl FileMessage {
             .len()
             .min(CControlHeader::payload_len_from_total(writer.avail())? / size_of::<i32>());
         if nfiles == 0 {
-            return Err(errno!(EINVAL, "the control message buffer is too small"));
+            return Err(errno!(EINVAL, "the control message buffer is too small")));
         }
         let output_flags = if nfiles < self.files.len() {
             RecvFlags::MSG_CTRUNC
@@ -158,7 +156,7 @@ struct CredMessage {
 impl CredMessage {
     fn read_from(header: &CControlHeader, reader: &mut VmReader) -> Result<Self> {
         if header.payload_len() != size_of::<CUserCred>() {
-            return Err(errno!(EINVAL, "the SCM_CREDENTIALS message is invalid"));
+            return Err(errno!(EINVAL, "the SCM_CREDENTIALS message is invalid")));
         }
 
         let cred = reader.read_val()?;
@@ -230,7 +228,7 @@ impl AuxiliaryData {
                     files: mut msg_files,
                 }) => {
                     if msg_files.len() > MAX_NR_FILES - files.len() {
-                        return Err(errno!(EINVAL, "the SCM_RIGHTS message is too large"));
+                        return Err(errno!(EINVAL, "the SCM_RIGHTS message is too large")));
                     }
                     files.append(&mut msg_files);
                 }
@@ -238,31 +236,18 @@ impl AuxiliaryData {
                     let cur_cred = SocketCred::<ReadOp>::new_current();
                     if cur_cred.to_real_c_cred() != msg_cred {
                         // FIXME: Allow this if we're root or have the CAP_SYS_ADMIN capability.
-                        return Err(errno!(EPERM, "setting others' credentials is not allowed"));
+                        return Err(errno!(EPERM, "setting others' credentials is not allowed")));
                     }
                     cred = Some(cur_cred);
                 }
             }
         }
 
-        // FIXME: Sending UNIX sockets over UNIX sockets can easily lead to circular references and
-        // memory leaks. Linux uses a complex garbage collection algorithm to address these issues.
-        // See also <https://elixir.bootlin.com/linux/v6.15/source/net/unix/garbage.c#L592>.
-        if files
-            .iter()
-            .any(|file| (&**file as &dyn Any).is::<UnixStreamSocket>())
-        {
-            warn!("UNIX sockets in SCM_RIGHTS messages can leak kernel resource");
-
-            let current = current_thread!();
-            let posix_thread = current.as_posix_thread().unwrap();
-            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                UserNamespace::get_init_singleton().as_ref(),
-                posix_thread,
-                CapSet::SYS_ADMIN,
-            ))?;
-        }
-
+        // Passing UNIX sockets over UNIX sockets is allowed without CAP_SYS_ADMIN, as on Linux.
+        // Firefox's content-process launch relies on this to hand its IPC sockets to the child.
+        // Asterinas does not yet implement Linux's UNIX-socket garbage collector, so a cyclic
+        // SCM_RIGHTS graph can retain sockets until the cycle is broken; that remains a known
+        // limitation of the current file-table lifetime model.
         Ok(Self { files, cred })
     }
 
