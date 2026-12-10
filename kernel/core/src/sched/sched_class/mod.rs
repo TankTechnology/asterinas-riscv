@@ -247,9 +247,9 @@ impl Scheduler for ClassScheduler {
             });
 
         thread.sched_attr().set_last_cpu(cpu);
-        rq.enqueue_entity((task, thread), Some(flags));
+        let wake_preempt = rq.enqueue_entity((task, thread), Some(flags));
 
-        should_preempt.then_some(cpu)
+        (should_preempt || wake_preempt).then_some(cpu)
     }
 
     fn mut_local_rq_with(&self, f: &mut dyn FnMut(&mut dyn LocalRunQueue)) {
@@ -282,29 +282,66 @@ impl ClassScheduler {
     }
 
     // TODO: Implement a better algorithm and replace the current naive implementation.
-    fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
-        if let Some(last_cpu) = thread.sched_attr().last_cpu() {
-            return last_cpu;
-        }
-        debug_assert!(flags == EnqueueFlags::Spawn);
-
+    fn select_cpu(&self, thread: &Thread, _flags: EnqueueFlags) -> CpuId {
+        let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         let guard = disable_local();
+
+        let last_cpu = thread
+            .sched_attr()
+            .last_cpu()
+            .filter(|cpu| affinity.contains(*cpu));
+
+        if let Some(last_cpu) = last_cpu {
+            let last_load = self.rqs[last_cpu.as_usize()]
+                .lock()
+                .load_stats()
+                .runnable_load();
+            if last_load == 0 {
+                return last_cpu;
+            }
+
+            let mut selected = last_cpu;
+            let mut minimum_load = last_load;
+            let start_after = self.last_chosen_cpu.get().unwrap_or(last_cpu);
+            for candidate in Self::cycle_after(start_after, &affinity) {
+                if candidate == last_cpu {
+                    continue;
+                }
+                let load = self.rqs[candidate.as_usize()]
+                    .lock()
+                    .load_stats()
+                    .runnable_load();
+                if load < minimum_load {
+                    minimum_load = load;
+                    selected = candidate;
+                    if minimum_load == 0 {
+                        break;
+                    }
+                }
+            }
+            if selected != last_cpu {
+                self.last_chosen_cpu.set_anyway(selected);
+            }
+            return selected;
+        }
 
         let mut selected = guard.current_cpu();
         let mut minimum_load = u32::MAX;
 
         // Set `selected` as `candidate` if the candidate's load is smaller.
+        // Count the currently running non-idle task as well so busy CPUs with
+        // an empty wait queue are not mistaken for idle harts.
         let test_candidate = |candidate: CpuId| {
-            let PerCpuLoadStats { queue_len, .. } =
-                self.rqs[candidate.as_usize()].lock().load_stats();
-            let load = queue_len;
+            let load = self.rqs[candidate.as_usize()]
+                .lock()
+                .load_stats()
+                .runnable_load();
             if load < minimum_load {
                 minimum_load = load;
                 selected = candidate;
             }
         };
 
-        let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         match self.last_chosen_cpu.get() {
             Some(cpu) => {
                 // Perform a round-robin selection starting after the last chosen CPU.
@@ -346,13 +383,23 @@ impl PerCpuClassRqSet {
             })
     }
 
-    fn enqueue_entity(&mut self, (task, thread): SchedEntity, flags: Option<EnqueueFlags>) {
+    fn enqueue_entity(&mut self, (task, thread): SchedEntity, flags: Option<EnqueueFlags>) -> bool {
+        let current_fair_vruntime = self.current.as_ref().and_then(|((_, current), _)| {
+            (current.sched_attr().policy_kind() == SchedPolicyKind::Fair)
+                .then(|| current.sched_attr().fair.vruntime())
+        });
+        let new_is_fair = thread.sched_attr().policy_kind() == SchedPolicyKind::Fair;
+
         match thread.sched_attr().policy_kind() {
             SchedPolicyKind::Stop => self.stop.enqueue(task, flags),
             SchedPolicyKind::RealTime => self.real_time.enqueue(task, flags),
             SchedPolicyKind::Fair => self.fair.enqueue(task, flags),
             SchedPolicyKind::Idle => self.idle.enqueue(task, flags),
         }
+
+        flags.is_some()
+            && new_is_fair
+            && current_fair_vruntime.is_some_and(|current| self.fair.has_entity_below(current))
     }
 
     fn load_stats(&self) -> PerCpuLoadStats {
@@ -375,7 +422,7 @@ impl LocalRunQueue for PerCpuClassRqSet {
             // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same
             // as the current task here.
             if let Some((old, _)) = self.current.replace((next, CurrentRuntime::new())) {
-                self.enqueue_entity(old, None);
+                let _ = self.enqueue_entity(old, None);
             }
             self.current.as_ref().map(|((task, _), _)| task)
         })
@@ -425,6 +472,12 @@ struct PerCpuLoadStats {
     /// running any task at all. The latter case is very unlikely to happen
     /// (almost a bug if it happens) as the idle task should always be runnable.
     is_idle: bool,
+}
+
+impl PerCpuLoadStats {
+    fn runnable_load(&self) -> u32 {
+        self.queue_len.saturating_add(u32::from(!self.is_idle))
+    }
 }
 
 impl SchedulerStats for ClassScheduler {

@@ -38,9 +38,18 @@ impl Inode {
             return Ok(0);
         }
 
-        let read_len = self.inner.read().read_at(offset, writer, readahead)?;
-        if read_len > 0 {
-            self.inner.write().set_atime(utils::now());
+        let (read_len, update_atime) = {
+            let inner = self.inner.read();
+            let read_len = inner.read_at(offset, writer, readahead)?;
+            let update_atime = read_len > 0 && inner.needs_relatime_update(utils::now());
+            (read_len, update_atime)
+        };
+        if update_atime {
+            let now = utils::now();
+            let mut inner = self.inner.write();
+            if inner.needs_relatime_update(now) {
+                inner.set_atime(now);
+            }
         }
         Ok(read_len)
     }
@@ -77,9 +86,18 @@ impl Inode {
         }
 
         let fs = self.fs()?;
-        let read_len = self.inner.read().read_direct_at(&fs, offset, writer)?;
-        if read_len > 0 {
-            self.inner.write().set_atime(utils::now());
+        let (read_len, update_atime) = {
+            let inner = self.inner.read();
+            let read_len = inner.read_direct_at(&fs, offset, writer)?;
+            let update_atime = read_len > 0 && inner.needs_relatime_update(utils::now());
+            (read_len, update_atime)
+        };
+        if update_atime {
+            let now = utils::now();
+            let mut inner = self.inner.write();
+            if inner.needs_relatime_update(now) {
+                inner.set_atime(now);
+            }
         }
         Ok(read_len)
     }

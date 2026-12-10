@@ -56,11 +56,19 @@ impl Inode {
         offset: usize,
         visitor: &mut dyn DirentVisitor,
     ) -> Result<usize> {
-        let result = {
+        let (result, update_atime) = {
             let inner = self.inner.read();
-            inner.readdir_at(offset, visitor)
+            let result = inner.readdir_at(offset, visitor);
+            let update_atime = result.is_ok() && inner.needs_relatime_update(utils::now());
+            (result, update_atime)
         };
-        self.inner.write().set_atime(utils::now());
+        if update_atime {
+            let now = utils::now();
+            let mut inner = self.inner.write();
+            if inner.needs_relatime_update(now) {
+                inner.set_atime(now);
+            }
+        }
         result
     }
 

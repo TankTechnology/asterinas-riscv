@@ -154,6 +154,10 @@ impl FairAttr {
         self.vruntime.fetch_add(delta, Ordering::Relaxed) + delta
     }
 
+    pub(super) fn vruntime(&self) -> u64 {
+        self.vruntime.load(Ordering::Relaxed)
+    }
+
     fn fetch_weight(&self) -> (u64, u64) {
         // Synchronization is done via the `pending_weight` lock. Therefore, no additional ordering
         // is required to access the atomic variable.
@@ -241,6 +245,13 @@ impl FairClassRq {
             min_vruntime: 0,
             total_weight: 0,
         }
+    }
+
+    /// Returns whether a queued entity has a smaller `vruntime` than `vruntime`.
+    pub(super) fn has_entity_below(&self, vruntime: u64) -> bool {
+        self.entities
+            .peek()
+            .is_some_and(|Reverse(item)| item.key() < vruntime)
     }
 
     /// The scheduling period is calculated as the maximum of the following two values:
@@ -336,7 +347,7 @@ impl SchedClassRq for FairClassRq {
                     return false;
                 }
 
-                matches!(flags, UpdateFlags::Wait)
+                matches!(flags, UpdateFlags::Yield | UpdateFlags::Wait)
                     || rt.period_delta > self.time_slice(weight)
                     || vruntime > self.min_vruntime + self.vtime_slice()
             }
