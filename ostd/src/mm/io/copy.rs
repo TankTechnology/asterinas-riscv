@@ -150,6 +150,64 @@ unsafe impl Memcpy<Infallible> for Infallible {
     type Result = ();
 
     unsafe fn memcpy(dst: *mut u8, src: *const u8, len: usize) {
+        #[cfg(target_arch = "riscv64")]
+        {
+            // On `riscv64gc-unknown-none-elf` (strict-align target), LLVM lowers
+            // `volatile_copy_memory::<u8>` to a 1-byte `lbu`/`sb` loop, which
+            // makes uncached `PBMT_NC` DMA buffer copies ~32x slower on SiFive
+            // P550. When `dst` and `src` share the same alignment modulo 8,
+            // copy 32 bytes per iteration with aligned 64-bit volatile loads
+            // and stores.
+            if (dst as usize ^ src as usize) & 7 == 0 {
+                let mut d = dst;
+                let mut s = src;
+                let mut rem = len;
+                while rem > 0 && (d as usize & 7) != 0 {
+                    // SAFETY: The caller guarantees `d` and `s` are valid for `rem` bytes.
+                    unsafe { d.write_volatile(s.read_volatile()) };
+                    d = d.wrapping_add(1);
+                    s = s.wrapping_add(1);
+                    rem -= 1;
+                }
+                while rem >= 32 {
+                    let d64 = d.cast::<u64>();
+                    let s64 = s.cast::<u64>();
+                    // SAFETY: `d64` and `s64` are 8-byte aligned and valid for 32 bytes.
+                    unsafe {
+                        let w0 = s64.read_volatile();
+                        let w1 = s64.add(1).read_volatile();
+                        let w2 = s64.add(2).read_volatile();
+                        let w3 = s64.add(3).read_volatile();
+                        d64.write_volatile(w0);
+                        d64.add(1).write_volatile(w1);
+                        d64.add(2).write_volatile(w2);
+                        d64.add(3).write_volatile(w3);
+                    }
+                    d = d.wrapping_add(32);
+                    s = s.wrapping_add(32);
+                    rem -= 32;
+                }
+                while rem >= 8 {
+                    // SAFETY: `d` and `s` are 8-byte aligned and valid for 8 bytes.
+                    unsafe {
+                        d.cast::<u64>()
+                            .write_volatile(s.cast::<u64>().read_volatile())
+                    };
+                    d = d.wrapping_add(8);
+                    s = s.wrapping_add(8);
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    // SAFETY: `d` and `s` are valid for `rem` bytes.
+                    unsafe { d.write_volatile(s.read_volatile()) };
+                    d = d.wrapping_add(1);
+                    s = s.wrapping_add(1);
+                    rem -= 1;
+                }
+                return;
+            }
+        }
+
         // This method is implemented by calling `volatile_copy_memory`. Note that even with the
         // "volatile" keyword, data races are still considered undefined behavior (UB) in both the
         // Rust documentation and the C/C++ standards. In general, UB makes the behavior of the
@@ -252,8 +310,49 @@ unsafe impl Memset for Infallible {
     type Result = ();
 
     unsafe fn memset(dst: *mut u8, value: u8, len: usize) {
+        #[cfg(target_arch = "riscv64")]
+        {
+            let mut d = dst;
+            let mut rem = len;
+            while rem > 0 && (d as usize & 7) != 0 {
+                // SAFETY: The caller guarantees `d` is valid for `rem` bytes.
+                unsafe { d.write_volatile(value) };
+                d = d.wrapping_add(1);
+                rem -= 1;
+            }
+            let word = u64::from_ne_bytes([value; 8]);
+            while rem >= 32 {
+                let d64 = d.cast::<u64>();
+                // SAFETY: `d64` is 8-byte aligned and valid for 32 bytes.
+                unsafe {
+                    d64.write_volatile(word);
+                    d64.add(1).write_volatile(word);
+                    d64.add(2).write_volatile(word);
+                    d64.add(3).write_volatile(word);
+                }
+                d = d.wrapping_add(32);
+                rem -= 32;
+            }
+            while rem >= 8 {
+                // SAFETY: `d` is 8-byte aligned and valid for 8 bytes.
+                unsafe { d.cast::<u64>().write_volatile(word) };
+                d = d.wrapping_add(8);
+                rem -= 8;
+            }
+            while rem > 0 {
+                // SAFETY: `d` is valid for `rem` bytes.
+                unsafe { d.write_volatile(value) };
+                d = d.wrapping_add(1);
+                rem -= 1;
+            }
+            return;
+        }
+
         // SAFETY: The safety is upheld by the caller.
-        unsafe { core::intrinsics::volatile_set_memory(dst, value, len) };
+        #[cfg(not(target_arch = "riscv64"))]
+        unsafe {
+            core::intrinsics::volatile_set_memory(dst, value, len)
+        };
     }
 }
 
