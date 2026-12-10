@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+IFS= read -r build < "$root/selected-build"
+profile="$root/profiles/$(id -u)"
+if [ "$(id -u)" = 0 ]; then
+    echo 'Launch from the ordinary desktop user session.' >&2
+    exit 1
+fi
+install -d -m 0700 "$profile/user-data/User" "$profile/shared-data"
+rust_profile="/data/asterinas-development/users/$(id -u)/vscodium-rust"
+if [ ! -f "$profile/user-data/User/settings.json" ]; then
+    install -m 0600 "$rust_profile/user-data/User/settings.json" "$profile/user-data/User/settings.json"
+fi
+export PATH="/data/apps/megrez-rust-1.85.1/bin:$PATH"
+exec "$build/code-oss" --user-data-dir "$profile/user-data" --shared-data-dir "$profile/shared-data" --extensions-dir "$rust_profile/extensions" "$@"

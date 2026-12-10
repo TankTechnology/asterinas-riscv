@@ -10,6 +10,9 @@ the kernel (`kernel/`) is entirely safe Rust.
 | Directory    | Purpose                                                  |
 |--------------|----------------------------------------------------------|
 | `kernel/`    | Safe-Rust OS kernel (syscalls, VFS, networking, etc.)    |
+| `kernel/src/` | The kernel crate that is actually built (`aster-kernel`) |
+| `kernel/comps/` | Device and subsystem components linked into the kernel |
+| `tools/riscv/` | Megrez board bring-up: image builder, console, gates  |
 | `ostd/`      | OS framework — the only crate permitted to use `unsafe`  |
 | `osdk/`      | `cargo-osdk` CLI tool for building/running/testing       |
 | `test/`      | Regression and syscall tests (C user-space programs)     |
@@ -20,6 +23,19 @@ the kernel (`kernel/`) is entirely safe Rust.
 ## Building and Running
 
 All development is done inside the project Docker container:
+
+For local iterative builds, use the persistent launcher:
+
+```bash
+python3 tools/docker/dev_container.py -- make kernel TARGET_ARCH=riscv64 SMP=4 FEATURES=riscv_sv39_mode
+```
+
+It reuses a named container and persistent Cargo, Rustup, and Nix caches.
+For an isolated worktree, pass `--workspace /absolute/path/to/worktree`.
+Do not use fresh uncached containers for repeated local builds.
+See `tools/docker/README.md` for local image selection, offline builds, and stopping.
+
+The underlying project image can also be run directly:
 
 ```bash
 docker run -it --privileged --network=host -v /dev:/dev \
@@ -40,6 +56,27 @@ Key Makefile targets:
 | `make docs`          | Build rustdocs for all crates                        |
 
 Set `TARGET_ARCH` to `x86_64` (default), `riscv64`, or `loongarch64`.
+
+**Benchmark with `RELEASE=1`.** `RELEASE` and `RELEASE_LTO` both default to off,
+so a plain `make kernel` builds an unoptimized `dev` profile (~16 MB image;
+`RELEASE=1` is ~6 MB). That is fine for correctness work and wrong for anything
+you intend to report as a performance number. Measured on an otherwise-idle
+guest with the same userspace and the same QEMU/TCG, the debug build costs
+30--90x more per system call:
+
+| operation | debug | release |
+|---|---:|---:|
+| `getpid` | 189 us | 6.39 us |
+| `fstat` on a descriptor | 285 us | 6.39 us |
+| `stat` on a path | 1631 us | 18.1 us |
+| `fork+exec+wait` | 423 ms | 8.12 ms |
+
+The penalty is *uniform* across unrelated workloads, which is what makes it
+dangerous: a constant factor of that size reads like the kernel is
+architecturally slow and sends you looking for a missing feature. If a
+measurement seems to show the kernel slow everywhere, check the build profile
+before anything else. `tools/riscv/perf/measure-desktop.sh` refuses to measure a
+kernel image over 10 MB for this reason.
 
 ## Toolchain
 

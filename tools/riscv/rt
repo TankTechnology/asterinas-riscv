@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Single entry point for the RISC-V/Megrez tooling.
+
+Follows the Linux tools layout: one executable with subcommands, while the
+implementation lives in the domain packages under this directory. Every
+subcommand behaves exactly like the module or script it replaced; `rt` only
+sets up the import path and forwards the remaining arguments.
+
+    rt test                      # host test suite
+    rt gate rootfs               # Debian image gates (see `rt --list`)
+    rt qemu-boot --help          # U-Boot booti runner
+    rt ltp-run --help
+    rt board --help
+
+Run `rt --list` to see every command.
+"""
+
+from __future__ import annotations
+
+import os
+import runpy
+import sys
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+REPO_ROOT = TOOLS.parent.parent
+
+# Directories whose modules are imported by bare sibling name (the pattern the
+# gates used before this entry point existed).
+_IMPORT_DIRS = (
+    TOOLS,
+    TOOLS / "qemu",
+    TOOLS / "megrez" / "board",
+    TOOLS / "megrez" / "desktop",
+    TOOLS / "megrez" / "image",
+    TOOLS / "megrez" / "network",
+)
+
+# Integration gates: one entry per scenario. The implementation modules keep
+# their own arguments; `rt gate <name>` is the only public spelling.
+GATES: dict[str, str] = {
+    "rootfs": "tools.riscv.debian.rootfs.rootfs_gate",
+    "desktop": "tools.riscv.debian.rootfs.desktop_m5_qemu_gate",
+    "desktop-drm": "tools.riscv.debian.rootfs.desktop_drm_gate",
+    "debug-console": "tools.riscv.debian.rootfs.debug_console_qemu_gate",
+    "browser-web": "tools.riscv.debian.rootfs.browser_web_qemu_gate",
+    "daily-use": "tools.riscv.debian.rootfs.daily_use_gate",
+    "graphics-physical": "tools.riscv.physical_graphics_qemu_gate",
+}
+
+# command -> ("module", dotted module that runs as __main__)
+#            ("script", path relative to this directory)
+COMMANDS: dict[str, tuple[str, str]] = {
+    # host tests and kernel tests
+    "test": ("module", "tools.riscv.host_test_runner"),
+    "selftest": ("module", "tools.riscv.selftests.runner"),
+    "dsh": ("module", "tools.riscv.deepseek.runner"),
+    "apps": ("module", "tools.riscv.apps.runner"),
+    "ktest": ("script", "ktest/kernel_ktest.sh"),
+    "ktest-gate": ("script", "ktest/gate_ktests.sh"),
+    # kernel log contract
+    "log-check": ("module", "tools.riscv.qemu.validate_run_kernel_log"),
+    # LTP
+    "ltp-run": ("module", "tools.riscv.ltp.ltp_gate"),
+    "ltp-manifest": ("module", "tools.riscv.ltp.ltp_manifest"),
+    "ltp-package": ("module", "tools.riscv.ltp.ltp_package"),
+    "ltp-result": ("module", "tools.riscv.ltp.ltp_result"),
+    "ltp-suite": ("module", "tools.riscv.ltp.ltp_suite"),
+    "ltp-gate": ("script", "ltp/ltp-gate.sh"),
+    # Debian image gates
+    "image-dev-overlay": ("module", "tools.riscv.debian.rootfs.dev_overlay"),
+    "image-build": ("script", "debian/rootfs/build_rootfs.sh"),
+    "fs-ext2": ("module", "tools.riscv.debian.rootfs.ext2_durability_gate"),
+    "firefox-debug": ("module", "tools.riscv.debian.rootfs.firefox_debug_tool"),
+    "browser-manifest": ("module", "tools.riscv.debian.rootfs.browser_composite_manifest"),
+    # QEMU
+    "qemu-boot": ("script", "qemu/qemu_uboot_booti.py"),
+    "qemu-prepare": ("script", "qemu/prepare_qemu_uboot_booti.sh"),
+    "qemu-desktop": ("script", "qemu/qemu_desktop_boot.py"),
+    "qemu-dual-host": ("module", "tools.riscv.qemu.dual_host_qemu_probe"),
+    "reboot-sync": ("module", "tools.riscv.qemu.reboot_sync_gate"),
+    "verify-sim": ("script", "qemu/verify_megrez_sim.sh"),
+    "isolation": ("script", "qemu/eic7700_isolation.sh"),
+    # board and Megrez
+    "board": ("module", "tools.riscv.board"),
+    "megrez-debug": ("module", "tools.riscv.megrez.board.megrez_debug"),
+    "megrez-probe": ("module", "tools.riscv.megrez.board.megrez_probe"),
+    "megrez-desktop": ("module", "tools.riscv.megrez.desktop.megrez_desktop_boot"),
+    "megrez-graphics": ("module", "tools.riscv.megrez.desktop.megrez_physical_graphics"),
+    "megrez-firefox": ("module", "tools.riscv.megrez.desktop.megrez_firefox_daily_use"),
+    "megrez-recover": ("module", "tools.riscv.megrez.board.megrez_recover"),
+    "serial-bridge": ("module", "tools.riscv.board.paced_serial_bridge"),
+    "package": ("script", "board/make_megrez_package.sh"),
+    "sdhci-probe": ("script", "board/build_megrez_sdhci_probe.sh"),
+    # graphics
+    "hdmi-oracle": ("module", "tools.riscv.drm.hdmi_pixel_oracle"),
+    "drm-cursor": ("module", "drm.cursor_gate"),
+    "drm-gem": ("module", "drm.gem_gate"),
+    "drm-firmware": ("module", "drm.firmware_gate"),
+    "drm-render-node": ("module", "drm.render_node_gate"),
+    "drm-virgl": ("module", "drm.virgl_param_gate"),
+    # benchmarks
+    "bench-native": ("module", "tools.riscv.perf.lmbench_native"),
+    "bench-smoke": ("module", "tools.riscv.perf.lmbench_smoke"),
+    # browser host checks and the one-command demo
+    "firefox-check": ("script", "debian/rootfs/firefox_fast_check.sh"),
+    "firefox-static": ("script", "debian/rootfs/firefox_kernel_static_check.sh"),
+}
+
+
+def _usage() -> str:
+    lines = ["usage: rt <command> [args...]", "", "commands:"]
+    for name in sorted(COMMANDS):
+        lines.append(f"  {name}")
+    lines += ["", "gates (rt gate <name> [args...]):"]
+    for name in sorted(GATES):
+        lines.append(f"  {name}")
+    return "\n".join(lines)
+
+
+def _prepare_environment() -> None:
+    for directory in (REPO_ROOT, *_IMPORT_DIRS):
+        if str(directory) not in sys.path:
+            sys.path.insert(0, str(directory))
+    entries = [str(REPO_ROOT), *(str(d) for d in _IMPORT_DIRS)]
+    existing = os.environ.get("PYTHONPATH")
+    if existing:
+        entries.append(existing)
+    os.environ["PYTHONPATH"] = os.pathsep.join(entries)
+
+
+def _run_module(module: str, argv: list[str]) -> None:
+    _prepare_environment()
+    sys.argv = [module, *argv]
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(_usage())
+        return 0 if args else 2
+    if args[0] in ("-l", "--list"):
+        names = [*sorted(COMMANDS), *(f"gate {name}" for name in sorted(GATES))]
+        print("\n".join(names))
+        return 0
+
+    command = args[0]
+    if command == "gate":
+        if len(args) < 2 or args[1] in ("-h", "--help"):
+            print("gates:")
+            for name in sorted(GATES):
+                print(f"  {name}")
+            return 0 if len(args) >= 2 else 2
+        gate = args[1]
+        module = GATES.get(gate)
+        if module is None:
+            print(f"rt: unknown gate: {gate}\n\n{_usage()}", file=sys.stderr)
+            return 2
+        _run_module(module, args[2:])
+        return 0
+
+    entry = COMMANDS.get(command)
+    if entry is None:
+        print(f"rt: unknown command: {command}\n\n{_usage()}", file=sys.stderr)
+        return 2
+
+    _prepare_environment()
+    kind, target = entry
+    if kind == "module":
+        _run_module(target, args[1:])
+        return 0
+
+    script = TOOLS / target
+    if not script.is_file():
+        print(f"rt: missing script: {script}", file=sys.stderr)
+        return 2
+    sys.argv = [str(script), *args[1:]]
+    os.execv(str(script), sys.argv)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

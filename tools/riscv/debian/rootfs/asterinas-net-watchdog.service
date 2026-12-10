@@ -1,0 +1,15 @@
+[Unit]
+Description=Asterinas wired-port watchdog
+After=basic.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/lib/asterinas/net-watchdog
+Restart=always
+RestartSec=10
+EnvironmentFile=-/etc/asterinas/net-watchdog.conf
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

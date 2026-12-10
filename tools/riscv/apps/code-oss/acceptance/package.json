@@ -1,0 +1,12 @@
+{
+  "name": "megrez-rust-acceptance",
+  "publisher": "local",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.83.0"
+  },
+  "main": "./test.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ]
+}
