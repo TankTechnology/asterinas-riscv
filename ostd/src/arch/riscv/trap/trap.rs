@@ -30,14 +30,20 @@ use crate::{
 /// FPU status bits.
 /// Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#sstatus>.
 pub(in crate::arch) const SSTATUS_FS_MASK: usize = 0b11 << 13;
+/// Selects the 64-bit base ISA for U-mode on RV64.
+/// Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#base-isa-control-in-sstatus-register>.
+const SSTATUS_UXL_64: usize = 0b10 << 32;
 /// Supervisor User Memory access bit.
 /// Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#sstatus>.
 pub(in crate::arch) const SSTATUS_SUM: usize = 0b1 << 18;
+/// Supervisor Previous Privilege bit, selecting S-mode on trap return.
+const SSTATUS_SPP: usize = 1 << 8;
 
 global_asm!(
     include_str!("trap.S"),
     SSTATUS_FS_MASK = const SSTATUS_FS_MASK,
-    SSTATUS_SUM = const SSTATUS_SUM
+    SSTATUS_SUM = const SSTATUS_SUM,
+    SSTATUS_SPP = const SSTATUS_SPP
 );
 
 /// Initialize interrupt handling for the current HART.
@@ -111,7 +117,7 @@ pub(in crate::arch) struct RawUserContext {
 
 impl Default for RawUserContext {
     fn default() -> Self {
-        let sstatus = if has_extensions(IsaExtensions::F)
+        let fpu_status = if has_extensions(IsaExtensions::F)
             || has_extensions(IsaExtensions::D)
             || has_extensions(IsaExtensions::Q)
         {
@@ -123,7 +129,7 @@ impl Default for RawUserContext {
 
         Self {
             general: GeneralRegs::default(),
-            sstatus,
+            sstatus: SSTATUS_UXL_64 | fpu_status,
             sepc: 0,
         }
     }
@@ -143,11 +149,35 @@ impl RawUserContext {
     /// On return, the context will be reset to the status before the trap.
     /// Trap reason and error code will be placed at `scause` and `stval`.
     pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) {
+        if clear_previous_virtualization_mode() {
+            crate::warn!("Cleared stale hstatus.SPV before returning to user mode");
+        }
+
         // Return to userspace with interrupts disabled. Otherwise, interrupts
         // after switching `sscratch` will mess up the CPU state.
 
         unsafe { run_user(self) };
     }
+}
+
+fn clear_previous_virtualization_mode() -> bool {
+    if !has_extensions(IsaExtensions::H) {
+        return false;
+    }
+
+    const HSTATUS_SPV: usize = 1 << 7;
+    let previous: usize;
+    // SAFETY: The H extension was detected on every application hart. Clearing
+    // SPV only selects ordinary (non-virtualized) mode for the next `sret`.
+    unsafe {
+        asm!(
+            "csrrc {previous}, hstatus, {mask}",
+            previous = out(reg) previous,
+            mask = in(reg) HSTATUS_SPV,
+            options(nostack)
+        )
+    };
+    previous & HSTATUS_SPV != 0
 }
 
 unsafe extern "C" {

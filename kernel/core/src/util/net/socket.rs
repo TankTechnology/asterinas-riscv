@@ -138,6 +138,7 @@ impl CUserMsgHdr {
         &self,
         control_messages: &[ControlMessage],
         user_space: &CurrentUserSpace,
+        cloexec: bool,
     ) -> Result<(u32, RecvFlags)> {
         if self.msg_control == 0 {
             // The length field will be set even if the control message pointer is NULL.
@@ -151,7 +152,8 @@ impl CUserMsgHdr {
         }
 
         let mut writer = user_space.writer(self.msg_control, self.msg_controllen)?;
-        let (write_len, output_flags) = ControlMessage::write_all_to(control_messages, &mut writer);
+        let (write_len, output_flags) =
+            ControlMessage::write_all_to(control_messages, &mut writer, cloexec);
         Ok((write_len as u32, output_flags))
     }
 

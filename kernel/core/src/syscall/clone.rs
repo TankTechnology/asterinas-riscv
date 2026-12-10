@@ -43,12 +43,33 @@ pub(super) fn sys_clone3(
         "clone args addr = 0x{:x}, size = 0x{:x}",
         clong_args_addr, size
     );
-    if size != size_of::<Clone3Args>() {
-        return Err(errno!(EINVAL, "invalid size"));
+    const CLONE_ARGS_SIZE_VER0: usize = 64;
+    if size < CLONE_ARGS_SIZE_VER0 {
+        return Err(errno!(EINVAL, "clone arguments are too small"));
+    }
+    if size > PAGE_SIZE {
+        return Err(errno!(E2BIG, "clone arguments are too large"));
     }
 
     let clone_args = {
-        let args: Clone3Args = ctx.user_space().read_val(clong_args_addr)?;
+        let mut raw_bytes = [0u8; size_of::<Clone3Args>()];
+        let copy_len = size.min(raw_bytes.len());
+        ctx.user_space()
+            .read_bytes(clong_args_addr, &mut raw_bytes[..copy_len])?;
+        if size > raw_bytes.len() {
+            let mut tail = [0u8; 64];
+            let mut off = raw_bytes.len();
+            while off < size {
+                let step = (size - off).min(tail.len());
+                ctx.user_space()
+                    .read_bytes(clong_args_addr + off, &mut tail[..step])?;
+                if tail[..step].iter().any(|&b| b != 0) {
+                    return Err(errno!(E2BIG, "unsupported trailing clone3 fields"));
+                }
+                off += step;
+            }
+        }
+        let args = Clone3Args::from_bytes(&raw_bytes);
         debug!("clone3 args = {:x?}", args);
         CloneArgs::try_from(args)?
     };
@@ -90,19 +111,22 @@ impl TryFrom<Clone3Args> for CloneArgs {
     type Error = Error;
 
     fn try_from(value: Clone3Args) -> Result<Self> {
-        // TODO: Deal with set_tid, set_tid_size, cgroup
+        const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
         if value.set_tid != 0 || value.set_tid_size != 0 {
-            warn!("set_tid is not supported");
-        }
-        if value.cgroup != 0 {
-            warn!("cgroup is not supported");
+            debug!("set_tid is not supported");
         }
 
         // This checks arguments only for the `clone3()` system call.
         // Reference: <https://elixir.bootlin.com/linux/v6.16.9/source/kernel/fork.c#L2843-L2869>.
-
-        let flags = CloneFlags::from_bits(value.flags as u32)
+        let into_cgroup = (value.flags & CLONE_INTO_CGROUP) != 0;
+        let raw_flags = value.flags & !CLONE_INTO_CGROUP;
+        if (raw_flags >> 32) != 0 {
+            return Err(errno!(EINVAL, "invalid clone flags"));
+        }
+        let flags = CloneFlags::from_bits(raw_flags as u32)
             .ok_or_else(|| errno!(EINVAL, "invalid clone flags"))?;
+        let cgroup = into_cgroup.then_some(value.cgroup);
         let exit_signal = if value.exit_signal == 0 {
             None
         } else {
@@ -153,7 +177,7 @@ impl TryFrom<Clone3Args> for CloneArgs {
             tls: value.tls,
             _set_tid: Some(value.set_tid),
             _set_tid_size: Some(value.set_tid_size),
-            _cgroup: Some(value.cgroup),
+            cgroup,
         })
     }
 }

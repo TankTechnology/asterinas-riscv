@@ -37,7 +37,9 @@ impl WaitOptions {
         let supported_args = WaitOptions::WNOHANG
             | WaitOptions::WSTOPPED
             | WaitOptions::WCONTINUED
-            | WaitOptions::WNOWAIT;
+            | WaitOptions::WEXITED
+            | WaitOptions::WNOWAIT
+            | WaitOptions::WALL;
         if !supported_args.contains(*self) {
             warn!(
                 "unsupported wait options are found: {:?}",

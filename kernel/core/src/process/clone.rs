@@ -20,7 +20,7 @@ use crate::{
     context::current_userspace,
     cpu::LinuxAbi,
     fs::{
-        cgroupfs::{CgroupMembership, CgroupSysNode},
+        cgroupfs::{CgroupMembership, CgroupSysNode, cgroup_node_from_fd},
         file::file_table::{FdFlags, FileTable, FileTableInsert, RawFileDesc},
         thread_info::ThreadFsInfo,
     },
@@ -113,7 +113,7 @@ pub(crate) struct CloneArgs {
     pub tls: u64,
     pub _set_tid: Option<u64>,
     pub _set_tid_size: Option<u64>,
-    pub _cgroup: Option<u64>,
+    pub cgroup: Option<u64>,
 }
 
 impl CloneArgs {
@@ -313,8 +313,12 @@ pub(crate) fn clone_child(
         // This enforces `pids.max` at fork time per cgroupv2 semantics.
         // The charge must happen before process creation so that on failure
         // we can return EAGAIN without leaving an orphaned process.
-        let parent_cgroup = ctx.process.cgroup().get().map(|cgroup| cgroup.clone());
-        let pids_charge = if let Some(ref cgroup) = parent_cgroup {
+        let target_cgroup = if let Some(cgroup_fd) = clone_args.cgroup {
+            Some(cgroup_node_from_fd(cgroup_fd, ctx)?)
+        } else {
+            ctx.process.cgroup().get().map(|cgroup| cgroup.clone())
+        };
+        let pids_charge = if let Some(ref cgroup) = target_cgroup {
             let pids_charge = cgroup
                 .controller()
                 .pre_charge_pids(&cgroup_read_guard)
@@ -328,7 +332,7 @@ pub(crate) fn clone_child(
 
         // Use the same cgroup snapshot that was charged above to avoid
         // a mismatch if the parent migrates concurrently.
-        if let Some(ref cgroup) = parent_cgroup {
+        if let Some(ref cgroup) = target_cgroup {
             cgroup_read_guard.move_forked_process_to_node(
                 child_process.clone(),
                 cgroup,
