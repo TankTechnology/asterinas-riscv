@@ -407,14 +407,29 @@ impl FileOps for EvdevFile {
     fn write_at(
         &self,
         _offset: usize,
-        _reader: &mut VmReader,
+        reader: &mut VmReader,
         _status_flags: StatusFlags,
     ) -> Result<usize> {
-        // TODO: In Linux, writing to evdev files is permitted and will inject input events.
-        Err(errno!(
-            ENOSYS,
-            "writing to evdev files is not supported yet"
-        ))
+        // Linux permits writing `struct input_event`s to an evdev file to inject
+        // events; Xorg's evdev driver uses this to set the keyboard LEDs (a burst
+        // of `EV_LED` events followed by a `SYN_REPORT`). Accept and discard the
+        // events so Xorg's keyboard-control path succeeds cleanly.
+        // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/input/evdev.c#L586>
+        const EVENT_SIZE: usize = size_of::<EvdevEvent>();
+
+        let total = reader.remain();
+        if !total.is_multiple_of(EVENT_SIZE) {
+            return Err(errno!(
+                EINVAL,
+                "the write buffer is not a multiple of `input_event` size"
+            ));
+        }
+
+        while reader.has_remain() {
+            let _event = reader.read_val::<EvdevEvent>()?;
+        }
+
+        Ok(total)
     }
 }
 

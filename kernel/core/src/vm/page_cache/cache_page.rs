@@ -93,6 +93,16 @@ pub(crate) struct CachePageMeta {
     // TODO: Add a reverse mapping from the page to VMO for eviction.
 }
 
+impl CachePageMeta {
+    /// Creates metadata for a freshly zero-initialized cache page.
+    pub(crate) fn new_uptodate() -> Self {
+        Self {
+            state: AtomicPageState::new(PageState::UpToDate),
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for CachePageMeta {
     fn default() -> Self {
         Self {
@@ -164,10 +174,7 @@ pub(crate) trait CachePageExt: Sized {
 
     /// Allocates a new zeroed cache page with the up-to-date state.
     fn alloc_zero() -> Result<CachePage> {
-        let meta = CachePageMeta {
-            state: AtomicPageState::new(PageState::UpToDate),
-            ..Default::default()
-        };
+        let meta = CachePageMeta::new_uptodate();
         let page = FrameAllocOptions::new()
             .zeroed(true)
             .alloc_frame_with(meta)?;

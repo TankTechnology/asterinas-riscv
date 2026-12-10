@@ -146,13 +146,15 @@ fn committed_pages_if_continuous(
     if flags.contains(VmoFlags::CONTIGUOUS) {
         // if the vmo is continuous, we need to allocate frames for the vmo
         let frames_num = size / PAGE_SIZE;
+        // `FrameAllocOptions::new()` zeroes every allocated frame, so pre-populated
+        // contiguous VMO pages start out `UpToDate` rather than `Uninit`.
         let segment: Segment<CachePageMeta> = match paddr_range {
             Some(range) => {
                 FrameAllocOptions::new()
-                    .alloc_segment_with_in(frames_num, range, |_| CachePageMeta::default())?
+                    .alloc_segment_with_in(frames_num, range, |_| CachePageMeta::new_uptodate())?
             }
             None => FrameAllocOptions::new()
-                .alloc_segment_with(frames_num, |_| CachePageMeta::default())?,
+                .alloc_segment_with(frames_num, |_| CachePageMeta::new_uptodate())?,
         };
         let committed_pages = XArray::new();
         let mut locked_pages = committed_pages.lock();
@@ -188,11 +190,15 @@ mod test {
 
     #[ktest]
     fn alloc_continuous_vmo() {
+        use crate::vm::page_cache::VmoMapMode;
+
         let vmo = VmoOptions::new(10 * PAGE_SIZE)
             .flags(VmoFlags::CONTIGUOUS)
             .alloc()
             .unwrap();
         assert_eq!(vmo.size(), 10 * PAGE_SIZE);
+        let (_, mode) = vmo.try_commit_page(0, VmoMapMode::SharedWrite).unwrap();
+        assert_eq!(mode, VmoMapMode::SharedWrite);
     }
 
     #[ktest]
