@@ -5,10 +5,13 @@ use core::num::NonZeroU8;
 use int_to_c_enum::TryFromInt;
 use ostd::mm::VmIo;
 
-use super::RawSocketOption;
+use super::{RawSocketOption, SocketOption, impl_raw_sock_option_get_only};
 use crate::{
     context::current_userspace,
-    net::socket::ip::options::{Hdrincl, IpTtl, Recverr, Tos, Ttl},
+    net::socket::ip::options::{
+        BindAddressNoPort, FreeBind, Hdrincl, IpTtl, Mtu, MtuDiscover, MulticastLoop, MulticastTtl,
+        PktInfo, RecvTos, RecvTtl, Recverr, Tos, Ttl,
+    },
     prelude::*,
 };
 
@@ -74,7 +77,16 @@ pub(crate) fn new_ip_option(name: i32) -> Result<Box<dyn RawSocketOption>> {
         CIpOptionName::TOS => Ok(Box::new(Tos::new())),
         CIpOptionName::TTL => Ok(Box::new(Ttl::new())),
         CIpOptionName::HDRINCL => Ok(Box::new(Hdrincl::new())),
+        CIpOptionName::PKTINFO => Ok(Box::new(PktInfo::new())),
+        CIpOptionName::MTU_DISCOVER => Ok(Box::new(MtuDiscover::new())),
         CIpOptionName::RECVERR => Ok(Box::new(Recverr::new())),
+        CIpOptionName::RECVTTL => Ok(Box::new(RecvTtl::new())),
+        CIpOptionName::RECVTOS => Ok(Box::new(RecvTos::new())),
+        CIpOptionName::MTU => Ok(Box::new(Mtu::new())),
+        CIpOptionName::FREEBIND => Ok(Box::new(FreeBind::new())),
+        CIpOptionName::BIND_ADDRESS_NO_PORT => Ok(Box::new(BindAddressNoPort::new())),
+        CIpOptionName::MULTICAST_TTL => Ok(Box::new(MulticastTtl::new())),
+        CIpOptionName::MULTICAST_LOOP => Ok(Box::new(MulticastLoop::new())),
         _ => Err(errno!(ENOPROTOOPT, "unsupported ip level option")),
     }
 }
@@ -113,7 +125,16 @@ macro_rules! impl_raw_ip_socket_option {
 impl_raw_ip_socket_option!(Ttl);
 impl_raw_ip_socket_option!(Tos);
 impl_raw_ip_socket_option!(Hdrincl);
+impl_raw_ip_socket_option!(PktInfo);
+impl_raw_ip_socket_option!(MtuDiscover);
 impl_raw_ip_socket_option!(Recverr);
+impl_raw_ip_socket_option!(RecvTtl);
+impl_raw_ip_socket_option!(RecvTos);
+impl_raw_sock_option_get_only!(Mtu);
+impl_raw_ip_socket_option!(FreeBind);
+impl_raw_ip_socket_option!(BindAddressNoPort);
+impl_raw_ip_socket_option!(MulticastTtl);
+impl_raw_ip_socket_option!(MulticastLoop);
 
 impl ReadIpOption for i32 {
     fn read_ip_option(addr: Vaddr, max_len: u32) -> Result<Self> {

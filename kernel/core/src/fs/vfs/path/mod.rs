@@ -76,14 +76,46 @@ impl Path {
     /// This API is for non-symbolic-link children.
     /// Use [`Self::new_symlink_child`] to create a symbolic link, because a
     /// symbolic link should be created atomically with its target.
+    /// Applies `umask` unless this directory carries a `system.posix_acl_default`
+    /// extended attribute (POSIX.1e / Linux `posix_acl_create` behavior).
+    pub(crate) fn effective_child_mode(&self, raw_mode: u16, umask: u16) -> InodeMode {
+        let bits = if xattr::has_default_posix_acl(self.inode()) {
+            raw_mode
+        } else {
+            raw_mode & !umask
+        };
+        InodeMode::from_bits_truncate(bits)
+    }
+
     pub(crate) fn new_child(&self, name: &str, type_: InodeType, mode: InodeMode) -> Result<Self> {
         debug_assert_ne!(type_, InodeType::SymLink);
 
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
         self.check_dir_entry_mutation()?;
+        let parent_meta = self.inode().metadata()?;
+        let mode = if parent_meta.mode.has_set_gid() && type_ == InodeType::Dir {
+            mode | InodeMode::S_ISGID
+        } else {
+            mode
+        };
+        let (effective_mode, inherited_acls) =
+            xattr::prepare_child_creation_acls(self.inode(), type_, mode);
         let new_child_dentry = dir_dentry.create_child(name, || {
-            dir_dentry.inode().create(&dir_dentry, name, type_, mode)
+            dir_dentry
+                .inode()
+                .create(&dir_dentry, name, type_, effective_mode)
         })?;
+        if parent_meta.mode.has_set_gid() {
+            let child_inode = new_child_dentry.inode();
+            if child_inode.group().is_ok_and(|gid| gid != parent_meta.gid) {
+                let _ = child_inode.set_group(&new_child_dentry, parent_meta.gid);
+            }
+            if type_ == InodeType::Dir && child_inode.mode().is_ok_and(|m| !m.has_set_gid()) {
+                let _ =
+                    child_inode.set_mode(&new_child_dentry, effective_mode | InodeMode::S_ISGID);
+            }
+        }
+        xattr::apply_inherited_posix_acls(&new_child_dentry, inherited_acls);
         Ok(Self::new(self.mount.clone(), new_child_dentry))
     }
 
@@ -128,10 +160,22 @@ impl Path {
     ) -> Result<Self> {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
         self.check_dir_entry_mutation()?;
-        let tmp_inode = self
-            .inode()
-            .create_tmpfile(&self.dentry, mode, hard_linkability)?;
+        let parent_meta = self.inode().metadata()?;
+        let (effective_mode, inherited_acls) =
+            xattr::prepare_child_creation_acls(self.inode(), InodeType::File, mode);
+        let tmp_inode =
+            self.inode()
+                .create_tmpfile(&self.dentry, effective_mode, hard_linkability)?;
         let tmp_dentry = Dentry::new_anonymous(tmp_inode, &dir_dentry);
+        if parent_meta.mode.has_set_gid()
+            && tmp_dentry
+                .inode()
+                .group()
+                .is_ok_and(|gid| gid != parent_meta.gid)
+        {
+            let _ = tmp_dentry.inode().set_group(&tmp_dentry, parent_meta.gid);
+        }
+        xattr::apply_inherited_posix_acls(&tmp_dentry, inherited_acls);
         Ok(Self::new(self.mount.clone(), tmp_dentry))
     }
 
@@ -252,6 +296,7 @@ impl Path {
         }
 
         self.set_mode(mode)?;
+        xattr::sync_posix_acl_on_chmod(&self.dentry, mode);
         notify::on_attr_change(self);
         Ok(())
     }
@@ -324,6 +369,9 @@ impl Path {
             self.set_mode(mode)?;
         }
 
+        if uid.is_some() || gid.is_some() {
+            xattr::clear_security_capability(&self.dentry)?;
+        }
         if let Some(uid) = uid {
             self.set_owner(uid)?;
         }
@@ -1094,18 +1142,34 @@ impl Path {
         self.check_mount_writable()?;
 
         let inode = self.inode();
-        if name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
-            capable_modify_file_cap(inode.as_ref(), ctx)?;
-        } else {
-            inode.check_permission(Permission::MAY_WRITE)?;
+        check_xattr_modify_permission(self, inode.as_ref(), name, ctx)?;
+
+        if name.full_name() == xattr::POSIX_ACL_ACCESS_XATTR_NAME {
+            let value_len = value_reader.remain();
+            let mut raw_acl = vec![0u8; value_len];
+            if value_len > 0 {
+                value_reader.read_fallible(&mut VmWriter::from(raw_acl.as_mut_slice()))?;
+            }
+            let mut mem_reader = VmReader::from(raw_acl.as_slice()).to_fallible();
+            inode.set_xattr(&self.dentry, name, &mut mem_reader, flags)?;
+            if let Ok(current_mode) = self.mode()
+                && let Some(synced_mode) =
+                    xattr::posix_acl_mode_from_access_xattr(&raw_acl, current_mode)
+            {
+                let _ = self.set_mode(synced_mode);
+            }
+            return Ok(());
         }
+
         inode.set_xattr(&self.dentry, name, value_reader, flags)
     }
 
     /// Gets an xattr of the file.
     pub(crate) fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
         let inode = self.inode();
-        inode.check_permission(Permission::MAY_READ)?;
+        if name.namespace() == XattrNamespace::User {
+            inode.check_permission(Permission::MAY_READ)?;
+        }
         inode.get_xattr(name, value_writer)
     }
 
@@ -1114,16 +1178,56 @@ impl Path {
         self.check_mount_writable()?;
 
         let inode = self.inode();
-        if name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
-            capable_modify_file_cap(inode.as_ref(), ctx)?;
-        } else {
-            inode.check_permission(Permission::MAY_WRITE)?;
-        }
+        check_xattr_modify_permission(self, inode.as_ref(), name, ctx)?;
         inode.remove_xattr(&self.dentry, name)
     }
 
     // This `impl` block should only contain methods that are inherited from `Inode`.
     // Do not add any unrelated methods.
+}
+
+fn check_xattr_modify_permission(
+    path: &Path,
+    inode: &dyn Inode,
+    name: XattrName,
+    ctx: &Context,
+) -> Result<()> {
+    match name.namespace() {
+        XattrNamespace::User => inode.check_permission(Permission::MAY_WRITE),
+        XattrNamespace::Trusted => lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            UserNamespace::get_init_singleton().as_ref(),
+            ctx.posix_thread,
+            CapSet::SYS_ADMIN,
+        )),
+        XattrNamespace::Security => {
+            if name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
+                capable_modify_file_cap(inode, ctx)
+            } else {
+                lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                    UserNamespace::get_init_singleton().as_ref(),
+                    ctx.posix_thread,
+                    CapSet::SYS_ADMIN,
+                ))
+            }
+        }
+        XattrNamespace::System => {
+            if !matches!(
+                name.full_name(),
+                xattr::POSIX_ACL_ACCESS_XATTR_NAME | xattr::POSIX_ACL_DEFAULT_XATTR_NAME
+            ) {
+                return Err(errno!(EOPNOTSUPP, "unsupported system extended attribute"));
+            }
+            let owner = path.owner()?;
+            if ctx.posix_thread.credentials().fsuid() == owner {
+                return Ok(());
+            }
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                ctx.thread_local.borrow_user_ns().as_ref(),
+                ctx.posix_thread,
+                CapSet::FOWNER,
+            ))
+        }
+    }
 }
 
 fn capable_modify_file_cap(inode: &dyn Inode, ctx: &Context) -> Result<()> {

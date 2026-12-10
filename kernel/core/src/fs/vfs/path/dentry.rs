@@ -622,11 +622,28 @@ impl DirDentry<'_> {
     ) -> Result<Arc<Dentry>> {
         let children = self.validate_child_absent(name)?;
         Self::check_mknod_capability(&type_)?;
-        let inode = self.inode.mknod(self, name, mode, type_)?;
+        let parent_meta = self.inode.metadata()?;
+        let child_type = match type_ {
+            MknodType::NamedPipe => InodeType::NamedPipe,
+            MknodType::CharDevice(_) => InodeType::CharDevice,
+            MknodType::BlockDevice(_) => InodeType::BlockDevice,
+        };
+        let (effective_mode, inherited_acls) =
+            super::super::xattr::prepare_child_creation_acls(&self.inode, child_type, mode);
+        let inode = self.inode.mknod(self, name, effective_mode, type_)?;
         let new_child = Dentry::new(
             inode,
             DentryOptions::Named((String::from(name), self.this())),
         );
+        if parent_meta.mode.has_set_gid()
+            && new_child
+                .inode()
+                .group()
+                .is_ok_and(|gid| gid != parent_meta.gid)
+        {
+            let _ = new_child.inode().set_group(&new_child, parent_meta.gid);
+        }
+        super::super::xattr::apply_inherited_posix_acls(&new_child, inherited_acls);
         let mut children = children.upgrade();
 
         Ok(self.insert_positive_child(&mut children, name, new_child))

@@ -3,7 +3,11 @@
 use align_ext::AlignExt;
 
 use super::{RecvFlags, SocketAddr};
-use crate::{net::socket::unix::UnixControlMessage, prelude::*, util::net::CSocketOptionLevel};
+use crate::{
+    net::socket::{netlink::NetlinkControlMessage, unix::UnixControlMessage},
+    prelude::*,
+    util::net::CSocketOptionLevel,
+};
 
 /// Message header used for sendmsg/recvmsg.
 #[derive(Debug)]
@@ -39,6 +43,8 @@ impl MessageHeader {
 #[derive(Debug)]
 pub(crate) enum ControlMessage {
     Unix(UnixControlMessage),
+    Netlink(NetlinkControlMessage),
+    Socket(SocketControlMessage),
 }
 
 impl ControlMessage {
@@ -84,6 +90,10 @@ impl ControlMessage {
 
         match level {
             CSocketOptionLevel::SOL_SOCKET => {
+                if matches!(header.type_(), SCM_TIMESTAMP | SCM_TIMESTAMPNS) {
+                    reader.skip(header.payload_len());
+                    return Ok(None);
+                }
                 // Linux manual pages say (https://man7.org/linux/man-pages/man7/unix.7.html):
                 // "For historical reasons, the ancillary message types listed below are specified
                 // with a SOL_SOCKET type even though they are AF_UNIX specific."
@@ -129,9 +139,59 @@ impl ControlMessage {
     fn write_to(&self, writer: &mut VmWriter) -> Result<(CControlHeader, RecvFlags)> {
         match self {
             Self::Unix(msg) => msg.write_to(writer),
+            Self::Netlink(msg) => msg.write_to(writer),
+            Self::Socket(msg) => msg.write_to(writer),
         }
     }
 }
+
+/// A socket-level control message produced by the kernel on receive.
+#[derive(Debug)]
+pub(crate) enum SocketControlMessage {
+    Timestamp(CTimeval),
+    TimestampNs(CTimespec),
+}
+
+impl SocketControlMessage {
+    fn write_to(&self, writer: &mut VmWriter) -> Result<(CControlHeader, RecvFlags)> {
+        let (type_, payload_len) = match self {
+            Self::Timestamp(_) => (SCM_TIMESTAMP, size_of::<CTimeval>()),
+            Self::TimestampNs(_) => (SCM_TIMESTAMPNS, size_of::<CTimespec>()),
+        };
+        if writer.avail() < size_of::<CControlHeader>() + payload_len {
+            return Err(errno!(EINVAL, "the control message buffer is too small"));
+        }
+
+        let header = CControlHeader::new(CSocketOptionLevel::SOL_SOCKET, type_, payload_len);
+        writer.write_val(&header)?;
+        match self {
+            Self::Timestamp(value) => writer.write_val(value)?,
+            Self::TimestampNs(value) => writer.write_val(value)?,
+        }
+
+        Ok((header, RecvFlags::empty()))
+    }
+}
+
+/// `struct timeval` as carried by `SCM_TIMESTAMP`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod)]
+pub(crate) struct CTimeval {
+    pub(crate) sec: i64,
+    pub(crate) usec: i64,
+}
+
+/// `struct timespec` as carried by `SCM_TIMESTAMPNS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod)]
+pub(crate) struct CTimespec {
+    pub(crate) sec: i64,
+    pub(crate) nsec: i64,
+}
+
+/// Ancillary message types carried at `SOL_SOCKET`.
+const SCM_TIMESTAMP: i32 = 29;
+const SCM_TIMESTAMPNS: i32 = 35;
 
 /// `cmsghdr` in Linux.
 ///

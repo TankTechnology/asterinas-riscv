@@ -67,6 +67,10 @@ pub(super) fn init_on_each_cpu() {
     cpuinfo::init_on_each_cpu();
 }
 
+pub(super) fn init_in_first_kthread() {
+    sys::init_in_first_kthread();
+}
+
 /// Magic number.
 const PROC_MAGIC: u64 = 0x9fa0;
 /// Root Inode ID.

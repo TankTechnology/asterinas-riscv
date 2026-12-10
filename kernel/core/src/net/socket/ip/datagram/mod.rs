@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use aster_bigtcp::wire::IpEndpoint;
+use aster_bigtcp::{socket::NeedIfacePoll, wire::IpEndpoint};
 use bound::BoundDatagram;
 use unbound::{BindOptions, UnboundDatagram};
 
-use super::{addr::UNSPECIFIED_LOCAL_ENDPOINT, ioctl::ipv4_ioctl};
+use super::{
+    addr::{IpAddressFamily, is_ipv4_mapped},
+    ioctl::ipv4_ioctl,
+};
 use crate::{
     events::IoEvents,
     fs::file::FileCommon,
@@ -14,13 +17,14 @@ use crate::{
             Socket,
             ip::{
                 common::map_unspecified_to_localhost,
-                options::{IpOptionSet, SetIpLevelOption},
+                options::{IpOptionSet, Ipv6OptionSet, SetIpLevelOption},
             },
             new_socket_common,
             options::{Error as SocketError, SocketOption, macros::sock_option_mut},
             private::SocketPrivate,
             util::{
-                MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
+                CTimespec, CTimeval, ControlMessage, MessageHeader, RecvFlags, RecvOutput,
+                SendFlags, SocketAddr, SocketControlMessage,
                 datagram_common::{Bound, Inner, select_remote_and_bind},
                 options::{
                     GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
@@ -30,6 +34,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
+    time::clocks::RealTimeClock,
     util::{MultiRead, MultiWrite, ioctl::RawIoctl, net::SockType},
 };
 
@@ -40,6 +45,7 @@ mod unbound;
 pub(crate) struct DatagramSocket {
     // Lock order: `inner` first, `options` second
     inner: RwMutex<Inner<UnboundDatagram, BoundDatagram>>,
+    family: IpAddressFamily,
     options: RwLock<OptionSet>,
     timeouts: SocketTimeouts,
 
@@ -51,6 +57,7 @@ pub(crate) struct DatagramSocket {
 struct OptionSet {
     socket: SocketOptionSet,
     ip: IpOptionSet,
+    ipv6: Ipv6OptionSet,
     // TODO: UDP option set
 }
 
@@ -58,20 +65,36 @@ impl OptionSet {
     fn new() -> Self {
         let socket = SocketOptionSet::new_udp();
         let ip = IpOptionSet::new_udp();
-        OptionSet { socket, ip }
+        let ipv6 = Ipv6OptionSet::new();
+        OptionSet { socket, ip, ipv6 }
     }
 }
 
 impl DatagramSocket {
-    pub(crate) fn new(is_nonblocking: bool) -> Arc<Self> {
+    pub(crate) fn new(is_nonblocking: bool, family: IpAddressFamily) -> Arc<Self> {
         let unbound_datagram = UnboundDatagram::new();
         Arc::new(Self {
             inner: RwMutex::new(Inner::Unbound(unbound_datagram)),
+            family,
             options: RwLock::new(OptionSet::new()),
             timeouts: SocketTimeouts::new(),
             pollee: Pollee::new(),
             common: new_socket_common(is_nonblocking),
         })
+    }
+
+    fn check_endpoint_family(&self, endpoint: &IpEndpoint) -> Result<()> {
+        let is_family_mismatch = IpAddressFamily::from(endpoint.addr) != self.family;
+        let is_disallowed_mapped_address = self.family == IpAddressFamily::IPv6
+            && self.options.read().ipv6.v6only()
+            && is_ipv4_mapped(endpoint.addr);
+        if is_family_mismatch || is_disallowed_mapped_address {
+            return Err(errno!(
+                EAFNOSUPPORT,
+                "the protocol family does not match the address family"
+            ));
+        }
+        Ok(())
     }
 
     fn try_recv(
@@ -144,6 +167,7 @@ impl SocketPrivate for DatagramSocket {
 impl Socket for DatagramSocket {
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
+        self.check_endpoint_family(&endpoint)?;
         let can_reuse = self.options.read().socket.reuse_addr();
 
         self.inner
@@ -152,7 +176,9 @@ impl Socket for DatagramSocket {
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
-        let endpoint = map_unspecified_to_localhost(socket_addr.try_into()?);
+        let raw_endpoint = socket_addr.try_into()?;
+        self.check_endpoint_family(&raw_endpoint)?;
+        let endpoint = map_unspecified_to_localhost(raw_endpoint);
         let can_broadcast = self.options.read().socket.broadcast();
         if !can_broadcast && is_broadcast_endpoint(&endpoint) {
             return Err(errno!(
@@ -169,7 +195,7 @@ impl Socket for DatagramSocket {
             .inner
             .read()
             .addr()
-            .unwrap_or(UNSPECIFIED_LOCAL_ENDPOINT);
+            .unwrap_or_else(|| self.family.unspecified_endpoint());
 
         Ok(endpoint.into())
     }
@@ -206,6 +232,7 @@ impl Socket for DatagramSocket {
         };
 
         if let Some(endpoint) = endpoint.as_ref() {
+            self.check_endpoint_family(endpoint)?;
             let can_broadcast = self.options.read().socket.broadcast();
             if !can_broadcast && is_broadcast_endpoint(endpoint) {
                 return Err(errno!(
@@ -239,9 +266,34 @@ impl Socket for DatagramSocket {
                 self.try_recv(writer, flags)
             })?;
 
-        // TODO: Receive control message
+        let control_messages = {
+            let options = self.options.read();
+            let socket = &options.socket;
+            if socket.timestamp() || socket.timestamp_ns() {
+                let elapsed = RealTimeClock::get().read_time();
+                let sec = elapsed.as_secs() as i64;
+                let nsec = elapsed.subsec_nanos() as i64;
+                let mut messages = Vec::new();
+                if socket.timestamp() {
+                    messages.push(ControlMessage::Socket(SocketControlMessage::Timestamp(
+                        CTimeval {
+                            sec,
+                            usec: nsec / 1000,
+                        },
+                    )));
+                }
+                if socket.timestamp_ns() {
+                    messages.push(ControlMessage::Socket(SocketControlMessage::TimestampNs(
+                        CTimespec { sec, nsec },
+                    )));
+                }
+                messages
+            } else {
+                Vec::new()
+            }
+        };
 
-        let message_header = MessageHeader::new(Some(peer_addr), Vec::new());
+        let message_header = MessageHeader::new(Some(peer_addr), control_messages);
 
         Ok((output, message_header))
     }
@@ -251,6 +303,18 @@ impl Socket for DatagramSocket {
             socket_errors @ SocketError => {
                 // TODO: Support socket errors for UDP sockets
                 socket_errors.set(None);
+                return Ok(());
+            }
+            socket_domain @ crate::net::socket::options::SockDomain => {
+                let domain = match self.family {
+                    IpAddressFamily::IPv4 => 2,  // AF_INET
+                    IpAddressFamily::IPv6 => 10, // AF_INET6
+                };
+                socket_domain.set(domain);
+                return Ok(());
+            }
+            socket_protocol @ crate::net::socket::options::SockProtocol => {
+                socket_protocol.set(17); // IPPROTO_UDP
                 return Ok(());
             }
             _ => (),
@@ -269,7 +333,16 @@ impl Socket for DatagramSocket {
         }
 
         // Deal with IP-level options
-        options.ip.get_option(option)
+        match options.ip.get_option(option) {
+            Err(err) if err.error() == Errno::ENOPROTOOPT => {
+                if self.family == IpAddressFamily::IPv6 {
+                    options.ipv6.get_option(option)
+                } else {
+                    Err(err)
+                }
+            }
+            res => res,
+        }
     }
 
     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {
@@ -283,7 +356,19 @@ impl Socket for DatagramSocket {
         {
             Err(err) if err.error() == Errno::ENOPROTOOPT => {
                 // Deal with IP-level options
-                options.ip.set_option(option, &*inner)?
+                match options.ip.set_option(option, &*inner) {
+                    Err(err) if err.error() == Errno::ENOPROTOOPT => {
+                        if self.family == IpAddressFamily::IPv6 {
+                            let is_bound = matches!(&*inner, Inner::Bound(_));
+                            options.ipv6.set_option(option, is_bound)?;
+                            NeedIfacePoll::FALSE
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                    Ok(need_iface_poll) => need_iface_poll,
+                }
             }
             Err(err) => return Err(err),
             Ok(need_iface_poll) => need_iface_poll,

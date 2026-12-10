@@ -6,22 +6,27 @@ use unbound::UnboundNetlink;
 
 use super::{
     GroupIdSet, NetlinkSocketAddr,
-    options::{NetlinkOptionSet, StrictCheck},
+    options::{
+        CapAck, ExtAck, ListMemberships, ListenAllNsid, NetlinkOptionSet, NoEnobufs, PktInfo,
+        StrictCheck,
+    },
 };
 use crate::{
     events::IoEvents,
     fs::file::FileCommon,
     net::socket::{
         Socket,
-        netlink::{AddMembership, DropMembership, table::SupportedNetlinkProtocol},
+        netlink::{
+            AddMembership, DropMembership, NetlinkControlMessage, table::SupportedNetlinkProtocol,
+        },
         new_socket_common,
         options::{
-            Error as SocketError, SocketOption,
+            Error as SocketError, SockDomain, SockProtocol, SocketOption,
             macros::{sock_option_mut, sock_option_ref},
         },
         private::SocketPrivate,
         util::{
-            MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
+            ControlMessage, MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
             datagram_common::{Bound, Inner, select_remote_and_bind},
             options::{
                 GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
@@ -30,7 +35,10 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
-    util::{MultiRead, MultiWrite, net::SockType},
+    util::{
+        MultiRead, MultiWrite,
+        net::{CSocketAddrFamily, SockType},
+    },
 };
 
 mod bound;
@@ -193,9 +201,15 @@ where
             self.try_recv(writer, flags)
         })?;
 
-        // TODO: Receive control message
+        let control_messages = if self.options.read().netlink.pktinfo() {
+            vec![ControlMessage::Netlink(NetlinkControlMessage::new_pktinfo(
+                0,
+            ))]
+        } else {
+            Vec::new()
+        };
 
-        let message_header = MessageHeader::new(Some(addr), Vec::new());
+        let message_header = MessageHeader::new(Some(addr), control_messages);
 
         Ok((output, message_header))
     }
@@ -205,6 +219,28 @@ where
             socket_errors @ SocketError => {
                 // TODO: Support socket errors for netlink sockets
                 socket_errors.set(None);
+                return Ok(());
+            }
+            socket_domain @ SockDomain => {
+                socket_domain.set(CSocketAddrFamily::AF_NETLINK as i32);
+                return Ok(());
+            }
+            socket_protocol @ SockProtocol => {
+                socket_protocol.set(P::protocol_id() as i32);
+                return Ok(());
+            }
+            list_memberships @ ListMemberships => {
+                let inner = self.inner.read();
+                let groups = match &*inner {
+                    Inner::Unbound(unbound_socket) => unbound_socket.addr().groups(),
+                    Inner::Bound(bound_socket) => bound_socket.local_endpoint().groups(),
+                };
+                let words = if groups.as_u32() == 0 {
+                    Vec::new()
+                } else {
+                    vec![groups.as_u32()]
+                };
+                list_memberships.set(words);
                 return Ok(());
             }
             _ => (),
@@ -335,6 +371,23 @@ fn do_netlink_setsockopt<P: SupportedNetlinkProtocol>(
 
             let group_id = drop_membership.get().unwrap();
             inner.drop_groups(GroupIdSet::from_group_id(*group_id)?);
+        }
+        pktinfo @ PktInfo => {
+            options.netlink.set_pktinfo(*pktinfo.get().unwrap());
+        }
+        no_enobufs @ NoEnobufs => {
+            options.netlink.set_no_enobufs(*no_enobufs.get().unwrap());
+        }
+        listen_all @ ListenAllNsid => {
+            options
+                .netlink
+                .set_listen_all_nsid(*listen_all.get().unwrap());
+        }
+        cap_ack @ CapAck => {
+            options.netlink.set_cap_ack(*cap_ack.get().unwrap());
+        }
+        ext_ack @ ExtAck => {
+            options.netlink.set_ext_ack(*ext_ack.get().unwrap());
         }
         strict @ StrictCheck => {
             options.netlink.set_strict_check(*strict.get().unwrap());

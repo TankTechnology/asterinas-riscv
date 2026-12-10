@@ -398,11 +398,16 @@ impl VmMapping {
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
         {
-            return self.handle_page_faults_around(
+            self.handle_page_faults_around(
                 vm_space,
                 page_aligned_addr,
                 page_fault_info.required_perms,
                 rss_delta,
+            )?;
+            return sync_instruction_cache_after_fault(
+                vm_space,
+                page_fault_info.required_perms,
+                self.perms,
             );
         } else if let MappedMemory::Device(ref mapped_obj) = self.mapped_mem {
             let handle = MapHandle {
@@ -416,12 +421,21 @@ impl VmMapping {
             return res;
         }
 
+        if is_write
+            && matches!(&self.mapped_mem, MappedMemory::Anonymous)
+            && !self.perms.contains(VmPerms::EXEC)
+            && self.try_handle_anon_sequential_write_fault(vm_space, page_aligned_addr, rss_delta)
+        {
+            return Ok(());
+        }
+
         self.handle_single_page_fault(
             vm_space,
             page_aligned_addr,
             page_fault_info.required_perms,
             rss_delta,
-        )
+        )?;
+        sync_instruction_cache_after_fault(vm_space, page_fault_info.required_perms, self.perms)
     }
 
     fn readahead_on_fault(&self, vm_space: &VmSpace, page_aligned_addr: Vaddr) -> Result<()> {
@@ -651,6 +665,71 @@ impl VmMapping {
         }
     }
 
+    /// Batches sequential forward write faults on anonymous RW mappings into
+    /// 8-page (32 KiB) segments once the immediately preceding page in the VMA
+    /// is already resident.
+    fn try_handle_anon_sequential_write_fault(
+        &self,
+        vm_space: &VmSpace,
+        page_aligned_addr: Vaddr,
+        rss_delta: &mut RssDelta,
+    ) -> bool {
+        const ANON_WRITE_BATCH_PAGES: usize = 8;
+
+        let map_end = self.map_to_addr + self.map_size.get();
+        if self.map_size.get() < ANON_WRITE_BATCH_PAGES * PAGE_SIZE
+            || page_aligned_addr <= self.map_to_addr
+            || page_aligned_addr + 2 * PAGE_SIZE > map_end
+        {
+            return false;
+        }
+
+        let prev_addr = page_aligned_addr - PAGE_SIZE;
+        let end_addr = min(
+            page_aligned_addr + ANON_WRITE_BATCH_PAGES * PAGE_SIZE,
+            map_end,
+        );
+        let preempt_guard = disable_preempt();
+        let Ok(mut cursor) = vm_space.cursor_mut(&preempt_guard, &(prev_addr..end_addr)) else {
+            return false;
+        };
+
+        let Ok((_, Some(VmQueriedItem::MappedRam { .. }))) = cursor.query() else {
+            return false;
+        };
+
+        let mut empty_pages = 0usize;
+        for idx in 0..((end_addr - page_aligned_addr) / PAGE_SIZE) {
+            let probe_addr = page_aligned_addr + idx * PAGE_SIZE;
+            if cursor.jump(probe_addr).is_err() {
+                break;
+            }
+            match cursor.query() {
+                Ok((_, None)) => empty_pages += 1,
+                _ => break,
+            }
+        }
+        if empty_pages < 2 {
+            return false;
+        }
+
+        let Ok(segment) = FrameAllocOptions::new().alloc_segment(empty_pages) else {
+            return false;
+        };
+        if cursor.jump(page_aligned_addr).is_err() {
+            return false;
+        }
+
+        let page_flags = PageFlags::from(self.perms) | PageFlags::ACCESSED | PageFlags::DIRTY;
+        let map_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
+
+        for frame in segment {
+            cursor.map(frame.into(), map_prop);
+        }
+        rss_delta.add(self.rss_type(), empty_pages as isize);
+        true
+    }
+
     /// Handles a page fault and maps additional surrounding pages.
     ///
     /// This function does not guarantee that all surrounding pages are mapped successfully.
@@ -663,7 +742,7 @@ impl VmMapping {
         required_perms: VmPerms,
         rss_delta: &mut RssDelta,
     ) -> Result<()> {
-        const SURROUNDING_PAGE_NUM: usize = 16;
+        const SURROUNDING_PAGE_NUM: usize = 32;
         const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
 
         let vmo = self.vmo().unwrap();
@@ -735,6 +814,22 @@ impl VmMapping {
         drop(preempt_guard);
         self.handle_single_page_fault(vm_space, page_aligned_addr, required_perms, rss_delta)
     }
+}
+
+fn sync_instruction_cache_after_fault(
+    vm_space: &VmSpace,
+    required_perms: VmPerms,
+    mapping_perms: VmPerms,
+) -> Result<()> {
+    #[cfg(target_arch = "riscv64")]
+    if required_perms.contains(VmPerms::EXEC) || mapping_perms.contains(VmPerms::EXEC) {
+        vm_space.flush_icache(false)?;
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = (vm_space, required_perms, mapping_perms);
+
+    Ok(())
 }
 
 /**************************** Transformations ********************************/

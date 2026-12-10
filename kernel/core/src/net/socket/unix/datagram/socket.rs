@@ -219,6 +219,14 @@ impl Socket for UnixDatagramSocket {
                 socket_errors.set(None);
                 return Ok(());
             }
+            socket_domain @ crate::net::socket::options::SockDomain => {
+                socket_domain.set(1); // AF_UNIX
+                return Ok(());
+            }
+            socket_protocol @ crate::net::socket::options::SockProtocol => {
+                socket_protocol.set(0);
+                return Ok(());
+            }
             _ => (),
         });
 
@@ -240,7 +248,7 @@ impl Socket for UnixDatagramSocket {
         }
 
         // TODO: Deal with socket options from other levels
-        warn!("only socket-level options are supported");
+        debug!("only socket-level options are supported");
 
         Err(errno!(ENOPROTOOPT, "the socket option to get is unknown"))
     }
@@ -254,7 +262,7 @@ impl Socket for UnixDatagramSocket {
         {
             Err(err) if err.error() == Errno::ENOPROTOOPT => {
                 // TODO: Deal with socket options from other levels
-                warn!("only socket-level options are supported");
+                debug!("only socket-level options are supported");
                 Err(errno!(ENOPROTOOPT, "the socket option to get is unknown"))
             }
             res => res.map(|_need_iface_poll| ()),

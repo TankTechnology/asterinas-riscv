@@ -610,10 +610,51 @@ impl Vmo {
         }
         let read_end = offset + read_len;
 
+        const STACK_RESIDENT_BATCH: usize = 16;
+
         let range = offset..read_end;
         let mut page_offset = offset % PAGE_SIZE;
+
+        // Leave marked pages to the backend so it can advance the readahead window.
+        let page_idx_range = get_page_idx_range(&range);
+        let mut current_idx = page_idx_range.start;
+        while current_idx < page_idx_range.end {
+            let batch_len = (page_idx_range.end - current_idx).min(STACK_RESIDENT_BATCH);
+            let mut stack_pages: [Option<CachePage>; STACK_RESIDENT_BATCH] = Default::default();
+            let mut resident_count = 0usize;
+            {
+                let guard = disable_preempt();
+                let mut cursor = self.pages.cursor(&guard, current_idx as u64);
+                for slot in stack_pages.iter_mut().take(batch_len) {
+                    let Some(page) = cursor.load() else {
+                        break;
+                    };
+                    if !matches!(page.state(), PageState::UpToDate | PageState::Dirty)
+                        || (readahead.is_some() && page.has_readahead_marker())
+                    {
+                        break;
+                    }
+                    *slot = Some(page.clone());
+                    resident_count += 1;
+                    cursor.next();
+                }
+            }
+            if resident_count == 0 {
+                break;
+            }
+            for page in stack_pages.iter().take(resident_count).flatten() {
+                page.reader().skip(page_offset).read_fallible(writer)?;
+                page_offset = 0;
+            }
+            current_idx += resident_count;
+        }
+        if current_idx >= page_idx_range.end {
+            return Ok(());
+        }
+
+        let range = (current_idx * PAGE_SIZE + page_offset)..read_end;
         let mut page_batch = Vec::with_capacity(min(
-            get_page_idx_range(&range).len(),
+            page_idx_range.end - current_idx,
             Self::PAGE_BATCH_CAPACITY,
         ));
 

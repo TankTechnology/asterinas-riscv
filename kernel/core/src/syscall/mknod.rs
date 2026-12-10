@@ -4,7 +4,7 @@ use super::SyscallReturn;
 use crate::{
     fs::{
         self,
-        file::{InodeMode, InodeType, file_table::RawFileDesc},
+        file::{InodeType, file_table::RawFileDesc},
         vfs::{
             inode::MknodType,
             path::{AT_FDCWD, EmptyPathStr, FsPath},
@@ -23,14 +23,11 @@ pub(super) fn sys_mknodat(
 ) -> Result<SyscallReturn> {
     let path_name = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
     let fs_ref = ctx.thread_local.borrow_fs();
-    let inode_mode = {
-        let mask_mode = mode & !fs_ref.umask().get();
-        InodeMode::from_bits_truncate(mask_mode)
-    };
+    let umask = fs_ref.umask().get();
     let inode_type = InodeType::from_raw_mode(mode)?;
     debug!(
-        "dirfd = {}, path = {:?}, inode_mode = {:?}, inode_type = {:?}, dev = {}",
-        dirfd, path_name, inode_mode, inode_type, dev
+        "dirfd = {}, path = {:?}, raw_mode = {:#o}, inode_type = {:?}, dev = {}",
+        dirfd, path_name, mode, inode_type, dev
     );
 
     let (dir_path, name) = {
@@ -42,6 +39,7 @@ pub(super) fn sys_mknodat(
             .lookup_unresolved_no_follow(&fs_path)?
             .into_parent_and_filename()?
     };
+    let inode_mode = dir_path.effective_child_mode(mode, umask);
 
     match inode_type {
         InodeType::File => {

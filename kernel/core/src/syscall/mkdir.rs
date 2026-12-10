@@ -4,7 +4,7 @@ use super::SyscallReturn;
 use crate::{
     fs,
     fs::{
-        file::{InodeMode, InodeType, file_table::RawFileDesc},
+        file::{InodeType, file_table::RawFileDesc},
         vfs::path::{AT_FDCWD, EmptyPathStr, FsPath},
     },
     prelude::*,
@@ -31,10 +31,7 @@ pub(super) fn sys_mkdirat(
             .into_parent_and_basename()?
     };
 
-    let inode_mode = {
-        let mask_mode = mode & !fs_ref.umask().get();
-        InodeMode::from_bits_truncate(mask_mode)
-    };
+    let inode_mode = dir_path.effective_child_mode(mode, fs_ref.umask().get());
     dir_path.new_child(&name, InodeType::Dir, inode_mode)?;
     fs::vfs::notify::on_mkdir(&dir_path, || name);
     Ok(SyscallReturn::Return(0))

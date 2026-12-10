@@ -23,6 +23,10 @@ mod fs;
 mod kernel;
 mod vm;
 
+pub(in procfs) fn init_in_first_kthread() {
+    vm::dirty_writeback::init_in_first_kthread();
+}
+
 /// Represents the inode at `/proc/sys`.
 pub(in procfs) struct SysDirOps;
 

@@ -15,9 +15,10 @@ use crate::{
     net::socket::{
         netlink::NETLINK_DEFAULT_BUF_SIZE,
         options::{
-            AcceptConn, Broadcast, KeepAlive, Linger, PassCred, PeerCred, PeerGroups, Priority,
-            RecvBuf, RecvBufForce, RecvTimeout, ReuseAddr, ReusePort, SendBuf, SendBufForce,
-            SendTimeout, SocketOption, SocketType, Timestamp,
+            AcceptConn, AttachFilter, Broadcast, DetachFilter, DontRoute, KeepAlive, Linger,
+            OobInline, PassCred, PeerCred, PeerGroups, Priority, RecvBuf, RecvBufForce,
+            RecvTimeout, ReuseAddr, ReusePort, SendBuf, SendBufForce, SendTimeout, SocketOption,
+            SocketType, Timestamp, TimestampNs,
             macros::{sock_option_mut, sock_option_ref},
         },
         unix::{CUserCred, UNIX_DATAGRAM_DEFAULT_BUF_SIZE, UNIX_STREAM_DEFAULT_BUF_SIZE},
@@ -33,28 +34,36 @@ use crate::{
 #[set = "pub"]
 pub(crate) struct SocketOptionSet {
     reuse_addr: bool,
+    dont_route: bool,
     broadcast: bool,
     send_buf: u32,
     recv_buf: u32,
     keep_alive: bool,
+    oob_inline: bool,
     priority: i32,
     linger: LingerOption,
     reuse_port: bool,
     pass_cred: bool,
+    timestamp: bool,
+    timestamp_ns: bool,
 }
 
 impl Default for SocketOptionSet {
     fn default() -> Self {
         Self {
             reuse_addr: false,
+            dont_route: false,
             broadcast: false,
             send_buf: MIN_SENDBUF,
             recv_buf: MIN_RECVBUF,
             keep_alive: false,
+            oob_inline: false,
             priority: 0,
             linger: LingerOption::default(),
             reuse_port: false,
             pass_cred: false,
+            timestamp: false,
+            timestamp_ns: false,
         }
     }
 }
@@ -122,6 +131,9 @@ impl SocketOptionSet {
             socket_type @ SocketType => {
                 socket_type.set(socket.socket_type());
             }
+            socket_dont_route @ DontRoute => {
+                socket_dont_route.set(self.dont_route());
+            }
             socket_broadcast @ Broadcast => {
                 let broadcast = self.broadcast();
                 socket_broadcast.set(broadcast);
@@ -137,6 +149,9 @@ impl SocketOptionSet {
             socket_keepalive @ KeepAlive => {
                 let keep_alive = self.keep_alive();
                 socket_keepalive.set(keep_alive);
+            }
+            socket_oob_inline @ OobInline => {
+                socket_oob_inline.set(self.oob_inline());
             }
             socket_priority @ Priority => {
                 let priority = self.priority();
@@ -183,6 +198,12 @@ impl SocketOptionSet {
             _socket_peer_groups @ PeerGroups => {
                 return Err(errno!(ENODATA, "the socket does not have peer groups"));
             }
+            socket_timestamp @ Timestamp => {
+                socket_timestamp.set(self.timestamp());
+            }
+            socket_timestamp_ns @ TimestampNs => {
+                socket_timestamp_ns.set(self.timestamp_ns());
+            }
             _ => return Err(errno!(ENOPROTOOPT, "the socket option to get is unknown")),
         });
         Ok(())
@@ -199,6 +220,9 @@ impl SocketOptionSet {
                 let reuse_addr = socket_reuse_addr.get().unwrap();
                 self.set_reuse_addr(*reuse_addr);
                 socket.set_reuse_addr(*reuse_addr);
+            }
+            socket_dont_route @ DontRoute => {
+                self.set_dont_route(*socket_dont_route.get().unwrap());
             }
             socket_broadcast @ Broadcast => {
                 let broadcast = socket_broadcast.get().unwrap();
@@ -224,6 +248,9 @@ impl SocketOptionSet {
                 let keep_alive = socket_keepalive.get().unwrap();
                 self.set_keep_alive(*keep_alive);
                 return Ok(socket.set_keep_alive(*keep_alive));
+            }
+            socket_oob_inline @ OobInline => {
+                self.set_oob_inline(*socket_oob_inline.get().unwrap());
             }
             socket_priority @ Priority => {
                 let priority = socket_priority.get().unwrap();
@@ -272,12 +299,18 @@ impl SocketOptionSet {
                 }
             }
             socket_timestamp @ Timestamp => {
-                // SO_TIMESTAMP is accepted but currently has no observable
-                // effect: recvmsg() does not attach SCM_TIMESTAMP control
-                // messages. systemd-journald sets this option and falls back
-                // to its own clock when the cmsg is absent; returning
-                // ENOPROTOOPT here aborts it at startup.
-                let _ = socket_timestamp.get().unwrap();
+                let timestamp = socket_timestamp.get().unwrap();
+                self.set_timestamp(*timestamp);
+            }
+            socket_timestamp_ns @ TimestampNs => {
+                let timestamp_ns = socket_timestamp_ns.get().unwrap();
+                self.set_timestamp_ns(*timestamp_ns);
+            }
+            attach_filter @ AttachFilter => {
+                let _ = attach_filter.get();
+            }
+            detach_filter @ DetachFilter => {
+                let _ = detach_filter.get();
             }
             _ =>
                 return Err(errno!(

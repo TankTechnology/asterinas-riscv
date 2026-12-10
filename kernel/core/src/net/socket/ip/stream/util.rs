@@ -11,14 +11,18 @@ use crate::prelude::*;
 pub(super) struct TcpOptionSet {
     no_delay: bool,
     maxseg: u32,
+    cork: bool,
     keep_idle: u32,
     keep_intvl: u32,
     keep_cnt: u8,
     syn_cnt: u8,
     defer_accept: Retrans,
     window_clamp: u32,
+    quickack: bool,
     congestion: CongestionControl,
     user_timeout: u32,
+    fastopen: i32,
+    fastopen_connect: bool,
     receive_inq: bool,
 }
 
@@ -35,14 +39,18 @@ impl TcpOptionSet {
         Self {
             no_delay: false,
             maxseg: DEFAULT_MAXSEG,
+            cork: false,
             keep_idle: DEFAULT_KEEP_IDLE,
             keep_intvl: DEFAULT_KEEP_INTVL,
             keep_cnt: DEFAULT_KEEP_CNT,
             syn_cnt: DEFAULT_SYN_CNT,
             defer_accept: Retrans(0),
             window_clamp: DEFAULT_WINDOW_CLAMP,
+            quickack: true,
             congestion: CongestionControl::Reno,
             user_timeout: 0,
+            fastopen: 0,
+            fastopen_connect: false,
             receive_inq: false,
         }
     }

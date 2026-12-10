@@ -701,6 +701,26 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             }
         }
 
+        if perm.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(granted) = crate::fs::vfs::xattr::check_posix_acl_permission(
+            self,
+            metadata.uid,
+            metadata.gid,
+            creds.fsuid(),
+            creds.fsgid(),
+            |group| creds.has_group_for_fs_access(group),
+            perm,
+        ) {
+            return if granted {
+                Ok(())
+            } else {
+                Err(errno!(EACCES, "POSIX ACL permission check failed"))
+            };
+        }
+
         if metadata.uid == creds.fsuid() {
             if (perm.may_read() && !mode.is_owner_readable())
                 || (perm.may_write() && !mode.is_owner_writable())

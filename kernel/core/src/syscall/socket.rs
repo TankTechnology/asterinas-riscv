@@ -9,7 +9,8 @@ use crate::{
     net::socket::{
         ip::{DatagramSocket, IpAddressFamily, StreamSocket},
         netlink::{
-            NetlinkRouteSocket, NetlinkUeventSocket, StandardNetlinkProtocol, is_valid_protocol,
+            NetlinkGenericSocket, NetlinkRouteSocket, NetlinkUeventSocket, StandardNetlinkProtocol,
+            is_valid_protocol,
         },
         unix::{UnixDatagramSocket, UnixStreamSocket},
         vsock::VsockStreamSocket,
@@ -55,17 +56,22 @@ pub(super) fn sys_socket(
                     };
                     StreamSocket::new(is_nonblocking, family) as Arc<dyn FileLike>
                 }
-                _ => return Err(errno!(EAFNOSUPPORT, "unsupported protocol")),
+                _ => return Err(errno!(EPROTONOSUPPORT, "unsupported protocol")),
             }
         }
-        (CSocketAddrFamily::AF_INET, SockType::SOCK_DGRAM) => {
+        (CSocketAddrFamily::AF_INET | CSocketAddrFamily::AF_INET6, SockType::SOCK_DGRAM) => {
             let protocol = Protocol::try_from(protocol)?;
             debug!("protocol = {:?}", protocol);
             match protocol {
                 Protocol::IPPROTO_IP | Protocol::IPPROTO_UDP => {
-                    DatagramSocket::new(is_nonblocking) as Arc<dyn FileLike>
+                    let family = match domain {
+                        CSocketAddrFamily::AF_INET => IpAddressFamily::IPv4,
+                        CSocketAddrFamily::AF_INET6 => IpAddressFamily::IPv6,
+                        _ => unreachable!(),
+                    };
+                    DatagramSocket::new(is_nonblocking, family) as Arc<dyn FileLike>
                 }
-                _ => return Err(errno!(EAFNOSUPPORT, "unsupported protocol")),
+                _ => return Err(errno!(EPROTONOSUPPORT, "unsupported protocol")),
             }
         }
         (CSocketAddrFamily::AF_NETLINK, SockType::SOCK_RAW | SockType::SOCK_DGRAM) => {
@@ -78,20 +84,23 @@ pub(super) fn sys_socket(
                 Ok(StandardNetlinkProtocol::KOBJECT_UEVENT) => {
                     NetlinkUeventSocket::new(is_nonblocking, sock_type) as Arc<dyn FileLike>
                 }
+                Ok(StandardNetlinkProtocol::GENERIC) => {
+                    NetlinkGenericSocket::new(is_nonblocking, sock_type) as Arc<dyn FileLike>
+                }
                 Ok(_) => {
                     return Err(errno!(
-                        EAFNOSUPPORT,
+                        EPROTONOSUPPORT,
                         "some standard netlink families are not supported yet"
                     ));
                 }
                 Err(_) => {
                     if is_valid_protocol(protocol as u32) {
                         return Err(errno!(
-                            EAFNOSUPPORT,
+                            EPROTONOSUPPORT,
                             "user-provided netlink family is not supported"
                         ));
                     }
-                    return Err(errno!(EAFNOSUPPORT, "invalid netlink family"));
+                    return Err(errno!(EPROTONOSUPPORT, "invalid netlink family"));
                 }
             }
         }

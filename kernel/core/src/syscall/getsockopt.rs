@@ -27,6 +27,9 @@ pub(super) fn sys_getsockopt(
     let optlen = optlen.cast_unsigned();
 
     debug!("level = {level:?}, sockfd = {sockfd}, optname = {optname:?}, optlen = {optlen}");
+    if optval == 0 && optlen > 0 {
+        return Err(errno!(EFAULT, "optval is NULL"));
+    }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, sockfd.try_into()?);

@@ -192,6 +192,14 @@ impl Xattr {
 
     /// Parses a VFS [`XattrName`] into the ext2 `(name_index, name_suffix)` pair.
     fn parse_target_name(name: XattrName) -> Result<(XattrNameIndex, Vec<u8>)> {
+        if name.namespace() == XattrNamespace::System {
+            return match name.full_name() {
+                "system.posix_acl_access" => Ok((XattrNameIndex::PosixAclAccess, Vec::new())),
+                "system.posix_acl_default" => Ok((XattrNameIndex::PosixAclDefault, Vec::new())),
+                _ => Err(errno!(EOPNOTSUPP, "unsupported system extended attribute")),
+            };
+        }
+
         let name_index = XattrNameIndex::from(name.namespace());
         let stripped_name = name_index.strip_prefix(name.full_name())?;
         if stripped_name.len() > u8::MAX as usize {
@@ -199,6 +207,24 @@ impl Xattr {
         }
         Ok((name_index, stripped_name.as_bytes().to_vec()))
     }
+}
+
+/// Validates a Linux `posix_acl_xattr_header` + entries payload.
+///
+/// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/include/uapi/linux/posix_acl_xattr.h>.
+fn validate_posix_acl_value(value: &[u8]) -> Result<()> {
+    const POSIX_ACL_XATTR_VERSION: u32 = 0x0002;
+    const HEADER_LEN: usize = 4;
+    const ENTRY_LEN: usize = 8;
+
+    if value.len() < HEADER_LEN || !(value.len() - HEADER_LEN).is_multiple_of(ENTRY_LEN) {
+        return Err(errno!(EINVAL, "invalid POSIX ACL xattr size"));
+    }
+    let version = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+    if version != POSIX_ACL_XATTR_VERSION {
+        return Err(errno!(EINVAL, "unsupported POSIX ACL xattr version"));
+    }
+    Ok(())
 }
 
 /// Persistent state for an ext2 xattr block.
@@ -243,6 +269,21 @@ impl XattrCache {
         value: Vec<u8>,
         flags: XattrSetFlags,
     ) -> Result<()> {
+        if matches!(
+            target_index,
+            XattrNameIndex::PosixAclAccess | XattrNameIndex::PosixAclDefault
+        ) {
+            if target_index == XattrNameIndex::PosixAclDefault
+                && self.inode()?.inode_type() != InodeType::Dir
+            {
+                return Err(errno!(
+                    EACCES,
+                    "default POSIX ACLs are only allowed on directories"
+                ));
+            }
+            validate_posix_acl_value(&value)?;
+        }
+
         self.load()?;
 
         let (found_idx, insert_at) =
@@ -338,7 +379,7 @@ impl XattrCache {
 
         for entry in &self.entries {
             if namespace == XattrNamespace::User
-                && entry.name_index.namespace() != XattrNamespace::User
+                && entry.name_index.namespace() == XattrNamespace::Trusted
             {
                 continue;
             }
@@ -681,8 +722,8 @@ impl XattrNameIndex {
     pub(super) fn prefix(self) -> &'static str {
         match self {
             Self::User => "user.",
-            Self::PosixAclAccess => "system.posix_acl_access.",
-            Self::PosixAclDefault => "system.posix_acl_default.",
+            Self::PosixAclAccess => "system.posix_acl_access",
+            Self::PosixAclDefault => "system.posix_acl_default",
             Self::Trusted => "trusted.",
             Self::Lustre => "lustre.",
             Self::Security => "security.",

@@ -41,4 +41,5 @@ pub(super) fn init_on_each_cpu() {
 
 pub(super) fn init_in_first_kthread() {
     devtmpfs::init_in_first_kthread();
+    procfs::init_in_first_kthread();
 }
