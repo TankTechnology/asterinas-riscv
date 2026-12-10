@@ -292,7 +292,7 @@ impl TryFrom<&RawInode> for InodeDesc {
     type Error = Error;
     fn try_from(raw: &RawInode) -> Result<Self> {
         if raw.link_count == 0 {
-            return Err(errno!(ESTALE, "inode has been deleted"));
+            return Err(errno!(ESTALE, "inode has been deleted")));
         }
 
         let mode = raw.mode;
@@ -311,10 +311,10 @@ impl TryFrom<&RawInode> for InodeDesc {
 
         // Linux stores the nul byte in symlink, so the maximum size is `BLOCK_SIZE - 1`.
         if type_ == InodeType::SymLink && size >= BLOCK_SIZE as u64 {
-            return Err(errno!(EUCLEAN, "corrupted symlink on disk"));
+            return Err(errno!(EUCLEAN, "corrupted symlink on disk")));
         }
         if size > i64::MAX as u64 {
-            return Err(errno!(EUCLEAN, "corrupted inode on disk"));
+            return Err(errno!(EUCLEAN, "corrupted inode on disk")));
         }
 
         let flags =
@@ -473,7 +473,7 @@ impl InodeInner {
             block_manager,
         } = &mut self.payload
         else {
-            return Err(errno!(EINVAL, "inode has no data page cache"));
+            return Err(errno!(EINVAL, "inode has no data page cache")));
         };
         page_cache.resize(new_size_bytes, old_size_bytes)?;
         // Reset the npages to let the `PageCacheBackend` know the size of page cache.
@@ -595,15 +595,21 @@ impl InodePayload {
     fn new(inode_desc: &Dirty<InodeDesc>, fs: Weak<Ext2>) -> Self {
         let raw_block_ptrs = RawBlockPtrs::new(inode_desc.sector_count, inode_desc.block_ptrs);
         match inode_desc.type_ {
-            InodeType::File | InodeType::Dir => {
-                Self::new_data_backed(inode_desc.size as usize, raw_block_ptrs, fs)
-            }
+            InodeType::File | InodeType::Dir => Self::new_data_backed(
+                inode_desc.size as usize,
+                raw_block_ptrs,
+                fs,
+                inode_desc.flags.contains(FileFlags::EXTENTS),
+            ),
             InodeType::SymLink if Self::is_fast_symlink(inode_desc) => Self::FastSymlink {
                 target: FastSymlinkTarget::new(inode_desc.block_ptrs),
             },
-            InodeType::SymLink => {
-                Self::new_data_backed(inode_desc.size as usize, raw_block_ptrs, fs)
-            }
+            InodeType::SymLink => Self::new_data_backed(
+                inode_desc.size as usize,
+                raw_block_ptrs,
+                fs,
+                inode_desc.flags.contains(FileFlags::EXTENTS),
+            ),
             InodeType::CharDevice | InodeType::BlockDevice => Self::Device {
                 device_id: raw_block_ptrs.read_device_id(),
             },
@@ -611,10 +617,15 @@ impl InodePayload {
         }
     }
 
-    fn new_data_backed(size: usize, raw_block_ptrs: RawBlockPtrs, fs: Weak<Ext2>) -> Self {
+    fn new_data_backed(
+        size: usize,
+        raw_block_ptrs: RawBlockPtrs,
+        fs: Weak<Ext2>,
+        has_extents: bool,
+    ) -> Self {
         let page_cache_size = size.align_up(PAGE_SIZE);
         let page_count = page_cache_size / PAGE_SIZE;
-        let block_ptr_tree = BlockPtrTree::new(raw_block_ptrs, fs.clone());
+        let block_ptr_tree = BlockPtrTree::new(raw_block_ptrs, fs.clone(), has_extents);
         let block_manager = Arc::new(InodeBlockManager::new(
             block_ptr_tree,
             fs.clone(),
@@ -714,6 +725,8 @@ bitflags! {
         const DIR_SYNC     = 1 << 16;
         /// Top of directory hierarchies.
         const TOP_DIR      = 1 << 17;
+        /// Inode data is stored in an ext4 extent tree.
+        const EXTENTS      = 1 << 19;
         /// Reserved for the ext2 library.
         const RESERVED     = 1 << 31;
     }

@@ -76,17 +76,17 @@ impl Inode {
         let mut guards = MultiInodeInnerGuards::lock(&lock_targets);
         let child_inner = guards.inner_mut(child.ino());
         if child_inner.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR));
+            return Err(errno!(ENOTDIR)));
         }
         if !child_inner.empty_dir(child.ino()) {
-            return Err(errno!(ENOTEMPTY));
+            return Err(errno!(ENOTEMPTY)));
         }
 
         child_inner.set_ctime(utils::now());
         child_inner.dec_link_count(2);
 
         if child_inner.link_count() == 0 {
-            child_inner.write_back_inode_desc(&fs, child.ino())?;
+            child_inner.stage_inode_desc(&fs, child.ino())?;
             let _ = fs.remove_inode(child.ino());
         }
 
@@ -98,6 +98,7 @@ impl Inode {
         parent_inner.delete_entry(&entry_info)?;
         parent_inner.dec_link_count(1);
         parent_inner.set_mtime_ctime(utils::now());
+        parent_inner.stage_directory_blocks(&fs)?;
 
         Ok(())
     }
@@ -112,7 +113,7 @@ impl Inode {
         perm: FilePerm,
     ) -> Result<Arc<Inode>> {
         if matches!(type_, InodeType::Unknown | InodeType::SymLink) {
-            return Err(errno!(EINVAL));
+            return Err(errno!(EINVAL)));
         }
 
         self.create_initialized_child(name, type_, perm, |fs, child| {
@@ -168,6 +169,10 @@ impl Inode {
             parent_inner.inc_link_count(1);
         }
         parent_inner.set_mtime_ctime(utils::now());
+        parent_inner.stage_directory_blocks(&fs)?;
+        if type_ == InodeType::Dir {
+            child.inner.write().stage_directory_blocks(&fs)?;
+        }
         fs.insert_inode(child.clone());
         Ok(child)
     }
@@ -194,6 +199,7 @@ impl Inode {
         };
         dir_inner.add_entry(&slot, name, old.ino, dir_entry_file_type)?;
         dir_inner.set_mtime_ctime(utils::now());
+        dir_inner.stage_directory_blocks(&fs)?;
 
         let old_inner = guards.inner_mut(old.ino());
         old_inner.set_ctime(utils::now());
@@ -214,7 +220,7 @@ impl Inode {
 
         let child_inner = guards.inner_mut(child.ino());
         if child_inner.inode_type() == InodeType::Dir {
-            return Err(errno!(EISDIR));
+            return Err(errno!(EISDIR)));
         }
 
         let parent_inner = guards.inner_mut(self.ino());
@@ -224,13 +230,14 @@ impl Inode {
 
         parent_inner.delete_entry(&entry_info)?;
         parent_inner.set_mtime_ctime(utils::now());
+        parent_inner.stage_directory_blocks(&fs)?;
 
         // Update timestamps before dropping the target link count.
         let child_inner = guards.inner_mut(child.ino());
         child_inner.set_ctime(utils::now());
         child_inner.dec_link_count(1);
         if child_inner.link_count() == 0 {
-            child_inner.write_back_inode_desc(&fs, child.ino())?;
+            child_inner.stage_inode_desc(&fs, child.ino())?;
             let _ = fs.remove_inode(child.ino());
         }
         Ok(())
@@ -245,6 +252,15 @@ impl Inode {
         new_name: &str,
         replaced_inode: Option<&Inode>,
     ) -> Result<()> {
+        if self.ino == new_dir_inode.ino && old_name == new_name {
+            return Ok(());
+        }
+        // Renaming one hard link over another link to the same inode is a
+        // no-op and must keep both directory entries intact.
+        if replaced_inode.is_some_and(|replaced| replaced.ino() == old_inode.ino()) {
+            return Ok(());
+        }
+
         // The `DirDentry.children` lock in the VFS layer keeps the parent
         // directory entry stable during this operation, so we only need to
         // lock all related inodes in order, without rechecking the lookup
@@ -287,7 +303,7 @@ impl Inode {
             let old_inner = guards.inner(old_inode.ino());
             let parent_ino = old_inner.find_entry_info("..")?.ino;
             if parent_ino != self.ino {
-                return Err(errno!(EIO, "dotdot entry inconsistent with source dir"));
+                return Err(errno!(EIO, "dotdot entry inconsistent with source dir")));
             }
         }
 
@@ -296,15 +312,15 @@ impl Inode {
             let replaced_is_dir = replaced.type_ == InodeType::Dir;
             let old_is_dir = old_inode.type_ == InodeType::Dir;
             if old_is_dir && !replaced_is_dir {
-                return Err(errno!(ENOTDIR));
+                return Err(errno!(ENOTDIR)));
             }
             if !old_is_dir && replaced_is_dir {
-                return Err(errno!(EISDIR));
+                return Err(errno!(EISDIR)));
             }
             if replaced_is_dir {
                 let replaced_inner = guards.inner(replaced.ino());
                 if !replaced_inner.empty_dir(replaced.ino()) {
-                    return Err(errno!(ENOTEMPTY));
+                    return Err(errno!(ENOTEMPTY)));
                 }
             }
         }
@@ -374,7 +390,7 @@ impl Inode {
             replaced_inner.dec_link_count(1);
 
             if replaced_inner.link_count() == 0 {
-                replaced_inner.write_back_inode_desc(&fs, replaced.ino())?;
+                replaced_inner.stage_inode_desc(&fs, replaced.ino())?;
                 let _ = fs.remove_inode(replaced.ino());
             }
         }
@@ -394,11 +410,46 @@ impl Inode {
             old_inner.set_ctime(utils::now());
         }
 
+        guards.inner_mut(self.ino).stage_directory_blocks(&fs)?;
+        if new_dir_inode.ino != self.ino {
+            guards
+                .inner_mut(new_dir_inode.ino)
+                .stage_directory_blocks(&fs)?;
+        }
+        if old_is_dir {
+            guards
+                .inner_mut(old_inode.ino)
+                .stage_directory_blocks(&fs)?;
+        }
+
         Ok(())
     }
 }
 
 impl InodeInner {
+    /// Stages directory data blocks into the metadata journal.
+    fn stage_directory_blocks(&self, fs: &Ext2) -> Result<()> {
+        if self.inode_type() != InodeType::Dir || !fs.has_journal() {
+            return Ok(());
+        }
+        let block_manager = self.block_manager()?;
+        let block_count = self.file_size().div_ceil(BLOCK_SIZE);
+        for logical_block in 0..block_count {
+            let Some(bid) =
+                block_manager.lookup_block(logical_block.try_into().map_err(|_| {
+                    errno!(EIO, "directory block index overflow")
+                })?)?
+            else {
+                continue;
+            };
+            let mut payload = vec![0u8; BLOCK_SIZE];
+            self.page_cache()
+                .read_bytes(logical_block * BLOCK_SIZE, &mut payload)?;
+            fs.stage_metadata_block(bid, &payload);
+        }
+        Ok(())
+    }
+
     /// Initializes an empty directory with `.` and `..` entries.
     fn make_empty(&mut self, fs: &Ext2, ino: Ext2Ino, parent_ino: Ext2Ino) -> Result<()> {
         // Allocate one block for the directory.
@@ -506,7 +557,7 @@ impl InodeInner {
     /// Reads directory entries starting at byte offset and feeds visitor.
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR));
+            return Err(errno!(ENOTDIR)));
         }
 
         let size = self.file_size();
@@ -573,7 +624,7 @@ impl InodeInner {
     /// returned slot may be a deleted entry or the spare tail of a live entry.
     fn find_dir_slot(&self, name_len: usize) -> Result<Option<DirSlotInfo>> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR));
+            return Err(errno!(ENOTDIR)));
         }
 
         let new_rec_len = DirEntryHeader::min_rec_len(name_len) as usize;
@@ -670,7 +721,7 @@ impl InodeInner {
     /// Locate a target entry by name for delete/set_entry_target operations.
     fn find_entry_info(&self, name: &str) -> Result<DirEntryInfo> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR));
+            return Err(errno!(ENOTDIR)));
         }
 
         let file_size = self.file_size();
@@ -833,5 +884,30 @@ mod test {
             f.ext2.super_block().free_blocks_count(),
             free_blocks_before + 1
         );
+    }
+
+    #[ktest]
+    fn rename_two_hardlinks_to_same_inode_is_noop() {
+        let (f, root) = default_fixture();
+        let source = create_file(&root, "source");
+        root.link(source.as_ref(), "target").unwrap();
+        assert_eq!(source.link_count(), 2);
+
+        root.rename(
+            "source",
+            source.as_ref(),
+            &root,
+            "target",
+            Some(source.as_ref()),
+        )
+        .unwrap();
+
+        assert_eq!(root.lookup("source").unwrap().ino(), source.ino());
+        assert_eq!(root.lookup("target").unwrap().ino(), source.ino());
+        assert_eq!(source.link_count(), 2);
+
+        f.ext2.sync_all().unwrap();
+        let raw = read_raw_inode_from_disk(&f, source.ino());
+        assert_eq!(raw.link_count, 2);
     }
 }

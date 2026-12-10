@@ -22,13 +22,16 @@ use crate::{
 
 impl FileSystem for Ext2 {
     fn name(&self) -> &'static str {
-        "ext2"
+        if self.is_ext4() { "ext4" } else { "ext2" }
     }
 
     fn sync(&self) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
         self.sync_all()?;
         if self.block_device().sync()? != BioStatus::Complete {
-            return Err(errno!(EIO, "failed to flush block device"));
+            return Err(errno!(EIO, "failed to flush block device")));
         }
         Ok(())
     }
@@ -46,7 +49,10 @@ impl FileSystem for Ext2 {
         let blocks = if self.uses_minix_df() {
             sb.total_blocks()
         } else {
-            sb.total_blocks().saturating_sub(sb.total_metadata_blocks())
+            let overhead = sb
+                .total_metadata_blocks()
+                .saturating_add(self.journal_blocks());
+            sb.total_blocks().saturating_sub(overhead)
         };
         SuperBlock {
             magic: MAGIC_NUM as u64,
@@ -75,9 +81,7 @@ impl FileSystem for Ext2 {
     }
 
     fn set_fs_flags(&self, flags: FsFlags, _data: Option<&str>, _ctx: &Context) -> Result<()> {
-        self.set_fs_flags(flags);
-        warn!("ext2-specific handling for filesystem flags is not implemented");
-        Ok(())
+        self.set_fs_flags(flags)
     }
 
     fn fs_event_subscriber_stats(&self) -> &FsEventSubscriberStats {

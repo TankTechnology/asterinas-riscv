@@ -107,6 +107,8 @@ pub(super) struct SuperBlock {
     block_group_idx: usize,
     /// Compatible feature set.
     feature_compat: FeatureCompatSet,
+    /// On-disk group descriptor size (32 or 64 bytes for ext4 64-bit mode).
+    group_desc_size: usize,
     /// Incompatible feature set.
     feature_incompat: FeatureInCompatSet,
     /// Read-only-compatible feature set.
@@ -123,11 +125,12 @@ pub(super) struct SuperBlock {
     prealloc_file_blocks: u8,
     /// Number of blocks to preallocate for directories.
     prealloc_dir_blocks: u8,
+    /// Blocks per group reserved for online growth of the group descriptor table.
+    reserved_gdt_blocks: u16,
     //
     // These fields are reserved and currently serve no purpose.
     min_rev_level: u16,
     algorithm_usage_bitmap: u32,
-    padding1: u16,
     journal_uuid: [u8; 16],
     journal_ino: u32,
     journal_dev: u32,
@@ -141,19 +144,18 @@ pub(super) struct SuperBlock {
     reserved: Reserved,
 }
 
-impl TryFrom<RawSuperBlock> for SuperBlock {
-    type Error = Error;
-
-    fn try_from(sb: RawSuperBlock) -> Result<Self> {
+impl SuperBlock {
+    /// Parses a superblock, optionally accepting ext3/ext4 journal features.
+    pub(super) fn try_from_with_journal(sb: RawSuperBlock, allow_journal: bool) -> Result<Self> {
         if sb.magic != MAGIC_NUM {
-            return Err(errno!(EINVAL, "bad ext2 magic number"));
+            return Err(errno!(EINVAL, "bad ext2 magic number")));
         }
 
         if sb.log_block_size != 2 {
-            return Err(errno!(EINVAL, "unsupported block size"));
+            return Err(errno!(EINVAL, "unsupported block size")));
         }
         if sb.log_frag_size != sb.log_block_size {
-            return Err(errno!(EINVAL, "invalid fragment size"));
+            return Err(errno!(EINVAL, "invalid fragment size")));
         }
 
         let block_size = BLOCK_SIZE;
@@ -165,13 +167,13 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
         let errors_behavior = ErrorsBehavior::try_from(sb.errors)
             .map_err(|_| errno!(EINVAL, "invalid errors behavior"))?;
         if errors_behavior != ErrorsBehavior::Continue {
-            return Err(errno!(EINVAL, "unsupported errors behavior"));
+            return Err(errno!(EINVAL, "unsupported errors behavior")));
         }
 
         let creator_os =
             OsId::try_from(sb.creator_os).map_err(|_| errno!(EINVAL, "invalid creator os"))?;
         if creator_os != OsId::Linux {
-            return Err(errno!(EINVAL, "not supported os id"));
+            return Err(errno!(EINVAL, "not supported os id")));
         }
 
         let rev_level = RevLevel::try_from(sb.rev_level)
@@ -181,13 +183,13 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             RevLevel::Dynamic => {
                 let inode_size = sb.inode_size as usize;
                 if inode_size < 128 {
-                    return Err(errno!(EINVAL, "inode size is too small"));
+                    return Err(errno!(EINVAL, "inode size is too small")));
                 }
                 if inode_size > BLOCK_SIZE {
-                    return Err(errno!(EINVAL, "inode size is too large"));
+                    return Err(errno!(EINVAL, "inode size is too large")));
                 }
                 if !inode_size.is_power_of_two() {
-                    return Err(errno!(EINVAL, "inode size is not power of two"));
+                    return Err(errno!(EINVAL, "inode size is not power of two")));
                 }
                 (sb.first_ino, inode_size)
             }
@@ -196,31 +198,31 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
         let nr_inodes_per_group = sb.inodes_per_group;
         let nr_blocks_per_group = sb.blocks_per_group;
         if nr_inodes_per_group == 0 || nr_blocks_per_group == 0 {
-            return Err(errno!(EINVAL, "invalid group sizes"));
+            return Err(errno!(EINVAL, "invalid group sizes")));
         }
 
         let inodes_per_block = (block_size / inode_size) as u32;
         if nr_inodes_per_group < inodes_per_block {
-            return Err(errno!(EINVAL, "inodes per group is too small"));
+            return Err(errno!(EINVAL, "inodes per group is too small")));
         }
 
         let max_bits_per_group = (block_size as u32) * 8;
         if nr_inodes_per_group > max_bits_per_group {
-            return Err(errno!(EINVAL, "inodes per group is too large"));
+            return Err(errno!(EINVAL, "inodes per group is too large")));
         }
         if nr_blocks_per_group > max_bits_per_group {
-            return Err(errno!(EINVAL, "blocks per group is too large"));
+            return Err(errno!(EINVAL, "blocks per group is too large")));
         }
 
         let nr_inode_table_blocks_per_group = nr_inodes_per_group / inodes_per_block;
         if nr_blocks_per_group <= nr_inode_table_blocks_per_group + 3 {
-            return Err(errno!(EINVAL, "blocks per group is too small"));
+            return Err(errno!(EINVAL, "blocks per group is too small")));
         }
 
         let blocks_count = sb.blocks_count as u64;
         let first_data_block = sb.first_data_block as u64;
         if blocks_count <= first_data_block + 1 {
-            return Err(errno!(EINVAL, "invalid blocks count"));
+            return Err(errno!(EINVAL, "invalid blocks count")));
         }
         let blocks_after_first_data = blocks_count - first_data_block - 1;
         let nr_block_groups = (blocks_after_first_data / nr_blocks_per_group as u64) + 1;
@@ -231,28 +233,60 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
         let min_inodes = (nr_block_groups - 1) * (nr_inodes_per_group as u64);
         let inodes_count = sb.inodes_count as u64;
         if inodes_count <= min_inodes || inodes_count > max_inodes {
-            return Err(errno!(EINVAL, "invalid inodes count"));
+            return Err(errno!(EINVAL, "invalid inodes count")));
         }
         if sb.free_blocks_count > sb.blocks_count {
-            return Err(errno!(EINVAL, "free blocks count exceeds blocks count"));
+            return Err(errno!(EINVAL, "free blocks count exceeds blocks count")));
         }
         if sb.free_inodes_count > sb.inodes_count {
-            return Err(errno!(EINVAL, "free inodes count exceeds inodes count"));
+            return Err(errno!(EINVAL, "free inodes count exceeds inodes count")));
         }
 
         let feature_compat = FeatureCompatSet::from_bits_truncate(sb.feature_compat);
-
-        let allowed_incompat = FeatureInCompatSet::FILETYPE.bits();
-        if (sb.feature_incompat & !allowed_incompat) != 0 {
-            return Err(errno!(EINVAL, "unsupported incompat feature"));
+        if feature_compat.contains(FeatureCompatSet::HAS_JOURNAL) && !allow_journal {
+            return Err(errno!(EINVAL, "ext2 journal replay is unsupported"));
         }
+
         let feature_incompat = FeatureInCompatSet::from_bits_truncate(sb.feature_incompat);
+        let group_desc_size = if feature_incompat.contains(FeatureInCompatSet::BIT64) {
+            let size = usize::from(sb.reserved_word_pad);
+            if size < 64 || size > BLOCK_SIZE || !size.is_power_of_two() {
+                return Err(errno!(EINVAL, "invalid ext4 group descriptor size"));
+            }
+            // These ext4 counters live in the otherwise preserved tail at
+            // offsets 0x150..0x15c. Never truncate them to the low words while
+            // the allocator and block IDs are still 32-bit.
+            let high_counts = (0x150 - 0x108) / size_of::<u32>();
+            if sb.reserved.0[high_counts..high_counts + 3]
+                .iter()
+                .any(|high| *high != 0)
+            {
+                return Err(errno!(EOPNOTSUPP,
+                    "ext4 block counters exceed supported range"
+                ));
+            }
+            size
+        } else {
+            size_of::<RawBlockGroup>()
+        };
+
+        let allowed_incompat = FeatureInCompatSet::FILETYPE.bits()
+            | if allow_journal {
+                FeatureInCompatSet::RECOVER.bits()
+                    | FeatureInCompatSet::EXTENTS.bits()
+                    | FeatureInCompatSet::BIT64.bits()
+            } else {
+                0
+            };
+        if (sb.feature_incompat & !allowed_incompat) != 0 {
+            return Err(errno!(EINVAL, "unsupported incompat feature")));
+        }
 
         let allowed_ro_compat = FeatureRoCompatSet::SPARSE_SUPER.bits()
             | FeatureRoCompatSet::LARGE_FILE.bits()
             | FeatureRoCompatSet::BTREE_DIR.bits();
         if (sb.feature_ro_compat & !allowed_ro_compat) != 0 {
-            return Err(errno!(EINVAL, "unsupported ro-compatible feature"));
+            return Err(errno!(EINVAL, "unsupported ro-compatible feature")));
         }
         let feature_ro_compat = FeatureRoCompatSet::from_bits_truncate(sb.feature_ro_compat);
 
@@ -286,6 +320,7 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             inode_size,
             block_group_idx: sb.block_group_idx as _,
             feature_compat,
+            group_desc_size,
             feature_incompat,
             feature_ro_compat,
             uuid: sb.uuid,
@@ -293,9 +328,9 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             last_mounted_dir: sb.last_mounted_dir,
             prealloc_file_blocks: sb.prealloc_file_blocks,
             prealloc_dir_blocks: sb.prealloc_dir_blocks,
+            reserved_gdt_blocks: sb.reserved_gdt_blocks,
             min_rev_level: sb.min_rev_level,
             algorithm_usage_bitmap: sb.algorithm_usage_bitmap,
-            padding1: sb.padding1,
             journal_uuid: sb.journal_uuid,
             journal_ino: sb.journal_ino,
             journal_dev: sb.journal_dev,
@@ -308,6 +343,14 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             first_meta_bg: sb.first_meta_bg,
             reserved: sb.reserved,
         })
+    }
+}
+
+impl TryFrom<RawSuperBlock> for SuperBlock {
+    type Error = Error;
+
+    fn try_from(sb: RawSuperBlock) -> Result<Self> {
+        Self::try_from_with_journal(sb, false)
     }
 }
 
@@ -461,7 +504,7 @@ impl SuperBlock {
 
     /// Returns the number of group descriptor blocks in each superblock copy.
     pub(super) const fn group_descriptor_blocks_count(&self) -> u32 {
-        let group_desc_bytes = (self.nr_block_groups() as usize) * size_of::<RawBlockGroup>();
+        let group_desc_bytes = (self.nr_block_groups() as usize) * self.group_desc_size();
         group_desc_bytes.div_ceil(self.block_size) as u32
     }
 
@@ -572,7 +615,9 @@ impl SuperBlock {
 
         for group_idx in 0..nr_block_groups {
             if self.has_super_block(group_idx) {
-                overhead = overhead.saturating_add(1 + group_desc_blocks_count);
+                overhead = overhead
+                    .saturating_add(1 + group_desc_blocks_count)
+                    .saturating_add(u32::from(self.reserved_gdt_blocks));
             }
         }
 
@@ -600,8 +645,7 @@ impl SuperBlock {
         sb_bid + (SUPER_BLOCK_SIZE.div_ceil(self.block_size) as u32)
     }
 
-    #[expect(dead_code)]
-    const fn state(&self) -> FsState {
+    pub(super) const fn state(&self) -> FsState {
         self.state
     }
 
@@ -610,14 +654,32 @@ impl SuperBlock {
         self.rev_level
     }
 
-    #[expect(dead_code)]
-    const fn feature_compat(&self) -> FeatureCompatSet {
+    pub(super) const fn feature_compat(&self) -> FeatureCompatSet {
         self.feature_compat
     }
 
-    #[expect(dead_code)]
-    const fn feature_incompat(&self) -> FeatureInCompatSet {
+    pub(super) const fn feature_incompat(&self) -> FeatureInCompatSet {
         self.feature_incompat
+    }
+
+    pub(super) const fn group_desc_size(&self) -> usize {
+        self.group_desc_size
+    }
+
+    pub(super) fn clear_journal_recovery(&mut self) {
+        self.feature_incompat.remove(FeatureInCompatSet::RECOVER);
+    }
+
+    pub(super) fn journal_inode(&self) -> u32 {
+        self.journal_ino
+    }
+
+    pub(super) fn journal_device(&self) -> u32 {
+        self.journal_dev
+    }
+
+    pub(super) const fn journal_uuid(&self) -> [u8; 16] {
+        self.journal_uuid
     }
 
     #[expect(dead_code)]
@@ -629,7 +691,7 @@ impl SuperBlock {
 bitflags! {
     /// Compatible feature set.
     #[derive(Clone, Copy, Debug)]
-    struct FeatureCompatSet: u32 {
+    pub(super) struct FeatureCompatSet: u32 {
         /// Preallocate some number of blocks to a directory when creating a new one.
         const DIR_PREALLOC  = 1 << 0;
         /// AFS server inodes exist.
@@ -648,7 +710,7 @@ bitflags! {
 bitflags! {
     /// Incompatible feature set.
     #[derive(Clone, Copy, Debug)]
-    struct FeatureInCompatSet: u32 {
+    pub(super) struct FeatureInCompatSet: u32 {
         /// Compression is used.
         const COMPRESSION = 1 << 0;
         /// Directory entries contain a type field.
@@ -659,6 +721,10 @@ bitflags! {
         const JOURNAL_DEV = 1 << 3;
         /// Metablock block group.
         const META_BG     = 1 << 4;
+        /// Inodes use ext4 extent trees rather than indirect block pointers.
+        const EXTENTS     = 1 << 6;
+        /// Group descriptors contain high block-number fields.
+        const BIT64       = 1 << 7;
     }
 }
 
@@ -773,7 +839,8 @@ pub(super) struct RawSuperBlock {
     pub algorithm_usage_bitmap: u32,
     pub prealloc_file_blocks: u8,
     pub prealloc_dir_blocks: u8,
-    padding1: u16,
+    /// Blocks per group reserved for online growth of the group descriptor table.
+    pub reserved_gdt_blocks: u16,
     // These fields are for journaling support in Ext3.
     /// UUID of the journal superblock.
     pub journal_uuid: [u8; 16],
@@ -836,7 +903,7 @@ impl From<&SuperBlock> for RawSuperBlock {
             algorithm_usage_bitmap: sb.algorithm_usage_bitmap,
             prealloc_file_blocks: sb.prealloc_file_blocks,
             prealloc_dir_blocks: sb.prealloc_dir_blocks,
-            padding1: sb.padding1,
+            reserved_gdt_blocks: sb.reserved_gdt_blocks,
             journal_uuid: sb.journal_uuid,
             journal_ino: sb.journal_ino,
             journal_dev: sb.journal_dev,
@@ -876,6 +943,46 @@ mod test {
         let sb = SuperBlock::try_from(raw).unwrap();
 
         assert_eq!(sb.max_file_size(), 2_196_873_666_560);
+    }
+
+    #[ktest]
+    fn rejects_journaled_volumes_without_ext4_support() {
+        let mut raw = make_valid_raw_super_block(1);
+        raw.feature_compat |= FeatureCompatSet::HAS_JOURNAL.bits();
+        assert!(SuperBlock::try_from(raw).is_err());
+    }
+
+    #[ktest]
+    fn accepts_ext4_features_only_for_explicit_ext4_mount() {
+        let mut raw = make_valid_raw_super_block(1);
+        raw.feature_compat |= FeatureCompatSet::HAS_JOURNAL.bits();
+        raw.feature_incompat |= FeatureInCompatSet::RECOVER.bits()
+            | FeatureInCompatSet::EXTENTS.bits()
+            | FeatureInCompatSet::BIT64.bits();
+        raw.reserved_word_pad = 64;
+        assert!(SuperBlock::try_from(raw).is_err());
+
+        let sb = SuperBlock::try_from_with_journal(raw, true).unwrap();
+        assert_eq!(sb.group_desc_size(), 64);
+        assert!(sb.feature_compat().contains(FeatureCompatSet::HAS_JOURNAL));
+        assert!(sb.feature_incompat().contains(FeatureInCompatSet::EXTENTS));
+    }
+
+    #[ktest]
+    fn rejects_invalid_or_truncating_64bit_descriptors() {
+        for size in [32, 40, 56, 72, 96] {
+            let mut raw = make_valid_raw_super_block(1);
+            raw.feature_incompat |= FeatureInCompatSet::BIT64.bits();
+            raw.reserved_word_pad = size;
+            assert!(SuperBlock::try_from_with_journal(raw, true).is_err());
+        }
+        for offset in [0x150, 0x154, 0x158] {
+            let mut raw = make_valid_raw_super_block(1);
+            raw.feature_incompat |= FeatureInCompatSet::BIT64.bits();
+            raw.reserved_word_pad = 64;
+            raw.reserved.0[(offset - 0x108) / size_of::<u32>()] = 1;
+            assert!(SuperBlock::try_from_with_journal(raw, true).is_err());
+        }
     }
 
     #[ktest]

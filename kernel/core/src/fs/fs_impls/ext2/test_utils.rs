@@ -85,6 +85,10 @@ impl Ext2MemoryDisk {
         &self.segment
     }
 
+    pub(super) fn set_fail_flush(&self, fail: bool) {
+        self.fail_flush.store(fail, Ordering::Relaxed);
+    }
+
     pub(super) fn write_super_block(&self, raw: &RawSuperBlock) {
         self.segment.write_val(SUPER_BLOCK_OFFSET, raw).unwrap();
     }
@@ -362,7 +366,7 @@ pub(super) fn validate_group0_layout(sb: &SuperBlock, layout: &Group0Layout) -> 
         || !in_range_fn(layout.inode_bitmap_bid)
         || !in_range_fn(layout.inode_table_bid)
     {
-        return Err(errno!(EINVAL, "test layout block out of group range"));
+        return Err(errno!(EINVAL, "test layout block out of group range")));
     }
 
     let inode_table_last = layout
@@ -370,14 +374,14 @@ pub(super) fn validate_group0_layout(sb: &SuperBlock, layout: &Group0Layout) -> 
         .saturating_add(sb.nr_inode_table_blocks_per_group())
         .saturating_sub(1);
     if inode_table_last > last {
-        return Err(errno!(EINVAL, "test layout inode table out of range"));
+        return Err(errno!(EINVAL, "test layout inode table out of range")));
     }
 
     if layout.block_bitmap_bid == layout.inode_bitmap_bid
         || layout.block_bitmap_bid == layout.group_desc_bid
         || layout.inode_bitmap_bid == layout.group_desc_bid
     {
-        return Err(errno!(EINVAL, "test layout metadata blocks overlap"));
+        return Err(errno!(EINVAL, "test layout metadata blocks overlap")));
     }
 
     if layout.block_bitmap_bid >= layout.inode_table_bid
@@ -386,7 +390,7 @@ pub(super) fn validate_group0_layout(sb: &SuperBlock, layout: &Group0Layout) -> 
         return Err(errno!(
             EINVAL,
             "test layout block bitmap overlaps inode table"
-        ));
+        )));
     }
     if layout.inode_bitmap_bid >= layout.inode_table_bid
         && layout.inode_bitmap_bid <= inode_table_last
@@ -394,18 +398,18 @@ pub(super) fn validate_group0_layout(sb: &SuperBlock, layout: &Group0Layout) -> 
         return Err(errno!(
             EINVAL,
             "test layout inode bitmap overlaps inode table"
-        ));
+        )));
     }
     if layout.group_desc_bid >= layout.inode_table_bid && layout.group_desc_bid <= inode_table_last
     {
         return Err(errno!(
             EINVAL,
             "test layout group desc overlaps inode table"
-        ));
+        )));
     }
 
     if layout.first_data_bid <= first {
-        return Err(errno!(EINVAL, "test layout first_data invalid"));
+        return Err(errno!(EINVAL, "test layout first_data invalid")));
     }
 
     Ok(())
@@ -462,6 +466,8 @@ pub(super) enum BlockBitmapInit {
 
 #[derive(Clone)]
 pub(super) enum InodeBitmapInit {
+    /// Leaves every group-0 inode free, including reserved inode IDs.
+    Empty,
     /// Marks only reserved group-0 inodes `[1, first_ino)`.
     ReservedOnly,
     /// Marks reserved group-0 inodes plus explicit extra group-0 inodes.
@@ -494,6 +500,7 @@ impl Ext2Fixture {
 pub(super) struct Ext2FixtureBuilder {
     groups: u32,
     nblocks: usize,
+    total_inodes: Option<u32>,
     sb_free_blocks: Option<u32>,
     sb_free_inodes: Option<u32>,
     group0_free_blocks: Option<u16>,
@@ -510,6 +517,7 @@ impl Ext2FixtureBuilder {
         Self {
             groups,
             nblocks,
+            total_inodes: None,
             sb_free_blocks: None,
             sb_free_inodes: None,
             group0_free_blocks: None,
@@ -520,6 +528,11 @@ impl Ext2FixtureBuilder {
             inode_bitmap: None,
             custom_device: None,
         }
+    }
+
+    pub(super) fn with_total_inodes(mut self, total_inodes: u32) -> Self {
+        self.total_inodes = Some(total_inodes);
+        self
     }
 
     pub(super) fn with_free_blocks(mut self, sb_free_blocks: u32, group0_free_blocks: u16) -> Self {
@@ -551,6 +564,9 @@ impl Ext2FixtureBuilder {
 
     fn prepare(&self) -> Result<PreparedFixture> {
         let mut raw_sb = make_valid_raw_super_block(self.groups);
+        if let Some(total_inodes) = self.total_inodes {
+            raw_sb.inodes_count = total_inodes;
+        }
         if let Some(sb_free_blocks) = self.sb_free_blocks {
             raw_sb.free_blocks_count = sb_free_blocks;
         }
@@ -682,6 +698,7 @@ impl Ext2FixtureBuilder {
         {
             let mut bitmap = [0u8; BLOCK_SIZE];
             match &inode_init {
+                InodeBitmapInit::Empty => {}
                 InodeBitmapInit::ReservedOnly => {
                     for bit in 0..(sb.first_ino() as usize).saturating_sub(1) {
                         set_bit_lsb0(&mut bitmap, bit);
@@ -731,7 +748,7 @@ impl Ext2FixtureBuilder {
         let device: Arc<dyn BlockDevice> = self
             .custom_device
             .unwrap_or_else(|| disk.clone() as Arc<dyn BlockDevice>);
-        let ext2 = Ext2::open(device, FsFlags::empty(), None)?;
+        let ext2 = Ext2::open(device, FsFlags::empty(), None, false)?;
 
         Ok(Ext2Fixture {
             disk,

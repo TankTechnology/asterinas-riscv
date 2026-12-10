@@ -19,7 +19,7 @@ use crate::{
         fs_impls::ext2::{FilePerm, Inode as Ext2Inode},
         utils::DirentVisitor,
         vfs::{
-            file_system::FileSystem,
+            file_system::{FileSystem, FsFlags},
             inode::{
                 Extension, FallocMode, FileOps, Inode, Metadata, MknodType, RenameMode,
                 SymbolicLink,
@@ -253,7 +253,7 @@ impl Inode for Ext2Inode {
         mode: RenameMode,
     ) -> Result<()> {
         if mode == RenameMode::Exchange {
-            return Err(errno!(EINVAL, "RENAME_EXCHANGE is not supported on ext2"));
+            return Err(errno!(EINVAL, "RENAME_EXCHANGE is not supported on ext2")));
         }
 
         let new_dir_inode = new_dir_dentry.inode().downcast_ref::<Ext2Inode>().unwrap();
@@ -277,15 +277,21 @@ impl Inode for Ext2Inode {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
+        let fs = self.fs()?;
+        if fs.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
         match mode {
             SyncMode::Data => self.sync_data()?,
             SyncMode::Full => self.sync_all()?,
         }
-        let fs = self.fs()?;
         let block_group = fs.block_group(self.block_group_idx());
-        block_group.sync_inode_table()?;
+        if !fs.has_journal() {
+            block_group.sync_inode_table()?;
+        }
+        fs.sync_allocation_metadata()?;
         if fs.block_device().sync()? != BioStatus::Complete {
-            return Err(errno!(EIO, "failed to flush block device"));
+            return Err(errno!(EIO, "failed to flush block device")));
         }
         Ok(())
     }

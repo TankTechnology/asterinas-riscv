@@ -36,12 +36,9 @@ use super::{
     fs::Ext2,
     inode::{Inode, InodeDesc, RawInode},
     prelude::*,
-    super_block::SuperBlock,
+    super_block::{FeatureInCompatSet, SuperBlock},
 };
-use crate::{
-    fs::{file::SyncMode, utils::IdBitmap, vfs::inode::Inode as VfsInode},
-    vm::page_cache::{ErrorRecord, PageRun},
-};
+use crate::{fs::utils::IdBitmap, vm::page_cache::{ErrorRecord, PageRun}};
 
 /// Represents one block group in an ext2 filesystem.
 ///
@@ -61,14 +58,20 @@ pub(super) struct BlockGroup {
     last_block: u32,
     /// Cached geometry: inode table blocks per group.
     nr_inode_table_blocks_per_group: u32,
+    /// On-disk group descriptor size.
+    group_desc_size: usize,
     /// Cached geometry: inodes per group.
     nr_inodes_per_group: u32,
+    /// Number of valid inode IDs in this group (the last group can be short).
+    nr_inodes_in_group: u32,
     /// Cached geometry: inode size in bytes.
     inode_size: usize,
     /// Inode table page cache backend.
     _inode_table_backend: Arc<InodeTableBackend>,
     /// Inode table page cache.
     inode_table_cache: PageCache,
+    /// Byte range of the inode table written since the last flush.
+    inode_table_dirty: RwMutex<Option<Range<usize>>>,
     /// Per-group inode cache keyed by group-local inode index.
     ///
     /// Ext2 keeps this cache locally because the VFS layer does not provide
@@ -95,10 +98,11 @@ impl BlockGroup {
         block_device: Arc<dyn BlockDevice>,
         fs_error_record: Arc<ErrorRecord>,
     ) -> Result<Self> {
-        let offset = group_idx * size_of::<RawBlockGroup>();
+        let offset = group_idx * sb.group_desc_size();
         let raw_group = group_descs
             .read_val::<RawBlockGroup>(offset)
             .map_err(|_| errno!(EIO, "failed to read group descriptor"))?;
+        validate_64bit_descriptor(group_descs, offset, sb)?;
         let group_desc = BlockGroupDesc::from(raw_group);
 
         // Cache geometry from `SuperBlock` at load time.
@@ -124,7 +128,7 @@ impl BlockGroup {
             &group_desc,
         )?;
         let inode_bitmap =
-            Self::load_inode_bitmap(block_device.as_ref(), nr_inodes_per_group, &group_desc)?;
+            Self::load_inode_bitmap(block_device.as_ref(), nr_inodes_in_group, &group_desc)?;
 
         group_desc.validate_metadata_blocks(
             &block_bitmap,
@@ -155,10 +159,13 @@ impl BlockGroup {
             first_block: first_block_no,
             last_block: last_block_no,
             nr_inode_table_blocks_per_group,
+            group_desc_size: sb.group_desc_size(),
             nr_inodes_per_group,
+            nr_inodes_in_group,
             inode_size,
             _inode_table_backend: backend,
             inode_table_cache,
+            inode_table_dirty: RwMutex::new(None),
             inode_cache: RwMutex::new(BTreeMap::new()),
         })
     }
@@ -166,6 +173,46 @@ impl BlockGroup {
     /// Returns the block group index.
     pub(super) fn group_idx(&self) -> usize {
         self.group_idx
+    }
+
+    /// Reloads metadata caches after an on-disk journal replay.
+    pub(super) fn refresh_after_recovery(&self, sb: &SuperBlock) -> Result<()> {
+        let descriptor_offset = Bid::new(sb.group_descriptors_bid(0) as u64).to_offset()
+            + self.group_idx * sb.group_desc_size();
+        let raw_group = self
+            .block_device
+            .read_val::<RawBlockGroup>(descriptor_offset)?;
+        validate_64bit_descriptor_from_device(&*self.block_device, descriptor_offset, sb)?;
+        let group_desc = BlockGroupDesc::from(raw_group);
+        let block_bitmap = Self::load_block_bitmap(
+            self.block_device.as_ref(),
+            self.first_block,
+            self.last_block,
+            &group_desc,
+        )?;
+        let nr_inodes_in_group = self.nr_inodes_in_group;
+        let inode_bitmap =
+            Self::load_inode_bitmap(self.block_device.as_ref(), nr_inodes_in_group, &group_desc)?;
+        group_desc
+            .validate_free_counts(self.last_block - self.first_block + 1, nr_inodes_in_group)?;
+        group_desc.validate_metadata_blocks(
+            &block_bitmap,
+            self.first_block,
+            self.last_block,
+            sb.nr_inode_table_blocks_per_group(),
+        )?;
+
+        {
+            let mut metadata = self.metadata.write();
+            metadata.desc = Dirty::new(group_desc);
+            metadata.block_bitmap = Dirty::new(block_bitmap);
+            metadata.inode_bitmap = Dirty::new(inode_bitmap);
+        }
+        self.inode_table_cache
+            .discard_range(0..self.nr_inodes_per_group as usize * self.inode_size)?;
+        self.inode_cache.write().clear();
+        *self.inode_table_dirty.write() = None;
+        Ok(())
     }
 
     /// Returns whether an inode is marked allocated in this group.
@@ -185,7 +232,7 @@ impl BlockGroup {
 
         // Slow path: check allocation bitmap, then load from disk.
         if !self.is_inode_allocated(ino) {
-            return Err(errno!(ENOENT));
+            return Err(errno!(ENOENT)));
         }
 
         // Revalidate under write lock since another thread may have inserted
@@ -215,31 +262,80 @@ impl BlockGroup {
     }
 
     /// Syncs per-group inode state and bitmap metadata.
-    pub(super) fn sync_all(&self, group_descs: &USegment) -> Result<()> {
+    /// Returns whether the group descriptor was staged for device writeback.
+    pub(super) fn sync_all(&self, group_descs: &USegment) -> Result<bool> {
         self.sync_inodes()?;
         self.sync_metadata(group_descs)
+    }
+
+    pub(super) fn sync_inodes_without_table(&self) -> Result<()> {
+        let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
+        for inode in inodes {
+            if inode.has_pending_metadata() {
+                inode.sync_all()?;
+            }
+        }
+        Ok(())
     }
 
     /// Syncs cached inodes.
     fn sync_inodes(&self) -> Result<()> {
         // Clone the `Arc` handles under the read lock, then drop the lock before
-        // calling `sync`. Otherwise `sync` acquires `inner.write()` while
-        // we still hold `inode_cache.read()`, creating a lock-order inversion with
-        // `create`/`unlink`/`rmdir`/`rename` which take `inner.write()` first, then
-        // `inode_cache.write()`.
+        // calling `sync_all()`. Otherwise `sync_all()` acquires `inner.write()`
+        // while we still hold `inode_cache.read()`, creating a lock-order
+        // inversion with `create`/`unlink`/`rmdir`/`rename` which take
+        // `inner.write()` first, then `inode_cache.write()`.
         let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
         for inode in inodes {
-            inode.sync(SyncMode::Full)?;
+            if inode.has_pending_metadata() {
+                inode.sync_all()?;
+            }
         }
         self.sync_inode_table()
     }
 
-    /// Syncs the inode table back to disk.
+    /// Syncs the dirty part of the inode table back to disk.
     pub(super) fn sync_inode_table(&self) -> Result<()> {
-        // TODO: support sync specific inode with inode number.
-        let size = self.nr_inodes_per_group as usize * self.inode_size;
-        let range = 0..size;
-        self.inode_table_cache.flush_range(range)
+        let Some(range) = self.inode_table_dirty.write().take() else {
+            return Ok(());
+        };
+        if let Err(error) = self.inode_table_cache.flush_range(range.clone()) {
+            let mut dirty = self.inode_table_dirty.write();
+            let merged = match dirty.take() {
+                Some(pending) => pending.start.min(range.start)..pending.end.max(range.end),
+                None => range,
+            };
+            *dirty = Some(merged);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn mark_inode_table_dirty(&self, offset: usize, len: usize) {
+        let mut dirty = self.inode_table_dirty.write();
+        let new = offset..offset + len;
+        let merged = match dirty.take() {
+            Some(range) => range.start.min(new.start)..range.end.max(new.end),
+            None => new,
+        };
+        *dirty = Some(merged);
+    }
+
+    /// Reads an inode-table block from the page cache.
+    pub(super) fn read_inode_table_block(
+        &self,
+        block_offset: usize,
+        payload: &mut [u8],
+    ) -> Result<()> {
+        if payload.len() != BLOCK_SIZE {
+            return Err(errno!(EINVAL, "invalid inode-table block size"));
+        }
+        let offset = block_offset
+            .checked_mul(BLOCK_SIZE)
+            .ok_or_else(|| errno!(EOVERFLOW, "inode-table offset overflow"))?;
+        self.inode_table_cache
+            .read_bytes(offset, payload)
+            .map_err(|_| errno!(EIO, "failed to read inode-table cache"))
     }
 
     /// Returns a read guard over the combined group metadata.
@@ -269,6 +365,7 @@ impl BlockGroup {
     }
 
     /// Returns whether the group descriptor has been modified since the last writeback.
+    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(super) fn is_desc_dirty(&self) -> bool {
         self.metadata.read().desc.is_dirty()
     }
@@ -302,7 +399,7 @@ impl BlockGroup {
 
         let Some(range) = allocated_range else {
             if metadata.desc.free_blocks_count > 0 {
-                return Err(errno!(EIO, "block bitmap corruption detected"));
+                return Err(errno!(EIO, "block bitmap corruption detected")));
             }
             return Ok(0..0);
         };
@@ -317,7 +414,7 @@ impl BlockGroup {
             || sb_free_blocks < alloc_count
         {
             metadata.block_bitmap.free_consecutive(range);
-            return Err(errno!(EIO, "block bitmap corruption detected"));
+            return Err(errno!(EIO, "block bitmap corruption detected")));
         }
 
         let alloc_count = alloc_count as u16;
@@ -332,45 +429,53 @@ impl BlockGroup {
     /// Frees a range of blocks within this group.
     ///
     /// Frees a contiguous range of group-relative block bits.
-    /// Returns the number of blocks actually freed.
+    /// All bits and the resulting counter are checked before any bit changes.
     pub(super) fn free_blocks(&self, bit_range: Range<u32>) -> Result<u32> {
-        let start_bit = bit_range.start;
-        let group_count = bit_range.len() as u32;
-        // Validate system zone overlap using filesystem-wide coordinates.
-        let abs_range = (self.first_block + start_bit)..(self.first_block + bit_range.end);
-
         let mut metadata = self.metadata.write();
+        let new_free_count = self.checked_free_block_count(&metadata, &bit_range)?;
+        for block_bit in bit_range.start as u16..bit_range.end as u16 {
+            metadata.block_bitmap.free(block_bit);
+        }
+        metadata.desc.free_blocks_count = new_free_count;
+        Ok(bit_range.len() as u32)
+    }
 
+    /// Checks a range before a filesystem-wide free that spans groups.
+    pub(super) fn validate_free_blocks(&self, bit_range: Range<u32>) -> Result<()> {
+        self.checked_free_block_count(&self.metadata.read(), &bit_range)?;
+        Ok(())
+    }
+
+    fn checked_free_block_count(
+        &self,
+        metadata: &BlockGroupMetadata,
+        bit_range: &Range<u32>,
+    ) -> Result<u16> {
+        let group_size = self.last_block - self.first_block + 1;
+        if bit_range.start >= bit_range.end || bit_range.end > group_size {
+            return Err(errno!(EIO, "freeing blocks outside block group"));
+        }
+        let abs_range = (self.first_block + bit_range.start)..(self.first_block + bit_range.end);
         if self.overlaps_system_zone_with(&metadata.desc, abs_range) {
-            return Err(errno!(EIO, "freeing blocks in system zone"));
+            return Err(errno!(EIO, "freeing blocks in system zone")));
         }
-
-        // Clear bits one by one and count only allocated-to-free transitions.
-        let range_start = start_bit as u16;
-        let range_end = (start_bit + group_count) as u16;
-        let mut actually_freed: u32 = 0;
-        for block_bit in range_start..range_end {
-            if !metadata.block_bitmap.is_allocated(block_bit) {
-                warn!(
-                    "free_blocks: bit already cleared for block {}",
-                    self.first_block + start_bit + (block_bit - range_start) as u32
-                );
-            } else {
-                metadata.block_bitmap.free(block_bit);
-                actually_freed += 1;
-            }
-        }
-
-        // Persistent in-memory bitmap cache; writeback is deferred to sync_metadata.
-
-        let freed_count = actually_freed as u16;
-        metadata.desc.free_blocks_count = metadata
+        let count = bit_range.len() as u16;
+        let new_free_count = metadata
             .desc
             .free_blocks_count
-            .checked_add(freed_count)
+            .checked_add(count)
+            .filter(|&count| count as u32 <= group_size)
             .ok_or_else(|| errno!(EIO, "free block count overflow in group"))?;
-
-        Ok(actually_freed)
+        for bit in bit_range.start as u16..bit_range.end as u16 {
+            if !metadata.block_bitmap.is_allocated(bit) {
+                error!(
+                    "free_blocks: refusing to free already-free block {}",
+                    self.first_block + bit as u32
+                );
+                return Err(errno!(EIO, "freeing an already-free block")));
+            }
+        }
+        Ok(new_free_count)
     }
 
     /// Attempts to allocate one inode within this group.
@@ -381,15 +486,24 @@ impl BlockGroup {
         let mut metadata = self.metadata.write();
 
         if metadata.desc.free_inodes_count == 0 {
+            if !metadata.inode_bitmap.is_full() {
+                return Err(errno!(EIO,
+                    "inode bitmap disagrees with free inode count"
+                ));
+            }
             return Ok(None);
         }
         if inode_type.is_directory() && metadata.desc.used_dirs_count == u16::MAX {
-            return Err(errno!(EIO, "group used directory counter overflow"));
+            return Err(errno!(EIO, "group used directory counter overflow")));
+        }
+        if metadata.inode_bitmap.is_full() {
+            return Err(errno!(EIO, "inode bitmap disagrees with free inode count"));
         }
 
-        let Some(inode_idx) = metadata.inode_bitmap.alloc() else {
-            return Ok(None);
-        };
+        let inode_idx = metadata
+            .inode_bitmap
+            .alloc()
+            .ok_or_else(|| errno!(EIO, "inode bitmap allocation failed"))?;
 
         metadata.desc.free_inodes_count = metadata
             .desc
@@ -405,21 +519,24 @@ impl BlockGroup {
 
     /// Frees one inode within this group.
     ///
-    /// Returns `true` if the allocation state transitioned allocated-to-free,
-    /// `false` if it was already free (logs warning).
+    /// Returns an error if the inode is outside this group or already free.
     pub(super) fn free_inode(&self, ino: Ext2Ino, inode_type: InodeType) -> Result<bool> {
         let inode_idx = self.inode_idx_in_group(ino);
         let mut metadata = self.metadata.write();
 
+        if inode_idx >= self.nr_inodes_in_group as u16 {
+            return Err(errno!(EIO, "inode index outside partial last group"));
+        }
         if !metadata.inode_bitmap.is_allocated(inode_idx) {
-            warn!("free_inode: inode idx {} already freed", inode_idx);
-            return Ok(false);
+            error!("free_inode: refusing to free already-free inode {}", ino);
+            return Err(errno!(EIO, "freeing an already-free inode"));
         }
 
         let free_inodes_count = metadata
             .desc
             .free_inodes_count
             .checked_add(1)
+            .filter(|&count| count as u32 <= self.nr_inodes_in_group)
             .ok_or_else(|| errno!(EIO, "group free inode counter overflow"))?;
         let used_dirs_count = if inode_type.is_directory() {
             Some(
@@ -456,7 +573,16 @@ impl BlockGroup {
         let inode_idx = self.inode_idx_in_group(ino);
         let offset_bytes = (inode_idx as usize) * self.inode_size;
         self.inode_table_cache.write_val(offset_bytes, raw)?;
+        self.mark_inode_table_dirty(offset_bytes, self.inode_size);
         Ok(())
+    }
+
+    pub(super) fn inode_table_bid(&self) -> Ext2Bid {
+        self.metadata.read().desc.inode_table_bid
+    }
+
+    pub(super) fn inode_size(&self) -> usize {
+        self.inode_size
     }
 
     /// Writes dirty bitmaps and stages the group descriptor under a single lock.
@@ -464,7 +590,7 @@ impl BlockGroup {
     /// Dirty bitmaps are written to disk here. If the group descriptor is dirty,
     /// this method updates the caller-provided descriptor table segment; the
     /// caller is responsible for writing that segment to disk.
-    fn sync_metadata(&self, group_descs: &USegment) -> Result<()> {
+    pub(super) fn sync_metadata(&self, group_descs: &USegment) -> Result<bool> {
         let mut metadata = self.metadata.write();
 
         // Sync block bitmap.
@@ -479,7 +605,7 @@ impl BlockGroup {
                 .is_err()
             {
                 // Keep dirty bit set on writeback failure for retry.
-                return Err(errno!(EIO, "failed to write block bitmap"));
+                return Err(errno!(EIO, "failed to write block bitmap")));
             }
             metadata.block_bitmap.clear_dirty();
         }
@@ -496,20 +622,57 @@ impl BlockGroup {
                 .is_err()
             {
                 // Keep dirty bit set on writeback failure for retry.
-                return Err(errno!(EIO, "failed to write inode bitmap"));
+                return Err(errno!(EIO, "failed to write inode bitmap")));
             }
             metadata.inode_bitmap.clear_dirty();
         }
 
         // Sync group descriptor.
-        if metadata.desc.is_dirty() {
+        let desc_dirty = metadata.desc.is_dirty();
+        if desc_dirty {
             let raw_group = RawBlockGroup::from(*metadata.desc);
-            let offset = self.group_idx * size_of::<RawBlockGroup>();
+            let offset = self.group_idx * self.group_desc_size;
             group_descs.write_val(offset, &raw_group)?;
             metadata.desc.clear_dirty();
         }
 
-        Ok(())
+        Ok(desc_dirty)
+    }
+
+    pub(super) fn stage_descriptor(&self, group_descs: &USegment) -> Result<bool> {
+        let mut metadata = self.metadata.write();
+        let desc_dirty = metadata.desc.is_dirty();
+        if desc_dirty {
+            let raw_group = RawBlockGroup::from(*metadata.desc);
+            let offset = self.group_idx * self.group_desc_size;
+            group_descs.write_val(offset, &raw_group)?;
+            metadata.desc.clear_dirty();
+        }
+        Ok(desc_dirty)
+    }
+
+    pub(super) fn allocation_bitmap_snapshots(&self) -> Vec<(Ext2Bid, Vec<u8>)> {
+        let metadata = self.metadata.read();
+        let mut blocks = Vec::with_capacity(2);
+        if metadata.block_bitmap.is_dirty() {
+            blocks.push((
+                metadata.desc.block_bitmap_bid,
+                metadata.block_bitmap.as_bytes().to_vec(),
+            ));
+        }
+        if metadata.inode_bitmap.is_dirty() {
+            blocks.push((
+                metadata.desc.inode_bitmap_bid,
+                metadata.inode_bitmap.as_bytes().to_vec(),
+            ));
+        }
+        blocks
+    }
+
+    pub(super) fn clear_allocation_bitmap_dirty(&self) {
+        let mut metadata = self.metadata.write();
+        metadata.block_bitmap.clear_dirty();
+        metadata.inode_bitmap.clear_dirty();
     }
 
     /// Returns the 0-based group-local inode index.
@@ -536,7 +699,7 @@ impl BlockGroup {
             .read_bytes(Bid::new(bitmap_bid as u64).to_offset(), &mut buf)
             .is_err()
         {
-            return Err(errno!(EIO, "failed to read block bitmap"));
+            return Err(errno!(EIO, "failed to read block bitmap")));
         }
 
         let max_bit = last_block - first_block;
@@ -548,7 +711,7 @@ impl BlockGroup {
     /// Loads the inode bitmap for this group.
     fn load_inode_bitmap(
         block_device: &dyn BlockDevice,
-        nr_inodes_per_group: u32,
+        nr_inodes_in_group: u32,
         desc: &BlockGroupDesc,
     ) -> Result<IdBitmap> {
         let bitmap_bid = desc.inode_bitmap_bid;
@@ -558,10 +721,10 @@ impl BlockGroup {
             .read_bytes(Bid::new(bitmap_bid as u64).to_offset(), &mut buf)
             .is_err()
         {
-            return Err(errno!(EIO, "failed to read inode bitmap"));
+            return Err(errno!(EIO, "failed to read inode bitmap")));
         }
 
-        let capacity = nr_inodes_per_group as usize;
+        let capacity = nr_inodes_in_group as usize;
         debug_assert!(capacity <= IdBitmap::capacity() as usize);
 
         Ok(IdBitmap::from_buf(buf.into_boxed_slice(), capacity as u16))
@@ -658,13 +821,13 @@ impl BlockGroupDesc {
             return Err(errno!(
                 EINVAL,
                 "group free blocks count exceeds group blocks count"
-            ));
+            )));
         }
         if u32::from(self.free_inodes_count) > nr_inodes_in_group {
             return Err(errno!(
                 EINVAL,
                 "group free inodes count exceeds group inodes count"
-            ));
+            )));
         }
 
         Ok(())
@@ -692,28 +855,65 @@ impl BlockGroupDesc {
         };
 
         if !is_valid_fn(self.block_bitmap_bid) {
-            return Err(errno!(EINVAL, "block bitmap block invalid or not marked"));
+            return Err(errno!(EINVAL, "block bitmap block invalid or not marked")));
         }
         if !is_valid_fn(self.inode_bitmap_bid) {
-            return Err(errno!(EINVAL, "inode bitmap block invalid or not marked"));
+            return Err(errno!(EINVAL, "inode bitmap block invalid or not marked")));
         }
 
         if self.inode_table_bid < first_block || self.inode_table_bid - first_block > max_bit {
-            return Err(errno!(EINVAL, "inode table start out of group range"));
+            return Err(errno!(EINVAL, "inode table start out of group range")));
         }
         let table_start_bit = self.inode_table_bid - first_block;
         let table_end_bit = table_start_bit + nr_inode_table_blocks_per_group;
         if table_end_bit - 1 > max_bit {
-            return Err(errno!(EINVAL, "inode table extends beyond group"));
+            return Err(errno!(EINVAL, "inode table extends beyond group")));
         }
         for table_bit in table_start_bit..table_end_bit {
             if !block_bitmap.is_allocated(table_bit as u16) {
-                return Err(errno!(EINVAL, "inode table block not marked in bitmap"));
+                return Err(errno!(EINVAL, "inode table block not marked in bitmap")));
             }
         }
 
         Ok(())
     }
+}
+
+fn validate_64bit_descriptor(group_descs: &USegment, offset: usize, sb: &SuperBlock) -> Result<()> {
+    if !sb.feature_incompat().contains(FeatureInCompatSet::BIT64) {
+        return Ok(());
+    }
+    for field in [0usize, 4, 8] {
+        if group_descs
+            .read_val::<u32>(offset + 32 + field)
+            .map_err(|_| errno!(EIO, "truncated 64-bit group descriptor"))?
+            != 0
+        {
+            return Err(errno!(EOPNOTSUPP,
+                "64-bit ext4 block number exceeds supported range"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_64bit_descriptor_from_device(
+    device: &dyn BlockDevice,
+    offset: usize,
+    sb: &SuperBlock,
+) -> Result<()> {
+    if !sb.feature_incompat().contains(FeatureInCompatSet::BIT64) {
+        return Ok(());
+    }
+    let high = device
+        .read_val::<[u32; 3]>(offset + 32)
+        .map_err(|_| errno!(EIO, "truncated 64-bit group descriptor"))?;
+    if high.iter().any(|value| *value != 0) {
+        return Err(errno!(EOPNOTSUPP,
+            "64-bit ext4 block number exceeds supported range"
+        ));
+    }
+    Ok(())
 }
 
 /// On-disk block group descriptor (32 bytes).
@@ -756,7 +956,7 @@ impl BlockAsPageCacheBackend for InodeTableBackend {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         if self.raw_inodes_size <= idx * BLOCK_SIZE {
-            return Err(errno!(EINVAL, "invalid read size"));
+            return Err(errno!(EINVAL, "invalid read size")));
         }
         let bid = Bid::new(self.inode_table_bid as u64) + idx as u64;
         self.block_device
@@ -766,7 +966,7 @@ impl BlockAsPageCacheBackend for InodeTableBackend {
 
     fn submit_read_page_run(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
         if self.raw_inodes_size < (pages.start_idx() + pages.len()) * BLOCK_SIZE {
-            return Err(errno!(EINVAL, "invalid read size"));
+            return Err(errno!(EINVAL, "invalid read size")));
         }
 
         let start_idx = pages.start_idx();
@@ -784,7 +984,7 @@ impl BlockAsPageCacheBackend for InodeTableBackend {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         if self.raw_inodes_size <= idx * BLOCK_SIZE {
-            return Err(errno!(EINVAL, "invalid write size"));
+            return Err(errno!(EINVAL, "invalid write size")));
         }
         let bid = Bid::new(self.inode_table_bid as u64) + idx as u64;
         self.block_device.write_blocks_async(
@@ -798,7 +998,7 @@ impl BlockAsPageCacheBackend for InodeTableBackend {
 
     fn submit_write_page_run(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
         if self.raw_inodes_size < (pages.start_idx() + pages.len()) * BLOCK_SIZE {
-            return Err(errno!(EINVAL, "invalid write size"));
+            return Err(errno!(EINVAL, "invalid write size")));
         }
 
         let start_idx = pages.start_idx();
@@ -806,5 +1006,43 @@ impl BlockAsPageCacheBackend for InodeTableBackend {
         let len = pages.len();
 
         pages.submit_contiguous_write_pages(self.block_device.as_ref(), bid, len, self, io_batch)
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::*;
+
+    use super::*;
+    use crate::{
+        fs::fs_impls::ext2::test_utils::{Ext2FixtureBuilder, assert_errno},
+        time::clocks,
+    };
+
+    #[ktest]
+    fn partial_last_group_rejects_out_of_range_inode_mutations() {
+        clocks::init_for_ktest();
+        let f = Ext2FixtureBuilder::new(2, 256)
+            .with_total_inodes(1025)
+            .with_free_inodes(1, 0)
+            .build()
+            .unwrap();
+        let group = f.ext2.block_group(1);
+        {
+            let mut metadata = group.metadata.write();
+            assert_eq!(metadata.inode_bitmap.alloc(), Some(0));
+            metadata.desc.free_inodes_count = 0;
+        }
+
+        assert!(group.alloc_ino(InodeType::File).unwrap().is_none());
+        group.metadata.write().desc.free_inodes_count = 1;
+        assert_errno!(group.free_inode(1025, InodeType::File), Errno::EIO);
+        assert!(group.is_inode_allocated(1025));
+        assert_eq!(group.free_inodes_count(), 1);
+        assert_errno!(f.ext2.read_inode(1026), Errno::EIO);
+
+        let mut metadata = group.metadata.write();
+        metadata.desc.clear_dirty();
+        metadata.inode_bitmap.clear_dirty();
     }
 }

@@ -55,7 +55,7 @@ impl Inode {
     /// Reads symbolic link target bytes and decodes them as UTF-8.
     pub(in ext2) fn read_link(&self) -> Result<String> {
         if self.type_ != InodeType::SymLink {
-            return Err(errno!(EINVAL));
+            return Err(errno!(EINVAL)));
         }
 
         let inner = self.inner.read();
@@ -70,7 +70,7 @@ impl Inode {
         perm: FilePerm,
     ) -> Result<Arc<Inode>> {
         if target.len() >= BLOCK_SIZE {
-            return Err(errno!(ENAMETOOLONG));
+            return Err(errno!(ENAMETOOLONG)));
         }
 
         self.create_initialized_child(name, InodeType::SymLink, perm, |fs, child| {
@@ -113,6 +113,7 @@ impl InodeInner {
                     self.file_size(),
                     raw_block_ptrs,
                     Arc::downgrade(fs),
+                    false,
                 );
             }
             self.prepare_write(fs.as_ref(), 0, target_len)?;
