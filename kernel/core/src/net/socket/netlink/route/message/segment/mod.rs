@@ -34,7 +34,7 @@
 pub(super) mod addr;
 mod legacy;
 pub(super) mod link;
-mod route;
+pub(super) mod route;
 
 use addr::AddrSegment;
 use link::LinkSegment;

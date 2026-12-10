@@ -89,7 +89,7 @@ impl BlockPtrTree {
             return extent_tree.lookup_block_range(iblock, max_blocks);
         }
         if max_blocks == 0 {
-            return Err(errno!(EINVAL, "zero block range requested")));
+            return Err(errno!(EINVAL, "zero block range requested"));
         }
 
         let walk = self.walk_at(iblock)?;
@@ -137,7 +137,7 @@ impl BlockPtrTree {
                 .resolve_block_range(&mut self.raw_block_ptrs, fs, iblock, max_blocks);
         }
         if max_blocks == 0 {
-            return Err(errno!(EINVAL, "zero block allocation requested")));
+            return Err(errno!(EINVAL, "zero block allocation requested"));
         }
 
         let walk = self.walk_at(iblock)?;
@@ -504,7 +504,7 @@ impl BlockPtrTree {
         max_blocks: u32,
     ) -> Result<Range<Ext2Bid>> {
         if max_blocks == 0 {
-            return Err(errno!(EINVAL, "zero block range requested")));
+            return Err(errno!(EINVAL, "zero block range requested"));
         }
         // A partial walk means the logical block lands in a hole, so there is
         // no existing physical range to report.
@@ -561,7 +561,7 @@ impl BlockPtrTree {
     /// current leaf without crossing its block-pointer boundary.
     fn planned_allocation(&self, walk: &BlockPointerWalk, max_blocks: u32) -> Result<(u32, u32)> {
         if max_blocks == 0 {
-            return Err(errno!(EINVAL, "zero block allocation requested")));
+            return Err(errno!(EINVAL, "zero block allocation requested"));
         }
 
         // Missing child levels correspond to indirect metadata blocks that
@@ -823,7 +823,7 @@ impl BlockPtrTree {
             if hole_level == 0 {
                 let slot = walk.root_slot() as usize;
                 if self.raw_block_ptrs.block_ptrs[slot] != 0 {
-                    return Err(errno!(EIO, "block pointer changed during allocation")));
+                    return Err(errno!(EIO, "block pointer changed during allocation"));
                 }
                 self.raw_block_ptrs.block_ptrs[slot] = chain_root_bid;
             } else {
@@ -831,7 +831,7 @@ impl BlockPtrTree {
                 let parent_block = indirect_blocks_manager.find_mut(parent_bid)?;
                 let slot = walk.slot_at(hole_level) as usize;
                 if parent_block.read_bid(slot)? != 0 {
-                    return Err(errno!(EIO, "block pointer changed during allocation")));
+                    return Err(errno!(EIO, "block pointer changed during allocation"));
                 }
                 parent_block.write_bid(slot, chain_root_bid)?;
             }

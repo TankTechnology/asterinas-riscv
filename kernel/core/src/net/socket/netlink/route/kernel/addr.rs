@@ -3,7 +3,7 @@
 //! Handle address-related requests.
 
 use alloc::borrow::ToOwned;
-use core::net::IpAddr;
+use core::{net::IpAddr, num::NonZeroU32};
 
 use aster_bigtcp::{iface::InterfaceFlags, wire::IpCidr};
 

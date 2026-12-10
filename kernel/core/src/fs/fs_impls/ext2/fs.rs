@@ -202,7 +202,7 @@ impl Ext2 {
         }
         let block_size = super_block.block_size();
         if block_size != BLOCK_SIZE {
-            return Err(errno!(EINVAL, "currently only 4096-byte block size")));
+            return Err(errno!(EINVAL, "currently only 4096-byte block size"));
         }
 
         let mount_options = Ext2MountOptions::parse(data);
@@ -725,7 +725,7 @@ impl Ext2 {
     /// Reads an inode via per-block-group inode cache.
     pub(super) fn read_inode(&self, ino: Ext2Ino) -> Result<Arc<Inode>> {
         if ino == 0 {
-            return Err(errno!(ENOENT, "inode 0 is not valid in ext2")));
+            return Err(errno!(ENOENT, "inode 0 is not valid in ext2"));
         }
         if ino > self.super_block.read().total_inodes() {
             return Err(errno!(EIO, "inode number outside filesystem"));
@@ -765,7 +765,7 @@ impl Ext2 {
             if (ino != ROOT_INO && ino != journal_ino && ino < sb.first_ino())
                 || ino > sb.total_inodes()
             {
-                return Err(errno!(EINVAL, "inode number out of valid range")));
+                return Err(errno!(EINVAL, "inode number out of valid range"));
             }
         }
 
@@ -812,7 +812,7 @@ impl Ext2 {
     /// Allocates up to `count` contiguous blocks.
     pub(super) fn alloc_blocks(&self, count: u32, goal: Ext2Bid) -> Result<Range<Ext2Bid>> {
         if count == 0 {
-            return Err(errno!(EINVAL, "zero block allocation requested")));
+            return Err(errno!(EINVAL, "zero block allocation requested"));
         }
 
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
@@ -822,7 +822,7 @@ impl Ext2 {
         let first_data_block = sb.first_data_block();
         let nr_blocks_per_group = sb.nr_blocks_per_group();
         if sb.free_blocks_count() == 0 {
-            return Err(errno!(ENOSPC, "no free blocks on device")));
+            return Err(errno!(ENOSPC, "no free blocks on device"));
         }
 
         if !Self::can_alloc(
@@ -834,7 +834,7 @@ impl Ext2 {
             return Err(errno!(
                 ENOSPC,
                 "no free blocks available for unprivileged user"
-            )));
+            ));
         }
 
         let goal_group = if goal > first_data_block {
@@ -868,7 +868,7 @@ impl Ext2 {
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut sb = self.super_block.write();
         if !sb.is_data_block_valid(start, count) {
-            return Err(errno!(EIO, "freeing invalid data block range")));
+            return Err(errno!(EIO, "freeing invalid data block range"));
         }
         let end = start
             .checked_add(count)
@@ -941,7 +941,7 @@ impl Ext2 {
         perm: FilePerm,
     ) -> Result<Arc<Inode>> {
         if inode_type == InodeType::Unknown {
-            return Err(errno!(EINVAL, "cannot create inode with unknown type")));
+            return Err(errno!(EINVAL, "cannot create inode with unknown type"));
         }
 
         let ino = self.alloc_ino(parent_ino, inode_type)?;
@@ -994,7 +994,7 @@ impl Ext2 {
         let total_inodes = sb.total_inodes();
         let first_ino = sb.first_ino();
         if ino < first_ino || ino > total_inodes {
-            return Err(errno!(EIO, "inode number out of valid range for free")));
+            return Err(errno!(EIO, "inode number out of valid range for free"));
         }
         if sb.free_inodes_count() >= total_inodes {
             return Err(errno!(EIO, "free inode count overflow in filesystem"));
@@ -1135,10 +1135,10 @@ impl Ext2 {
         let nr_inodes_per_group = sb.nr_inodes_per_group();
         let total_inodes = sb.total_inodes();
         if parent_ino < ROOT_INO || parent_ino > total_inodes {
-            return Err(errno!(EIO, "parent inode number out of range")));
+            return Err(errno!(EIO, "parent inode number out of range"));
         }
         if sb.free_inodes_count() == 0 {
-            return Err(errno!(ENOSPC, "no free inodes on device")));
+            return Err(errno!(ENOSPC, "no free inodes on device"));
         }
 
         let parent_group_idx = ((parent_ino - 1) / nr_inodes_per_group) as usize;
@@ -1152,7 +1152,7 @@ impl Ext2 {
             let ino = (group_idx as u32) * nr_inodes_per_group + inode_idx + 1;
             if ino < sb.first_ino() || ino > total_inodes {
                 let _ = group.free_inode(ino, inode_type);
-                return Err(errno!(EIO, "allocated inode number out of valid range")));
+                return Err(errno!(EIO, "allocated inode number out of valid range"));
             }
             sb.dec_free_inodes()?;
 

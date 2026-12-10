@@ -160,7 +160,7 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         if idx >= self.npages.load(Ordering::Acquire) {
-            return Err(errno!(EINVAL, "invalid read size")));
+            return Err(errno!(EINVAL, "invalid read size"));
         }
         let iblock = idx as Iblock;
         match self.lookup_block(iblock)? {
@@ -180,7 +180,7 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
         let start_idx = pages.start_idx();
         let end_idx = start_idx + pages.len();
         if end_idx > self.npages.load(Ordering::Acquire) {
-            return Err(errno!(EINVAL, "invalid read size")));
+            return Err(errno!(EINVAL, "invalid read size"));
         }
 
         let iblock_range = start_idx as Iblock..end_idx as Iblock;
@@ -219,7 +219,7 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
         io_batch: &mut IoBatch,
     ) -> Result<()> {
         if idx >= self.npages.load(Ordering::Acquire) {
-            return Err(errno!(EINVAL, "invalid write size")));
+            return Err(errno!(EINVAL, "invalid write size"));
         }
         let iblock = idx as Iblock;
         let fs = self.fs()?;
@@ -249,7 +249,7 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
         let start_idx = pages.start_idx();
         let end_idx = start_idx + pages.len();
         if end_idx > self.npages.load(Ordering::Acquire) {
-            return Err(errno!(EINVAL, "invalid write size")));
+            return Err(errno!(EINVAL, "invalid write size"));
         }
         self.allocate_range_blocks(start_idx, end_idx)?;
         let iblock_range = start_idx as Iblock..end_idx as Iblock;
@@ -269,7 +269,7 @@ impl BlockAsPageCacheBackend for InodeBlockManager {
                     )?;
                 }
                 IoRange::Hole(_) => {
-                    return Err(errno!(EIO, "unexpected hole after writeback allocation")));
+                    return Err(errno!(EIO, "unexpected hole after writeback allocation"));
                 }
             }
         }

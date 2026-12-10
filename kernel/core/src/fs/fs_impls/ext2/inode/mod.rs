@@ -292,7 +292,7 @@ impl TryFrom<&RawInode> for InodeDesc {
     type Error = Error;
     fn try_from(raw: &RawInode) -> Result<Self> {
         if raw.link_count == 0 {
-            return Err(errno!(ESTALE, "inode has been deleted")));
+            return Err(errno!(ESTALE, "inode has been deleted"));
         }
 
         let mode = raw.mode;
@@ -311,10 +311,10 @@ impl TryFrom<&RawInode> for InodeDesc {
 
         // Linux stores the nul byte in symlink, so the maximum size is `BLOCK_SIZE - 1`.
         if type_ == InodeType::SymLink && size >= BLOCK_SIZE as u64 {
-            return Err(errno!(EUCLEAN, "corrupted symlink on disk")));
+            return Err(errno!(EUCLEAN, "corrupted symlink on disk"));
         }
         if size > i64::MAX as u64 {
-            return Err(errno!(EUCLEAN, "corrupted inode on disk")));
+            return Err(errno!(EUCLEAN, "corrupted inode on disk"));
         }
 
         let flags =
@@ -473,7 +473,7 @@ impl InodeInner {
             block_manager,
         } = &mut self.payload
         else {
-            return Err(errno!(EINVAL, "inode has no data page cache")));
+            return Err(errno!(EINVAL, "inode has no data page cache"));
         };
         page_cache.resize(new_size_bytes, old_size_bytes)?;
         // Reset the npages to let the `PageCacheBackend` know the size of page cache.

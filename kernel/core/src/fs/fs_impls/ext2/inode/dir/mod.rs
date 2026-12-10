@@ -76,10 +76,10 @@ impl Inode {
         let mut guards = MultiInodeInnerGuards::lock(&lock_targets);
         let child_inner = guards.inner_mut(child.ino());
         if child_inner.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR)));
+            return Err(errno!(ENOTDIR));
         }
         if !child_inner.empty_dir(child.ino()) {
-            return Err(errno!(ENOTEMPTY)));
+            return Err(errno!(ENOTEMPTY));
         }
 
         child_inner.set_ctime(utils::now());
@@ -113,7 +113,7 @@ impl Inode {
         perm: FilePerm,
     ) -> Result<Arc<Inode>> {
         if matches!(type_, InodeType::Unknown | InodeType::SymLink) {
-            return Err(errno!(EINVAL)));
+            return Err(errno!(EINVAL));
         }
 
         self.create_initialized_child(name, type_, perm, |fs, child| {
@@ -220,7 +220,7 @@ impl Inode {
 
         let child_inner = guards.inner_mut(child.ino());
         if child_inner.inode_type() == InodeType::Dir {
-            return Err(errno!(EISDIR)));
+            return Err(errno!(EISDIR));
         }
 
         let parent_inner = guards.inner_mut(self.ino());
@@ -303,7 +303,7 @@ impl Inode {
             let old_inner = guards.inner(old_inode.ino());
             let parent_ino = old_inner.find_entry_info("..")?.ino;
             if parent_ino != self.ino {
-                return Err(errno!(EIO, "dotdot entry inconsistent with source dir")));
+                return Err(errno!(EIO, "dotdot entry inconsistent with source dir"));
             }
         }
 
@@ -312,15 +312,15 @@ impl Inode {
             let replaced_is_dir = replaced.type_ == InodeType::Dir;
             let old_is_dir = old_inode.type_ == InodeType::Dir;
             if old_is_dir && !replaced_is_dir {
-                return Err(errno!(ENOTDIR)));
+                return Err(errno!(ENOTDIR));
             }
             if !old_is_dir && replaced_is_dir {
-                return Err(errno!(EISDIR)));
+                return Err(errno!(EISDIR));
             }
             if replaced_is_dir {
                 let replaced_inner = guards.inner(replaced.ino());
                 if !replaced_inner.empty_dir(replaced.ino()) {
-                    return Err(errno!(ENOTEMPTY)));
+                    return Err(errno!(ENOTEMPTY));
                 }
             }
         }
@@ -557,7 +557,7 @@ impl InodeInner {
     /// Reads directory entries starting at byte offset and feeds visitor.
     fn readdir_at(&self, offset: usize, visitor: &mut dyn DirentVisitor) -> Result<usize> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR)));
+            return Err(errno!(ENOTDIR));
         }
 
         let size = self.file_size();
@@ -624,7 +624,7 @@ impl InodeInner {
     /// returned slot may be a deleted entry or the spare tail of a live entry.
     fn find_dir_slot(&self, name_len: usize) -> Result<Option<DirSlotInfo>> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR)));
+            return Err(errno!(ENOTDIR));
         }
 
         let new_rec_len = DirEntryHeader::min_rec_len(name_len) as usize;
@@ -721,7 +721,7 @@ impl InodeInner {
     /// Locate a target entry by name for delete/set_entry_target operations.
     fn find_entry_info(&self, name: &str) -> Result<DirEntryInfo> {
         if self.inode_type() != InodeType::Dir {
-            return Err(errno!(ENOTDIR)));
+            return Err(errno!(ENOTDIR));
         }
 
         let file_size = self.file_size();

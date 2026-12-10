@@ -144,7 +144,7 @@ impl ProcDirOps for NsDirOps {
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
         if name == "net" {
             if self.dir.thread().is_none() {
-                return_errno_with_message!(Errno::ESRCH, "the thread does not exist");
+                return Err(errno!(ESRCH, "the thread does not exist"));
             }
             return Ok(NetNsSymOps::new_inode(
                 self.dir.clone(),

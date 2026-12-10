@@ -33,14 +33,14 @@ pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
     if body.family != CSocketAddrFamily::AF_UNSPEC as u8
         && body.family != CSocketAddrFamily::AF_INET as u8
     {
-        return Err(errno!(EAFNOSUPPORT, "route family is not supported")));
+        return Err(errno!(EAFNOSUPPORT, "route family is not supported"));
     }
     let requested_table = requested_table(request);
     if requested_table != 0
         && requested_table != MAIN_TABLE as u32
         && requested_table != LOCAL_TABLE as u32
     {
-        return Err(errno!(EOPNOTSUPP, "route table is not supported")));
+        return Err(errno!(EOPNOTSUPP, "route table is not supported"));
     }
     if body.dst_len != 0
         || body.src_len != 0
@@ -49,7 +49,7 @@ pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
             .iter()
             .any(|attr| !matches!(attr, RouteAttr::Table(_)))
     {
-        return Err(errno!(EOPNOTSUPP, "filtered route dumps are not supported")));
+        return Err(errno!(EOPNOTSUPP, "filtered route dumps are not supported"));
     }
 
     let mut response_segments = Vec::new();
@@ -68,15 +68,15 @@ pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
 pub(super) fn do_new_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
     let body = request.body();
     if body.family != CSocketAddrFamily::AF_INET as u8 {
-        return Err(errno!(EAFNOSUPPORT, "route family is not supported")));
+        return Err(errno!(EAFNOSUPPORT, "route family is not supported"));
     }
     if body.dst_len > 32 || body.src_len != 0 || body.tos != 0 {
-        return Err(errno!(EOPNOTSUPP, "route attributes are not supported")));
+        return Err(errno!(EOPNOTSUPP, "route attributes are not supported"));
     }
 
     let table = requested_table(request);
     if table != 0 && table != 253 && table != MAIN_TABLE as u32 && table != LOCAL_TABLE as u32 {
-        return Err(errno!(EOPNOTSUPP, "route table is not supported")));
+        return Err(errno!(EOPNOTSUPP, "route table is not supported"));
     }
     let table = if table == 0 { MAIN_TABLE as u32 } else { table };
 
@@ -96,12 +96,12 @@ pub(super) fn do_new_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
             }
             RouteAttr::PreferredSource(_) => (),
             RouteAttr::Table(_) => (),
-            _ => return Err(errno!(EINVAL, "duplicate route attribute"))),
+            _ => return Err(errno!(EINVAL, "duplicate route attribute")),
         }
     }
 
     if body.dst_len != 0 && destination.is_none() {
-        return Err(errno!(EINVAL, "route destination is missing")));
+        return Err(errno!(EINVAL, "route destination is missing"));
     }
     let destination = destination.unwrap_or([0, 0, 0, 0]);
     let dst = Ipv4Cidr::new(
@@ -146,10 +146,10 @@ pub(super) fn do_new_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
 fn lookup_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
     let body = request.body();
     if body.family != CSocketAddrFamily::AF_INET as u8 {
-        return Err(errno!(EAFNOSUPPORT, "route family is not supported")));
+        return Err(errno!(EAFNOSUPPORT, "route family is not supported"));
     }
     if body.dst_len != 32 || body.src_len != 0 || body.tos != 0 {
-        return Err(errno!(EOPNOTSUPP, "route lookup filter is not supported")));
+        return Err(errno!(EOPNOTSUPP, "route lookup filter is not supported"));
     }
 
     let mut destination = None;
@@ -160,15 +160,15 @@ fn lookup_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
             }
             RouteAttr::Table(table) if *table == 0 || *table == MAIN_TABLE as u32 => (),
             _ => {
-                return Err(errno!(EOPNOTSUPP, "route lookup filter is not supported")));
+                return Err(errno!(EOPNOTSUPP, "route lookup filter is not supported"));
             }
         }
     }
     if body.table != 0 && body.table != MAIN_TABLE {
-        return Err(errno!(EOPNOTSUPP, "route table is not supported")));
+        return Err(errno!(EOPNOTSUPP, "route table is not supported"));
     }
     let Some(destination) = destination else {
-        return Err(errno!(EINVAL, "route lookup destination is missing")));
+        return Err(errno!(EINVAL, "route lookup destination is missing"));
     };
     let target = aster_bigtcp::wire::Ipv4Address::new(
         destination[0],

@@ -314,7 +314,7 @@ pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
         return Err(errno!(
             EADDRNOTAVAIL,
             "the address is not available from the local machine"
-        )));
+        ));
     }
     Ok(iface)
 }

@@ -31,7 +31,7 @@ impl FileSystem for Ext2 {
         }
         self.sync_all()?;
         if self.block_device().sync()? != BioStatus::Complete {
-            return Err(errno!(EIO, "failed to flush block device")));
+            return Err(errno!(EIO, "failed to flush block device"));
         }
         Ok(())
     }

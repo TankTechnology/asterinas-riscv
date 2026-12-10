@@ -46,13 +46,13 @@ impl<A: RouteAddressFamily> RouteManager<A> {
                         }
                     }
                     RuleAction::Unreachable => {
-                        return Err(errno!(ENETUNREACH, "the route rule rejects lookup")));
+                        return Err(errno!(ENETUNREACH, "the route rule rejects lookup"));
                     }
                     RuleAction::Prohibit => {
-                        return Err(errno!(EACCES, "the route rule prohibits lookup")));
+                        return Err(errno!(EACCES, "the route rule prohibits lookup"));
                     }
                     RuleAction::Blackhole => {
-                        return Err(errno!(EINVAL, "the route rule discards lookup")));
+                        return Err(errno!(EINVAL, "the route rule discards lookup"));
                     }
                 }
             }

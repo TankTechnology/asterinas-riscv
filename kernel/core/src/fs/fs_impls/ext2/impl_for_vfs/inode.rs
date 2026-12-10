@@ -253,7 +253,7 @@ impl Inode for Ext2Inode {
         mode: RenameMode,
     ) -> Result<()> {
         if mode == RenameMode::Exchange {
-            return Err(errno!(EINVAL, "RENAME_EXCHANGE is not supported on ext2")));
+            return Err(errno!(EINVAL, "RENAME_EXCHANGE is not supported on ext2"));
         }
 
         let new_dir_inode = new_dir_dentry.inode().downcast_ref::<Ext2Inode>().unwrap();
@@ -291,7 +291,7 @@ impl Inode for Ext2Inode {
         }
         fs.sync_allocation_metadata()?;
         if fs.block_device().sync()? != BioStatus::Complete {
-            return Err(errno!(EIO, "failed to flush block device")));
+            return Err(errno!(EIO, "failed to flush block device"));
         }
         Ok(())
     }

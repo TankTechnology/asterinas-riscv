@@ -359,7 +359,7 @@ impl Inode for RootInode {
             "ptmx" => Err(errno!(EPERM, "the ptmx inode cannot be unlinked")),
             slave => {
                 if self.slaves.read().find_entry_by_name(slave).is_none() {
-                    return Err(errno!(ENOENT, "the slave inode does not exist")));
+                    return Err(errno!(ENOENT, "the slave inode does not exist"));
                 }
                 Err(errno!(EPERM, "the slave inode cannot be unlinked"))
             }

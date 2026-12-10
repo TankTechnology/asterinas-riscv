@@ -42,6 +42,14 @@ impl Class for PlatformClass {
     fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
         &[]
     }
+
+    fn append_uevent_vars(
+        &self,
+        _dev: &ClassDevice<Self>,
+        _vars: &mut aster_device::uevent::UeventVars,
+    ) -> aster_device::common::Result<()> {
+        Ok(())
+    }
 }
 
 /// The `graphics` class, which owns `/sys/class/graphics/fb0`.
@@ -60,6 +68,14 @@ impl Class for GraphicsClass {
 
     fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
         &[]
+    }
+
+    fn append_uevent_vars(
+        &self,
+        _dev: &ClassDevice<Self>,
+        _vars: &mut aster_device::uevent::UeventVars,
+    ) -> aster_device::common::Result<()> {
+        Ok(())
     }
 }
 
