@@ -70,7 +70,8 @@ impl ExtentTree {
                 )? {
                     return Ok(result);
                 }
-                return Err(errno!(EOPNOTSUPP,
+                return Err(errno!(
+                    EOPNOTSUPP,
                     "full multi-level ext4 extent leaf requires tree split"
                 ));
             }
@@ -134,9 +135,7 @@ impl ExtentTree {
             raw.sector_count = raw
                 .sector_count
                 .checked_add((allocated.end - allocated.start) * EXTENT_SECTORS_PER_BLOCK)
-                .ok_or_else(|| {
-                    errno!(EIO, "ext4 inode block count overflow")
-                })?;
+                .ok_or_else(|| errno!(EIO, "ext4 inode block count overflow"))?;
             return Ok(ResolvedBlockRange::NewlyAllocated(allocated));
         }
 
@@ -160,7 +159,8 @@ impl ExtentTree {
                         .checked_add(u32::from(extent.length))
                         .unwrap_or(u32::MAX)
         }) {
-            return Err(errno!(EOPNOTSUPP,
+            return Err(errno!(
+                EOPNOTSUPP,
                 "writing unwritten ext4 extents is unsupported"
             ));
         }
@@ -225,7 +225,8 @@ impl ExtentTree {
         let header = ExtentHeader::from_words(&self.root)?;
         validate_entries(&self.root, header, fs.super_block().total_blocks())?;
         if header.depth > 1 {
-            return Err(errno!(EOPNOTSUPP,
+            return Err(errno!(
+                EOPNOTSUPP,
                 "indexed ext4 extent truncation unsupported"
             ));
         }
@@ -255,9 +256,8 @@ impl ExtentTree {
                     .checked_add(freed_len * EXTENT_SECTORS_PER_BLOCK)
                     .ok_or_else(|| errno!(EIO, "ext4 block count overflow"))?;
                 retained.push(Extent {
-                    length: u16::try_from(retained_len).map_err(|_| {
-                        errno!(EIO, "ext4 extent length overflow")
-                    })?,
+                    length: u16::try_from(retained_len)
+                        .map_err(|_| errno!(EIO, "ext4 extent length overflow"))?,
                     ..extent
                 });
             } else {
@@ -288,9 +288,7 @@ impl ExtentTree {
                 (u64::from(read_half(&self.root, offset + 6)?) << 32)
                     | u64::from(read_word(&self.root, offset + 4)?),
             )
-            .map_err(|_| {
-                errno!(EOPNOTSUPP, "ext4 extent block is too large")
-            })?;
+            .map_err(|_| errno!(EOPNOTSUPP, "ext4 extent block is too large"))?;
             let mut child = self.read_block(child_bid)?;
             let child_header = ExtentHeader::from_words(&child)?;
             if child_header.depth != 0 {
@@ -309,20 +307,17 @@ impl ExtentTree {
                     fs.free_blocks(extent.physical, u32::from(extent.length))?;
                     leaf_freed = leaf_freed
                         .checked_add(u32::from(extent.length))
-                        .ok_or_else(|| {
-                            errno!(EIO, "ext4 block count overflow")
-                        })?;
+                        .ok_or_else(|| errno!(EIO, "ext4 block count overflow"))?;
                 } else if end > keep_blocks {
                     let retained_len = keep_blocks - extent.logical;
                     let freed_len = u32::from(extent.length) - retained_len;
                     fs.free_blocks(extent.physical + retained_len, freed_len)?;
-                    leaf_freed = leaf_freed.checked_add(freed_len).ok_or_else(|| {
-                        errno!(EIO, "ext4 block count overflow")
-                    })?;
+                    leaf_freed = leaf_freed
+                        .checked_add(freed_len)
+                        .ok_or_else(|| errno!(EIO, "ext4 block count overflow"))?;
                     retained.push(Extent {
-                        length: u16::try_from(retained_len).map_err(|_| {
-                            errno!(EIO, "ext4 extent length overflow")
-                        })?,
+                        length: u16::try_from(retained_len)
+                            .map_err(|_| errno!(EIO, "ext4 extent length overflow"))?,
                         ..extent
                     });
                 } else {
@@ -400,7 +395,8 @@ impl ExtentTree {
                         .checked_add(u32::from(extent.length))
                         .unwrap_or(u32::MAX)
         }) {
-            return Err(errno!(EOPNOTSUPP,
+            return Err(errno!(
+                EOPNOTSUPP,
                 "writing unwritten ext4 extents is unsupported"
             ));
         }
@@ -602,12 +598,10 @@ impl ExtentTree {
                 | u64::from(read_word(&self.root, offset + 4)?);
             selected = Some((index, child));
         }
-        let (index, child) = selected.ok_or_else(|| {
-            errno!(EOPNOTSUPP, "ext4 extent index has no matching leaf")
-        })?;
-        let child = Ext2Bid::try_from(child).map_err(|_| {
-            errno!(EOPNOTSUPP, "ext4 extent block is too large")
-        })?;
+        let (index, child) =
+            selected.ok_or_else(|| errno!(EOPNOTSUPP, "ext4 extent index has no matching leaf"))?;
+        let child = Ext2Bid::try_from(child)
+            .map_err(|_| errno!(EOPNOTSUPP, "ext4 extent block is too large"))?;
         Ok((index, child, self.read_block(child)?))
     }
 
@@ -697,12 +691,10 @@ impl ExtentTree {
                 | u64::from(read_word(words, offset + 4)?);
             selected = Some((index, child));
         }
-        let (index, child) = selected.ok_or_else(|| {
-            errno!(EOPNOTSUPP, "ext4 extent index has no matching leaf")
-        })?;
-        let child = Ext2Bid::try_from(child).map_err(|_| {
-            errno!(EOPNOTSUPP, "ext4 extent block is too large")
-        })?;
+        let (index, child) =
+            selected.ok_or_else(|| errno!(EOPNOTSUPP, "ext4 extent index has no matching leaf"))?;
+        let child = Ext2Bid::try_from(child)
+            .map_err(|_| errno!(EOPNOTSUPP, "ext4 extent block is too large"))?;
         Ok((index, child, self.read_block(child)?))
     }
 
@@ -730,7 +722,8 @@ impl ExtentTree {
                         .checked_add(u32::from(extent.length))
                         .unwrap_or(u32::MAX)
         }) {
-            return Err(errno!(EOPNOTSUPP,
+            return Err(errno!(
+                EOPNOTSUPP,
                 "writing unwritten ext4 extents is unsupported"
             ));
         }
@@ -809,12 +802,12 @@ impl ExtentTree {
         let mut bytes = vec![0u8; BLOCK_SIZE];
         for (index, word) in words.iter().enumerate() {
             let offset = index * size_of::<u32>();
-            let end = offset.checked_add(size_of::<u32>()).ok_or_else(|| {
-                errno!(EIO, "failed to encode ext4 extent block")
-            })?;
-            let target = bytes.get_mut(offset..end).ok_or_else(|| {
-                errno!(EIO, "failed to encode ext4 extent block")
-            })?;
+            let end = offset
+                .checked_add(size_of::<u32>())
+                .ok_or_else(|| errno!(EIO, "failed to encode ext4 extent block"))?;
+            let target = bytes
+                .get_mut(offset..end)
+                .ok_or_else(|| errno!(EIO, "failed to encode ext4 extent block"))?;
             target.copy_from_slice(&word.to_le_bytes());
         }
         fs.write_metadata_block(bid, &bytes)
@@ -854,9 +847,8 @@ impl ExtentTree {
         let Some((_, leaf)) = selected_leaf else {
             return Ok(0..0);
         };
-        let leaf = Ext2Bid::try_from(leaf).map_err(|_| {
-            errno!(EOPNOTSUPP, "ext4 extent block is too large")
-        })?;
+        let leaf = Ext2Bid::try_from(leaf)
+            .map_err(|_| errno!(EOPNOTSUPP, "ext4 extent block is too large"))?;
         let child = self.read_block(leaf)?;
         self.lookup_node(&child, depth - 1, iblock, max_blocks)
     }
@@ -892,18 +884,17 @@ impl ExtentTree {
             let start_hi = read_half(words, offset + 6)?;
             let start_lo = read_word(words, offset + 8)?;
             let physical = (u64::from(start_hi) << 32) | u64::from(start_lo);
-            let physical = Ext2Bid::try_from(physical).map_err(|_| {
-                errno!(EOPNOTSUPP, "ext4 extent block is too large")
-            })?;
+            let physical = Ext2Bid::try_from(physical)
+                .map_err(|_| errno!(EOPNOTSUPP, "ext4 extent block is too large"))?;
             let skip = iblock - logical;
             let start = physical
                 .checked_add(skip)
                 .ok_or_else(|| errno!(EUCLEAN, "ext4 extent overflows"))?;
             let length = u32::from(len) - skip;
             let length = length.min(max_blocks);
-            let end = start.checked_add(length).ok_or_else(|| {
-                errno!(EUCLEAN, "ext4 physical extent overflows")
-            })?;
+            let end = start
+                .checked_add(length)
+                .ok_or_else(|| errno!(EUCLEAN, "ext4 physical extent overflows"))?;
             return Ok(start..end);
         }
         Ok(0..0)
@@ -922,9 +913,11 @@ impl ExtentTree {
         fs.read_blocks(bid, segment)?;
         let mut words = Vec::with_capacity(BLOCK_SIZE / size_of::<u32>());
         for offset in (0..BLOCK_SIZE).step_by(size_of::<u32>()) {
-            words.push(frame.read_val(offset).map_err(|_| {
-                errno!(EIO, "failed to read ext4 extent block")
-            })?);
+            words.push(
+                frame
+                    .read_val(offset)
+                    .map_err(|_| errno!(EIO, "failed to read ext4 extent block"))?,
+            );
         }
         Ok(words)
     }
@@ -1106,9 +1099,9 @@ fn validate_entries(words: &[u32], header: ExtentHeader, total_blocks: u32) -> R
             if length == 0 {
                 return Err(errno!(EUCLEAN, "zero-length ext4 extent"));
             }
-            previous_end = logical.checked_add(u64::from(length)).ok_or_else(|| {
-                errno!(EUCLEAN, "ext4 logical extent overflows")
-            })?;
+            previous_end = logical
+                .checked_add(u64::from(length))
+                .ok_or_else(|| errno!(EUCLEAN, "ext4 logical extent overflows"))?;
             if previous_end > u64::from(u32::MAX) + 1 {
                 return Err(errno!(EUCLEAN, "ext4 logical extent overflows"));
             }
@@ -1118,9 +1111,9 @@ fn validate_entries(words: &[u32], header: ExtentHeader, total_blocks: u32) -> R
                 u64::from(length),
             )
         } else {
-            previous_end = logical.checked_add(1).ok_or_else(|| {
-                errno!(EUCLEAN, "ext4 extent index overflows")
-            })?;
+            previous_end = logical
+                .checked_add(1)
+                .ok_or_else(|| errno!(EUCLEAN, "ext4 extent index overflows"))?;
             (
                 (u64::from(read_half(words, offset + 8)?) << 32)
                     | u64::from(read_word(words, offset + 4)?),

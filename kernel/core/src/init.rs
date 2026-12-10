@@ -24,6 +24,10 @@ pub(super) fn main() {
     // Initialize the global states for all CPUs.
     ostd::early_println!("OSTD initialized. Preparing components.");
     component::init_all(InitStage::Bootstrap, component::parse_metadata!()).unwrap();
+    #[cfg(target_arch = "riscv64")]
+    crate::boot_reboot::arm_if_requested();
+    #[cfg(target_arch = "riscv64")]
+    crate::hardware_watchdog::handoff_if_requested();
     init();
 
     // Initialize the per-CPU states for BSP.
@@ -42,6 +46,11 @@ pub(super) fn main() {
 pub(super) fn on_first_process_startup(ctx: &Context) {
     component::init_all(InitStage::Process, component::parse_metadata!()).unwrap();
     crate::device::init_in_first_process().unwrap();
+    #[cfg(target_arch = "riscv64")]
+    {
+        ThreadOptions::new(aster_usb::run_polling).spawn();
+        ThreadOptions::new(aster_usb::run_polling_secondary).spawn();
+    }
     crate::fs::init_in_first_process(ctx);
 }
 
@@ -266,11 +275,6 @@ static INIT_PROCESS: Once<Arc<Process>> = Once::new();
 fn init_in_first_kthread(path_resolver: &PathResolver) {
     component::init_all(InitStage::Kthread, component::parse_metadata!()).unwrap();
     crate::thread::init_in_first_kthread();
-    #[cfg(target_arch = "riscv64")]
-    {
-        ThreadOptions::new(aster_usb::run_polling).spawn();
-        ThreadOptions::new(aster_usb::run_polling_secondary).spawn();
-    }
     crate::fs::init_in_first_kthread(path_resolver);
     crate::device::init_in_first_kthread();
     crate::net::init_in_first_kthread();

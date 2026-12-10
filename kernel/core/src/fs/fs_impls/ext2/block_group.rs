@@ -487,9 +487,7 @@ impl BlockGroup {
 
         if metadata.desc.free_inodes_count == 0 {
             if !metadata.inode_bitmap.is_full() {
-                return Err(errno!(EIO,
-                    "inode bitmap disagrees with free inode count"
-                ));
+                return Err(errno!(EIO, "inode bitmap disagrees with free inode count"));
             }
             return Ok(None);
         }
@@ -889,7 +887,8 @@ fn validate_64bit_descriptor(group_descs: &USegment, offset: usize, sb: &SuperBl
             .map_err(|_| errno!(EIO, "truncated 64-bit group descriptor"))?
             != 0
         {
-            return Err(errno!(EOPNOTSUPP,
+            return Err(errno!(
+                EOPNOTSUPP,
                 "64-bit ext4 block number exceeds supported range"
             ));
         }
@@ -909,7 +908,8 @@ fn validate_64bit_descriptor_from_device(
         .read_val::<[u32; 3]>(offset + 32)
         .map_err(|_| errno!(EIO, "truncated 64-bit group descriptor"))?;
     if high.iter().any(|value| *value != 0) {
-        return Err(errno!(EOPNOTSUPP,
+        return Err(errno!(
+            EOPNOTSUPP,
             "64-bit ext4 block number exceeds supported range"
         ));
     }

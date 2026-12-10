@@ -196,7 +196,8 @@ impl Ext2 {
         if !flags.contains(FsFlags::RDONLY)
             && (!state.contains(FsState::VALID) || state.contains(FsState::ERROR))
         {
-            return Err(errno!(EUCLEAN,
+            return Err(errno!(
+                EUCLEAN,
                 "ext2 requires repair before writable mount"
             ));
         }
@@ -368,9 +369,7 @@ impl Ext2 {
                     continue;
                 }
                 if tag.block_number >= total_blocks {
-                    return Err(errno!(EUCLEAN,
-                        "ext4 journal target is out of range"
-                    ));
+                    return Err(errno!(EUCLEAN, "ext4 journal target is out of range"));
                 }
                 if tag.flags & JOURNAL_FLAG_ESCAPE != 0 {
                     payload[0..4].copy_from_slice(&0xc03b3998u32.to_be_bytes());
@@ -434,7 +433,8 @@ impl Ext2 {
     fn validate_journal_uuid(&self, journal: JournalSuperBlock) -> Result<()> {
         let expected = self.super_block.read().journal_uuid();
         if expected != [0; 16] && expected != journal.uuid {
-            return Err(errno!(EUCLEAN,
+            return Err(errno!(
+                EUCLEAN,
                 "ext4 journal UUID does not match superblock"
             ));
         }
@@ -682,7 +682,8 @@ impl Ext2 {
         if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
             let state = self.super_block.read().state();
             if !state.contains(FsState::VALID) || state.contains(FsState::ERROR) {
-                return Err(errno!(EUCLEAN,
+                return Err(errno!(
+                    EUCLEAN,
                     "ext2 requires repair before writable remount"
                 ));
             }
@@ -786,9 +787,7 @@ impl Ext2 {
             let block_offset = inode_offset / BLOCK_SIZE;
             let in_block_offset = inode_offset % BLOCK_SIZE;
             if in_block_offset + size_of::<RawInode>() > BLOCK_SIZE {
-                return Err(errno!(EUCLEAN,
-                    "inode crosses filesystem block boundary"
-                ));
+                return Err(errno!(EUCLEAN, "inode crosses filesystem block boundary"));
             }
             let block_bid = group
                 .inode_table_bid()
@@ -1380,9 +1379,7 @@ mod test {
             .total_metadata_blocks();
         let mut raw = make_valid_raw_super_block(1);
         raw.reserved_gdt_blocks = 5;
-        let with_reserved = SuperBlock::try_from(raw)
-            .unwrap()
-            .total_metadata_blocks();
+        let with_reserved = SuperBlock::try_from(raw).unwrap().total_metadata_blocks();
         assert_eq!(with_reserved, base + 5);
     }
 

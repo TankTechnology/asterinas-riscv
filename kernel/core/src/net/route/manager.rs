@@ -67,9 +67,10 @@ impl<A: RouteAddressFamily> RouteManager<A> {
 
     /// Inserts a route into an existing table.
     pub(super) fn insert(&mut self, entry: RouteEntry<A>) -> Result<()> {
-        let table = self.tables.get_mut(&entry.table_id()).ok_or_else(|| {
-            errno!(EOPNOTSUPP, "route table is not supported")
-        })?;
+        let table = self
+            .tables
+            .get_mut(&entry.table_id())
+            .ok_or_else(|| errno!(EOPNOTSUPP, "route table is not supported"))?;
         table.insert(entry);
         Ok(())
     }

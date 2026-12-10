@@ -176,8 +176,8 @@ fn lookup_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
         destination[2],
         destination[3],
     );
-    let route = lookup_ipv4_route(target)
-        .ok_or_else(|| errno!(ENETUNREACH, "no route to destination"))?;
+    let route =
+        lookup_ipv4_route(target).ok_or_else(|| errno!(ENETUNREACH, "no route to destination"))?;
 
     Ok(vec![route_to_lookup(request.header(), target, route)])
 }

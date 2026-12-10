@@ -121,8 +121,7 @@ impl EvdevDevice {
 
     /// Distributes events to all opened evdev files.
     fn pass_events(&self, events: &[InputEvent]) {
-        // No need to disable IRQs because this method can only be called in the interrupt context.
-        let mut opened_files = self.opened_files.lock();
+        let mut opened_files = self.opened_files.disable_irq().lock();
 
         // Send events to all opened evdev files using their producers.
         for (file, producer) in opened_files.iter_mut() {

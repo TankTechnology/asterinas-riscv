@@ -17,6 +17,10 @@ use crate::{
     process::{Process, signal::sig_num::SigNum},
 };
 
+static FRAMEBUFFER_CONSOLE_ENABLED: AtomicBool =
+    AtomicBool::new(cfg!(not(target_arch = "riscv64")));
+aster_cmdline::define_flag_param!("asterinas.vt_framebuffer", FRAMEBUFFER_CONSOLE_ENABLED);
+
 /// The virtual terminal console.
 pub(in vt) struct VtConsole {
     keyboard: SpinLock<VtKeyboard, LocalIrqDisabled>,
@@ -278,6 +282,7 @@ impl VtConsole {
 
         let mut backend = self.backend.lock();
         if !matches!(*backend, VtConsoleBackend::Framebuffer(_))
+            && FRAMEBUFFER_CONSOLE_ENABLED.load(Ordering::Relaxed)
             && let Some(fb) = FRAMEBUFFER.get()
         {
             let mut console = FramebufferConsole::new(fb.clone());

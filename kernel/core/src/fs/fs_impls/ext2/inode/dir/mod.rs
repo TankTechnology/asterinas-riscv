@@ -435,10 +435,11 @@ impl InodeInner {
         let block_manager = self.block_manager()?;
         let block_count = self.file_size().div_ceil(BLOCK_SIZE);
         for logical_block in 0..block_count {
-            let Some(bid) =
-                block_manager.lookup_block(logical_block.try_into().map_err(|_| {
-                    errno!(EIO, "directory block index overflow")
-                })?)?
+            let Some(bid) = block_manager.lookup_block(
+                logical_block
+                    .try_into()
+                    .map_err(|_| errno!(EIO, "directory block index overflow"))?,
+            )?
             else {
                 continue;
             };

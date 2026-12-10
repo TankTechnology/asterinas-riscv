@@ -75,6 +75,10 @@ pub trait WithDevice: Send + Sync {
     // the device lock.
     type Device: AnyNetworkDevice;
 
+    fn alloc_tx_buffer(&self, payload_len: usize) -> Result<FreshTxPacket, ostd::Error> {
+        Self::Device::alloc_tx_buffer(payload_len)
+    }
+
     fn with<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut dyn AnyNetworkDevice) -> R;

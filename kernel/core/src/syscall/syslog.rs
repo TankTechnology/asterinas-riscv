@@ -7,7 +7,12 @@ use aster_logger::klog::{self, LogRecord, ReadError};
 use super::SyscallReturn;
 use crate::{device::kmsg, prelude::*, process::signal::Poller};
 
-pub(super) fn sys_syslog(action: i32, buf: Vaddr, len: i32, ctx: &Context) -> Result<SyscallReturn> {
+pub(super) fn sys_syslog(
+    action: i32,
+    buf: Vaddr,
+    len: i32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
     // Linux checks permissions before validating the action or its arguments.
     // Only READ_ALL and SIZE_BUFFER can be unprivileged when restriction is off.
     // Reference: Linux v6.16 kernel/printk/printk.c, do_syslog().

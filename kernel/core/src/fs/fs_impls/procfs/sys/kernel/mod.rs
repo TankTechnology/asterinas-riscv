@@ -8,6 +8,7 @@ use crate::{
         procfs::{
             ProcDir, StaticEntry,
             sys::kernel::{
+                asterinas_reboot_watchdog::AsterinasRebootWatchdogFileOps,
                 cap_last_cap::CapLastCapFileOps,
                 overflow_gid::OverflowGidFileOps,
                 overflow_uid::OverflowUidFileOps,
@@ -28,6 +29,7 @@ use crate::{
     security::lsm::is_yama_enabled,
 };
 
+mod asterinas_reboot_watchdog;
 mod cap_last_cap;
 mod overflow_gid;
 mod overflow_uid;
@@ -49,6 +51,11 @@ impl KernelDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "asterinas_reboot_watchdog",
+            InodeType::File,
+            AsterinasRebootWatchdogFileOps::new_inode,
+        ),
         (
             "cap_last_cap",
             InodeType::File,

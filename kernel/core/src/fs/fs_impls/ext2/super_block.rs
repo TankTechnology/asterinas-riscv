@@ -261,7 +261,8 @@ impl SuperBlock {
                 .iter()
                 .any(|high| *high != 0)
             {
-                return Err(errno!(EOPNOTSUPP,
+                return Err(errno!(
+                    EOPNOTSUPP,
                     "ext4 block counters exceed supported range"
                 ));
             }

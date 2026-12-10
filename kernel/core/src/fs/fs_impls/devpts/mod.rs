@@ -81,9 +81,9 @@ impl DevPts {
         let (master, slave) = crate::device::new_pty_pair(index as u32, self.root.ptmx.clone())?;
 
         let current_thread = current_thread!();
-        let posix_thread = current_thread.as_posix_thread().ok_or_else(|| {
-            errno!(EINVAL, "the PTY opener is not a POSIX thread")
-        })?;
+        let posix_thread = current_thread
+            .as_posix_thread()
+            .ok_or_else(|| errno!(EINVAL, "the PTY opener is not a POSIX thread"))?;
         let credentials = posix_thread.credentials();
         let slave_inode = PtySlaveInode::new(
             slave,
