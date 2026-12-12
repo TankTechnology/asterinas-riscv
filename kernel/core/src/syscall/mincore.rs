@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::cmp::min;
+
 use super::SyscallReturn;
 use crate::{prelude::*, vm::vmar::VMAR_CAP_ADDR};
 
+const MAX_RESIDENCY_BYTES_PER_CHUNK: usize = PAGE_SIZE;
+
+/// Reports whether pages in a mapping are resident in memory.
+///
+/// Reference: <https://man7.org/linux/man-pages/man2/mincore.2.html>.
 pub(super) fn sys_mincore(
     addr: Vaddr,
     len: usize,
     vec_addr: Vaddr,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    debug!(
+        "addr = 0x{:x}, len = 0x{:x}, vec_addr = 0x{:x}",
+        addr, len, vec_addr
+    );
+
     if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(errno!(EINVAL, "the mapping address is not aligned"));
     }
@@ -23,12 +35,24 @@ pub(super) fn sys_mincore(
         return Ok(SyscallReturn::Return(0));
     }
 
-    let end = addr + page_count * PAGE_SIZE;
-    if !user_space.vmar().query(addr..end).is_fully_mapped() {
-        return Err(errno!(ENOMEM, "mincore range contains unmapped pages"));
+    let fsuid = ctx.posix_thread.credentials().fsuid();
+    let vmar = user_space.vmar();
+    let mut residency = vec![0_u8; min(page_count, MAX_RESIDENCY_BYTES_PER_CHUNK)];
+    let mut processed_pages = 0;
+
+    while processed_pages < page_count {
+        let chunk_pages = min(residency.len(), page_count - processed_pages);
+        let chunk_start = addr + processed_pages * PAGE_SIZE;
+        let chunk_end = chunk_start + chunk_pages * PAGE_SIZE;
+        {
+            let query_guard = vmar.query(chunk_start..chunk_end);
+            query_guard.fill_page_residency(&mut residency[..chunk_pages], fsuid)?;
+        }
+
+        let mut reader = VmReader::from(&residency[..chunk_pages]);
+        vec_writer.write_fallible(&mut reader)?;
+        processed_pages += chunk_pages;
     }
 
-    let ones = vec![1u8; page_count];
-    vec_writer.write_fallible(&mut VmReader::from(ones.as_slice()))?;
     Ok(SyscallReturn::Return(0))
 }
