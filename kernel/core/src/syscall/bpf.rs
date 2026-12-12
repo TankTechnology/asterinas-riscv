@@ -202,7 +202,7 @@ fn map_create(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
 
     let map = Map::create(map_type, key_size, value_size, max_entries, &name)?;
     let file: Arc<dyn FileLike> = Arc::new(MapFile::new(map));
-    insert_file(ctx, file, FdFlags::empty())
+    insert_file(ctx, file, FdFlags::CLOEXEC)
 }
 
 fn map_lookup(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
@@ -211,7 +211,7 @@ fn map_lookup(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
     let key_addr = u64_at(&bytes, 8);
     let value_addr = u64_at(&bytes, 16);
     if value_addr == 0 {
-        return Err(errno!(EINVAL, "the value buffer is null"));
+        return Err(errno!(EFAULT, "the value buffer is null"));
     }
 
     let key = read_user_bytes(ctx, key_addr, map.key_size() as usize)?;
@@ -250,7 +250,7 @@ fn map_next_key(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
     let key_addr = u64_at(&bytes, 8);
     let next_addr = u64_at(&bytes, 16);
     if next_addr == 0 {
-        return Err(errno!(EINVAL, "the output buffer is null"));
+        return Err(errno!(EFAULT, "the output buffer is null"));
     }
 
     let key = if key_addr == 0 {
@@ -304,7 +304,7 @@ fn prog_load(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
 
     let program = Program::new(insns, maps, prog_type, &name, &license);
     let file: Arc<dyn FileLike> = Arc::new(ProgFile::new(program));
-    insert_file(ctx, file, FdFlags::empty())
+    insert_file(ctx, file, FdFlags::CLOEXEC)
 }
 
 fn raw_tracepoint_open(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
@@ -329,5 +329,5 @@ fn raw_tracepoint_open(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
     attach::attach(event.id(), program)?;
 
     let file: Arc<dyn FileLike> = Arc::new(LinkFile::new(event.id()));
-    insert_file(ctx, file, FdFlags::empty())
+    insert_file(ctx, file, FdFlags::CLOEXEC)
 }

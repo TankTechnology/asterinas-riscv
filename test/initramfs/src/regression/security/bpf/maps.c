@@ -99,7 +99,13 @@ static void test_hash(void)
 	assert(elem(BPF_MAP_DELETE_ELEM, fd, &a, NULL, 0) == 0);
 	assert(elem(BPF_MAP_LOOKUP_ELEM, fd, &b, &found, 0) == 0 && found == value);
 	assert(elem(BPF_MAP_UPDATE_ELEM, fd, &c, &value, BPF_NOEXIST) == 0);
-	assert(elem(BPF_MAP_GET_NEXT_KEY, fd, &a, &first, 0) == 0);
+	struct {
+		uint32_t key;
+		uint32_t guard;
+	} narrow = { 0, UINT32_MAX };
+	assert(elem(BPF_MAP_GET_NEXT_KEY, fd, &a, &narrow.key, 0) == 0);
+	assert(narrow.guard == UINT32_MAX);
+	first = narrow.key;
 	assert(elem(BPF_MAP_GET_NEXT_KEY, fd, &first, &second, 0) == 0);
 	assert((first == b && second == c) || (first == c && second == b));
 	assert(elem(BPF_MAP_GET_NEXT_KEY, fd, &second, &a, 0) == -1);

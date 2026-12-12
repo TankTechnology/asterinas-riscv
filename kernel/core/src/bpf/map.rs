@@ -328,7 +328,7 @@ impl Map {
                 }
                 let index = key as usize;
                 if index >= self.max_entries as usize {
-                    return Err(errno!(ENOENT, "the array index is out of range"));
+                    return Err(errno!(E2BIG, "the array index is out of range"));
                 }
                 let start = index * element_size;
                 bytes[start..start + element_size].copy_from_slice(&value[..element_size]);
@@ -347,7 +347,7 @@ impl Map {
                         return Err(errno!(ENOENT, "the key is absent"));
                     }
                     let Some(index) = Self::hash_free_slot(slots, key) else {
-                        return Err(errno!(ENOSPC, "the map is full"));
+                        return Err(errno!(E2BIG, "the map is full"));
                     };
                     slots[index].key = Self::key_bytes(key);
                     slots[index].used = true;
@@ -407,13 +407,17 @@ impl Map {
         let storage = self.storage.lock();
         match &*storage {
             Storage::Array(_) => {
-                let next = start.map_or(0, |index| index.saturating_add(1));
+                let next = start
+                    .filter(|&idx| idx < u64::from(self.max_entries))
+                    .map_or(0, |index| index + 1);
                 if next >= self.max_entries as u64 {
                     return Ok(None);
                 }
                 Ok(Some((next as u32).to_le_bytes().to_vec()))
             }
             Storage::Hash(slots) => {
+                // A missing key restarts iteration at the first entry.
+                let start = start.filter(|&key| Self::hash_find(slots, key).is_some());
                 let mut best: Option<u64> = None;
                 for slot in slots.iter().filter(|slot| slot.used) {
                     let candidate = u64::from_le_bytes(slot.key);
@@ -422,7 +426,7 @@ impl Map {
                         best = Some(candidate);
                     }
                 }
-                Ok(best.map(|key| Self::key_bytes(key).to_vec()))
+                Ok(best.map(|key| Self::key_bytes(key)[..self.key_size as usize].to_vec()))
             }
             Storage::Ring(_) => Ok(None),
         }
@@ -465,7 +469,7 @@ impl Map {
                     return Err(errno!(EEXIST, "an array element always exists"));
                 }
                 if (key as usize) >= self.max_entries as usize {
-                    return Err(errno!(ENOENT, "the array index is out of range"));
+                    return Err(errno!(E2BIG, "the array index is out of range"));
                 }
                 Ok(())
             }
@@ -481,7 +485,7 @@ impl Map {
                         return Err(errno!(ENOENT, "the key is absent"));
                     }
                     let Some(index) = Self::hash_free_slot(slots, key) else {
-                        return Err(errno!(ENOSPC, "the map is full"));
+                        return Err(errno!(E2BIG, "the map is full"));
                     };
                     slots[index].key = Self::key_bytes(key);
                     slots[index].used = true;
@@ -716,6 +720,9 @@ impl MapFile {
 
 impl Pollable for MapFile {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        if self.map.map_type() != BPF_MAP_TYPE_RINGBUF {
+            return IoEvents::ERR;
+        }
         self.pollee.poll_with(mask, None, IoEvents::empty)
     }
 }
