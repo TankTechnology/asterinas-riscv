@@ -8,6 +8,7 @@ set -e
 
 ./gettimeofday/gettimeofday
 
+./itimer/profile_cadence
 ./itimer/setitimer
 ./itimer/timer_create
 

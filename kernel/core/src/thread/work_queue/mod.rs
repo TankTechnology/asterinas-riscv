@@ -94,14 +94,8 @@ where
 /// Submits a work item to a global work queue.
 pub(crate) fn submit_work_item(work_item: Arc<WorkItem>, work_priority: WorkPriority) -> bool {
     match work_priority {
-        WorkPriority::High => WORKQUEUE_GLOBAL_HIGH_PRI
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
-        WorkPriority::Normal => WORKQUEUE_GLOBAL_NORMAL
-            .get()
-            .unwrap()
-            .enqueue(work_item.clone()),
+        WorkPriority::High => WORKQUEUE_GLOBAL_HIGH_PRI.get().unwrap().enqueue(work_item),
+        WorkPriority::Normal => WORKQUEUE_GLOBAL_NORMAL.get().unwrap().enqueue(work_item),
     }
 }
 

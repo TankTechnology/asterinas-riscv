@@ -3,17 +3,10 @@
 use ostd::{mm::VmIo, timer::Jiffies};
 
 use super::SyscallReturn;
-use crate::prelude::*;
-
-const USER_HZ: u128 = 100;
-
-fn duration_to_clock_ticks(duration: core::time::Duration) -> u64 {
-    (duration.as_nanos() * USER_HZ / 1_000_000_000).min(u64::MAX as u128) as u64
-}
-
-fn jiffies_to_clock_ticks(jiffies: Jiffies) -> u64 {
-    (u128::from(jiffies.as_u64()) * USER_HZ / u128::from(ostd::timer::TIMER_FREQ)) as u64
-}
+use crate::{
+    prelude::*,
+    time::{duration_to_clock_ticks, jiffies_to_clock_ticks},
+};
 
 /// Reads process and reaped-child CPU times in Linux user-visible clock ticks.
 pub(super) fn sys_times(tms_addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
