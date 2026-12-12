@@ -956,9 +956,8 @@ where
     let process = if pid == 0 {
         current!()
     } else {
-        current!()
-            .pid_ns()
-            .process_of_vpid(pid)
+        pid_table::pid_table_mut()
+            .get_process(pid)
             .ok_or(Error::InvalidOperation)?
     };
 

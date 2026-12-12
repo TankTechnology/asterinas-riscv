@@ -277,23 +277,23 @@ pub(super) fn lookup_iface(dst: IpAddress) -> Result<Arc<Iface>> {
 
 /// Returns the default IPv4 interface for wildcard (`0.0.0.0`) binds.
 pub(in crate::net) fn lookup_wildcard_ipv4_iface() -> Option<Arc<Iface>> {
-    iter_all_ifaces()
+    iface::iter_all_ifaces()
         .find(|iface| {
-            iface.type_() != aster_bigtcp::iface::InterfaceType::LOOPBACK
+            iface.type_() != InterfaceType::LOOPBACK
                 && iface.ipv4_cidr().is_some()
         })
-        .or_else(|| iter_all_ifaces().find(|iface| iface.ipv4_cidr().is_some()))
+        .or_else(|| iface::iter_all_ifaces().find(|iface| iface.ipv4_cidr().is_some()))
         .cloned()
 }
 
 /// Returns the default IPv6 interface for wildcard (`::`) binds.
 pub(in crate::net) fn lookup_wildcard_ipv6_iface() -> Option<Arc<Iface>> {
-    iter_all_ifaces()
+    iface::iter_all_ifaces()
         .find(|iface| {
-            iface.type_() != aster_bigtcp::iface::InterfaceType::LOOPBACK
+            iface.type_() != InterfaceType::LOOPBACK
                 && iface.ipv6_cidr().is_some()
         })
-        .or_else(|| iter_all_ifaces().find(|iface| iface.ipv6_cidr().is_some()))
+        .or_else(|| iface::iter_all_ifaces().find(|iface| iface.ipv6_cidr().is_some()))
         .cloned()
 }
 

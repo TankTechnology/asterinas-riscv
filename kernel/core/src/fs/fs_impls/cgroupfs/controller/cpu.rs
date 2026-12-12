@@ -7,11 +7,11 @@ use aster_systree::{Error, MAX_ATTR_SIZE, Result, SysAttrSetBuilder, SysPerms, S
 use aster_util::{per_cpu_counter::PerCpuCounter, printer::VmPrinter};
 use ostd::{
     cpu::CpuId,
+    debug,
     mm::{VmReader, VmWriter},
     sync::SpinLock,
     task::atomic_mode::AsAtomicModeGuard,
     timer::Jiffies,
-    warn,
 };
 
 use crate::{

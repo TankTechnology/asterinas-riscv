@@ -304,7 +304,7 @@ impl Ext2 {
         let journal_inode = self.read_inode(journal_ino)?;
         let mut block = vec![0; BLOCK_SIZE];
         let mut writer = VmWriter::from(block.as_mut_slice()).to_fallible();
-        if journal_inode.read_at(0, &mut writer)? != BLOCK_SIZE {
+        if journal_inode.read_at(0, &mut writer, None)? != BLOCK_SIZE {
             return Err(errno!(EUCLEAN, "truncated ext4 journal superblock"));
         }
         let journal = JournalSuperBlock::parse(&block)?;
@@ -424,7 +424,7 @@ impl Ext2 {
     fn read_journal_block(&self, inode: &Arc<Inode>, index: u32) -> Result<Vec<u8>> {
         let mut block = vec![0; BLOCK_SIZE];
         let mut writer = VmWriter::from(block.as_mut_slice()).to_fallible();
-        if inode.read_at(index as usize * BLOCK_SIZE, &mut writer)? != BLOCK_SIZE {
+        if inode.read_at(index as usize * BLOCK_SIZE, &mut writer, None)? != BLOCK_SIZE {
             return Err(errno!(EUCLEAN, "truncated ext4 journal block"));
         }
         Ok(block)

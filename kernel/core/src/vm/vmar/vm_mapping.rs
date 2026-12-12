@@ -1139,14 +1139,6 @@ impl MappedVmo {
         self.vmo.commit_on(page_idx, map_mode)
     }
 
-    pub(crate) fn commit_range_on(
-        &self,
-        page_idx_range: Range<usize>,
-        map_mode: VmoMapMode,
-    ) -> Result<()> {
-        self.vmo.commit_range_on(page_idx_range, map_mode)
-    }
-
     /// Traverses the indices within a specified range of a VMO sequentially.
     ///
     /// For each index position, you have the option to commit the page as well as

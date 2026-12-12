@@ -613,7 +613,7 @@ impl FirmwareFramebufferBackend {
         }
         let before = sample.then(aster_time::read_monotonic_time);
         let mut writer = VmWriter::from(&mut *scratch).to_fallible();
-        source.read(source_offset, &mut writer)?;
+        source.read(source_offset, &mut writer, None)?;
         drop(writer);
         let after_read = sample.then(aster_time::read_monotonic_time);
         self.framebuffer
@@ -692,7 +692,7 @@ impl FirmwareFramebufferBackend {
         phase: Option<&mut PhaseStats>,
     ) -> Result<usize> {
         let before = phase.is_some().then(aster_time::read_monotonic_time);
-        source.read(source_offset, &mut VmWriter::from(&mut *row).to_fallible())?;
+        source.read(source_offset, &mut VmWriter::from(&mut *row).to_fallible(), None)?;
         let after_read = before.map(|_| aster_time::read_monotonic_time());
         let mut copied = 0;
         let mut changed_start = None;
