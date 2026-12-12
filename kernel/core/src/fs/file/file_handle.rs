@@ -92,6 +92,16 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
         Err(errno!(ENOTTY, "ioctl is not supported"))
     }
 
+    /// Handles commands that need to resolve a second descriptor in this table.
+    /// Return None for commands that run without borrowing the table.
+    fn ioctl_with_table(
+        &self,
+        _raw_ioctl: RawIoctl,
+        _table: &mut crate::process::posix_thread::FileTableRefMut,
+    ) -> Option<Result<i32>> {
+        None
+    }
+
     /// Obtains the mappable object to map this file into the user address space.
     ///
     /// If this file has a corresponding mappable object of [`Mappable`],

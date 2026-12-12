@@ -34,6 +34,7 @@ mod cap_last_cap;
 mod msg;
 mod overflow_gid;
 mod overflow_uid;
+mod perf_policy;
 mod pid_max;
 mod random;
 mod tainted;
@@ -52,6 +53,11 @@ impl KernelDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "perf_event_paranoid",
+            InodeType::File,
+            perf_policy::PerfPolicy::new_inode,
+        ),
         (
             "msgmax",
             InodeType::File,

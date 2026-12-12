@@ -104,6 +104,7 @@ macro_rules! import_generic_syscall_entries {
             nanosleep::{sys_clock_nanosleep, sys_nanosleep},
             open::sys_openat,
             openat2::sys_openat2,
+            perf_event_open::sys_perf_event_open,
             personality::sys_personality,
             pidfd_getfd::sys_pidfd_getfd,
             pidfd_open::sys_pidfd_open,
@@ -463,6 +464,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_MINCORE = 232                => sys_mincore(args[..3]);
             SYS_MADVISE = 233                => sys_madvise(args[..3]);
             SYS_RT_TGSIGQUEUEINFO = 240      => sys_rt_tgsigqueueinfo(args[..4]);
+            SYS_PERF_EVENT_OPEN = 241         => sys_perf_event_open(args[..5]);
             SYS_ACCEPT4 = 242                => sys_accept4(args[..4]);
             SYS_RECVMMSG = 243               => sys_recvmmsg(args[..5]);
             SYS_WAIT4 = 260                  => sys_wait4(args[..4]);

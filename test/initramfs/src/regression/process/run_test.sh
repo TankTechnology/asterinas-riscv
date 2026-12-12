@@ -67,6 +67,10 @@ fi
 ./sched/sched_set_permission
 ./sched/setpriority_permission
 
+./sched/perf_count
+./sched/perf_sample
+./sched/perf_system
+
 ./signal/kill
 ./signal/sigqueue_tid
 ./signal/parent_death_signal

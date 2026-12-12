@@ -102,3 +102,23 @@ pub(crate) fn call_irq_callback_functions(
         cpu_priv_at_irq,
     );
 }
+
+/// A hook run on every timer interrupt, for sampling profilers.
+///
+/// It receives the interrupted program counter and whether the interrupted
+/// context was user mode. It runs in interrupt context: no allocation, no
+/// sleeping, and it must not touch the clocksource (the timer handler itself
+/// may).
+static TIMER_SAMPLE_HOOK: spin::Once<fn(usize, bool)> = spin::Once::new();
+
+/// Injects the timer sampling hook.
+pub fn inject_timer_sample_hook(hook: fn(usize, bool)) {
+    TIMER_SAMPLE_HOOK.call_once(|| hook);
+}
+
+/// Runs the timer sampling hook, if one was injected.
+pub fn call_timer_sample_hook(pc: usize, user: bool) {
+    if let Some(hook) = TIMER_SAMPLE_HOOK.get() {
+        hook(pc, user);
+    }
+}

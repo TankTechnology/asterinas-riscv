@@ -309,6 +309,15 @@ pub(crate) fn clone_child(
     if clone_args.flags.contains(CloneFlags::CLONE_THREAD) {
         let child_task = clone_child_task(ctx, parent_context, clone_args)?;
         let child_thread = child_task.as_thread().unwrap();
+        {
+            let child = child_thread.as_posix_thread().unwrap();
+            child.perf_counters().inherit_from(
+                ctx.posix_thread.perf_counters(),
+                child.prof_clock(),
+                true,
+            );
+            crate::perf::metadata::fork(ctx.posix_thread, child);
+        }
         child_thread.run();
 
         let child_tid = child_thread.as_posix_thread().unwrap().tid();
@@ -360,6 +369,16 @@ pub(crate) fn clone_child(
             child_process.status().set_vfork_child(true);
         }
 
+        {
+            let thread = child_process.main_thread();
+            let child = thread.as_posix_thread().unwrap();
+            child.perf_counters().inherit_from(
+                ctx.posix_thread.perf_counters(),
+                child.prof_clock(),
+                false,
+            );
+            crate::perf::metadata::fork(ctx.posix_thread, child);
+        }
         child_process.run();
 
         PROCESS_CREATION_COUNTER

@@ -83,6 +83,7 @@ pub struct PosixThread {
     // Time
     /// A profiling clock measures the user CPU time and kernel CPU time in the thread.
     prof_clock: Arc<ProfClock>,
+    perf_counters: crate::perf::TaskCounters,
     /// A manager that manages timers based on the user CPU time of the current thread.
     virtual_timer_manager: Arc<TimerManager>,
     /// A manager that manages timers based on the profiling clock of the current thread.
@@ -114,6 +115,10 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    pub(crate) fn perf_counters(&self) -> &crate::perf::TaskCounters {
+        &self.perf_counters
+    }
+
     /// Returns the registered userspace address, without dereferencing it.
     pub(crate) fn robust_list_head(&self) -> Vaddr {
         self.robust_list_head.load(Ordering::Relaxed)

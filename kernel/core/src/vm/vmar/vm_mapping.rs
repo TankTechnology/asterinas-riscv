@@ -191,6 +191,14 @@ impl VmMapping {
         matches!(self.mapped_mem, MappedMemory::Device(_))
     }
 
+    pub(crate) fn file_mapping_info(&self) -> Option<(&Arc<dyn FileLike>, usize, bool)> {
+        Some((
+            self.file.as_ref()?,
+            self.vmo()?.offset(),
+            self.map_mode.is_shared(),
+        ))
+    }
+
     /// Returns the inode of the file that backs the mapping.
     pub(crate) fn inode(&self) -> Option<&Arc<dyn Inode>> {
         self.file.as_ref().map(|file| file.path().inode())

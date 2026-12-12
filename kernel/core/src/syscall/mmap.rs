@@ -39,6 +39,12 @@ pub(super) fn sys_mmap(
         offset as usize,
         ctx,
     )?;
+    if perms.contains(VmPerms::EXEC) && crate::perf::metadata::active() {
+        crate::perf::metadata::mappings(
+            ctx,
+            res..res.saturating_add((len as usize).align_up(PAGE_SIZE)),
+        );
+    }
     Ok(SyscallReturn::Return(res as _))
 }
 
@@ -164,8 +170,8 @@ fn do_sys_mmap(
 
             options = options
                 .may_perms(vm_may_perms)
-                .mappable(&file)?
                 .vmo_offset(offset)
+                .mappable(&file)?
                 .handle_page_faults_around();
 
             options.build()?

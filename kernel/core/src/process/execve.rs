@@ -229,6 +229,8 @@ fn do_execve_no_return(
 
     // Set the thread name.
     *posix_thread.thread_name().lock() = thread_name;
+    posix_thread.perf_counters().on_exec();
+    crate::perf::metadata::exec(ctx);
 
     // Unshare and reset signal dispositions to their default actions.
     unshare_and_reset_sigdispositions(process);

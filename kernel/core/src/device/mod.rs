@@ -71,6 +71,8 @@ pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
 pub(crate) fn init_in_first_kthread() {
     model::init_in_first_kthread();
     cpu_sysfs::init_in_first_kthread();
+    crate::perf::init_in_first_kthread();
+    ostd::irq::inject_timer_sample_hook(crate::perf::on_timer_sample);
     registry::init_in_first_kthread();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();

@@ -212,6 +212,7 @@ impl PosixThreadBuilder {
                     sig_queues,
                     signalled_waker: SpinLock::new(None),
                     prof_clock,
+                    perf_counters: crate::perf::TaskCounters::new(),
                     virtual_timer_manager,
                     prof_timer_manager,
                     robust_list_head: AtomicUsize::new(0),

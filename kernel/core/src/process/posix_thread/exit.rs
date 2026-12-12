@@ -101,6 +101,8 @@ fn exit_internal(
     }
 
     // A successful join permits reuse of the exiting thread's stack and TLS.
+    posix_thread.perf_counters().on_exit();
+    crate::perf::metadata::exit(ctx);
     posix_thread.exit_robust_list();
     wake_clear_ctid(thread_local);
 

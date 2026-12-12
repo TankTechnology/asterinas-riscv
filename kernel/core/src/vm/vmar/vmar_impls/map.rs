@@ -246,7 +246,11 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             panic!("Cannot set `mappable` when `file` is already set");
         }
 
-        let mappable = file.mappable(FileMmapRequest::new(self.map_mode.is_shared()))?;
+        let mappable = file.mappable(FileMmapRequest::new(
+            self.map_mode.is_shared(),
+            self.size,
+            self.vmo_offset,
+        ))?;
         self.mappable = Some(mappable);
         self.file = Some(file.clone());
 
@@ -489,12 +493,24 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
 /// Properties of a virtual memory mapping that may affect file-specific behavior.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileMmapRequest {
+    size: usize,
+    offset: usize,
     is_shared: bool,
 }
 
 impl FileMmapRequest {
-    pub(crate) const fn new(is_shared: bool) -> Self {
-        Self { is_shared }
+    pub const fn size(self) -> usize {
+        self.size
+    }
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+    pub(crate) const fn new(is_shared: bool, size: usize, offset: usize) -> Self {
+        Self {
+            is_shared,
+            size,
+            offset,
+        }
     }
 
     /// Returns whether the mapping uses shared semantics.

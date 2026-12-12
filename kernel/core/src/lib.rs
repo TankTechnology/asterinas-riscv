@@ -54,6 +54,7 @@ mod hardware_watchdog;
 mod init;
 mod ipc;
 mod net;
+mod perf;
 pub mod power;
 pub mod prelude;
 pub mod process;

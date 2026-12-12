@@ -118,24 +118,20 @@ impl NanosleepRestart {
         let timer_manager = sleep_timer_manager(clockid, ctx)?;
 
         let waiter = Waiter::new_pair().0;
-        let res = waiter.pause_until_or_timeout(
-            || None::<!>,
-            ManagedTimeout::new_with_manager(Timeout::When(deadline), timer_manager),
-        );
-
+        let timeout = ManagedTimeout::new_with_manager(Timeout::When(deadline), timer_manager);
+        let res = waiter.pause_until_or_timeout(|| None::<!>, timeout.clone());
         match res {
             Err(e) if e.error() == Errno::ETIME => Ok(SyscallReturn::Return(0)),
             Err(e) if e.error() == Errno::ERESTARTSYS => {
-                let end_time = timer_manager.clock().read_time();
+                let remaining_duration = timeout.remain();
 
-                if end_time >= deadline {
+                if remaining_duration.is_zero() {
                     return Ok(SyscallReturn::Return(0));
                 }
 
                 if let Some(remain_timespec_addr) = remain_timespec_addr
                     && remain_timespec_addr != 0
                 {
-                    let remaining_duration = deadline - end_time;
                     let remaining_timespec = timespec_t::from(remaining_duration);
                     ctx.user_space()
                         .write_val(remain_timespec_addr, &remaining_timespec)?;

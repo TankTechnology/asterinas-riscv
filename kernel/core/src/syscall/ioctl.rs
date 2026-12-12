@@ -37,6 +37,9 @@ pub(super) fn sys_ioctl(
         0
     } else {
         let file_owned = file.into_owned();
+        if let Some(result) = file_owned.ioctl_with_table(raw_ioctl, &mut file_table) {
+            return Ok(SyscallReturn::Return(result? as _));
+        }
         // We have to drop `file_table` because some I/O command will modify the file table
         // (e.g., TIOCGPTPEER).
         drop(file_table);

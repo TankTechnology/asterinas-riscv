@@ -90,6 +90,7 @@ use super::{
     nanosleep::{sys_clock_nanosleep, sys_nanosleep},
     open::{sys_creat, sys_open, sys_openat},
     pause::sys_pause,
+    perf_event_open::sys_perf_event_open,
     personality::sys_personality,
     pidfd_getfd::sys_pidfd_getfd,
     pidfd_open::sys_pidfd_open,
@@ -431,6 +432,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_TIMERFD_GETTIME = 287 => sys_timerfd_gettime(args[..2]);
     SYS_ACCEPT4 = 288          => sys_accept4(args[..4]);
     SYS_RT_TGSIGQUEUEINFO = 297 => sys_rt_tgsigqueueinfo(args[..4]);
+    SYS_PERF_EVENT_OPEN = 298   => sys_perf_event_open(args[..5]);
     SYS_RECVMMSG = 299         => sys_recvmmsg(args[..5]);
     SYS_SIGNALFD4 = 289        => sys_signalfd4(args[..4]);
     SYS_EVENTFD2 = 290         => sys_eventfd2(args[..2]);
