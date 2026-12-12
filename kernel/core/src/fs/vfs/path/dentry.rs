@@ -820,6 +820,7 @@ impl DirDentry<'_> {
         new_dir.validate_name_len(new_name)?;
 
         let old_dir_inode = self.inode();
+        let (source_inode, target_inode);
 
         if core::ptr::eq(self.inner, new_dir.inner) {
             // The two are the same dentry, we just modify the name
@@ -859,6 +860,8 @@ impl DirDentry<'_> {
             }
 
             old_dir_inode.rename(&old_dentry, self, new_name, replaced_inode, mode)?;
+            source_inode = old_inode.clone();
+            target_inode = replaced_inode.cloned();
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
@@ -927,6 +930,8 @@ impl DirDentry<'_> {
             }
 
             old_dir_inode.rename(&old_dentry, new_dir, new_name, replaced_inode, mode)?;
+            source_inode = old_inode.clone();
+            target_inode = replaced_inode.cloned();
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
@@ -951,6 +956,23 @@ impl DirDentry<'_> {
                     self.insert_positive_child(&mut old_children, old_name, new_dentry);
                 }
             }
+        }
+
+        // Deliver the events after releasing both directory locks.
+        let old_location = (old_dir_inode, old_name);
+        let new_location = (new_dir.inode(), new_name);
+        if mode == RenameMode::Exchange {
+            fs::vfs::notify::on_move(old_location, new_location, &source_inode, None);
+            if let Some(target) = &target_inode {
+                fs::vfs::notify::on_move(new_location, old_location, target, None);
+            }
+        } else {
+            fs::vfs::notify::on_move(
+                old_location,
+                new_location,
+                &source_inode,
+                target_inode.as_ref(),
+            );
         }
         Ok(())
     }

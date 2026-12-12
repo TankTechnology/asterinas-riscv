@@ -227,8 +227,8 @@ impl InotifyFile {
     /// The event will be queued and can be read by users.
     /// If the event can be merged with the last event in the queue, it will be merged.
     /// The event is only queued if it matches one of the subscriber's interesting events.
-    fn receive_event(&self, wd: u32, event: FsEvents, name: Option<String>) {
-        let new_event = InotifyEvent::new(wd, event, 0, name);
+    fn receive_event(&self, wd: u32, event: FsEvents, cookie: u32, name: Option<String>) {
+        let new_event = InotifyEvent::new(wd, event, cookie, name);
 
         'notify: {
             let mut event_queue = self.event_queue.lock();
@@ -421,6 +421,7 @@ fn is_mergeable_event_type(event: u32) -> bool {
 /// Checks if two inotify events can be merged.
 fn can_merge_events(existing: &InotifyEvent, new_event: &InotifyEvent) -> bool {
     existing.header.wd == new_event.header.wd
+        && existing.header.cookie == new_event.header.cookie
         && existing.name == new_event.name
         && existing.header.event == new_event.header.event
         && is_mergeable_event_type(new_event.header.event)
@@ -515,7 +516,7 @@ impl InotifySubscriber {
 
 impl FsEventSubscriber for InotifySubscriber {
     /// Sends FS events to the inotify file.
-    fn deliver_event(&self, event: FsEvents, name: Option<String>) -> bool {
+    fn deliver_event(&self, event: FsEvents, cookie: u32, name: Option<String>) -> bool {
         let (interesting, options) = self.interesting_and_controls();
 
         if !event.contains(FsEvents::IN_IGNORED) && !is_interesting(interesting, event) {
@@ -534,10 +535,10 @@ impl FsEventSubscriber for InotifySubscriber {
         let inotify_file = self.inotify_file();
         let wd = self.wd();
 
-        inotify_file.receive_event(wd, event, name);
+        inotify_file.receive_event(wd, event, cookie, name);
 
         if !event.contains(FsEvents::IN_IGNORED) && is_oneshot {
-            inotify_file.receive_event(wd, FsEvents::IN_IGNORED, None);
+            inotify_file.receive_event(wd, FsEvents::IN_IGNORED, 0, None);
         }
 
         is_oneshot

@@ -82,7 +82,7 @@ impl FsEventPublisher {
 
         let removed = subscribers.len() != orig_len;
         if removed {
-            subscriber.deliver_event(FsEvents::IN_IGNORED, None);
+            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None);
         }
 
         removed
@@ -93,7 +93,7 @@ impl FsEventPublisher {
         let mut subscribers = self.subscribers.write();
 
         for subscriber in subscribers.iter() {
-            subscriber.deliver_event(FsEvents::IN_IGNORED, None);
+            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None);
         }
 
         let num_subscribers = subscribers.len();
@@ -117,6 +117,10 @@ impl FsEventPublisher {
 
     /// Broadcasts an event to all the subscribers of this publisher.
     pub(crate) fn publish_event(&self, events: FsEvents, name: Option<String>) {
+        self.publish_event_with_cookie(events, 0, name);
+    }
+
+    fn publish_event_with_cookie(&self, events: FsEvents, cookie: u32, name: Option<String>) {
         let interesting = self.all_interesting_events.load(Ordering::Relaxed);
         if !interesting.intersects(events) {
             return;
@@ -125,7 +129,7 @@ impl FsEventPublisher {
         let subscribers = self.subscribers.read();
         let mut has_oneshot = false;
         for subscriber in subscribers.iter() {
-            has_oneshot |= subscriber.deliver_event(events, name.clone());
+            has_oneshot |= subscriber.deliver_event(events, cookie, name.clone());
         }
         drop(subscribers);
 
@@ -203,7 +207,7 @@ pub(crate) trait FsEventSubscriber: Any + Send + Sync {
     ///
     /// Invariant: This method must not sleep or perform blocking operations. The publisher
     /// may hold a spin lock when calling this method.
-    fn deliver_event(&self, events: FsEvents, name: Option<String>) -> bool;
+    fn deliver_event(&self, events: FsEvents, cookie: u32, name: Option<String>) -> bool;
 
     /// Returns the events that this subscriber is interested in.
     fn interesting_events(&self) -> FsEvents;
@@ -459,4 +463,52 @@ fn notify_inode_with_name(inode: &Arc<dyn Inode>, events: FsEvents, name: impl F
     if let Some(publisher) = inode.fs_event_publisher() {
         publisher.publish_event(events, Some(name()));
     }
+}
+
+/// Notifies directory watches about a move and inode watches about the new location.
+pub(crate) fn on_move(
+    (old_dir, old_name): (&Arc<dyn Inode>, &str),
+    (new_dir, new_name): (&Arc<dyn Inode>, &str),
+    source: &Arc<dyn Inode>,
+    replaced: Option<&Arc<dyn Inode>>,
+) {
+    if !old_dir
+        .fs()
+        .fs_event_subscriber_stats()
+        .has_any_subscribers()
+    {
+        return;
+    }
+
+    static NEXT_COOKIE: AtomicU32 = AtomicU32::new(1);
+    let cookie = loop {
+        let next = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if next != 0 {
+            break next;
+        }
+    };
+    let dir_flag = if source.type_() == InodeType::Dir {
+        FsEvents::ISDIR
+    } else {
+        FsEvents::empty()
+    };
+
+    if let Some(publisher) = old_dir.fs_event_publisher() {
+        publisher.publish_event_with_cookie(
+            FsEvents::MOVED_FROM | dir_flag,
+            cookie,
+            Some(old_name.into()),
+        );
+    }
+    if let Some(publisher) = new_dir.fs_event_publisher() {
+        publisher.publish_event_with_cookie(
+            FsEvents::MOVED_TO | dir_flag,
+            cookie,
+            Some(new_name.into()),
+        );
+    }
+    if let Some(replaced) = replaced {
+        notify_inode(replaced, FsEvents::ATTRIB);
+    }
+    notify_inode(source, FsEvents::MOVE_SELF | dir_flag);
 }
