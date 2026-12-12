@@ -32,6 +32,15 @@ FN_TEST(sched_set_permissions)
 		CHECK(sched_setparam(0, &param));
 		CHECK(sched_setscheduler(0, SCHED_OTHER, &param));
 		CHECK(syscall(SYS_sched_setattr, 0, &attr, 0));
+		param.sched_priority = 1;
+		CHECK_WITH(sched_setscheduler(0, SCHED_FIFO, &param),
+			   _ret == -1 && errno == EPERM);
+		param.sched_priority = 0;
+		attr.sched_nice = -1;
+		CHECK_WITH(syscall(SYS_sched_setattr, 0, &attr, 0),
+			   _ret == -1 && errno == EPERM);
+		attr.sched_nice = 0;
+		CHECK_WITH(sched_getscheduler(0), _ret == SCHED_OTHER);
 
 		CHECK_WITH(sched_setparam(getppid(), &param),
 			   _ret == -1 && errno == EPERM);

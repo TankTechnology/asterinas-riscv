@@ -120,8 +120,14 @@ impl SchedPolicyState {
         *self.policy.disable_irq().lock()
     }
 
-    pub(crate) fn set(&self, mut policy: SchedPolicy, update: impl FnOnce(SchedPolicy)) {
+    pub(crate) fn update<E>(
+        &self,
+        change: impl FnOnce(&mut SchedPolicy) -> Result<(), E>,
+        update: impl FnOnce(SchedPolicy),
+    ) -> Result<(), E> {
         let mut this = self.policy.disable_irq().lock();
+        let mut policy = *this;
+        change(&mut policy)?;
 
         // Keep the old base slice factor if the new policy doesn't specify one.
         if let (
@@ -144,9 +150,6 @@ impl SchedPolicyState {
         update(policy);
         self.kind.store(policy.kind(), Relaxed);
         *this = policy;
-    }
-
-    pub(crate) fn update<T>(&self, update: impl FnOnce(&mut SchedPolicy) -> T) -> T {
-        update(&mut self.policy.disable_irq().lock())
+        Ok(())
     }
 }

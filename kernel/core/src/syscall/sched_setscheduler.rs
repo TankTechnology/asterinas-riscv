@@ -2,7 +2,7 @@
 
 use ostd::mm::VmIo;
 
-use super::{SyscallReturn, sched_getattr::LinuxSchedAttr, sched_setattr::update_sched_attr_with};
+use super::{SyscallReturn, sched_getattr::LinuxSchedAttr, sched_set::update_sched_policy};
 use crate::{prelude::*, thread::Tid};
 
 pub(super) fn sys_sched_setscheduler(
@@ -23,10 +23,12 @@ pub(super) fn sys_sched_setscheduler(
         ..Default::default()
     };
 
-    let policy = attr.try_into()?;
-    update_sched_attr_with(tid, ctx, |attr| {
-        attr.set_policy(policy);
-        Ok(())
+    update_sched_policy(tid, ctx, |old, saved_nice| {
+        let sched_nice = match old {
+            crate::sched::SchedPolicy::Fair(nice) => i32::from(nice.value().get()),
+            _ => saved_nice,
+        };
+        LinuxSchedAttr { sched_nice, ..attr }.try_into()
     })?;
 
     Ok(SyscallReturn::Return(0))

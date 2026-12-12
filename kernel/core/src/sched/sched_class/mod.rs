@@ -145,6 +145,7 @@ trait SchedClassRq: Send + fmt::Debug {
 #[derive(Debug)]
 pub(crate) struct SchedAttr {
     policy: SchedPolicyState,
+    nice: crate::sched::AtomicNice,
     last_cpu: AtomicCpuId,
     real_time: real_time::RealTimeAttr,
     fair: fair::FairAttr,
@@ -155,6 +156,10 @@ impl SchedAttr {
     pub(crate) fn new(policy: SchedPolicy) -> Self {
         Self {
             policy: SchedPolicyState::new(policy),
+            nice: crate::sched::AtomicNice::new(match policy {
+                SchedPolicy::Fair(nice) => nice,
+                _ => Nice::default(),
+            }),
             last_cpu: AtomicCpuId::default(),
             real_time: {
                 let (prio, policy) = match policy {
@@ -179,31 +184,41 @@ impl SchedAttr {
         self.policy.kind()
     }
 
-    /// Updates the scheduling policy of the thread.
-    ///
-    /// Specifically for real-time policies, if the new policy doesn't
-    /// specify a base slice factor for RR, the old one will be kept.
-    pub(crate) fn set_policy(&self, policy: SchedPolicy) {
-        self.policy.set(policy, |policy| match policy {
+    /// Retained across transitions out of fair scheduling.
+    pub(crate) fn nice(&self) -> Nice {
+        self.nice.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_nice<E>(
+        &self,
+        nice: Nice,
+        check: impl FnOnce(Nice) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.update_policy(|policy| {
+            check(self.nice())?;
+            if let SchedPolicy::Fair(current) = policy {
+                *current = nice;
+            } else {
+                self.nice.store(nice, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
+
+    /// Check against the current policy and publish only a successful update.
+    pub(crate) fn update_policy<E>(
+        &self,
+        change: impl FnOnce(&mut SchedPolicy) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.policy.update(change, |policy| match policy {
             SchedPolicy::RealTime { rt_prio, rt_policy } => {
                 self.real_time.update(rt_prio.get(), rt_policy);
             }
-            SchedPolicy::Fair(nice) => self.fair.update(nice),
-            _ => {}
-        });
-    }
-
-    pub(crate) fn update_policy<T>(&self, f: impl FnOnce(&mut SchedPolicy) -> T) -> T {
-        self.policy.update(|policy| {
-            let ret = f(policy);
-            match *policy {
-                SchedPolicy::RealTime { rt_prio, rt_policy } => {
-                    self.real_time.update(rt_prio.get(), rt_policy);
-                }
-                SchedPolicy::Fair(nice) => self.fair.update(nice),
-                _ => {}
+            SchedPolicy::Fair(nice) => {
+                self.nice.store(nice, Ordering::Relaxed);
+                self.fair.update(nice);
             }
-            ret
+            _ => {}
         })
     }
 

@@ -2,8 +2,6 @@
 
 #![short_vis_path::add(pid)]
 
-use core::sync::atomic::Ordering;
-
 use aster_util::printer::VmPrinter;
 
 use super::{super::PidDirOps, TidDirOps};
@@ -196,7 +194,7 @@ impl ProcFileOps for StatFileOps {
         };
 
         let (priority, rt_priority, policy) = sched_values(&thread);
-        let nice = process.nice().load(Ordering::Relaxed).value().get();
+        let nice = thread.sched_attr().nice().value().get();
         let num_threads = process.tasks().lock().as_slice().len();
         let itrealvalue =
             duration_to_clock_ticks(process.timer_manager().alarm_timer().lock().remain());

@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::Ordering;
-
 use super::SyscallReturn;
 use crate::{
     prelude::*,
     process::{
-        Process, ResourceType::RLIMIT_NICE, UserNamespace, credentials::capabilities::CapSet,
+        ResourceType::RLIMIT_NICE, UserNamespace, credentials::capabilities::CapSet,
         posix_thread::AsPosixThread,
     },
     sched::Nice,
     security::lsm::hooks as lsm_hooks,
-    syscall::get_priority::{PriorityTarget, get_processes},
+    syscall::get_priority::{PriorityTarget, get_threads},
+    thread::Thread,
 };
 
 pub(super) fn sys_set_priority(
@@ -33,10 +32,10 @@ pub(super) fn sys_set_priority(
         prio_target, new_nice
     );
 
-    let processes = get_processes(prio_target)?;
+    let threads = get_threads(prio_target)?;
     let mut error = None;
-    for process in processes.iter() {
-        if let Err(err) = set_priority_one(new_nice, process, ctx) {
+    for thread in &threads {
+        if let Err(err) = set_priority_one(new_nice, thread, ctx) {
             error = Some(err);
         }
     }
@@ -48,43 +47,30 @@ pub(super) fn sys_set_priority(
     Ok(SyscallReturn::Return(0))
 }
 
-fn set_priority_one(new_nice: Nice, process: &Process, ctx: &Context) -> Result<()> {
-    check_setpriority_permission(process, ctx)?;
-
-    let rlimit = process.resource_limits();
-    let limit = rlimit.get_rlimit(RLIMIT_NICE).get_cur();
-    if new_nice < process.nice().load(Ordering::Relaxed)
-        && (20 - new_nice.value().get()) as u64 > limit
-        && check_nice_capability(ctx).is_err()
-    {
-        return Err(errno!(EACCES, "the nice value reaches the resource limit"));
-    }
-
-    // FIXME: `setpriority` updates only the per-process nice value. Fair
-    // scheduler state is kept in each thread's `SchedPolicy::Fair`, so it
-    // should be updated from the same source of truth.
-    process.nice().store(new_nice, Ordering::Relaxed);
-
-    Ok(())
-}
-
-/// Checks whether the caller may change the target process's nice value.
-fn check_setpriority_permission(target: &Process, ctx: &Context) -> Result<()> {
+fn set_priority_one(new_nice: Nice, thread: &Thread, ctx: &Context) -> Result<()> {
+    let target = thread.as_posix_thread().unwrap();
+    let process = target
+        .weak_process()
+        .upgrade()
+        .ok_or(Error::new(Errno::ESRCH))?;
     let caller_uid = ctx.posix_thread.credentials().euid();
-    let target_credentials = target
-        .main_thread()
-        .as_posix_thread()
-        .unwrap()
-        .credentials();
-
+    let target_credentials = target.credentials();
     if caller_uid != target_credentials.ruid() && caller_uid != target_credentials.euid() {
         lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-            target.user_ns().lock().as_ref(),
+            process.user_ns().lock().as_ref(),
             ctx.posix_thread,
             CapSet::SYS_NICE,
         ))?;
     }
-    Ok(())
+    let limit = process.resource_limits().get_rlimit(RLIMIT_NICE).get_cur();
+    let may_raise =
+        (20 - new_nice.value().get()) as u64 <= limit || check_nice_capability(ctx).is_ok();
+    thread.sched_attr().set_nice(new_nice, |old| {
+        if new_nice < old && !may_raise {
+            return Err(errno!(EACCES, "the nice value reaches the resource limit"));
+        }
+        Ok(())
+    })
 }
 
 /// Checks whether the caller has the `SYS_NICE` capability in the initial user namespace.

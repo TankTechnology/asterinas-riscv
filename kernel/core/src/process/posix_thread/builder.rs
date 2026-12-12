@@ -84,6 +84,11 @@ impl PosixThreadBuilder {
         }
     }
 
+    pub(crate) fn nice(mut self, nice: Nice) -> Self {
+        self.sched_policy = SchedPolicy::Fair(nice);
+        self
+    }
+
     pub(crate) fn process(mut self, process: Weak<Process>) -> Self {
         self.process = process;
         self
