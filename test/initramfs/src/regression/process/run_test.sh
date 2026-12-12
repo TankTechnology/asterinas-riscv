@@ -18,6 +18,7 @@ fi
 ./cpu_affinity/cpu_affinity
 ./io_context
 ./kcmp
+./times
 ./robust_list
 ./cpu_affinity/permission
 
@@ -97,6 +98,7 @@ if [ "$(uname -m)" = "x86_64" ]; then
 fi
 
 ./cgroup.sh
+./cgroup_delegation
 ./group_session
 ./job_control
 ./pidfd

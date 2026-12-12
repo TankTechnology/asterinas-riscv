@@ -196,6 +196,7 @@ TEST_TMPDIR=/ext2 ./rename/replaced_link_count
 ./symlink/symlink
 
 ./sync/sync
+./tmpfs/waiter_exit
 ./splice
 
 if [ "$(uname -m)" = "x86_64" ]; then
