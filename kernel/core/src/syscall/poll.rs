@@ -4,7 +4,7 @@ use core::{cell::Cell, mem::offset_of, time::Duration};
 
 use ostd::mm::VmIo;
 
-use super::SyscallReturn;
+use super::{SyscallReturn, restart_syscall::RestartBlock};
 use crate::{
     events::IoEvents,
     fs::file::{
@@ -13,6 +13,7 @@ use crate::{
     },
     prelude::*,
     process::{ResourceType, signal::Poller},
+    time::clocks::MonotonicClock,
 };
 
 pub(super) fn sys_poll(
@@ -21,13 +22,65 @@ pub(super) fn sys_poll(
     timeout: i32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let timeout = if timeout >= 0 {
-        Some(Duration::from_millis(timeout as _))
+    ctx.thread_local.restart_block().take();
+    let deadline = if timeout > 0 {
+        let clock = MonotonicClock::timer_manager().clock();
+        Some(PollDeadline::When(
+            clock
+                .read_time()
+                .checked_add(Duration::from_millis(timeout as _))
+                .ok_or_else(|| errno!(EINVAL, "poll deadline overflows"))?,
+        ))
+    } else if timeout == 0 {
+        Some(PollDeadline::Zero)
     } else {
         None
     };
 
-    do_sys_poll(fds, nfds, timeout, ctx)
+    PollRestart {
+        fds,
+        nfds,
+        deadline,
+    }
+    .restart(ctx)
+}
+
+#[derive(Clone, Copy)]
+enum PollDeadline {
+    Zero,
+    When(Duration),
+}
+
+/// A poll restart retains the host-clock deadline and rereads the user array.
+#[derive(Clone, Copy)]
+pub(crate) struct PollRestart {
+    fds: Vaddr,
+    nfds: u32,
+    deadline: Option<PollDeadline>,
+}
+
+impl PollRestart {
+    pub(super) fn restart(self, ctx: &Context) -> Result<SyscallReturn> {
+        let timeout = self.deadline.map(|deadline| match deadline {
+            PollDeadline::Zero => Duration::ZERO,
+            PollDeadline::When(when) => {
+                when.saturating_sub(MonotonicClock::timer_manager().clock().read_time())
+            }
+        });
+        let result = do_sys_poll(self.fds, self.nfds, timeout, ctx);
+        match result {
+            Err(err) if err.error() == Errno::EINTR => {
+                // Linux v6.12 fs/select.c: do_restart_poll. A caught handler
+                // returns EINTR even with SA_RESTART; STOP/CONT without one
+                // uses restart_syscall and includes time spent stopped.
+                ctx.thread_local
+                    .restart_block()
+                    .set(RestartBlock::Poll(self));
+                Err(Error::new(Errno::ERESTART_RESTARTBLOCK))
+            }
+            result => result,
+        }
+    }
 }
 
 pub(super) fn do_sys_poll(

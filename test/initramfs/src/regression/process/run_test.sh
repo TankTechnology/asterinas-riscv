@@ -75,6 +75,7 @@ fi
 ./signal/signal_fd
 ./signal/signal_test2
 ./signal/syscall_restart
+./signal/restart_deadline
 
 if [ "$(uname -m)" = "x86_64" ]; then
     ./signal/fault_signals

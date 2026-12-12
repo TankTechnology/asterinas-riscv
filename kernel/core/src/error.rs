@@ -153,6 +153,8 @@ pub enum Errno {
 
     EHWPOISON = 133, /* Memory page has hardware error */
 
+    #[allow(non_camel_case_types)]
+    ERESTART_RESTARTBLOCK = 516, /* Resume a per-thread saved wait after a stop. */
     ERESTARTSYS = 512, /* Restart of an interrupted system call. For kernel internal use only. */
 }
 

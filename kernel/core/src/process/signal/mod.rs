@@ -52,6 +52,14 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     // other pending unmasked signals until the next trap. Consider a looped scan.
     //
     // For details, see <https://github.com/asterinas/asterinas/pull/2984/#discussion_r3137275994>.
+    // A caught handler always interrupts a saved wait, even with SA_RESTART.
+    // For ignored and stop signals, re-enter through restart_syscall so time
+    // spent stopped counts against the original deadline.
+    let restart_wait = ctx.thread_local.orig_syscall_ret().is_some()
+        && user_ctx.syscall_ret() == -(Errno::ERESTART_RESTARTBLOCK as i32) as usize;
+    if restart_wait {
+        user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
+    }
     let syscall_restart = if let Some(orig_syscall_ret) = ctx.thread_local.orig_syscall_ret()
         && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize
     {
@@ -60,6 +68,17 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
         Some(orig_syscall_ret)
     } else {
         None
+    };
+
+    let resume_wait = |user_ctx: &mut UserContext| {
+        if !restart_wait {
+            return;
+        }
+        let instruction_len = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+        if let Some(pc) = user_ctx.instruction_pointer().checked_sub(instruction_len) {
+            user_ctx.set_syscall_num(crate::syscall::SYS_RESTART_SYSCALL as usize);
+            user_ctx.set_instruction_pointer(pc);
+        }
     };
 
     let mut restore_sig_mask = ctx
@@ -73,7 +92,7 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     } else {
         // Fast path: There is no signal mask to restore.
         if restore_sig_mask.is_none() {
-            return;
+            return resume_wait(user_ctx);
         }
         // Restore the signal mask first.
         let _ = restore_sig_mask.take();
@@ -82,7 +101,7 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
         if let Some(dequeued_signal) = dequeue_pending_signal(ctx) {
             dequeued_signal
         } else {
-            return;
+            return resume_wait(user_ctx);
         }
     };
 
@@ -101,12 +120,12 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                     //
                     // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/kernel/signal.c#L2770>
                     requeue_signal(ctx, dequeued);
-                    return;
+                    return resume_wait(user_ctx);
                 }
 
                 (dequeued.unwrap(), get_sig_action(ctx, sig_num))
             }
-            PtraceStopResult::Continued(None) => return,
+            PtraceStopResult::Continued(None) => return resume_wait(user_ctx),
             PtraceStopResult::Interrupted => {
                 match dequeue_pending_signal(ctx) {
                     Some((dequeued, action)) if dequeued.num() == SIGKILL => {
@@ -114,7 +133,7 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                     }
                     // SIGKILL was consumed by a sibling thread; this thread will be
                     // terminated as part of the process-wide exit.
-                    _ => return,
+                    _ => return resume_wait(user_ctx),
                 }
             }
             PtraceStopResult::NotTraced(dequeued) => (dequeued.unwrap().unwrap(), sig_action),
@@ -124,6 +143,11 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     };
 
     let sig_num = signal.num();
+    if matches!(sig_action, SigAction::User { .. }) {
+        ctx.thread_local.restart_block().take();
+    } else {
+        resume_wait(user_ctx);
+    }
     match sig_action {
         SigAction::Ign => {
             debug!("Ignore signal {:?}", sig_num);

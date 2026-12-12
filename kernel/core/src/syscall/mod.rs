@@ -23,6 +23,8 @@ use crate::{cpu::LinuxAbi, prelude::*};
 #[cfg_attr(target_arch = "aarch64", path = "arch/arm.rs")]
 mod arch;
 
+pub(crate) mod restart_syscall;
+pub(crate) use arch::SYS_RESTART_SYSCALL;
 mod accept;
 mod access;
 mod adjtimex;
@@ -419,6 +421,9 @@ impl SyscallArgument {
 
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     let syscall_frame = SyscallArgument::new_from_context(user_ctx);
+    if syscall_frame.syscall_number != SYS_RESTART_SYSCALL {
+        ctx.thread_local.restart_block().take();
+    }
     let syscall_return = arch::syscall_dispatch(
         syscall_frame.syscall_number,
         syscall_frame.args,

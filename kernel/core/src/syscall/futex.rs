@@ -11,7 +11,7 @@ use crate::{
         futex_requeue, futex_wait, futex_wait_bitset, futex_wait_multiple, futex_wake,
         futex_wake_bitset, futex_wake_op,
     },
-    syscall::SyscallReturn,
+    syscall::{SyscallReturn, restart_syscall::RestartBlock},
     time::{
         clocks::{MonotonicClock, RealTimeClock},
         timer::Timeout,
@@ -35,60 +35,38 @@ pub(super) fn sys_futex(
         futex_op, futex_flags, futex_addr, futex_val
     );
 
-    let get_futex_timeout = |timeout_addr: Vaddr| -> Result<Option<ManagedTimeout<'static>>> {
-        if timeout_addr == 0 {
-            return Ok(None);
-        }
-
-        let timeout = {
-            let time_spec: timespec_t = ctx.user_space().read_val(timeout_addr)?;
-            Duration::try_from(time_spec)?
-        };
-
-        let is_real_time = futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME);
-
-        let timeout = {
-            // For `FUTEX_WAIT`, `timeout` is interpreted as a relative value. This differs from
-            // other futex operations, where `timeout` is interpreted as an absolute value.
-            // Reference: <https://www.man7.org/linux/man-pages/man2/FUTEX_WAIT.2const.html>
-            if futex_op == FutexOp::FUTEX_WAIT {
-                Timeout::After(timeout)
-            } else {
-                Timeout::When(timeout)
-            }
-        };
-
-        let timer_manager = if is_real_time {
-            debug!("futex timeout = {:?}, clock = CLOCK_REALTIME", timeout);
-            RealTimeClock::timer_manager()
-        } else {
-            debug!("futex timeout = {:?}, clock = CLOCK_MONOTONIC", timeout);
-            MonotonicClock::timer_manager()
-        };
-
-        Ok(Some(ManagedTimeout::new_with_manager(
-            timeout,
-            timer_manager,
-        )))
-    };
-
     let visibility = FutexVisibility::from(futex_flags);
+    if utime_addr != 0 && matches!(futex_op, FutexOp::FUTEX_WAIT | FutexOp::FUTEX_WAIT_BITSET) {
+        let duration = Duration::try_from(ctx.user_space().read_val::<timespec_t>(utime_addr)?)?;
+        let is_real_time = futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME);
+        let (deadline, bitset) = if futex_op == FutexOp::FUTEX_WAIT {
+            if is_real_time {
+                return Err(errno!(ENOSYS));
+            }
+            let now = MonotonicClock::timer_manager().clock().read_time();
+            (
+                now.checked_add(duration).ok_or_else(|| errno!(EINVAL))?,
+                u32::MAX,
+            )
+        } else {
+            (duration, bitset)
+        };
+        return FutexRestart {
+            futex_addr,
+            futex_val,
+            bitset,
+            visibility,
+            is_real_time,
+            deadline,
+        }
+        .restart(ctx);
+    }
     let res = match futex_op {
         FutexOp::FUTEX_WAIT => {
-            let timeout = get_futex_timeout(utime_addr)?;
-            futex_wait(futex_addr as _, futex_val as _, timeout, ctx, visibility).map(|_| 0)
+            futex_wait(futex_addr as _, futex_val as _, None, ctx, visibility).map(|_| 0)
         }
         FutexOp::FUTEX_WAIT_BITSET => {
-            let timeout = get_futex_timeout(utime_addr)?;
-            futex_wait_bitset(
-                futex_addr as _,
-                futex_val as _,
-                timeout,
-                bitset as _,
-                ctx,
-                visibility,
-            )
-            .map(|_| 0)
+            futex_wait_bitset(futex_addr, futex_val as _, None, bitset, ctx, visibility).map(|_| 0)
         }
         FutexOp::FUTEX_WAKE => {
             let max_count = futex_val_to_max_count(futex_val);
@@ -239,4 +217,51 @@ pub(super) fn sys_futex_waitv(
         })?;
 
     Ok(SyscallReturn::Return(woken_idx as _))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FutexRestart {
+    futex_addr: Vaddr,
+    futex_val: u32,
+    bitset: u32,
+    visibility: FutexVisibility,
+    is_real_time: bool,
+    deadline: Duration,
+}
+
+impl FutexRestart {
+    pub(super) fn restart(self, ctx: &Context) -> Result<SyscallReturn> {
+        let timer_manager = if self.is_real_time {
+            RealTimeClock::timer_manager()
+        } else {
+            MonotonicClock::timer_manager()
+        };
+        let timeout = ManagedTimeout::new_with_manager(Timeout::When(self.deadline), timer_manager);
+        // The lower layer resolves wake-versus-cancellation under the bucket
+        // lock. Save restart work only after it has dequeued and unlocked; an
+        // actual futex wake must retain its successful result even with a signal.
+        futex_wait_bitset(
+            self.futex_addr,
+            self.futex_val as _,
+            Some(timeout),
+            self.bitset,
+            ctx,
+            self.visibility,
+        )
+        .map_err(|err| match err.error() {
+            Errno::ETIME => Error::new(Errno::ETIMEDOUT),
+            Errno::EINTR => {
+                // Linux v6.12 kernel/futex/waitwake.c: futex_wait. A caught
+                // handler returns EINTR even with SA_RESTART. STOP/CONT without
+                // a handler reuses these arguments, never a fresh duration or
+                // a second conversion from the caller's time namespace.
+                ctx.thread_local
+                    .restart_block()
+                    .set(RestartBlock::Futex(self));
+                Error::new(Errno::ERESTART_RESTARTBLOCK)
+            }
+            _ => err,
+        })?;
+        Ok(SyscallReturn::Return(0))
+    }
 }

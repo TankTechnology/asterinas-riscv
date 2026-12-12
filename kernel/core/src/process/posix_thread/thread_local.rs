@@ -48,6 +48,7 @@ pub(crate) struct ThreadLocal {
     /// Original syscall-return register value captured
     /// at the most recent kernel entry, or `None` for non-syscall entries.
     orig_syscall_ret: Cell<Option<usize>>,
+    restart_block: Cell<crate::syscall::restart_syscall::RestartBlock>,
 
     // Namespaces.
     user_ns: RefCell<Arc<UserNamespace>>,
@@ -77,6 +78,7 @@ impl ThreadLocal {
             sig_stack: RefCell::new(SigStack::default()),
             sig_mask_saved: Cell::new(None),
             orig_syscall_ret: Cell::new(None),
+            restart_block: Cell::default(),
             user_ns: RefCell::new(user_ns),
             ns_proxy: RefCell::new(Some(ns_proxy)),
         }
@@ -183,6 +185,10 @@ impl ThreadLocal {
 
     pub(in crate::process) fn sig_mask_saved(&self) -> &Cell<Option<SigMask>> {
         &self.sig_mask_saved
+    }
+
+    pub(crate) fn restart_block(&self) -> &Cell<crate::syscall::restart_syscall::RestartBlock> {
+        &self.restart_block
     }
 
     /// Returns the original syscall-return register value
