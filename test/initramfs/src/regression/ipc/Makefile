@@ -4,6 +4,7 @@ SUBDIRS := \
 	mqueue \
 	futex \
 	pipe \
+	poll \
 	sem \
 	shm \
 

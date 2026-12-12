@@ -88,6 +88,7 @@ fi
 ./signal/signal_test2
 ./signal/syscall_restart
 ./signal/restart_deadline
+./signal/pselect_caught
 
 if [ "$(uname -m)" = "x86_64" ]; then
     ./signal/fault_signals

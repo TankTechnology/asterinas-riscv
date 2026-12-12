@@ -11,6 +11,8 @@ set -e
 ./itimer/profile_cadence
 ./itimer/setitimer
 ./itimer/timer_create
+./itimer/sigev_thread
+./times_accounting
 
 ./timerfd/timerfd_clockid
 ./timerfd/timerfd_readiness

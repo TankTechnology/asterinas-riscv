@@ -15,8 +15,10 @@ set -e
 ./pipe/short_rw
 ./pipe/packet
 ./pipe/capacity
+./poll/dup_fd_mask
 
 ./sem/sem
+./sem/permissions
 ./sem/undo_errors
 
 ./shm/posix_shm

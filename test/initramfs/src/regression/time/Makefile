@@ -8,3 +8,5 @@ SUBDIRS := \
 	timerfd \
 
 include ../common/Makefile
+
+$(OBJ_OUTPUT_DIR)/times_accounting: EXTRA_C_FLAGS += -pthread
