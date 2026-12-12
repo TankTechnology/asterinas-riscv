@@ -9,4 +9,6 @@ pub(crate) use addr::{
     write_socket_addr_with_max_len,
 };
 pub(crate) use options::{CSocketOptionLevel, new_raw_socket_option};
-pub(crate) use socket::{CUserMsgHdr, Protocol, SOCK_TYPE_MASK, SockFlags, SockType};
+pub(crate) use socket::{
+    CUserMmsgHdr, CUserMsgHdr, MSG_CMSG_COMPAT, Protocol, SOCK_TYPE_MASK, SockFlags, SockType,
+};

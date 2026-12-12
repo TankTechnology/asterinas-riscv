@@ -138,6 +138,7 @@ mod readahead;
 mod readlink;
 mod reboot;
 mod recvfrom;
+mod recvmmsg;
 mod recvmsg;
 mod removexattr;
 mod rename;

@@ -7,7 +7,7 @@ use crate::{
     net::socket::{Socket, util::SendFlags},
     prelude::*,
     syscall::{SyscallReturn, sendmsg::send_one_message},
-    util::net::CUserMsgHdr,
+    util::net::{CUserMmsgHdr, CUserMsgHdr},
 };
 
 pub(super) fn sys_sendmmsg(
@@ -45,14 +45,6 @@ pub(super) fn sys_sendmmsg(
     }
 }
 
-#[padding_struct]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod)]
-struct CMmsgHdr {
-    msg_hdr: CUserMsgHdr,
-    msg_len: u32,
-}
-
 fn send_mmsg_hdrs(
     socket: &dyn Socket,
     mmsghdrs_addr: Vaddr,
@@ -64,14 +56,10 @@ fn send_mmsg_hdrs(
     let user_space = ctx.user_space();
 
     for i in 0..count {
-        let addr = mmsghdrs_addr + size_of::<CMmsgHdr>() * i;
-        let mut mmsghdr = user_space.read_val::<CMmsgHdr>(addr)?;
-
-        let sent_bytes = send_one_message(socket, &mmsghdr.msg_hdr, &user_space, flags)?;
-
-        mmsghdr.msg_len = sent_bytes as u32;
-        user_space.write_val(addr, &mmsghdr)?;
-
+        let addr = CUserMmsgHdr::entry_addr(mmsghdrs_addr, i)?;
+        let header = user_space.read_val::<CUserMsgHdr>(addr)?;
+        let sent_bytes = send_one_message(socket, &header, &user_space, flags)?;
+        CUserMmsgHdr::write_len(&user_space, addr, sent_bytes)?;
         *sent_msgs += 1;
     }
 

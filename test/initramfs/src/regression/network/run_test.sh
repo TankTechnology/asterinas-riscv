@@ -24,6 +24,7 @@ sleep 0.2
 ./scm_rights_socket
 ./send_buf_full
 ./sendmmsg
+./recvmmsg
 ./socketpair
 ./socket_ioctl
 ./sockoption

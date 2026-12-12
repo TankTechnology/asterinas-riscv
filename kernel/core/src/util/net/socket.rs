@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::mem::offset_of;
+
+use ostd::mm::VmIo;
+
 use super::read_socket_addr_from_user;
 use crate::{
     net::socket::util::{ControlMessage, RecvFlags, SocketAddr},
@@ -94,6 +98,35 @@ pub(crate) struct CUserMsgHdr {
     pub msg_controllen: usize,
     /// Flags on received message
     pub msg_flags: u32,
+}
+
+/// Native ABI header for a single entry of a sendmmsg or recvmmsg array.
+#[padding_struct]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod)]
+pub(crate) struct CUserMmsgHdr {
+    msg_hdr: CUserMsgHdr,
+    msg_len: u32,
+}
+
+/// Linux reserves the high bit for 32-bit control message conversion.
+pub(crate) const MSG_CMSG_COMPAT: i32 = i32::MIN;
+
+impl CUserMmsgHdr {
+    pub(crate) fn entry_addr(base: Vaddr, index: usize) -> Result<Vaddr> {
+        index
+            .checked_mul(size_of::<Self>())
+            .and_then(|offset| base.checked_add(offset))
+            .ok_or_else(|| errno!(EFAULT))
+    }
+
+    pub(crate) fn write_len(user_space: &CurrentUserSpace, addr: Vaddr, len: usize) -> Result<()> {
+        let len_addr = addr
+            .checked_add(offset_of!(Self, msg_len))
+            .ok_or_else(|| errno!(EFAULT))?;
+        user_space.write_val(len_addr, &(len as u32))?;
+        Ok(())
+    }
 }
 
 impl CUserMsgHdr {
