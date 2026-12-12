@@ -597,8 +597,13 @@ impl InodeInner {
         self.desc.flags.remove(flags);
     }
 
-    fn set_file_acl(&mut self, file_acl: u32) {
+    fn set_file_acl(&mut self, file_acl: u32) -> Result<()> {
+        let old_file_acl = self.desc.file_acl;
+        if let Ok(block_manager) = self.block_manager() {
+            block_manager.update_xattr_block_accounting(old_file_acl, file_acl)?;
+        }
         self.desc.file_acl = file_acl;
+        Ok(())
     }
 }
 

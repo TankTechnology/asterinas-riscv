@@ -93,6 +93,17 @@ impl InodeBlockManager {
         IoRangeIter::new(block_range, tree)
     }
 
+    /// Accounts for an external xattr block in the inode's 512-byte sector count.
+    pub(super) fn update_xattr_block_accounting(
+        &self,
+        old_bid: Ext2Bid,
+        new_bid: Ext2Bid,
+    ) -> Result<()> {
+        self.block_ptr_tree
+            .write()
+            .update_xattr_block_accounting(old_bid, new_bid)
+    }
+
     /// Truncates blocks to the new_size (best-effort).
     pub(super) fn truncate_to_byte_len(&self, new_size: usize) {
         let fs = match self.fs() {

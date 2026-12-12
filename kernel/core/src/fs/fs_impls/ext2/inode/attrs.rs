@@ -195,7 +195,7 @@ impl Inode {
         xattr.set_xattr(name, value_reader, flags)?;
         let new_bid = xattr.bid();
 
-        inner.set_file_acl(new_bid);
+        inner.set_file_acl(new_bid)?;
         inner.set_ctime(utils::now());
         Ok(())
     }
@@ -212,7 +212,18 @@ impl Inode {
         xattr.remove_xattr(name)?;
         let new_bid = xattr.bid();
 
-        inner.set_file_acl(new_bid);
+        if let Err(error) = inner.set_file_acl(new_bid) {
+            if _reclaim_guard.is_some() {
+                error!(
+                    "ext2 {:?}: failed to account for xattr removal on inode {}: {:?}",
+                    fs.container_device_id(),
+                    self.ino,
+                    error
+                );
+                fs.mark_ordered_reclaim_failed();
+            }
+            return Err(error);
+        }
         inner.set_ctime(utils::now());
         Ok(())
     }

@@ -76,8 +76,11 @@ impl Inode {
             && _reclaim_guard.is_some()
         {
             error!(
-                "ext2: failed to reclaim inode {} in group {}: {:?}",
-                self.ino, self.block_group_idx, error
+                "ext2 {:?}: failed to reclaim inode {} in group {}: {:?}",
+                fs.container_device_id(),
+                self.ino,
+                self.block_group_idx,
+                error
             );
             fs.mark_ordered_reclaim_failed();
         }
@@ -98,7 +101,7 @@ impl Inode {
         }
         inner.set_dtime(utils::now());
         inner.set_file_size(0);
-        inner.set_file_acl(0);
+        inner.set_file_acl(0)?;
         inner.write_back_inode_desc(fs, self.ino)?;
         fs.free_inode(self.ino, self.type_)
     }

@@ -45,8 +45,7 @@
 //! - `name_len` — byte length of the suffix that follows the header.
 //! - `value_offset` — byte offset of the value from the start of the block.
 //! - `value_len` — byte length of the value.
-//! - `hash` — per-entry hash covering name and value (currently always 0;
-//!   block sharing via mb_cache is not implemented).
+//! - `hash` — per-entry hash covering the name and padded value.
 //!
 //! The entry list is terminated by an `XattrEntry` with `name_len == 0`
 //! (a 16-byte zeroed header), matching Linux's `IS_LAST_ENTRY` check.
@@ -91,6 +90,20 @@ fn xattr_entry_len(name_len: usize) -> usize {
 
 fn xattr_value_size(size: usize) -> usize {
     (size + XATTR_ROUND) & !XATTR_ROUND
+}
+
+fn hash_entry(name: &[u8], value: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    for byte in name {
+        hash = hash.rotate_left(5) ^ u32::from(*byte);
+    }
+
+    for chunk in value.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
+    }
+    hash
 }
 
 /// External extended-attribute block state for one inode.
@@ -579,7 +592,7 @@ impl XattrCache {
                 },
                 value_block: 0,
                 value_len: entry.value.len() as u32,
-                hash: 0,
+                hash: hash_entry(&entry.name, &entry.value),
             };
             block.write_val(entry_cursor, &raw_entry)?;
 
@@ -783,10 +796,7 @@ impl XattrNameIndex {
 ///   does not permit safe mutable borrows of sub-ranges of a buffer, we
 ///   store the name as an owned `Vec<u8>` during the in-memory phase.  It
 ///   is written back to the correct offset in the block buffer on flush.
-/// - **`hash` is not stored here**: The per-entry hash in `XattrEntry::hash`
-///   is always written as zero.  Block sharing via `mb_cache` (which would
-///   require hash-based deduplication) is not implemented; `ref_count` is
-///   always 1.
+/// - The entry hash is derived from the name and value at writeback.
 #[derive(Clone, Debug)]
 struct XattrEntryData {
     name_index: XattrNameIndex,
