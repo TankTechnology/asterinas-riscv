@@ -103,34 +103,33 @@ impl IdBitmap {
     ///
     /// If allocation is not possible, it returns `None`.
     pub(crate) fn alloc_consecutive(&mut self, count: u16) -> Option<Range<u16>> {
+        self.alloc_consecutive_excluding(count, |_| false)
+    }
+
+    /// Allocates a run without reusing any temporarily reserved IDs.
+    pub(crate) fn alloc_consecutive_excluding(
+        &mut self,
+        count: u16,
+        reserved: impl Fn(u16) -> bool,
+    ) -> Option<Range<u16>> {
         if count == 0 {
             return None;
         }
 
-        let end = self.first_available_id.checked_add(count)?;
-        if end > self.len {
-            return None;
-        }
-
-        // Scan the bitmap from the position `first_available_id`
-        // for the first `count` number of consecutive 0's.
+        // Scan for the first run of free and unreserved IDs.
         let allocated_range = {
-            // Invariance: all bits within `curr_range` are 0's.
             let bit_slice = self.bit_slice();
-            let mut curr_range = self.first_available_id..self.first_available_id + 1;
-            while curr_range.len() < count as usize && curr_range.end < self.len {
-                if !bit_slice[curr_range.end as usize] {
-                    curr_range.end += 1;
-                } else {
-                    curr_range = curr_range.end + 1..curr_range.end + 1;
+            let mut start = self.first_available_id;
+            let mut found = None;
+            for id in start..self.len {
+                if bit_slice[id as usize] || reserved(id) {
+                    start = id + 1;
+                } else if id + 1 - start == count {
+                    found = Some(start..id + 1);
+                    break;
                 }
             }
-
-            if curr_range.len() < count as usize {
-                return None;
-            }
-
-            curr_range
+            found?
         };
 
         // Set every bit to 1 within the allocated range.

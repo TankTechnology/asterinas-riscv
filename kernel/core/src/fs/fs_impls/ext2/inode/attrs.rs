@@ -191,10 +191,10 @@ impl Inode {
             .xattr
             .as_ref()
             .ok_or_else(|| errno!(EPERM, "xattr not supported on this inode type"))?;
+        let mut inner = self.inner.write();
         xattr.set_xattr(name, value_reader, flags)?;
         let new_bid = xattr.bid();
 
-        let mut inner = self.inner.write();
         inner.set_file_acl(new_bid);
         inner.set_ctime(utils::now());
         Ok(())
@@ -206,10 +206,12 @@ impl Inode {
             .xattr
             .as_ref()
             .ok_or_else(|| errno!(EPERM, "xattr not supported on this inode type"))?;
+        let fs = self.fs()?;
+        let _reclaim_guard = (!fs.has_journal()).then(|| fs.reclaim_capture_lock.lock());
+        let mut inner = self.inner.write();
         xattr.remove_xattr(name)?;
         let new_bid = xattr.bid();
 
-        let mut inner = self.inner.write();
         inner.set_file_acl(new_bid);
         inner.set_ctime(utils::now());
         Ok(())
