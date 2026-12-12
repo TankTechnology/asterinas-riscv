@@ -163,7 +163,12 @@ impl ProcFileOps for StatusFileOps {
             writeln!(
                 printer,
                 "VmPeak:\t{} kB\nVmSize:\t{} kB\nVmLck:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB",
-                peak / 1024, vsize / 1024, locked, rss, anon, file
+                peak / 1024,
+                vsize / 1024,
+                locked,
+                rss,
+                anon,
+                file
             )?;
         }
 
