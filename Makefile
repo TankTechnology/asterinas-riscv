@@ -549,3 +549,203 @@ clean:
 	@$(MAKE) --no-print-directory -C test/initramfs clean
 	@echo "Uninstalling OSDK"
 	@rm -f $(CARGO_OSDK)
+
+# RISC-V host checks and explicitly requested board workflows.
+HOST_TEST_JOBS ?= 4
+
+MEGREZ_FIREFOX_DAILY_USE_PLAN ?=
+MEGREZ_FIREFOX_DAILY_USE_DEVICE ?=
+MEGREZ_FIREFOX_DAILY_USE_OUTPUT ?= $(CURDIR)/target/firefox-daily-use-physical/run-a1
+MEGREZ_FIREFOX_DAILY_USE_FIXTURE_BIND ?= 10.100.19.216
+MEGREZ_FIREFOX_DAILY_USE_FIXTURE_PORT ?= 17894
+MEGREZ_FIREFOX_DAILY_USE_BOARD_PEER ?= 10.100.19.200
+MEGREZ_FIREFOX_DAILY_USE_MMC_KERNEL ?=
+MEGREZ_FIREFOX_DAILY_USE_MMC_INITRAMFS ?=
+MEGREZ_FIREFOX_DAILY_USE_MMC_DTB ?=
+MEGREZ_DESKTOP_BOOT_PLAN ?= $(CURDIR)/target/megrez-desktop-boot/build/plan.json
+MEGREZ_DESKTOP_BOOT_DEVICE ?= /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_AL02XYO2-if00-port0
+MEGREZ_DESKTOP_BOOT_DEVICE_PROFILE ?= full
+MEGREZ_DESKTOP_BOOT_HOST_ADDRESS ?= 10.100.19.216
+MEGREZ_DESKTOP_BOOT_PORT ?= 18080
+MEGREZ_DESKTOP_BOOT_OUTPUT_ROOT ?= $(CURDIR)/target/megrez-desktop-boot
+MEGREZ_DESKTOP_BOOT_RUN_ID ?= $(shell date -u +%Y%m%dT%H%M%SZ)
+MEGREZ_DESKTOP_BOOT_PREPARE_OUTPUT ?= $(MEGREZ_DESKTOP_BOOT_OUTPUT_ROOT)/prepare-$(MEGREZ_DESKTOP_BOOT_RUN_ID)
+MEGREZ_DESKTOP_BOOT_START_OUTPUT ?= $(MEGREZ_DESKTOP_BOOT_OUTPUT_ROOT)/start-$(MEGREZ_DESKTOP_BOOT_RUN_ID)
+
+.PHONY: test_riscv_host test_riscv_host_list test_riscv_host_integration test_riscv_host_all
+test_riscv_host:
+	@tools/riscv/rt test \
+		--jobs "$(HOST_TEST_JOBS)"
+
+test_riscv_host_integration:
+	@tools/riscv/rt test --tier integration \
+		--jobs "$(HOST_TEST_JOBS)"
+
+test_riscv_host_all:
+	@tools/riscv/rt test --tier all \
+		--jobs "$(HOST_TEST_JOBS)"
+
+test_riscv_host_list:
+	@tools/riscv/rt test \
+		--list --json --tier all --jobs "$(HOST_TEST_JOBS)"
+
+.PHONY: test_riscv_ltp_unit
+test_riscv_ltp_unit:
+	@PYTHONPATH=tools/riscv:tools/riscv/qemu python3 -m unittest \
+		tools.riscv.tests.test_ltp_result \
+		tools.riscv.tests.test_ltp_manifest \
+		tools.riscv.tests.test_ltp_suite \
+		tools.riscv.tests.test_ltp_package \
+		tools.riscv.tests.test_ltp_gate \
+		tools.riscv.tests.test_ltp_guest_runner -v
+
+.PHONY: test_riscv_debian_rootfs_unit
+test_riscv_debian_rootfs_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_debian_dev_overlay \
+		tools.riscv.tests.test_debian_rootfs \
+		tools.riscv.tests.test_debian_m5_network \
+		tools.riscv.tests.test_debian_m6_browser \
+		tools.riscv.tests.test_debian_m7_baidu -v
+
+.PHONY: test_riscv_megrez_gmac_unit
+test_riscv_megrez_gmac_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_megrez_gmac_contract \
+		tools.riscv.tests.test_megrez_gmac_gate \
+		tools.riscv.tests.test_megrez_network_fixture \
+		tools.riscv.tests.test_megrez_proxy_bridge \
+		tools.riscv.tests.test_megrez_xmodem -v
+
+.PHONY: test_riscv_dwmac_rx_model
+test_riscv_dwmac_rx_model:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_dwmac_rx_liveness_model -v
+
+.PHONY: test_riscv_megrez_debug_unit
+test_riscv_megrez_debug_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_first_process_diag_source \
+		tools.riscv.tests.test_megrez_debug \
+		tools.riscv.tests.test_megrez_debug_desktop \
+		tools.riscv.tests.test_megrez_install_workflow \
+		tools.riscv.tests.test_megrez_preboard -v
+
+.PHONY: test_riscv_physical_graphics_unit
+test_riscv_physical_graphics_unit:
+	@PYTHONPATH="$(CURDIR)/tools/riscv:$(CURDIR)/tools/riscv/qemu:$(CURDIR)" \
+		python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_physical_graphics_gate \
+		tools.riscv.tests.test_hdmi_pixel_oracle \
+		tools.riscv.tests.test_megrez_physical_graphics \
+		tools.riscv.tests.test_physical_graphics_qemu_gate -v
+
+.PHONY: test_riscv_firefox_daily_use_physical_unit
+test_riscv_firefox_daily_use_physical_unit:
+	@PYTHONPATH="$(CURDIR)" python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_browser_daily_use_contract \
+		tools.riscv.tests.test_browser_daily_use_gate \
+		tools.riscv.tests.test_browser_daily_use_upload \
+		tools.riscv.tests.test_megrez_network_fixture \
+		tools.riscv.tests.test_debian_rootfs \
+		tools.riscv.tests.test_megrez_physical_graphics \
+		tools.riscv.tests.test_megrez_firefox_daily_use \
+		tools.riscv.tests.test_megrez_firefox_daily_use_report -v
+
+.PHONY: test_riscv_megrez_boot_stability_unit
+test_riscv_megrez_boot_stability_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_megrez_boot_stability \
+		tools.riscv.tests.test_megrez_rockos_attestation \
+		tools.riscv.tests.test_megrez_physical_graphics \
+		tools.riscv.tests.test_debian_rootfs.DebianRootfsGateRuntimeTests -v
+
+.PHONY: test_riscv_megrez_desktop_unit
+test_riscv_megrez_desktop_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_megrez_desktop \
+		tools.riscv.tests.test_megrez_desktop_boot \
+		tools.riscv.tests.test_megrez_firefox_browse \
+
+.PHONY: test_riscv_megrez_dtb_check_unit
+test_riscv_megrez_dtb_check_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_megrez_dtb_check -v
+
+.PHONY: test_riscv_megrez_boot_manifest_unit
+test_riscv_megrez_boot_manifest_unit:
+	@python3 -W error::ResourceWarning -m unittest \
+		tools.riscv.tests.test_megrez_boot_manifest \
+		tools.riscv.tests.test_megrez_rockos_attestation -v
+
+.PHONY: prepare_riscv_megrez_desktop_boot
+prepare_riscv_megrez_desktop_boot:
+	@test -f "$(MEGREZ_DESKTOP_BOOT_PLAN)" || \
+		{ echo "MEGREZ_DESKTOP_BOOT_PLAN must name a regular file" >&2; exit 2; }
+	@test ! -e "$(MEGREZ_DESKTOP_BOOT_PREPARE_OUTPUT)" || \
+		{ echo "MEGREZ_DESKTOP_BOOT_PREPARE_OUTPUT already exists" >&2; exit 2; }
+	@tools/riscv/rt megrez-desktop prepare \
+		--plan "$(MEGREZ_DESKTOP_BOOT_PLAN)" \
+		--device "$(MEGREZ_DESKTOP_BOOT_DEVICE)" \
+		--host-address "$(MEGREZ_DESKTOP_BOOT_HOST_ADDRESS)" \
+		--port "$(MEGREZ_DESKTOP_BOOT_PORT)" \
+		--factory-login \
+		--output "$(MEGREZ_DESKTOP_BOOT_PREPARE_OUTPUT)"
+
+.PHONY: run_riscv_megrez_desktop
+run_riscv_megrez_desktop:
+	@test -f "$(MEGREZ_DESKTOP_BOOT_PLAN)" || \
+		{ echo "MEGREZ_DESKTOP_BOOT_PLAN must name a regular file" >&2; exit 2; }
+	@test ! -e "$(MEGREZ_DESKTOP_BOOT_START_OUTPUT)" || \
+		{ echo "MEGREZ_DESKTOP_BOOT_START_OUTPUT already exists" >&2; exit 2; }
+	@tools/riscv/rt megrez-desktop start \
+		--plan "$(MEGREZ_DESKTOP_BOOT_PLAN)" \
+		--device "$(MEGREZ_DESKTOP_BOOT_DEVICE)" \
+		--device-profile "$(MEGREZ_DESKTOP_BOOT_DEVICE_PROFILE)" \
+		--output "$(MEGREZ_DESKTOP_BOOT_START_OUTPUT)"
+
+.PHONY: prepare_riscv_megrez_firefox_daily_use
+prepare_riscv_megrez_firefox_daily_use:
+	@test -n "$(MEGREZ_FIREFOX_DAILY_USE_PLAN)" || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_PLAN is required" >&2; exit 2; }
+	@test -n "$(MEGREZ_FIREFOX_DAILY_USE_DEVICE)" || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_DEVICE is required" >&2; exit 2; }
+	@case "$(MEGREZ_FIREFOX_DAILY_USE_DEVICE)" in \
+		/dev/serial/by-id/*) ;; \
+		*) echo "MEGREZ_FIREFOX_DAILY_USE_DEVICE must be an absolute /dev/serial/by-id/ path" >&2; exit 2 ;; \
+	esac
+	@test -n "$(MEGREZ_FIREFOX_DAILY_USE_OUTPUT)" || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_OUTPUT is required" >&2; exit 2; }
+	@test ! -e "$(MEGREZ_FIREFOX_DAILY_USE_OUTPUT)" || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_OUTPUT already exists" >&2; exit 2; }
+	@test "$(MEGREZ_FIREFOX_DAILY_USE_FIXTURE_BIND)" = 10.100.19.216 || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_FIXTURE_BIND must be 10.100.19.216" >&2; exit 2; }
+	@test "$(MEGREZ_FIREFOX_DAILY_USE_FIXTURE_PORT)" = 17894 || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_FIXTURE_PORT must be 17894" >&2; exit 2; }
+	@test "$(MEGREZ_FIREFOX_DAILY_USE_BOARD_PEER)" = 10.100.19.200 || \
+		{ echo "MEGREZ_FIREFOX_DAILY_USE_BOARD_PEER must be 10.100.19.200" >&2; exit 2; }
+	@set -eu; count=0; \
+	for value in \
+		"$(MEGREZ_FIREFOX_DAILY_USE_MMC_KERNEL)" \
+		"$(MEGREZ_FIREFOX_DAILY_USE_MMC_INITRAMFS)" \
+		"$(MEGREZ_FIREFOX_DAILY_USE_MMC_DTB)"; do \
+		test -z "$$value" || count=$$((count + 1)); \
+	done; \
+	test "$$count" -eq 0 -o "$$count" -eq 3 || \
+		{ echo "all three MEGREZ_FIREFOX_DAILY_USE_MMC_* values are required together" >&2; exit 2; }
+	@set -eu; set -- tools/riscv/rt megrez-firefox \
+		"$(MEGREZ_FIREFOX_DAILY_USE_DEVICE)" \
+		--plan "$(MEGREZ_FIREFOX_DAILY_USE_PLAN)" \
+		--output-directory "$(MEGREZ_FIREFOX_DAILY_USE_OUTPUT)" \
+		--fixture-bind "$(MEGREZ_FIREFOX_DAILY_USE_FIXTURE_BIND)" \
+		--fixture-port "$(MEGREZ_FIREFOX_DAILY_USE_FIXTURE_PORT)" \
+		--board-peer "$(MEGREZ_FIREFOX_DAILY_USE_BOARD_PEER)" \
+		--profile-timeout 120 --open-timeout 60 --artifact-timeout 300 \
+		--boot-timeout 300 --upload-timeout 30 --recovery-timeout 930; \
+	if [ -n "$(MEGREZ_FIREFOX_DAILY_USE_MMC_KERNEL)" ]; then \
+		set -- "$$@" \
+			--mmc-kernel "$(MEGREZ_FIREFOX_DAILY_USE_MMC_KERNEL)" \
+			--mmc-initramfs "$(MEGREZ_FIREFOX_DAILY_USE_MMC_INITRAMFS)" \
+			--mmc-dtb "$(MEGREZ_FIREFOX_DAILY_USE_MMC_DTB)"; \
+	fi; \
+	"$$@" --prepare-only

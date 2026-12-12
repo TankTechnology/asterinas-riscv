@@ -13,7 +13,7 @@ from tools.riscv.ltp.ltp_manifest import main, select_manifest
 
 
 REPO = Path(__file__).resolve().parents[3]
-REPOSITORY_MANIFEST = REPO / "test/initramfs/src/conformance/ltp/testcases/all.txt"
+REPOSITORY_MANIFEST = REPO / "tools/riscv/ltp/manifests/syscalls-m27.txt"
 ARCH_RISCV64_MANIFEST = REPO / "tools/riscv/ltp/manifests/arch-riscv64.txt"
 
 

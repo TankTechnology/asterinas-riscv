@@ -621,7 +621,7 @@ class LtpGateDocumentationTests(unittest.TestCase):
 class LtpSubsetPackagingTests(unittest.TestCase):
     def _make_repo(self, root: Path) -> tuple[Path, tuple[str, ...]]:
         tags = ("accept01", "bind01", "clock_getres01", "execve01", "mmap01")
-        manifest = root / "test/initramfs/src/conformance/ltp/testcases/all.txt"
+        manifest = root / "tools/riscv/ltp/manifests/syscalls-m27.txt"
         manifest.parent.mkdir(parents=True)
         manifest.write_text("\n".join((*tags, "unavailable01")) + "\n")
 

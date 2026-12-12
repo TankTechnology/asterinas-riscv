@@ -24,7 +24,7 @@ class LtpSuite:
 _SUITE_SPECS = (
     (
         "syscalls",
-        Path("test/initramfs/src/conformance/ltp/testcases/all.txt"),
+        Path("tools/riscv/ltp/manifests/syscalls-m27.txt"),
         768,
         12,
     ),

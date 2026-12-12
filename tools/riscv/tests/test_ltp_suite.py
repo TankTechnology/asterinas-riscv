@@ -20,6 +20,10 @@ class LtpSuiteTests(unittest.TestCase):
         self.assertEqual(suite_names(), ("syscalls", "arch-riscv64"))
 
         syscalls = suite_by_name(REPO, "syscalls")
+        self.assertEqual(
+            syscalls.enabled,
+            REPO / "tools/riscv/ltp/manifests/syscalls-m27.txt",
+        )
         self.assertEqual(syscalls.expected_selected, 768)
         self.assertEqual(syscalls.expected_unavailable, 12)
 
