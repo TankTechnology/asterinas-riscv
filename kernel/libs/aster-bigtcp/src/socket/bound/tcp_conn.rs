@@ -291,7 +291,7 @@ pub enum ConnectState {
 
 impl<E: Ext> TcpConnection<E> {
     /// Returns the concrete connected local endpoint of this TCP connection.
-    pub fn local_endpoint(&self) -> IpEndpoint {
+    pub fn connected_local_endpoint(&self) -> IpEndpoint {
         self.0.connection_key().local_endpoint()
     }
 
