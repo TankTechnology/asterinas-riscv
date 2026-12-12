@@ -155,15 +155,15 @@ impl ProcFileOps for StatusFileOps {
         )?;
 
         if let Some(vmar_ref) = process.lock_vmar().as_ref() {
-            let vsize = vmar_ref.get_mappings_total_size();
+            let (vsize, peak) = vmar_ref.mapped_size_and_peak();
             let locked = vmar_ref.get_locked_size() / 1024;
             let anon = vmar_ref.get_rss_counter(RssType::Anon) * (PAGE_SIZE / 1024);
             let file = vmar_ref.get_rss_counter(RssType::File) * (PAGE_SIZE / 1024);
             let rss = anon + file;
             writeln!(
                 printer,
-                "VmSize:\t{} kB\nVmLck:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB",
-                vsize, locked, rss, anon, file
+                "VmPeak:\t{} kB\nVmSize:\t{} kB\nVmLck:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB",
+                peak / 1024, vsize / 1024, locked, rss, anon, file
             )?;
         }
 

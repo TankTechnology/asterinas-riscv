@@ -22,6 +22,8 @@ impl Vmar {
             }
         }
         inner.vm_mappings.clear();
+        inner.peak_vm = inner.peak_vm.max(inner.total_vm);
+        inner.total_vm = 0;
 
         // Keep `inner` locked to avoid race conditions.
         let preempt_guard = disable_preempt();

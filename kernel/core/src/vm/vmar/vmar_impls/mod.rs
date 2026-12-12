@@ -96,6 +96,12 @@ impl Vmar {
         self.inner.read().total_vm
     }
 
+    /// Returns the current and peak mapped sizes in bytes from one snapshot.
+    pub(crate) fn mapped_size_and_peak(&self) -> (usize, usize) {
+        let inner = self.inner.read();
+        (inner.total_vm, inner.peak_vm.max(inner.total_vm))
+    }
+
     /// Returns the attached `VmSpace`.
     pub(crate) fn vm_space(&self) -> &Arc<VmSpace> {
         &self.vm_space
@@ -213,6 +219,8 @@ struct VmarInner {
     vm_mappings: IntervalSet<Vaddr, VmMapping>,
     /// The total mapped memory in bytes.
     total_vm: usize,
+    /// The largest mapped size before a mapping was removed, in bytes.
+    peak_vm: usize,
     /// Whether future mappings should be locked, as requested by `mlockall`.
     lock_future: bool,
     /// The locked-memory limit captured by the latest `MCL_FUTURE` request.
@@ -225,6 +233,7 @@ impl VmarInner {
         Self {
             vm_mappings: IntervalSet::new(),
             total_vm: 0,
+            peak_vm: 0,
             lock_future: false,
             lock_future_limit: None,
         }
@@ -347,6 +356,9 @@ impl VmarInner {
     /// Removes a `VmMapping` based on the provided key from the `Vmar`.
     fn remove(&mut self, key: &Vaddr) -> Option<(VmMapping, RmapToRemove)> {
         let vm_mapping = self.vm_mappings.remove(key)?;
+        // Save the high-water mark before shrinking. Insertions are reflected
+        // by `total_vm`, including when no mapping has been removed yet.
+        self.peak_vm = self.peak_vm.max(self.total_vm);
         self.total_vm -= vm_mapping.map_size();
 
         let rmap_to_remove = RmapToRemove::new(vm_mapping.vmo_for_rmap().cloned());

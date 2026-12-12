@@ -69,6 +69,7 @@ fi
 ./sched/sched_set_permission
 ./sched/setpriority_permission
 
+./sched/proc_vm_peak
 ./sched/perf_count
 ./sched/perf_sample
 ./sched/perf_system
