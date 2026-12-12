@@ -38,13 +38,26 @@ pub(super) fn current_task() -> Option<NonNull<Task>> {
 /// local IRQ disabled.
 #[track_caller]
 pub(super) fn switch_to_task(next_task: Arc<Task>) {
+    let irq_guard = prepare_task_switch();
+    switch_to_task_with_local_irqs_disabled(next_task, irq_guard);
+}
+
+/// Check the context before temporarily removing a migrating task from the runqueue.
+#[track_caller]
+pub(super) fn prepare_task_switch() -> DisabledLocalIrqGuard {
     super::atomic_mode::might_sleep();
 
     // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
     unsafe { crate::sync::finish_grace_period() };
 
-    let irq_guard = crate::irq::disable_local();
+    crate::irq::disable_local()
+}
 
+/// Switch using the guard from [`prepare_task_switch`].
+pub(super) fn switch_to_task_with_local_irqs_disabled(
+    next_task: Arc<Task>,
+    irq_guard: DisabledLocalIrqGuard,
+) {
     before_switching_to(&next_task, &irq_guard);
 
     // `before_switching_to` guarantees that from now on, and while the next task is running on the

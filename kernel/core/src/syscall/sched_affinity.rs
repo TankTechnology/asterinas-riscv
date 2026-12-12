@@ -77,6 +77,12 @@ pub(super) fn sys_sched_setaffinity(
         }
     }
 
+    // A successful self-affinity change must be observable immediately by getcpu.
+    // Another thread will pick up its mask the next time it is enqueued.
+    if (tid == 0 || tid == ctx.posix_thread.tid()) && !user_cpu_set.contains(CpuId::current_racy())
+    {
+        ostd::task::Task::migrate_current();
+    }
     Ok(SyscallReturn::Return(0))
 }
 

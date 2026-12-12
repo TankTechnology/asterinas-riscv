@@ -114,6 +114,12 @@ impl Task {
         scheduler::yield_now()
     }
 
+    /// Re-enqueues the current task after a change of CPU affinity.
+    #[track_caller]
+    pub fn migrate_current() {
+        scheduler::migrate_current()
+    }
+
     /// Starts the task by making it eligible for scheduling.
     ///
     /// This method should be called at most once per task.
