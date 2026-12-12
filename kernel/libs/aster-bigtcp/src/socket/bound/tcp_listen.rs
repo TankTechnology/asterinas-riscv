@@ -182,8 +182,14 @@ impl<E: Ext> TcpListener<E> {
 
         // The lock on `connecting`/`connected` cannot be locked after locking `self`, otherwise we
         // might get a deadlock due to inconsistent lock order problems.
-        connecting.values().for_each(|socket| socket.reset());
-        connected.iter().for_each(|socket| socket.reset());
+        // The caller polls the listener interface. A wildcard listener may also
+        // have pending connections on other interfaces that need to send resets.
+        for socket in connecting.values().chain(connected.iter()) {
+            socket.reset();
+            if !Arc::ptr_eq(socket.iface(), self.0.bound.iface()) {
+                socket.iface().poll();
+            }
+        }
     }
 }
 

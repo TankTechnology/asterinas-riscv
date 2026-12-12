@@ -75,11 +75,7 @@ FN_TEST(bind_to_listening_port)
 	TEST_SUCC(setsockopt(sock2, SOL_SOCKET, SO_REUSEADDR, &option,
 			     sizeof(option)));
 
-	// Currently, Asterinas does not check whether the port is already in use
-	// by a listening socket when binding, so this test will fail.
-#ifndef __asterinas__
 	TEST_ERRNO(bind(sock2, (struct sockaddr *)&addr, addrlen), EADDRINUSE);
-#endif
 }
 END_TEST()
 
