@@ -242,10 +242,13 @@ fn route_to_new_route(request_header: &CMsgSegHdr, route: Ipv4RouteSnapshot) -> 
         KERNEL_PROTOCOL
     };
 
-    let mut attrs = vec![
-        RouteAttr::Destination(route.dst.network().address().octets()),
-        RouteAttr::OutputInterface(route.iface.index()),
-    ];
+    let mut attrs = Vec::new();
+    if dst_len != 0 {
+        attrs.push(RouteAttr::Destination(
+            route.dst.network().address().octets(),
+        ));
+    }
+    attrs.push(RouteAttr::OutputInterface(route.iface.index()));
     if let Some(gateway) = route.gateway {
         attrs.push(RouteAttr::Gateway(gateway.octets()));
     }

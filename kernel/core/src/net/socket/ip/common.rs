@@ -70,3 +70,29 @@ pub(super) fn map_unspecified_to_localhost(mut endpoint: IpEndpoint) -> IpEndpoi
     };
     endpoint
 }
+
+/// Redirects a local TCP `connect()` to `127.0.0.1:port` onto the wildcard IPv4 interface
+/// when loopback has no matching listener and the wildcard IPv4 interface is listening on
+/// `0.0.0.0:port`.
+pub(super) fn resolve_loopback_wildcard_tcp_target(endpoint: IpEndpoint) -> IpEndpoint {
+    let IpAddress::Ipv4(dst_v4) = endpoint.addr else {
+        return endpoint;
+    };
+    if !dst_v4.is_loopback() {
+        return endpoint;
+    }
+    let wildcard_v4 = IpAddress::Ipv4(Ipv4Address::UNSPECIFIED);
+    if let Ok(loopback) = route::lookup_local_iface(endpoint.addr)
+        && (loopback.has_listener(endpoint.addr, endpoint.port)
+            || loopback.has_listener(wildcard_v4, endpoint.port))
+    {
+        return endpoint;
+    }
+    if let Some(wildcard_iface) = route::lookup_wildcard_ipv4_iface()
+        && wildcard_iface.has_listener(wildcard_v4, endpoint.port)
+        && let Some(cidr) = wildcard_iface.ipv4_cidr()
+    {
+        return IpEndpoint::new(IpAddress::Ipv4(cidr.address()), endpoint.port);
+    }
+    endpoint
+}

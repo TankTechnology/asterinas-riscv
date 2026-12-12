@@ -166,6 +166,11 @@ impl<E: Ext> IfaceCommon<E> {
         self.interface.lock().routes()
     }
 
+    pub(super) fn has_listener(&self, addr: IpAddress, port: u16) -> bool {
+        let key = crate::socket_table::ListenerKey::new(addr, port);
+        self.sockets.lock().lookup_listener(&key).is_some()
+    }
+
     pub(crate) fn tcp_socket_snapshots(&self) -> Vec<TcpSocketSnapshot> {
         self.sockets.lock().tcp_socket_snapshots()
     }
@@ -365,7 +370,7 @@ impl<E: Ext> BoundTcpPort<E> {
     /// The bound address will be converted to a unicast address belonging to the local interface if
     /// it is a broadcast address.
     pub(crate) fn ensure_unicast(&mut self, interface: &PollableIface<E>) {
-        let new_addr = interface.map_broadcast_to_local(self.addr);
+        let new_addr = interface.map_unspecified_or_broadcast_to_local(self.addr);
         if new_addr == self.addr {
             return;
         }

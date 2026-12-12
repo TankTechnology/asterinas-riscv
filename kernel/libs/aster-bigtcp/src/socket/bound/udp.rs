@@ -79,12 +79,19 @@ impl<E: Ext> UdpSocketBg<E> {
     }
 
     fn accepts(&self, ip_repr: &IpRepr, udp_repr: &UdpRepr) -> bool {
-        // This must be stricter than `RawUdpSocket::accepts` so that `RawUdpSocket::process` is
-        // guaranteed to work correctly if this method returns true.
-        //
-        // `RawUdpSocket::accepts` accepts all incoming broadcast and multicast packets, which is not
-        // what we want.
-        ip_repr.dst_addr() == *self.bound.addr() && udp_repr.dst_port == self.bound.port()
+        if udp_repr.dst_port != self.bound.port() {
+            return false;
+        }
+        let bound_addr = *self.bound.addr();
+        if bound_addr.is_unspecified() {
+            matches!(
+                (bound_addr, ip_repr.dst_addr()),
+                (smoltcp::wire::IpAddress::Ipv4(_), smoltcp::wire::IpAddress::Ipv4(_))
+                    | (smoltcp::wire::IpAddress::Ipv6(_), smoltcp::wire::IpAddress::Ipv6(_))
+            )
+        } else {
+            ip_repr.dst_addr() == bound_addr
+        }
     }
 
     /// Tries to generate an outgoing packet and dispatches the generated packet.
@@ -139,7 +146,11 @@ impl<E: Ext> UdpSocket<E> {
         let socket = {
             let mut socket = new_udp_socket();
 
-            if let Err(err) = socket.bind(local_endpoint) {
+            let bind_endpoint = smoltcp::wire::IpListenEndpoint {
+                addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
+                port: local_endpoint.port,
+            };
+            if let Err(err) = socket.bind(bind_endpoint) {
                 return Err((bound, err));
             }
 

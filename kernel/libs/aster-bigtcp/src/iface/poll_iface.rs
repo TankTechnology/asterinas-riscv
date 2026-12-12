@@ -105,12 +105,32 @@ impl<E: Ext> PollableIface<E> {
 
         if let IpAddress::Ipv4(addr_v4) = addr
             && let Some(cidr_v4) = self.ipv4_cidr()
-            && cidr_v4.broadcast() == Some(addr_v4)
+            && (addr_v4.is_broadcast() || cidr_v4.broadcast() == Some(addr_v4))
         {
             return IpAddress::Ipv4(cidr_v4.address());
         }
 
         addr
+    }
+
+    /// Maps an unspecified or broadcast address to the interface's local unicast address.
+    pub(crate) fn map_unspecified_or_broadcast_to_local(
+        &self,
+        addr: smoltcp::wire::IpAddress,
+    ) -> smoltcp::wire::IpAddress {
+        use smoltcp::wire::IpAddress;
+
+        match addr {
+            IpAddress::Ipv4(addr_v4) if addr_v4.is_unspecified() => self
+                .ipv4_cidr()
+                .map(|cidr| IpAddress::Ipv4(cidr.address()))
+                .unwrap_or(addr),
+            IpAddress::Ipv6(addr_v6) if addr_v6.is_unspecified() => self
+                .ipv6_cidr()
+                .map(|cidr| IpAddress::Ipv6(cidr.address()))
+                .unwrap_or(addr),
+            _ => self.map_broadcast_to_local(addr),
+        }
     }
 }
 

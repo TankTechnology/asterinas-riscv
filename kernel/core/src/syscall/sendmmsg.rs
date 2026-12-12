@@ -24,8 +24,8 @@ pub(super) fn sys_sendmmsg(
         sockfd, mmsghdrs_addr, count, flags
     );
 
-    if !flags.is_empty() {
-        warn!("sendmmsg flags {:?} are not supported", flags);
+    if !flags.difference(SendFlags::MSG_NOSIGNAL).is_empty() {
+        debug!("sendmmsg flags {:?} are not supported", flags);
     }
 
     let file = {

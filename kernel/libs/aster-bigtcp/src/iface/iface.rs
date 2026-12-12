@@ -120,6 +120,11 @@ impl<E: Ext> dyn Iface<E> {
         self.common().routes()
     }
 
+    /// Returns whether this interface currently has a TCP listener bound to `(addr, port)`.
+    pub fn has_listener(&self, addr: smoltcp::wire::IpAddress, port: u16) -> bool {
+        self.common().has_listener(addr, port)
+    }
+
     /// Returns a snapshot of all TCP sockets owned by this interface.
     pub fn tcp_socket_snapshots(&self) -> Vec<TcpSocketSnapshot> {
         self.common().tcp_socket_snapshots()

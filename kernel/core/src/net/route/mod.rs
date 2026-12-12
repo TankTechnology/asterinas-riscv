@@ -275,8 +275,50 @@ pub(super) fn lookup_iface(dst: IpAddress) -> Result<Arc<Iface>> {
     Ok(iface)
 }
 
+/// Returns the default IPv4 interface for wildcard (`0.0.0.0`) binds.
+pub(in crate::net) fn lookup_wildcard_ipv4_iface() -> Option<Arc<Iface>> {
+    iter_all_ifaces()
+        .find(|iface| {
+            iface.type_() != aster_bigtcp::iface::InterfaceType::LOOPBACK
+                && iface.ipv4_cidr().is_some()
+        })
+        .or_else(|| iter_all_ifaces().find(|iface| iface.ipv4_cidr().is_some()))
+        .cloned()
+}
+
+/// Returns the default IPv6 interface for wildcard (`::`) binds.
+pub(in crate::net) fn lookup_wildcard_ipv6_iface() -> Option<Arc<Iface>> {
+    iter_all_ifaces()
+        .find(|iface| {
+            iface.type_() != aster_bigtcp::iface::InterfaceType::LOOPBACK
+                && iface.ipv6_cidr().is_some()
+        })
+        .or_else(|| iter_all_ifaces().find(|iface| iface.ipv6_cidr().is_some()))
+        .cloned()
+}
+
 /// Looks up the interface that owns a local IP address.
 pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
+    match address {
+        IpAddress::Ipv4(addr) if addr.is_unspecified() => {
+            return lookup_wildcard_ipv4_iface().ok_or_else(|| {
+                errno!(
+                    EADDRNOTAVAIL,
+                    "the address is not available from the local machine",
+                )
+            });
+        }
+        IpAddress::Ipv6(addr) if addr.is_unspecified() => {
+            return lookup_wildcard_ipv6_iface().ok_or_else(|| {
+                errno!(
+                    EADDRNOTAVAIL,
+                    "the address is not available from the local machine",
+                )
+            });
+        }
+        _ => {}
+    }
+
     let (type_, iface) = match address {
         IpAddress::Ipv4(address) => {
             let entry = IPV4_ROUTE_MANAGER
