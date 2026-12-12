@@ -10,6 +10,21 @@ use crate::{
     task::atomic_mode::AsAtomicModeGuard,
 };
 
+/// A coherent snapshot of pending RCU reclamation.
+#[derive(Debug)]
+pub struct RcuStats {
+    /// Whether a grace period is awaiting quiescent states.
+    pub active: bool,
+    /// The number of completed grace periods.
+    pub completed: u64,
+    /// Callbacks waiting for the current grace period.
+    pub current_callbacks: usize,
+    /// Callbacks waiting for the following grace period.
+    pub next_callbacks: usize,
+    /// CPUs that have reported a quiescent state in the current grace period.
+    pub quiescent_cpus: CpuSet,
+}
+
 /// A RCU monitor ensures the completion of _grace periods_ by keeping track
 /// of each CPU's passing _quiescent states_.
 pub(super) struct RcuMonitor {
@@ -52,6 +67,7 @@ impl RcuMonitor {
 
             // Now that the current GP is complete, take its callbacks
             let current_callbacks = state.current_gp.take_callbacks();
+            state.completed = state.completed.saturating_add(1);
 
             // Check if we need to watch for a next GP
             if !state.next_callbacks.is_empty() {
@@ -67,6 +83,17 @@ impl RcuMonitor {
         // Invoke the callbacks to notify the completion of GP
         for f in callbacks {
             (f)();
+        }
+    }
+
+    pub(super) fn stats(&self) -> RcuStats {
+        let state = self.state.disable_irq().lock();
+        RcuStats {
+            active: !state.current_gp.is_complete(),
+            completed: state.completed,
+            current_callbacks: state.current_gp.callbacks.len(),
+            next_callbacks: state.next_callbacks.len(),
+            quiescent_cpus: state.current_gp.cpu_mask.load(Relaxed),
         }
     }
 
@@ -89,6 +116,7 @@ impl RcuMonitor {
 }
 
 struct State {
+    completed: u64,
     current_gp: GracePeriod,
     next_callbacks: Callbacks,
 }
@@ -96,6 +124,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
+            completed: 0,
             current_gp: GracePeriod::new(),
             next_callbacks: VecDeque::new(),
         }

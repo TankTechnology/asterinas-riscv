@@ -29,6 +29,7 @@ use crate::{
     security::lsm::is_yama_enabled,
 };
 
+mod asterinas_rcu;
 mod asterinas_reboot_watchdog;
 mod cap_last_cap;
 mod msg;
@@ -53,6 +54,11 @@ impl KernelDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "asterinas_rcu",
+            InodeType::File,
+            asterinas_rcu::RcuFileOps::new_inode,
+        ),
         (
             "perf_event_paranoid",
             InodeType::File,

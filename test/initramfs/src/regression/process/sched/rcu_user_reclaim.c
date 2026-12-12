@@ -28,7 +28,7 @@ static unsigned long free_memory_kb(void)
 
 static void reclamation_snapshot(const char *phase, int iteration)
 {
-	FILE *stream = fopen("/proc/sys/kernel/asterinas_tlb_flush_stats", "r");
+	FILE *stream = fopen("/proc/sys/kernel/asterinas_rcu", "r");
 	if (!stream)
 		return;
 	printf("RCU_STATE_BEGIN phase=%s iteration=%d\n", phase, iteration);

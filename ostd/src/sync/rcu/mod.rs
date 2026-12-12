@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod monitor;
+pub use monitor::RcuStats;
 pub mod non_null;
 
 /// A Read-Copy Update (RCU) cell for sharing a pointer between threads.
@@ -540,6 +541,11 @@ pub(crate) unsafe fn finish_grace_period() {
 }
 
 static RCU_MONITOR: Once<RcuMonitor> = Once::new();
+
+/// Returns pending reclamation statistics without advancing grace periods.
+pub fn rcu_stats() -> Option<RcuStats> {
+    RCU_MONITOR.get().map(RcuMonitor::stats)
+}
 
 pub(super) fn init() {
     RCU_MONITOR.call_once(RcuMonitor::new);
