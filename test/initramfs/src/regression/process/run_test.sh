@@ -68,6 +68,7 @@ fi
 ./sched/setpriority_permission
 
 ./signal/kill
+./signal/sigqueue_tid
 ./signal/parent_death_signal
 ./signal/pidfd_send_signal
 ./signal/rt_sigpending
