@@ -93,7 +93,12 @@ macro_rules! import_generic_syscall_entries {
             mount::sys_mount,
             move_mount::sys_move_mount,
             mprotect::sys_mprotect,
+            mq::{
+                sys_mq_getsetattr, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend,
+                sys_mq_unlink,
+            },
             mremap::sys_mremap,
+            msg_queue::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd},
             msync::sys_msync,
             munmap::sys_munmap,
             nanosleep::{sys_clock_nanosleep, sys_nanosleep},
@@ -404,6 +409,15 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_GETEGID = 177                => sys_getegid(args[..0]);
             SYS_GETTID = 178                 => sys_gettid(args[..0]);
             SYS_SYSINFO = 179                => sys_sysinfo(args[..1]);
+            SYS_MQ_OPEN = 180 => sys_mq_open(args[..4]);
+            SYS_MQ_UNLINK = 181 => sys_mq_unlink(args[..1]);
+            SYS_MQ_TIMEDSEND = 182 => sys_mq_timedsend(args[..5]);
+            SYS_MQ_TIMEDRECEIVE = 183 => sys_mq_timedreceive(args[..5]);
+            SYS_MQ_GETSETATTR = 185 => sys_mq_getsetattr(args[..3]);
+            SYS_MSGGET = 186                => sys_msgget(args[..2]);
+            SYS_MSGCTL = 187                => sys_msgctl(args[..3]);
+            SYS_MSGRCV = 188                => sys_msgrcv(args[..5]);
+            SYS_MSGSND = 189                => sys_msgsnd(args[..4]);
             SYS_SEMGET = 190                 => sys_semget(args[..3]);
             SYS_SEMCTL = 191                 => sys_semctl(args[..4]);
             SYS_SEMTIMEDOP = 192             => sys_semtimedop(args[..4]);

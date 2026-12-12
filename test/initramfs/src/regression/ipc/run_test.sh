@@ -6,6 +6,10 @@ set -e
 
 ./futex/futex_requeue
 
+./mqueue/handoff
+./mqueue/lifetime
+./mqueue/sysv_messages
+
 ./pipe/pipe_err
 ./pipe/process_pipe_available
 ./pipe/short_rw

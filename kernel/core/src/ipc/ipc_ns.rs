@@ -3,7 +3,7 @@
 //! Defines the IPC namespace abstraction.
 //!
 //! An IPC namespace isolates System V IPC resources from other namespaces.
-//! It manages semaphore sets and shared-memory segments.
+//! It manages semaphore sets, shared-memory segments and message queues.
 //!
 //! Each namespace stores its semaphore sets in a per-namespace map keyed by
 //! IPC key and uses a dedicated ID allocator to assign semaphore identifiers.
@@ -14,6 +14,8 @@ use spin::Once;
 use super::{
     IPC_PRIVATE, IpcFlags, IpcId, IpcKey,
     ipc_ids::IpcIds,
+    message_queue::MessageQueues,
+    posix_queue::QueueNames,
     semaphore::system_v::{
         PermissionMode,
         sem_set::{SEMMNI, SemInfo, SemaphoreSet, SemidDs},
@@ -45,6 +47,8 @@ use crate::{
 /// Lock ordering:
 /// `sem_ids` -> `SemaphoreSet::inner`.
 pub(crate) struct IpcNamespace {
+    message_queues: Arc<MessageQueues>,
+    posix_queues: QueueNames,
     /// Semaphore sets within this namespace.
     sem_ids: IpcIds<SemaphoreSet>,
     /// Shared memory segments within this namespace.
@@ -87,9 +91,23 @@ impl IpcNamespace {
             shm_ids,
             shm_keys: RwMutex::new(BTreeMap::new()),
             shm_attachments: RwMutex::new(BTreeMap::new()),
+            message_queues: MessageQueues::new(owner.clone()),
+            posix_queues: QueueNames::new(),
             owner,
             stashed_dentry,
         })
+    }
+
+    pub(crate) fn sysctl_owner(&self) -> Result<crate::process::Uid> {
+        self.owner.owner_uid()
+    }
+
+    pub(crate) fn posix_queues(&self) -> &QueueNames {
+        &self.posix_queues
+    }
+
+    pub(crate) fn message_queues(&self) -> &Arc<MessageQueues> {
+        &self.message_queues
     }
 
     /// Clones a new IPC namespace from `self`.
@@ -149,13 +167,7 @@ impl IpcNamespace {
         })?
     }
 
-    pub(super) fn apply_sem_undo(
-        &self,
-        id: IpcId,
-        identity: &Weak<()>,
-        owner: u64,
-        pid: Pid,
-    ) {
+    pub(super) fn apply_sem_undo(&self, id: IpcId, identity: &Weak<()>, owner: u64, pid: Pid) {
         let _ = self.sem_ids.with(id, |set| {
             if Weak::ptr_eq(identity, &Arc::downgrade(&set.identity)) {
                 set.apply_undo(owner, pid);

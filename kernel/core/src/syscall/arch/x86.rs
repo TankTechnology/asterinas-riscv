@@ -82,7 +82,9 @@ use super::{
     mount::sys_mount,
     move_mount::sys_move_mount,
     mprotect::sys_mprotect,
+    mq::{sys_mq_getsetattr, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink},
     mremap::sys_mremap,
+    msg_queue::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd},
     msync::sys_msync,
     munmap::sys_munmap,
     nanosleep::{sys_clock_nanosleep, sys_nanosleep},
@@ -259,6 +261,10 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_SEMGET = 64            => sys_semget(args[..3]);
     SYS_SEMOP = 65             => sys_semop(args[..3]);
     SYS_SEMCTL = 66            => sys_semctl(args[..4]);
+    SYS_MSGGET = 68                 => sys_msgget(args[..2]);
+    SYS_MSGSND = 69                 => sys_msgsnd(args[..4]);
+    SYS_MSGRCV = 70                 => sys_msgrcv(args[..5]);
+    SYS_MSGCTL = 71                 => sys_msgctl(args[..3]);
     SYS_FCNTL = 72             => sys_fcntl(args[..3]);
     SYS_FLOCK = 73             => sys_flock(args[..2]);
     SYS_FSYNC = 74             => sys_fsync(args[..1]);
@@ -382,6 +388,11 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_EPOLL_CTL = 233        => sys_epoll_ctl(args[..4]);
     SYS_TGKILL = 234           => sys_tgkill(args[..3]);
     SYS_UTIMES = 235           => sys_utimes(args[..2]);
+    SYS_MQ_OPEN = 240 => sys_mq_open(args[..4]);
+    SYS_MQ_UNLINK = 241 => sys_mq_unlink(args[..1]);
+    SYS_MQ_TIMEDSEND = 242 => sys_mq_timedsend(args[..5]);
+    SYS_MQ_TIMEDRECEIVE = 243 => sys_mq_timedreceive(args[..5]);
+    SYS_MQ_GETSETATTR = 245 => sys_mq_getsetattr(args[..3]);
     SYS_WAITID = 247           => sys_waitid(args[..5]);
     SYS_IOPRIO_SET = 251       => sys_ioprio_set(args[..3]);
     SYS_IOPRIO_GET = 252       => sys_ioprio_get(args[..2]);

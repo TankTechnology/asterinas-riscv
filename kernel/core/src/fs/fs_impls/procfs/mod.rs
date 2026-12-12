@@ -54,6 +54,7 @@ mod pid;
 mod self_;
 mod stat;
 mod sys;
+mod sysvipc;
 mod template;
 mod thread_self;
 mod uptime;
@@ -163,6 +164,7 @@ impl RootDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        ("sysvipc", InodeType::Dir, sysvipc::SysvipcDirOps::new_inode),
         (
             "asterinas_drm_scanout",
             InodeType::File,

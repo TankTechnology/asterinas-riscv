@@ -31,6 +31,7 @@ use crate::{
 
 mod asterinas_reboot_watchdog;
 mod cap_last_cap;
+mod msg;
 mod overflow_gid;
 mod overflow_uid;
 mod pid_max;
@@ -51,6 +52,26 @@ impl KernelDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "msgmax",
+            InodeType::File,
+            msg::MessageLimitFileOps::max_inode,
+        ),
+        (
+            "msgmnb",
+            InodeType::File,
+            msg::MessageLimitFileOps::capacity_inode,
+        ),
+        (
+            "msgmni",
+            InodeType::File,
+            msg::MessageLimitFileOps::count_inode,
+        ),
+        (
+            "msg_next_id",
+            InodeType::File,
+            msg::MessageLimitFileOps::next_id_inode,
+        ),
         (
             "asterinas_reboot_watchdog",
             InodeType::File,

@@ -16,6 +16,7 @@ use crate::{
     prelude::*,
 };
 
+mod mqueue;
 mod nr_open;
 
 /// Represents the inode at `/proc/sys/fs`.
@@ -29,8 +30,10 @@ impl FsDirOps {
         ProcDir::new(Self, parent, mkmod!(a+rx))
     }
 
-    const STATIC_ENTRIES: &'static [StaticEntry] =
-        &[("nr_open", InodeType::File, NrOpenFileOps::new_inode)];
+    const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        ("mqueue", InodeType::Dir, mqueue::QueueLimitsDir::new_inode),
+        ("nr_open", InodeType::File, NrOpenFileOps::new_inode),
+    ];
 }
 
 impl ProcDirOps for FsDirOps {

@@ -57,6 +57,16 @@ impl FileCommon {
         self.status_flags().contains(StatusFlags::O_NONBLOCK)
     }
 
+    /// Sets O_NONBLOCK and returns its previous value.
+    pub(crate) fn replace_nonblocking(&self, enable: bool) -> bool {
+        self.status_flags
+            .update(Ordering::Relaxed, Ordering::Relaxed, |mut flags| {
+                flags.set(StatusFlags::O_NONBLOCK, enable);
+                flags
+            })
+            .contains(StatusFlags::O_NONBLOCK)
+    }
+
     /// Atomically updates the file status flags.
     pub(super) fn update_status_flags(&self, file: &dyn FileLike, update: StatusFlagsUpdate) {
         if !update.affects(StatusFlags::O_ASYNC) {

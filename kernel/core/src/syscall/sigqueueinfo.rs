@@ -47,7 +47,7 @@ pub fn sys_rt_tgsigqueueinfo(
 ) -> Result<SyscallReturn> {
     let info = ctx.user_space().read_val::<siginfo_t>(info_ptr)?;
     if tgid.cast_signed() <= 0 || tid.cast_signed() <= 0 {
-        return_errno_with_message!(Errno::EINVAL, "non-positive TGIDs or TIDs are not valid");
+        return Err(errno!(EINVAL, "non-positive TGIDs or TIDs are not valid"));
     }
     let signal = queued_signal(sig_num, info, tid, ctx)?;
     tgkill(tid, Some(tgid), signal, ctx)?;
@@ -65,19 +65,18 @@ fn queued_signal(
     // Reference: <https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c>.
     if (siginfo.si_code >= 0 || siginfo.si_code == SI_TKILL) && target_tid != ctx.posix_thread.tid()
     {
-        return_errno_with_message!(
-            Errno::EPERM,
+        return Err(errno!(
+            EPERM,
             "the caller may only use a kernel or kill() si_code for its own thread"
-        );
+        ));
     }
 
     // A signal-zero probe still imports and validates siginfo, but never queues it.
     if sig_num == 0 {
         return Ok(None);
     }
-    let num = u8::try_from(sig_num)
-        .map_err(|_| Error::with_message(Errno::EINVAL, "invalid signal number"))?;
-    let num = SigNum::try_from(num)?;
+    let num = u8::try_from(sig_num).map_err(|_| errno!(EINVAL, "invalid signal number"))?;
+    SigNum::try_from(num)?;
 
     // Linux takes si_signo from the syscall argument, not the supplied structure.
     siginfo.si_signo = sig_num;
