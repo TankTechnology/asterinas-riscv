@@ -62,6 +62,7 @@ fn post_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
 }
 
 pub(super) fn init() {
+    ostd::task::inject_task_switch_handler(crate::trace::events::sched::trace_switch);
     CONTEXT_SWITCH_COUNTER.call_once(PerCpuCounter::new);
     ostd::task::inject_pre_schedule_handler(pre_schedule_handler);
     ostd::task::inject_post_schedule_handler(post_schedule_handler);

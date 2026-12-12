@@ -4,6 +4,9 @@
 
 set -e
 
+./bpf/maps
+./bpf/sched_trace
+
 ./capability/ambient
 ./capability/capabilities
 ./capability/capset

@@ -247,7 +247,16 @@ impl Scheduler for ClassScheduler {
             });
 
         thread.sched_attr().set_last_cpu(cpu);
+        use crate::trace::events::sched::{SCHED_WAKEUP, trace_wakeup};
+        let target = (flags == EnqueueFlags::Wake && SCHED_WAKEUP.enabled())
+            .then(|| crate::thread::task_ids(&task));
         let wake_preempt = rq.enqueue_entity((task, thread), Some(flags));
+        if let Some(target) = target {
+            // Capture enqueue before the receiver can run, but emit outside the lock.
+            let timestamp = aster_time::read_monotonic_time();
+            drop(rq);
+            trace_wakeup(target, timestamp);
+        }
 
         (should_preempt || wake_preempt).then_some(cpu)
     }

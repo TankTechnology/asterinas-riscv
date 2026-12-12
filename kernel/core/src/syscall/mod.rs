@@ -430,6 +430,19 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     if syscall_frame.syscall_number != SYS_RESTART_SYSCALL {
         ctx.thread_local.restart_block().take();
     }
+    use crate::trace::{
+        events::syscall::{SYS_ENTER, SYS_EXIT},
+        records_pid,
+    };
+    let nr = syscall_frame.syscall_number;
+    if SYS_ENTER.enabled() && records_pid(ctx.process.pid()) {
+        SYS_ENTER.trace(
+            ctx.process.pid(),
+            ctx.posix_thread.tid(),
+            [nr, 0, 0],
+            format_args!("nr={}", nr),
+        );
+    }
     let syscall_return = arch::syscall_dispatch(
         syscall_frame.syscall_number,
         syscall_frame.args,
@@ -448,6 +461,15 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
             let errno = err.error() as i32;
             user_ctx.set_syscall_ret((-errno) as usize)
         }
+    }
+    if SYS_EXIT.enabled() && records_pid(ctx.process.pid()) {
+        let ret = user_ctx.syscall_ret() as isize;
+        SYS_EXIT.trace(
+            ctx.process.pid(),
+            ctx.posix_thread.tid(),
+            [nr, ret as u64, 0],
+            format_args!("nr={} ret={}", nr, ret),
+        );
     }
 }
 

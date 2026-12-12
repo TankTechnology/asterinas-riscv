@@ -382,3 +382,11 @@ mod test {
         let _ = crate::task::TaskOptions::new(task).data(()).spawn();
     }
 }
+
+static TASK_SWITCH_HANDLER: Once<fn(&Task)> = Once::new();
+
+/// Installs an optional trace callback before task switches.
+/// It runs with local IRQs disabled and must not block.
+pub fn inject_task_switch_handler(handler: fn(&Task)) {
+    TASK_SWITCH_HANDLER.call_once(|| handler);
+}

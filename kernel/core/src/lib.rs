@@ -42,6 +42,7 @@ mod arch;
 
 #[cfg(target_arch = "riscv64")]
 mod boot_reboot;
+pub mod bpf;
 pub mod context;
 mod cpu;
 pub mod device;
@@ -63,7 +64,7 @@ pub mod security;
 mod syscall;
 mod thread;
 mod time;
-mod trace;
+pub mod trace;
 pub mod util;
 // TODO: Add vDSO support for LoongArch.
 #[cfg(not(target_arch = "loongarch64"))]

@@ -58,6 +58,9 @@ pub(super) fn switch_to_task_with_local_irqs_disabled(
     next_task: Arc<Task>,
     irq_guard: DisabledLocalIrqGuard,
 ) {
+    if let Some(handler) = super::TASK_SWITCH_HANDLER.get() {
+        handler(&next_task);
+    }
     before_switching_to(&next_task, &irq_guard);
 
     // `before_switching_to` guarantees that from now on, and while the next task is running on the

@@ -58,6 +58,7 @@ mod sys;
 mod sysvipc;
 mod template;
 mod thread_self;
+mod trace;
 mod uptime;
 mod version;
 
@@ -165,6 +166,7 @@ impl RootDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        ("trace", InodeType::Dir, trace::TraceDirOps::new_inode),
         (
             "kallsyms",
             InodeType::File,
