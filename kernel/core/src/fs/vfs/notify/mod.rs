@@ -510,5 +510,5 @@ pub(crate) fn on_move(
     if let Some(replaced) = replaced {
         notify_inode(replaced, FsEvents::ATTRIB);
     }
-    notify_inode(source, FsEvents::MOVE_SELF | dir_flag);
+    notify_inode(source, FsEvents::MOVE_SELF);
 }
