@@ -21,6 +21,7 @@ pub(crate) enum SchedPolicy {
         rt_policy: RealTimePolicy,
     },
     Fair(Nice),
+    Batch(Nice),
     Idle,
 }
 
@@ -39,8 +40,8 @@ pub(crate) enum LinuxSchedPolicy {
     Normal = 0,
     Fifo = 1,
     RoundRobin = 2,
-    Batch = 3, // Not supported.
-    Iso = 4,   // Reserved but not implemented yet on Linux.
+    Batch = 3,
+    Iso = 4, // Reserved but not implemented yet on Linux.
     Idle = 5,
     Deadline = 6, // Not supported.
     Ext = 7,      // Not supported.
@@ -62,6 +63,7 @@ impl From<SchedPolicy> for LinuxSchedPolicy {
                 rt_policy: RealTimePolicy::RoundRobin { .. },
                 ..
             } => LinuxSchedPolicy::RoundRobin,
+            SchedPolicy::Batch(_) => LinuxSchedPolicy::Batch,
             SchedPolicy::Fair(_) | SchedPolicy::Idle => LinuxSchedPolicy::Normal,
         }
     }
@@ -81,7 +83,7 @@ impl SchedPolicy {
         match self {
             SchedPolicy::Stop => SchedPolicyKind::Stop,
             SchedPolicy::RealTime { .. } => SchedPolicyKind::RealTime,
-            SchedPolicy::Fair(_) => SchedPolicyKind::Fair,
+            SchedPolicy::Fair(_) | SchedPolicy::Batch(_) => SchedPolicyKind::Fair,
             SchedPolicy::Idle => SchedPolicyKind::Idle,
         }
     }

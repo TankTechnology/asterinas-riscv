@@ -25,7 +25,9 @@ pub(super) fn sys_sched_setscheduler(
 
     update_sched_policy(tid, ctx, |old, saved_nice| {
         let sched_nice = match old {
-            crate::sched::SchedPolicy::Fair(nice) => i32::from(nice.value().get()),
+            crate::sched::SchedPolicy::Fair(nice) | crate::sched::SchedPolicy::Batch(nice) => {
+                i32::from(nice.value().get())
+            }
             _ => saved_nice,
         };
         LinuxSchedAttr { sched_nice, ..attr }.try_into()

@@ -489,7 +489,7 @@ fn clone_child_task(
             child_vmar,
         )
         .process(posix_thread.weak_process().clone())
-        .nice(ctx.thread.sched_attr().nice())
+        .inherit_scheduling(ctx.thread.sched_attr())
         .sig_mask(sig_mask)
         .file_table(child_file_table)
         .fs(child_fs)
@@ -633,7 +633,7 @@ fn clone_child_process(
                 credentials,
                 child_vmar,
             )
-            .nice(ctx.thread.sched_attr().nice())
+            .inherit_scheduling(ctx.thread.sched_attr())
             .sig_mask(child_sig_mask)
             .file_table(child_file_table)
             .fs(child_fs)

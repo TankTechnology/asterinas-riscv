@@ -263,7 +263,9 @@ impl WaitList {
         let priority = match thread.sched_attr().policy() {
             SchedPolicy::Stop => i32::MIN,
             SchedPolicy::RealTime { rt_prio, .. } => i32::from(rt_prio.get()) - 100,
-            SchedPolicy::Fair(nice) => i32::from(nice.value().get()) + 20,
+            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
+                i32::from(nice.value().get()) + 20
+            }
             SchedPolicy::Idle => 40,
         };
         let pending = Arc::new(Pending {

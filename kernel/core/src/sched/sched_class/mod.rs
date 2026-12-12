@@ -29,6 +29,7 @@ use super::{
 use crate::thread::{AsThread, Thread};
 
 mod policy;
+mod sched_info;
 mod time;
 
 mod fair;
@@ -146,6 +147,7 @@ trait SchedClassRq: Send + fmt::Debug {
 pub(crate) struct SchedAttr {
     policy: SchedPolicyState,
     nice: crate::sched::AtomicNice,
+    sched_info: sched_info::SchedInfo,
     last_cpu: AtomicCpuId,
     real_time: real_time::RealTimeAttr,
     fair: fair::FairAttr,
@@ -157,9 +159,10 @@ impl SchedAttr {
         Self {
             policy: SchedPolicyState::new(policy),
             nice: crate::sched::AtomicNice::new(match policy {
-                SchedPolicy::Fair(nice) => nice,
+                SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
                 _ => Nice::default(),
             }),
+            sched_info: sched_info::SchedInfo::new(),
             last_cpu: AtomicCpuId::default(),
             real_time: {
                 let (prio, policy) = match policy {
@@ -169,7 +172,7 @@ impl SchedAttr {
                 real_time::RealTimeAttr::new(prio, policy)
             },
             fair: fair::FairAttr::new(match policy {
-                SchedPolicy::Fair(nice) => nice,
+                SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
                 _ => Nice::default(),
             }),
         }
@@ -196,7 +199,7 @@ impl SchedAttr {
     ) -> Result<(), E> {
         self.update_policy(|policy| {
             check(self.nice())?;
-            if let SchedPolicy::Fair(current) = policy {
+            if let SchedPolicy::Fair(current) | SchedPolicy::Batch(current) = policy {
                 *current = nice;
             } else {
                 self.nice.store(nice, Ordering::Relaxed);
@@ -214,12 +217,16 @@ impl SchedAttr {
             SchedPolicy::RealTime { rt_prio, rt_policy } => {
                 self.real_time.update(rt_prio.get(), rt_policy);
             }
-            SchedPolicy::Fair(nice) => {
+            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
                 self.nice.store(nice, Ordering::Relaxed);
                 self.fair.update(nice);
             }
             _ => {}
         })
+    }
+
+    pub(crate) fn sched_info(&self) -> &sched_info::SchedInfo {
+        &self.sched_info
     }
 
     pub(crate) fn last_cpu(&self) -> Option<CpuId> {
@@ -258,14 +265,22 @@ impl Scheduler for ClassScheduler {
             .current
             .as_ref()
             .is_none_or(|((_, rq_current_thread), _)| {
-                thread.sched_attr().policy() < rq_current_thread.sched_attr().policy()
+                let new = thread.sched_attr().policy();
+                let current = rq_current_thread.sched_attr().policy();
+                // Batch tasks get fair CPU time but do not preempt other
+                // fair tasks on wakeup.
+                match (new, current) {
+                    (SchedPolicy::Batch(_), SchedPolicy::Fair(_) | SchedPolicy::Batch(_)) => false,
+                    (SchedPolicy::Fair(a), SchedPolicy::Batch(b)) => a < b,
+                    _ => new < current,
+                }
             });
 
         thread.sched_attr().set_last_cpu(cpu);
         use crate::trace::events::sched::{SCHED_WAKEUP, trace_wakeup};
         let target = (flags == EnqueueFlags::Wake && SCHED_WAKEUP.enabled())
             .then(|| crate::thread::task_ids(&task));
-        let wake_preempt = rq.enqueue_entity((task, thread), Some(flags));
+        let wake_preempt = rq.enqueue_entity((task, thread), Some(flags), sched_clock());
         if let Some(target) = target {
             // Capture enqueue before the receiver can run, but emit outside the lock.
             let timestamp = aster_time::read_monotonic_time();
@@ -407,12 +422,19 @@ impl PerCpuClassRqSet {
             })
     }
 
-    fn enqueue_entity(&mut self, (task, thread): SchedEntity, flags: Option<EnqueueFlags>) -> bool {
+    fn enqueue_entity(
+        &mut self,
+        (task, thread): SchedEntity,
+        flags: Option<EnqueueFlags>,
+        now: u64,
+    ) -> bool {
+        thread.sched_attr().sched_info().enqueue_at(now);
         let current_fair_vruntime = self.current.as_ref().and_then(|((_, current), _)| {
             (current.sched_attr().policy_kind() == SchedPolicyKind::Fair)
                 .then(|| current.sched_attr().fair.vruntime())
         });
-        let new_is_fair = thread.sched_attr().policy_kind() == SchedPolicyKind::Fair;
+        let new_is_fair =
+            flags.is_some() && matches!(thread.sched_attr().policy(), SchedPolicy::Fair(_));
 
         match thread.sched_attr().policy_kind() {
             SchedPolicyKind::Stop => self.stop.enqueue(task, flags),
@@ -421,8 +443,7 @@ impl PerCpuClassRqSet {
             SchedPolicyKind::Idle => self.idle.enqueue(task, flags),
         }
 
-        flags.is_some()
-            && new_is_fair
+        new_is_fair
             && current_fair_vruntime.is_some_and(|current| self.fair.has_entity_below(current))
     }
 
@@ -445,8 +466,11 @@ impl LocalRunQueue for PerCpuClassRqSet {
         self.pick_next_entity().and_then(|next| {
             // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same
             // as the current task here.
-            if let Some((old, _)) = self.current.replace((next, CurrentRuntime::new())) {
-                let _ = self.enqueue_entity(old, None);
+            let runtime = CurrentRuntime::new();
+            let now = runtime.start;
+            next.1.sched_attr().sched_info().dispatch_at(now);
+            if let Some((old, _)) = self.current.replace((next, runtime)) {
+                let _ = self.enqueue_entity(old, None, now);
             }
             self.current.as_ref().map(|((task, _), _)| task)
         })

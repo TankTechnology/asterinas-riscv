@@ -84,8 +84,11 @@ impl PosixThreadBuilder {
         }
     }
 
-    pub(crate) fn nice(mut self, nice: Nice) -> Self {
-        self.sched_policy = SchedPolicy::Fair(nice);
+    pub(crate) fn inherit_scheduling(mut self, parent: &crate::sched::SchedAttr) -> Self {
+        self.sched_policy = match parent.policy() {
+            policy @ (SchedPolicy::Fair(_) | SchedPolicy::Batch(_)) => policy,
+            _ => SchedPolicy::Fair(parent.nice()),
+        };
         self
     }
 

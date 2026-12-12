@@ -67,7 +67,7 @@ pub(super) fn update_sched_policy(
                 && (requested.sched_priority <= previous.sched_priority
                     || u64::from(requested.sched_priority) <= rt_limit));
         let nice_allowed = match new {
-            SchedPolicy::Fair(nice) => {
+            SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
                 let nice = i32::from(nice.value().get());
                 nice >= saved_nice || (20 - nice) as u64 <= nice_limit
             }

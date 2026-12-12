@@ -76,6 +76,11 @@ impl TryFrom<SchedPolicy> for LinuxSchedAttr {
                 ..Default::default()
             },
 
+            SchedPolicy::Batch(nice) => LinuxSchedAttr {
+                sched_policy: LinuxSchedPolicy::Batch as u32,
+                sched_nice: nice.value().get().into(),
+                ..Default::default()
+            },
             SchedPolicy::Fair(nice) => LinuxSchedAttr {
                 sched_policy: LinuxSchedPolicy::Normal as u32,
                 sched_nice: nice.value().get().into(),
@@ -114,22 +119,28 @@ impl TryFrom<LinuxSchedAttr> for SchedPolicy {
                 return Err(errno!(EINVAL, "invalid scheduling priority"));
             }
 
-            LinuxSchedPolicy::Normal => SchedPolicy::Fair(Nice::new(
-                i8::try_from(value.sched_nice)
-                    .ok()
-                    .and_then(|n| n.try_into().ok())
-                    .ok_or_else(|| errno!(EINVAL, "invalid nice number"))?,
-            )),
+            LinuxSchedPolicy::Normal | LinuxSchedPolicy::Batch => {
+                let nice = Nice::new(
+                    i8::try_from(value.sched_nice)
+                        .ok()
+                        .and_then(|n| n.try_into().ok())
+                        .ok_or_else(|| errno!(EINVAL, "invalid nice number"))?,
+                );
+                if linux_policy == LinuxSchedPolicy::Batch {
+                    SchedPolicy::Batch(nice)
+                } else {
+                    SchedPolicy::Fair(nice)
+                }
+            }
 
             // The SCHED_IDLE policy is mapped to the highest nice value of
             // `SchedPolicy::Fair` instead of `SchedPolicy::Idle`. Tasks of the
             // latter policy are invisible to the user API.
             LinuxSchedPolicy::Idle => SchedPolicy::Fair(Nice::MAX),
 
-            LinuxSchedPolicy::Batch
-            | LinuxSchedPolicy::Iso
-            | LinuxSchedPolicy::Deadline
-            | LinuxSchedPolicy::Ext => return Err(errno!(EINVAL, "invalid scheduling policy")),
+            LinuxSchedPolicy::Iso | LinuxSchedPolicy::Deadline | LinuxSchedPolicy::Ext => {
+                return Err(errno!(EINVAL, "invalid scheduling policy"));
+            }
         })
     }
 }
