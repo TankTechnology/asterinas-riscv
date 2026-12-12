@@ -777,7 +777,7 @@ fn clone_sighand(
 
 fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {
     if clone_flags.contains(CloneFlags::CLONE_SYSVSEM) {
-        warn!("CLONE_SYSVSEM is not supported now");
+        debug!("CLONE_SYSVSEM is not supported now");
     }
     Ok(())
 }

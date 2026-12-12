@@ -34,7 +34,7 @@ impl ContextUnshareAdminApi for Context<'_> {
 
     fn unshare_sysvsem(&self) {
         // TODO: Support unsharing System V semaphore.
-        warn!("unsharing System V semaphore is not supported");
+        debug!("unsharing System V semaphore is not supported");
     }
 
     fn unshare_namespaces(&self, flags: CloneFlags) -> Result<()> {
