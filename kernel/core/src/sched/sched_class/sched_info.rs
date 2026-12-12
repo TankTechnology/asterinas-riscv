@@ -11,12 +11,14 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) struct SchedInfo {
     queued: AtomicBool,
     queued_at: AtomicU64,
+    runtime_ticks: AtomicU64,
     run_delay_ticks: AtomicU64,
     dispatches: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Snapshot {
+    pub(crate) runtime_ns: u64,
     pub(crate) run_delay_ns: u64,
     pub(crate) dispatches: u64,
 }
@@ -26,6 +28,7 @@ impl SchedInfo {
         Self {
             queued: AtomicBool::new(false),
             queued_at: AtomicU64::new(0),
+            runtime_ticks: AtomicU64::new(0),
             run_delay_ticks: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
         }
@@ -59,29 +62,29 @@ impl SchedInfo {
             });
     }
 
+    /// Account short slices too. A thread yielding before each timer tick
+    /// may receive no sampled CPU time despite running on every dispatch.
+    pub(super) fn charge_runtime(&self, delta: u64) {
+        // Only the owning runqueue writes this counter.
+        let total = self.runtime_ticks.load(Ordering::Relaxed);
+        self.runtime_ticks
+            .store(total.saturating_add(delta), Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot_at_frequency(&self, frequency: u64) -> Option<Snapshot> {
         if frequency == 0 {
             return None;
         }
-
-        let ticks = self.run_delay_ticks.load(Ordering::Relaxed);
-        let nanos = u128::from(ticks)
-            .saturating_mul(1_000_000_000)
-            .checked_div(u128::from(frequency))?;
+        let nanos = |counter: &AtomicU64| {
+            let ticks = counter.load(Ordering::Relaxed);
+            u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(frequency))
+                .unwrap_or(u64::MAX)
+        };
         Some(Snapshot {
-            run_delay_ns: u64::try_from(nanos).unwrap_or(u64::MAX),
+            runtime_ns: nanos(&self.runtime_ticks),
+            run_delay_ns: nanos(&self.run_delay_ticks),
             dispatches: self.dispatches.load(Ordering::Relaxed),
         })
-    }
-
-    #[cfg(ktest)]
-    pub(super) fn is_queued(&self) -> bool {
-        self.queued.load(Ordering::Relaxed)
-    }
-
-    #[cfg(ktest)]
-    pub(super) fn queued_at(&self) -> u64 {
-        self.queued_at.load(Ordering::Relaxed)
     }
 }
 
@@ -98,6 +101,13 @@ mod tests {
         dispatch_without_enqueue_is_a_noop();
         zero_frequency_has_no_snapshot();
         tick_conversion_saturates();
+        let info = SchedInfo::new();
+        info.charge_runtime(1);
+        info.charge_runtime(2);
+        assert_eq!(
+            info.snapshot_at_frequency(1_000_000).unwrap().runtime_ns,
+            3000
+        );
     }
 
     fn duplicate_enqueue_preserves_first_wait_timestamp() {
@@ -109,6 +119,7 @@ mod tests {
         assert_eq!(
             info.snapshot_at_frequency(1_000_000_000),
             Some(Snapshot {
+                runtime_ns: 0,
                 run_delay_ns: 40,
                 dispatches: 1,
             })
@@ -125,6 +136,7 @@ mod tests {
         assert_eq!(
             info.snapshot_at_frequency(1_000_000_000),
             Some(Snapshot {
+                runtime_ns: 0,
                 run_delay_ns: 40,
                 dispatches: 2,
             })
@@ -138,6 +150,7 @@ mod tests {
         assert_eq!(
             info.snapshot_at_frequency(1_000_000_000),
             Some(Snapshot {
+                runtime_ns: 0,
                 run_delay_ns: 0,
                 dispatches: 0,
             })
@@ -156,6 +169,7 @@ mod tests {
         assert_eq!(
             info.snapshot_at_frequency(1),
             Some(Snapshot {
+                runtime_ns: 0,
                 run_delay_ns: u64::MAX,
                 dispatches: 1,
             })

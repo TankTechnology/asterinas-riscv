@@ -16,9 +16,7 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    process::posix_thread::AsPosixThread,
     thread::Thread,
-    time::Clock,
 };
 
 /// Represents the inode at `/proc/[pid]/task/[tid]/schedstat` (and also
@@ -50,16 +48,11 @@ impl ProcFileOps for SchedstatFileOps {
             return Err(errno!(EIO, "the scheduler clock frequency is zero"));
         };
 
-        let runtime_ns = u64::try_from(
-            thread
-                .as_posix_thread()
-                .unwrap()
-                .prof_clock()
-                .read_time()
-                .as_nanos(),
-        )
-        .unwrap_or(u64::MAX);
-        let output = format_schedstat(runtime_ns, snapshot.run_delay_ns, snapshot.dispatches);
+        let output = format_schedstat(
+            snapshot.runtime_ns,
+            snapshot.run_delay_ns,
+            snapshot.dispatches,
+        );
         let mut reader = VmReader::from(&output.as_bytes()[offset.min(output.len())..]);
 
         Ok(writer.write_fallible(&mut reader).map_err(|(err, _)| err)?)

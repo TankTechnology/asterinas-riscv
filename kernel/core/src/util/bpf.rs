@@ -12,12 +12,12 @@ use crate::prelude::*;
 
 /// The maximum number of instructions in a classic BPF program
 /// (`BPF_MAXINSNS` in `linux/filter_common.h`).
-pub const BPF_MAX_INSNS: usize = 4096;
+const BPF_MAX_INSNS: usize = 4096;
 
 /// A classic BPF instruction (`struct sock_filter` in `linux/filter.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod)]
-pub struct SockFilter {
+pub(crate) struct SockFilter {
     pub code: u16,
     pub jt: u8,
     pub jf: u8,

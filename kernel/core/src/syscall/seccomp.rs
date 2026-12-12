@@ -12,9 +12,9 @@ use crate::{
 };
 
 /// Seccomp modes (values of the per-thread `seccomp_mode` field).
-pub const SECCOMP_MODE_DISABLED: u32 = 0;
-pub const SECCOMP_MODE_STRICT: u32 = 1;
-pub const SECCOMP_MODE_FILTER: u32 = 2;
+pub(super) const SECCOMP_MODE_DISABLED: u32 = 0;
+const SECCOMP_MODE_STRICT: u32 = 1;
+const SECCOMP_MODE_FILTER: u32 = 2;
 
 // --- `seccomp(2)` operations (`linux/seccomp.h`) ---
 pub(super) const SECCOMP_SET_MODE_STRICT: u32 = 0;
@@ -170,7 +170,7 @@ pub(super) struct SigsysSignal {
 }
 
 impl SigsysSignal {
-    pub const fn new(syscall: u32, instruction_pointer: Vaddr, data: u16) -> Self {
+    pub(super) const fn new(syscall: u32, instruction_pointer: Vaddr, data: u16) -> Self {
         Self {
             syscall,
             instruction_pointer,

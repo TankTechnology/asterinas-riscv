@@ -469,7 +469,11 @@ impl LocalRunQueue for PerCpuClassRqSet {
             let runtime = CurrentRuntime::new();
             let now = runtime.start;
             next.1.sched_attr().sched_info().dispatch_at(now);
-            if let Some((old, _)) = self.current.replace((next, runtime)) {
+            if let Some((old, previous)) = self.current.replace((next, runtime)) {
+                old.1
+                    .sched_attr()
+                    .sched_info()
+                    .charge_runtime(now.saturating_sub(previous.start));
                 let _ = self.enqueue_entity(old, None, now);
             }
             self.current.as_ref().map(|((task, _), _)| task)
@@ -480,6 +484,7 @@ impl LocalRunQueue for PerCpuClassRqSet {
         let (should_preempt, mut lookahead) = if let Some(((_, cur), rt)) = &mut self.current {
             rt.update();
             let attr = &cur.sched_attr();
+            attr.sched_info().charge_runtime(rt.delta);
 
             match attr.policy_kind() {
                 SchedPolicyKind::Stop => (self.stop.update_current(rt, attr, flags), 0),
