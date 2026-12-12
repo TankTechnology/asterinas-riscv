@@ -104,6 +104,64 @@ impl PipeHandle {
         }
     }
 
+    /// Copies a prefix without consuming it until the destination accepts it.
+    /// A reservation excludes competing readers, but holds no pipe lock across
+    /// destination I/O. Writers and resizes can still append or move the ring.
+    pub(crate) fn splice_to(
+        &self,
+        buffer: &mut [u8],
+        nonblocking: bool,
+        write: impl FnOnce(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        let reader = &self.inner.reader;
+        let mut reserve = || {
+            reader.state.read_with(|| {
+                let mut consumer = reader.consumer.lock();
+                if consumer.reserved {
+                    return Err(errno!(EAGAIN));
+                }
+                let head = consumer.bytes.head();
+                let available = consumer.packets.front().map_or_else(
+                    || consumer.bytes.len(),
+                    |packet| (packet.start - head).0 + packet.len,
+                );
+                let len = available.min(buffer.len());
+                if len == 0 {
+                    return Ok(0);
+                }
+                let mut writer = VmWriter::from(&mut buffer[..len]).to_fallible();
+                let copied = consumer
+                    .bytes
+                    .ring_buffer()
+                    .pick_fallible(head..head + Wrapping(len), &mut writer)?;
+                consumer.reserved = copied != 0;
+                Ok(copied)
+            })
+        };
+        let len = if nonblocking {
+            reserve()?
+        } else {
+            self.wait_events(IoEvents::IN, None, reserve)?
+        };
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let result = write(&buffer[..len]);
+        let mut consumer = reader.consumer.lock();
+        if let Ok(written) = result {
+            consumer.commit_splice(written);
+        }
+        consumer.reserved = false;
+        drop(consumer);
+        if result.is_ok_and(|n| n > 0) {
+            reader.state.notify_read();
+        }
+        // Wake readers that could not inspect the reserved prefix.
+        self.inner.writer.state.notify_write();
+        result
+    }
+
     fn bytes_to_read(&self) -> usize {
         self.inner.reader.buffer_len()
     }
@@ -525,12 +583,14 @@ fn new_pair_with_capacity(capacity: usize) -> (PipeReader, PipeWriter) {
 /// capacity. Ordinary stream writes use the byte ring directly.
 struct Packet {
     start: Wrapping<usize>,
+    padding: usize,
     len: usize,
 }
 
 struct ReadBuffer {
     bytes: RbConsumer<u8>,
     packets: VecDeque<Packet>,
+    reserved: bool,
     padding: usize,
 }
 
@@ -550,11 +610,39 @@ impl ReadBuffer {
         let len = producer.write_fallible_with_max_len(input, PIPE_BUF)?;
         producer.commit_write(PIPE_BUF - len);
         self.padding += PIPE_BUF - len;
-        self.packets.push_back(Packet { start, len });
+        self.packets.push_back(Packet {
+            start,
+            len,
+            padding: PIPE_BUF - len,
+        });
         Ok(len)
     }
 
+    // A short splice must preserve the unsent suffix, including packet framing.
+    fn commit_splice(&mut self, written: usize) {
+        let head = self.bytes.head();
+        self.bytes.commit_read(written);
+        let Some(packet) = self.packets.front_mut() else {
+            return;
+        };
+        let prefix = (packet.start - head).0;
+        if written <= prefix {
+            return;
+        }
+        let taken = written - prefix;
+        packet.start += Wrapping(taken);
+        packet.len -= taken;
+        if packet.len == 0 {
+            self.bytes.skip(packet.padding);
+            self.padding -= packet.padding;
+            self.packets.pop_front();
+        }
+    }
+
     fn read(&mut self, output: &mut dyn MultiWrite) -> Result<usize> {
+        if self.reserved {
+            return Err(errno!(EAGAIN));
+        }
         let Some(packet) = self.packets.front() else {
             return self.bytes.read_fallible(output);
         };
@@ -566,8 +654,8 @@ impl ReadBuffer {
             .bytes
             .read_fallible_with_max_len(output, prefix + packet.len)?;
         if n > prefix {
-            self.bytes.skip(PIPE_BUF - (n - prefix));
-            self.padding -= PIPE_BUF - packet.len;
+            self.bytes.skip(packet.len + packet.padding - (n - prefix));
+            self.padding -= packet.padding;
             self.packets.pop_front();
         }
         Ok(n)
@@ -585,6 +673,7 @@ impl PipeReader {
             consumer: Mutex::new(ReadBuffer {
                 bytes: consumer,
                 packets: VecDeque::new(),
+                reserved: false,
                 padding: 0,
             }),
             state,
@@ -623,7 +712,8 @@ impl PipeReader {
         if self.state.is_peer_shutdown() {
             events |= IoEvents::HUP;
         }
-        if !self.consumer.lock().bytes.is_empty() {
+        let consumer = self.consumer.lock();
+        if !consumer.reserved && !consumer.bytes.is_empty() {
             events |= IoEvents::IN;
         }
         events

@@ -181,6 +181,7 @@ macro_rules! import_generic_syscall_entries {
             signalfd::sys_signalfd4,
             socket::sys_socket,
             socketpair::sys_socketpair,
+            splice::sys_splice,
             stat::{sys_fstat, sys_fstatat},
             statfs::{sys_fstatfs, sys_statfs},
             statmount::sys_statmount,
@@ -303,6 +304,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_PSELECT6 = 72                => sys_pselect6(args[..6]);
             SYS_PPOLL = 73                   => sys_ppoll(args[..5]);
             SYS_SIGNALFD4 = 74               => sys_signalfd4(args[..4]);
+            SYS_SPLICE = 76                  => sys_splice(args[..6]);
             SYS_READLINKAT = 78              => sys_readlinkat(args[..4]);
             SYS_NEWFSTATAT = 79              => sys_fstatat(args[..4]);
             SYS_NEWFSTAT = 80                => sys_fstat(args[..2]);
@@ -434,7 +436,6 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_FADVISE64 = 223              => sys_fadvise64(args[..4]);
             SYS_MPROTECT = 226               => sys_mprotect(args[..3]);
             SYS_MSYNC = 227                  => sys_msync(args[..3]);
-            SYS_MLOCK2 = 284                 => sys_mlock2(args[..3]);
             SYS_MLOCK = 228                  => sys_mlock(args[..2]);
             SYS_MUNLOCK = 229                => sys_munlock(args[..2]);
             SYS_MLOCKALL = 230               => sys_mlockall(args[..1]);
@@ -460,6 +461,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_EXECVEAT = 281               => sys_execveat(args[..5], &mut user_ctx);
             SYS_MEMBARRIER = 283             => sys_membarrier(args[..3]);
             SYS_COPY_FILE_RANGE = 285        => sys_copy_file_range(args[..6]);
+            SYS_MLOCK2 = 284                 => sys_mlock2(args[..3]);
             SYS_PREADV2 = 286                => sys_preadv2(args[..6]);
             SYS_PWRITEV2 = 287               => sys_pwritev2(args[..6]);
             SYS_STATX = 291                  => sys_statx(args[..5]);

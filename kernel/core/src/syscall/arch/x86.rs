@@ -163,6 +163,7 @@ use super::{
     signalfd::{sys_signalfd, sys_signalfd4},
     socket::sys_socket,
     socketpair::sys_socketpair,
+    splice::sys_splice,
     stat::{sys_fstat, sys_fstatat, sys_lstat, sys_stat},
     statfs::{sys_fstatfs, sys_statfs},
     statmount::sys_statmount,
@@ -401,6 +402,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_UNSHARE = 272          => sys_unshare(args[..1]);
     SYS_SET_ROBUST_LIST = 273  => sys_set_robust_list(args[..2]);
     SYS_GET_ROBUST_LIST = 274  => sys_get_robust_list(args[..3]);
+    SYS_SPLICE = 275           => sys_splice(args[..6]);
     SYS_SYNC_FILE_RANGE = 277  => sys_sync_file_range(args[..4]);
     SYS_UTIMENSAT = 280        => sys_utimensat(args[..4]);
     SYS_EPOLL_PWAIT = 281      => sys_epoll_pwait(args[..6]);

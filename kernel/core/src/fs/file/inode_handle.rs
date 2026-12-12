@@ -158,6 +158,18 @@ impl InodeHandle {
         *offset
     }
 
+    /// Advances the shared position only by the bytes accepted by the pipe.
+    /// The callback must not wait for pipe capacity while holding the position.
+    pub(crate) fn splice_from_offset(
+        &self,
+        transfer: impl FnOnce(usize) -> Result<usize>,
+    ) -> Result<usize> {
+        let mut offset = self.offset.lock();
+        let written = transfer(*offset)?;
+        *offset += written;
+        Ok(written)
+    }
+
     fn file_ops_and_is_offset_aware(&self) -> (&dyn FileOps, bool) {
         if let Some(ref open_file) = self.open_file {
             let is_offset_aware = open_file.is_offset_aware();
