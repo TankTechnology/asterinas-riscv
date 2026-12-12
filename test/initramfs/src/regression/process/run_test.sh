@@ -18,6 +18,7 @@ fi
 ./cpu_affinity/cpu_affinity
 ./io_context
 ./kcmp
+./robust_list
 ./cpu_affinity/permission
 
 ./execve/execve

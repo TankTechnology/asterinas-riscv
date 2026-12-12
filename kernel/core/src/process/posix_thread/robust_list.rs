@@ -5,7 +5,6 @@
 use ostd::{mm::VmIo, task::Task};
 
 use crate::{
-    context::current_userspace,
     prelude::*,
     process::posix_thread::futex::{FutexVisibility, futex_wake},
     thread::Tid,
@@ -34,94 +33,43 @@ pub(crate) struct RobustListHead {
     list_op_pending: Vaddr, // *const RobustList
 }
 
-impl RobustListHead {
-    /// Return an iterator for all futexes in the robust list.
-    ///
-    /// The futex referred to by `list_op_pending`, if any, will be returned as
-    /// the last item.
-    pub(crate) fn futexes(&self) -> FutexIter<'_> {
-        FutexIter::new(self)
-    }
-
-    /// Return the pending futex address if exist
-    fn pending_futex_addr(&self) -> Option<Vaddr> {
-        if self.list_op_pending == 0 {
-            None
-        } else {
-            self.futex_addr(self.list_op_pending)
+/// Walks a live userspace list, bounded even if userspace supplies a cycle.
+///
+/// PI-tagged entries are skipped: PI locking itself is not supported. A fault
+/// terminates the walk, just as it does on Linux. No user memory is accessed
+/// while holding a PID-table or scheduler lock.
+pub(super) fn wake_robust_list(head_address: Vaddr, tid: Tid) {
+    let task = Task::current().unwrap();
+    let user_space = CurrentUserSpace::new(task.as_thread_local().unwrap());
+    let Ok(head) = user_space.read_val::<RobustListHead>(head_address) else {
+        return;
+    };
+    // The low bit tags a PI futex, not part of the entry address.
+    let pending = head.list_op_pending & !1;
+    let mut entry = head.list.next;
+    for _ in 0..2048 {
+        let address = entry & !1;
+        if address == head_address {
+            break;
         }
-    }
-
-    /// Get the futex address
-    fn futex_addr(&self, entry_ptr: Vaddr) -> Option<Vaddr> {
-        self.futex_offset
-            .checked_add(entry_ptr as isize)
-            .map(|result| result as Vaddr)
-    }
-}
-
-pub(crate) struct FutexIter<'a> {
-    robust_list: &'a RobustListHead,
-    entry_ptr: Vaddr,
-    count: isize,
-}
-
-impl<'a> FutexIter<'a> {
-    pub(crate) fn new(robust_list: &'a RobustListHead) -> Self {
-        Self {
-            robust_list,
-            entry_ptr: robust_list.list.next,
-            count: 0,
-        }
-    }
-
-    // The `self.count` is normally a positive value used to iterate the list
-    // to avoid excessively long or circular list, we use a special value -1
-    // to represent the end of the Iterator.
-    fn set_end(&mut self) {
-        self.count = -1;
-    }
-
-    fn is_end(&self) -> bool {
-        self.count < 0
-    }
-}
-
-const ROBUST_LIST_LIMIT: isize = 2048;
-
-impl Iterator for FutexIter<'_> {
-    type Item = Vaddr;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.is_end() {
-            return None;
-        }
-
-        let end_ptr = self.robust_list.list.next;
-        while self.entry_ptr != end_ptr || self.count == 0 {
-            if self.count == ROBUST_LIST_LIMIT {
-                break;
-            }
-            if self.entry_ptr == 0 {
-                return None;
-            }
-            let futex_addr = if self.entry_ptr != self.robust_list.list_op_pending {
-                self.robust_list.futex_addr(self.entry_ptr)
-            } else {
-                None
+        let next = user_space.read_val::<RobustList>(address);
+        if address != pending && entry & 1 == 0 {
+            let Some(futex) = address.checked_add_signed(head.futex_offset) else {
+                return;
             };
-            let Ok(robust_list) = current_userspace!().read_val::<RobustList>(self.entry_ptr)
-            else {
-                return None;
-            };
-            self.entry_ptr = robust_list.next;
-            self.count += 1;
-            if futex_addr.is_some() {
-                return futex_addr;
+            if wake_robust_futex(futex, tid, false).is_err() {
+                return;
             }
         }
-        self.set_end();
-        self.robust_list.pending_futex_addr()
+        let Ok(next) = next else {
+            return;
+        };
+        entry = next.next;
+    }
+    if pending != 0 && head.list_op_pending & 1 == 0 {
+        if let Some(futex) = pending.checked_add_signed(head.futex_offset) {
+            let _ = wake_robust_futex(futex, tid, true);
+        }
     }
 }
 
@@ -134,7 +82,7 @@ const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
 /// If the futex at `futex_addr` is still owned by `tid`, it is marked with
 /// `FUTEX_OWNER_DIED` and one waiter (if any) is woken.
 /// If the futex is owned by another thread, the operation is canceled.
-pub(crate) fn wake_robust_futex(futex_addr: Vaddr, tid: Tid) -> Result<()> {
+fn wake_robust_futex(futex_addr: Vaddr, tid: Tid, pending: bool) -> Result<()> {
     if !futex_addr.is_multiple_of(align_of::<u32>()) {
         return Err(errno!(
             EINVAL,
@@ -151,6 +99,12 @@ pub(crate) fn wake_robust_futex(futex_addr: Vaddr, tid: Tid) -> Result<()> {
 
     let mut old_val: u32 = reader.atomic_load()?;
     loop {
+        // Death during unlock can leave waiters asleep after the owner cleared
+        // the word. Wake one without falsely marking the unlocked mutex dead.
+        if pending && old_val & FUTEX_TID_MASK == 0 {
+            futex_wake(futex_addr, 1, FutexVisibility::Shared)?;
+            break;
+        }
         // This futex may be held by another thread. If so, do nothing.
         if old_val & FUTEX_TID_MASK != tid {
             break;

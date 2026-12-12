@@ -203,6 +203,8 @@ fn do_execve_no_return(
     // Wait for all other threads to terminate,
     // then promote the current thread to be the process's main thread if necessary.
     wait_other_threads_exit(ctx)?;
+    // Walk the old userspace list before changing the TID or address space.
+    posix_thread.exit_robust_list();
     make_current_main_thread(ctx);
 
     // Activate the new VMAR in the current context and apply file-capability changes,
@@ -214,9 +216,6 @@ fn do_execve_no_return(
     drop(vmar_guard);
     drop(old_vmar);
 
-    // After the program has been successfully loaded, the virtual memory of the current process
-    // is initialized. Hence, it is necessary to clear the previously recorded robust list.
-    *thread_local.robust_list().borrow_mut() = None;
     thread_local.clear_child_tid().set(0);
 
     // Set up the CPU context.

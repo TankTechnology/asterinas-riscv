@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use aster_rights::{ReadDupOp, ReadOp, ReadWriteOp};
 use aster_util::fixed_str::FixedCStr;
@@ -88,6 +88,7 @@ pub struct PosixThread {
     /// A manager that manages timers based on the profiling clock of the current thread.
     prof_timer_manager: Arc<TimerManager>,
 
+    robust_list_head: AtomicUsize,
     io_context: IoContext,
     sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
 
@@ -113,6 +114,25 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    /// Returns the registered userspace address, without dereferencing it.
+    pub(crate) fn robust_list_head(&self) -> Vaddr {
+        self.robust_list_head.load(Ordering::Relaxed)
+    }
+
+    /// Registration does not validate the address: userspace owns the list.
+    pub(crate) fn set_robust_list_head(&self, address: Vaddr) {
+        self.robust_list_head.store(address, Ordering::Relaxed);
+    }
+
+    /// Cleans up held non-PI futexes while this thread's old address space is active.
+    pub(crate) fn exit_robust_list(&self) {
+        let address = self.robust_list_head.swap(0, Ordering::Relaxed);
+        if address == 0 {
+            return;
+        }
+        robust_list::wake_robust_list(address, self.tid());
+    }
+
     pub(crate) fn process(&self) -> Arc<Process> {
         self.process.upgrade().unwrap()
     }

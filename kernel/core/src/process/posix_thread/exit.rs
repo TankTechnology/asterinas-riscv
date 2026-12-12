@@ -6,7 +6,6 @@ use super::{
     AsPosixThread, ThreadLocal,
     futex::{FutexVisibility, futex_wake},
     ptrace::PtraceEvent,
-    robust_list::wake_robust_futex,
 };
 use crate::{
     context::current_userspace,
@@ -18,7 +17,7 @@ use crate::{
         signal::{constants::SIGKILL, signals::kernel::KernelSignal},
         task_set::TaskSet,
     },
-    thread::{AsThread, Tid},
+    thread::AsThread,
 };
 
 /// Exits the current POSIX thread.
@@ -101,9 +100,9 @@ fn exit_internal(
         tracer.process().children_wait_queue().wake_all();
     }
 
+    // A successful join permits reuse of the exiting thread's stack and TLS.
+    posix_thread.exit_robust_list();
     wake_clear_ctid(thread_local);
-
-    wake_robust_list(thread_local, posix_thread.tid());
 
     // According to Linux behavior, the main thread shouldn't be removed from the table until the
     // process is reaped by its parent.
@@ -161,25 +160,4 @@ fn wake_clear_ctid(thread_local: &ThreadLocal) {
         .inspect_err(|err| debug!("exit: cannot wake the futex on the child TID: {:?}", err));
 
     thread_local.clear_child_tid().set(0);
-}
-
-/// Walks the robust futex list, marking futex dead and waking waiters.
-///
-/// This corresponds to Linux's `exit_robust_list`. Errors are silently ignored.
-fn wake_robust_list(thread_local: &ThreadLocal, tid: Tid) {
-    let list_head = match thread_local.robust_list().borrow_mut().take() {
-        Some(robust_list_head) => robust_list_head,
-        None => return,
-    };
-
-    debug!("exit: wake up the robust list: {:?}", list_head);
-    for futex_addr in list_head.futexes() {
-        if let Err(err) = wake_robust_futex(futex_addr, tid) {
-            debug!(
-                "exit: cannot wake the robust futex at {:#x}: {:?}",
-                futex_addr, err
-            );
-            return;
-        }
-    }
 }
