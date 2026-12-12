@@ -8,9 +8,9 @@ use super::sem::{
     PendingBlocker, PendingOp, Semaphore, Status, update_pending_alter, wake_const_ops,
 };
 use crate::{
-    ipc::{IpcKey, IpcPermission},
+    ipc::{IpcKey, IpcPerm, IpcPermission},
     prelude::*,
-    process::{Credentials, Pid},
+    process::{Credentials, Gid, Pid, Uid},
     time::clocks::RealTimeCoarseClock,
 };
 
@@ -21,18 +21,17 @@ pub(crate) const SEMMNI: usize = 32000;
 /// Maximum number of semaphores per semaphore ID.
 pub(crate) const SEMMSL: usize = 32000;
 /// Maximum number of semaphores in all semaphore sets.
-#[expect(dead_code)]
 pub(crate) const SEMMNS: usize = SEMMNI * SEMMSL;
 /// Maximum number of operations for semop.
 pub(crate) const SEMOPM: usize = 500;
 /// Maximum semaphore value.
 pub(crate) const SEMVMX: i32 = 32767;
 /// Maximum value that can be recorded for semaphore adjustment (SEM_UNDO).
-#[expect(dead_code)]
 pub(crate) const SEMAEM: i32 = SEMVMX;
 
 #[derive(Debug)]
 pub(crate) struct SemaphoreSet {
+    pub(in crate::ipc) identity: Arc<()>,
     /// Number of semaphores in the set
     num_sems: usize,
     /// Inner
@@ -43,24 +42,6 @@ pub(crate) struct SemaphoreSet {
     sem_ctime: AtomicU64,
     /// Last `semop` time
     sem_otime: AtomicU64,
-}
-
-// Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/asm-generic/ipcbuf.h#L22>.
-#[padding_struct]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
-struct IpcPerm {
-    key: u32,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u16,
-    _pad1: u16,
-    seq: u16,
-    _pad2: u16,
-    _unused1: u64,
-    _unused2: u64,
 }
 
 // In Linux, most popular 64-bit architectures except x86_64 adopt the same
@@ -79,6 +60,41 @@ pub(crate) struct SemidDs {
     sem_nsems: u64,
     _unused3: u64,
     _unused4: u64,
+}
+
+/// The Linux `struct seminfo` used by `IPC_INFO` and `SEM_INFO`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+pub(crate) struct SemInfo {
+    semmap: i32,
+    semmni: i32,
+    semmns: i32,
+    semmnu: i32,
+    semmsl: i32,
+    semopm: i32,
+    semume: i32,
+    semusz: i32,
+    semvmx: i32,
+    semaem: i32,
+}
+
+impl SemInfo {
+    pub(in crate::ipc) fn new(usage: Option<(i32, i32)>) -> Self {
+        // For IPC_INFO, semusz is a legacy ABI constant and semaem is the undo limit.
+        let (semusz, semaem) = usage.unwrap_or((20, SEMAEM));
+        Self {
+            semmap: SEMMNS as i32,
+            semmni: SEMMNI as i32,
+            semmns: SEMMNS as i32,
+            semmnu: SEMMNS as i32,
+            semmsl: SEMMSL as i32,
+            semopm: SEMOPM as i32,
+            semume: SEMOPM as i32,
+            semusz,
+            semvmx: SEMVMX,
+            semaem,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -168,17 +184,57 @@ impl SemaphoreSet {
         }
 
         let mut inner = self.inner();
-        let (sems, pending_alter, pending_const) = inner.field_mut();
-        let Some(sem) = sems.get_mut(sem_num) else {
+        let Some(sem) = inner.sems.get_mut(sem_num) else {
             return Err(errno!(EINVAL, "the semaphore number is out of bounds"));
         };
 
         sem.set_val(val);
         sem.set_latest_modified_pid(pid);
+        self.update_ctime();
+        self.finish_set(&mut inner, val == 0);
 
+        Ok(())
+    }
+
+    pub(crate) fn getall(&self) -> Result<Vec<u16>> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.num_sems)
+            .map_err(|_| errno!(ENOMEM))?;
+        values.extend(self.inner().sems.iter().map(|sem| sem.val() as u16));
+        Ok(values)
+    }
+
+    pub(crate) fn setall(&self, values: &[u16], pid: Pid) -> Result<()> {
+        debug_assert_eq!(values.len(), self.num_sems);
+        if values.iter().any(|&value| i32::from(value) > SEMVMX) {
+            return Err(errno!(ERANGE, "a semaphore value exceeds SEMVMX"));
+        }
+
+        let mut inner = self.inner();
+        for (sem, &value) in inner.sems.iter_mut().zip(values) {
+            sem.set_val(i32::from(value));
+            sem.set_latest_modified_pid(pid);
+        }
+        self.update_ctime();
+        self.finish_set(&mut inner, values.contains(&0));
+        Ok(())
+    }
+
+    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: Pid) {
+        let mut inner = self.inner();
+        for sem in &mut inner.sems {
+            sem.apply_undo(owner, pid);
+        }
+        self.finish_set(&mut inner, true);
+        self.update_otime();
+    }
+
+    fn finish_set(&self, inner: &mut SemSetInner, check_zero: bool) {
+        let (sems, pending_alter, pending_const) = inner.field_mut();
         let mut wake_queue = LinkedList::new();
         let mut has_completed_op = false;
-        if val == 0 {
+        if check_zero {
             has_completed_op |= wake_const_ops(sems, pending_const, &mut wake_queue);
         }
         has_completed_op |=
@@ -190,12 +246,9 @@ impl SemaphoreSet {
             }
         }
 
-        self.update_ctime();
         if has_completed_op {
             self.update_otime();
         }
-
-        Ok(())
     }
 
     pub(crate) fn get<T>(&self, sem_num: usize, func: fn(&Semaphore) -> T) -> Result<T> {
@@ -210,6 +263,19 @@ impl SemaphoreSet {
 
     pub(crate) fn permission(&self) -> &IpcPermission {
         &self.permission
+    }
+
+    pub(in crate::ipc) fn set_permission(&mut self, entry: SemidDs) -> Result<()> {
+        if entry.sem_perm.uid == u32::MAX || entry.sem_perm.gid == u32::MAX {
+            return Err(errno!(EINVAL, "invalid IPC owner"));
+        }
+        let uid = Uid::new(entry.sem_perm.uid);
+        let gid = Gid::new(entry.sem_perm.gid);
+        self.permission.uid = uid;
+        self.permission.gid = gid;
+        self.permission.mode = entry.sem_perm.mode & 0o777;
+        self.update_ctime();
+        Ok(())
     }
 
     fn update_ctime(&self) {
@@ -252,6 +318,7 @@ impl SemaphoreSet {
             IpcPermission::new_sem_perm(key, credentials.euid(), credentials.egid(), mode);
 
         Ok(Self {
+            identity: Arc::new(()),
             num_sems,
             inner: Mutex::new(SemSetInner {
                 sems: sems.into_boxed_slice(),

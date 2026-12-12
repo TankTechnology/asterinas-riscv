@@ -27,6 +27,12 @@ pub(crate) struct SemBuf {
     sem_flags: i16,
 }
 
+impl SemBuf {
+    fn undo(&self) -> bool {
+        IpcFlags::from_bits_truncate(self.sem_flags as u32).contains(IpcFlags::SEM_UNDO)
+    }
+}
+
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromInt)]
 pub(super) enum Status {
@@ -55,6 +61,7 @@ pub(super) struct PendingOp {
     status: Arc<AtomicStatus>,
     waker: Option<Arc<Waker>>,
     pid: Pid,
+    undo_owner: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,23 +72,14 @@ pub(super) enum PendingBlocker {
 }
 
 impl PendingOp {
-    fn new(sops: Vec<SemBuf>, pid: Pid, num_sems: usize) -> Result<Self> {
-        for op in sops.iter() {
-            if op.sem_num as usize >= num_sems {
-                return Err(errno!(EFBIG, "the semaphore number is out of bounds"));
-            }
-            if IpcFlags::from_bits_truncate(op.sem_flags as u32).contains(IpcFlags::SEM_UNDO) {
-                // TODO: Add support for the `SEM_UNDO` flag
-                return Err(errno!(EINVAL, "SEM_UNDO is not supported yet"));
-            }
-        }
-
-        Ok(Self {
+    fn new(sops: Vec<SemBuf>, pid: Pid, undo_owner: Option<u64>) -> Self {
+        Self {
             sops,
             status: Arc::new(AtomicStatus::new(Status::Pending)),
             waker: None,
             pid,
-        })
+            undo_owner,
+        }
     }
 
     pub(super) fn sops_iter(&self) -> Iter<'_, SemBuf> {
@@ -101,10 +99,20 @@ impl PendingOp {
     /// The caller should provide `sems` whose size matches the number used to construct this
     /// `PendingOp`. Otherwise, this method may panic.
     pub(super) fn blocker(&self, sems: &[Semaphore]) -> Result<PendingBlocker, Status> {
+        // A vector observes its own preceding operations. Keep provisional values
+        // only for multi-operation vectors, leaving the live set untouched on failure.
+        let mut provisional = BTreeMap::new();
         for op in self.sops.iter() {
             let sem_num = op.sem_num as usize;
             let sem = sems.get(sem_num).unwrap();
-            let val = sem.val();
+            let (val, mut adjustment) = provisional.get(&sem_num).copied().unwrap_or_else(|| {
+                (
+                    sem.val(),
+                    self.undo_owner
+                        .and_then(|id| sem.undo.get(&id).copied())
+                        .unwrap_or(0),
+                )
+            });
 
             let flags = IpcFlags::from_bits_truncate(op.sem_flags as u32);
 
@@ -122,8 +130,18 @@ impl PendingOp {
                 }
                 return Ok(PendingBlocker::Decrease(sem_num));
             }
-            if i32::from(op.sem_op) > SEMVMX - val {
+            let delta = i32::from(op.sem_op);
+            if delta > SEMVMX - val {
                 return Err(Status::ErrValRange);
+            }
+            if op.undo() {
+                adjustment -= delta;
+                if !(-super::sem_set::SEMAEM - 1..=super::sem_set::SEMAEM).contains(&adjustment) {
+                    return Err(Status::ErrValRange);
+                }
+            }
+            if self.sops.len() > 1 {
+                provisional.insert(sem_num, (val + delta, adjustment));
             }
         }
 
@@ -144,6 +162,7 @@ impl Debug for PendingOp {
 #[derive(Debug)]
 pub(crate) struct Semaphore {
     val: i32,
+    undo: BTreeMap<u64, i32>,
     /// The PID of the process that last modified the semaphore.
     ///
     /// This includes the following cases:
@@ -156,6 +175,14 @@ pub(crate) struct Semaphore {
 impl Semaphore {
     pub(super) fn set_val(&mut self, val: i32) {
         self.val = val;
+        self.undo.clear();
+    }
+
+    pub(super) fn apply_undo(&mut self, owner: u64, pid: Pid) {
+        if let Some(delta) = self.undo.remove(&owner) {
+            self.val = (self.val + delta).clamp(0, SEMVMX);
+            self.latest_modified_pid = pid;
+        }
     }
 
     pub(crate) fn val(&self) -> i32 {
@@ -173,31 +200,40 @@ impl Semaphore {
     pub(super) fn new(val: i32) -> Self {
         Self {
             val,
+            undo: BTreeMap::new(),
             latest_modified_pid: 0,
         }
     }
 }
 
 pub(crate) fn sem_op(
-    sem_id: IpcId,
+    sem_id: i32,
     sops: Vec<SemBuf>,
     timeout: Option<Duration>,
     ipc_ns: &Arc<IpcNamespace>,
     ctx: &Context,
 ) -> Result<()> {
-    let has_dup = check_dup_sops(&sops);
-    if has_dup {
-        warn!("Multiple operations on the same semaphore are not supported");
-        return Err(errno!(
-            EOPNOTSUPP,
-            "multiple operations on the same semaphore are not supported"
-        ));
+    if sem_id < 0 {
+        return Err(errno!(EINVAL, "negative semaphore IDs are invalid"));
     }
-
+    let max_num = sops
+        .iter()
+        .map(|op| op.sem_num)
+        .max()
+        .ok_or(Errno::EINVAL)?;
+    // A well-formed SEM_UNDO request creates the task list even if lookup later fails.
+    let undo = sops
+        .iter()
+        .any(SemBuf::undo)
+        .then(|| ctx.posix_thread.sem_undo().get_or_create());
+    let sem_id = IpcId::try_from(sem_id as u32).map_err(|_| errno!(EINVAL))?;
     let is_alter = check_alter_sop(&sops);
 
-    // TODO: Support permission check
-    warn!("Semaphore operation doesn't support permission check now");
+    let required_perm = if is_alter {
+        PermissionMode::ALTER
+    } else {
+        PermissionMode::READ
+    };
 
     enum SemOpResult {
         Completed {
@@ -209,64 +245,78 @@ pub(crate) fn sem_op(
         },
     }
 
-    let sem_op_result = ipc_ns.with_sem_set(sem_id, PermissionMode::empty(), |sem_set| {
-        let mut pending_op = PendingOp::new(sops, ctx.process.pid(), sem_set.num_sems())?;
+    let sem_op_result = ipc_ns.with_semop_set(
+        sem_id,
+        max_num,
+        undo.as_deref(),
+        required_perm,
+        ctx.posix_thread,
+        |sem_set| {
+            let mut pending_op =
+                PendingOp::new(sops, ctx.process.pid(), undo.as_ref().map(|list| list.id()));
 
-        let mut inner = sem_set.inner();
+            let mut inner = sem_set.inner();
 
-        // Try to perform the operation without blocking
-        if let Some(status) = perform_atomic_semop(&mut inner.sems, &mut pending_op) {
-            if status != Status::Normal {
+            // Try to perform the operation without blocking
+            if let Some(status) = perform_atomic_semop(&mut inner.sems, &mut pending_op) {
+                if status != Status::Normal {
+                    return Ok(SemOpResult::Completed { status });
+                }
+
+                if is_alter {
+                    let wake_queue = do_smart_update(&mut inner, &pending_op);
+                    for wake_op in wake_queue {
+                        if let Some(waker) = wake_op.waker {
+                            waker.wake_up();
+                        }
+                    }
+                }
+
+                sem_set.update_otime();
+
                 return Ok(SemOpResult::Completed { status });
             }
 
+            // Prepare to wait
+            let status = pending_op.status.clone();
+            let (waiter, waker) = Waiter::new_pair();
+            pending_op.waker = Some(waker);
+
+            // Insert the operation to the pending list
             if is_alter {
-                let wake_queue = do_smart_update(&mut inner, &pending_op);
-                for wake_op in wake_queue {
-                    if let Some(waker) = wake_op.waker {
-                        waker.wake_up();
-                    }
-                }
+                inner.pending_alter.push_back(pending_op);
+            } else {
+                inner.pending_const.push_back(pending_op);
             }
 
-            sem_set.update_otime();
-
-            return Ok(SemOpResult::Completed { status });
-        }
-
-        // Prepare to wait
-        let status = pending_op.status.clone();
-        let (waiter, waker) = Waiter::new_pair();
-        pending_op.waker = Some(waker);
-
-        // Insert the operation to the pending list
-        if is_alter {
-            inner.pending_alter.push_back(pending_op);
-        } else {
-            inner.pending_const.push_back(pending_op);
-        }
-
-        Ok(SemOpResult::Pending { status, waiter })
-    })?;
+            Ok(SemOpResult::Pending { status, waiter })
+        },
+    )?;
 
     fn map_status_to_result(status: Status, waiter_error: Option<Error>) -> Result<()> {
         match status {
             Status::Normal => Ok(()),
-            Status::Removed => Err(errno!(EIDRM, "the semaphore set is removed")),
+            Status::Removed => {
+                return Err(errno!(EIDRM, "the semaphore set is removed"));
+            }
             Status::Pending => {
                 if let Some(err) = waiter_error
                     && err.error() == Errno::ETIME
                 {
-                    Err(errno!(EAGAIN, "the time limit is reached"))
+                    return Err(errno!(EAGAIN, "the time limit is reached"));
                 } else {
-                    Err(errno!(
+                    return Err(errno!(
                         EINTR,
                         "the current thread is interrupted by a signal"
-                    ))
+                    ));
                 }
             }
-            Status::ErrWouldBlock => Err(errno!(EAGAIN, "the semaphore operation would block")),
-            Status::ErrValRange => Err(errno!(ERANGE, "the semaphore value exceeds SEMVMX")),
+            Status::ErrWouldBlock => {
+                return Err(errno!(EAGAIN, "the semaphore operation would block"));
+            }
+            Status::ErrValRange => {
+                return Err(errno!(ERANGE, "the semaphore value exceeds SEMVMX"));
+            }
         }
     }
 
@@ -280,51 +330,26 @@ pub(crate) fn sem_op(
 
     if matches!(status.load(Ordering::Relaxed), Status::Pending) {
         // Remove and check again to avoid race conditions
-        let _ = ipc_ns.with_sem_set(sem_id, PermissionMode::empty(), |sem_set| {
-            let mut inner = sem_set.inner();
-            let pending_ops = if is_alter {
-                &mut inner.pending_alter
-            } else {
-                &mut inner.pending_const
-            };
-            // FIXME: This may be time-consuming
-            pending_ops.retain(|op| !Arc::ptr_eq(&op.status, &status));
+        let _ = ipc_ns.with_sem_set(
+            sem_id,
+            PermissionMode::empty(),
+            ctx.posix_thread,
+            |sem_set| {
+                let mut inner = sem_set.inner();
+                let pending_ops = if is_alter {
+                    &mut inner.pending_alter
+                } else {
+                    &mut inner.pending_const
+                };
+                // FIXME: This may be time-consuming
+                pending_ops.retain(|op| !Arc::ptr_eq(&op.status, &status));
 
-            Ok(())
-        });
+                Ok(())
+            },
+        );
     }
 
     map_status_to_result(status.load(Ordering::Relaxed), waiter_result.err())
-}
-
-/// Checks whether there are two operations that will operate on the same semaphore and the first
-/// operation is an alteration operation.
-fn check_dup_sops(sops: &[SemBuf]) -> bool {
-    fn check_dup_slow(sops: &[SemBuf]) -> bool {
-        for (i, op_i) in sops.iter().enumerate() {
-            if op_i.sem_op == 0 {
-                continue;
-            }
-            for op_j in sops[i + 1..].iter() {
-                if op_i.sem_num == op_j.sem_num {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    let mut mask = 0;
-    for op in sops.iter() {
-        let bit = 1u64 << (op.sem_num % 64);
-        if mask & bit != 0 {
-            return check_dup_slow(sops);
-        }
-        if op.sem_op != 0 {
-            mask |= bit;
-        }
-    }
-    false
 }
 
 /// Checks whether there is an operation that will change the value of a semaphore.
@@ -454,7 +479,16 @@ fn perform_atomic_semop(sems: &mut [Semaphore], pending_op: &mut PendingOp) -> O
     // Success, do operation
     for op in pending_op.sops_iter() {
         let sem = &mut sems[op.sem_num as usize];
-        sem.val += i32::from(op.sem_op);
+        let delta = i32::from(op.sem_op);
+        if op.undo() && delta != 0 {
+            let id = pending_op.undo_owner.unwrap();
+            let value = sem.undo.entry(id).or_default();
+            *value -= delta;
+            if *value == 0 {
+                sem.undo.remove(&id);
+            }
+        }
+        sem.val += delta;
         sem.latest_modified_pid = pending_op.pid;
     }
 

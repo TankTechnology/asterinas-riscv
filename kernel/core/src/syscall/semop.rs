@@ -6,12 +6,9 @@ use ostd::mm::VmIo;
 
 use super::SyscallReturn;
 use crate::{
-    ipc::{
-        IpcId,
-        semaphore::system_v::{
-            sem::{SemBuf, sem_op},
-            sem_set::SEMOPM,
-        },
+    ipc::semaphore::system_v::{
+        sem::{SemBuf, sem_op},
+        sem_set::SEMOPM,
     },
     prelude::*,
     time::timespec_t,
@@ -55,10 +52,6 @@ fn do_sys_semtimedop(
         "semop: semid = {:?}, sops = {:#x}, nsops = {:?}, timeout = {:?}",
         semid, sops, nsops, timeout
     );
-
-    let Ok(semid) = IpcId::try_from(semid.cast_unsigned()) else {
-        return Err(errno!(EINVAL, "non-positive semaphore IDs are invalid"));
-    };
 
     if nsops == 0 {
         return Err(errno!(EINVAL, "the number of operations is zero"));

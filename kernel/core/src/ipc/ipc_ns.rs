@@ -3,8 +3,7 @@
 //! Defines the IPC namespace abstraction.
 //!
 //! An IPC namespace isolates System V IPC resources from other namespaces.
-//! It currently manages semaphore sets only, while message queues and shared
-//! memory remain to be added.
+//! It manages semaphore sets and shared-memory segments.
 //!
 //! Each namespace stores its semaphore sets in a per-namespace map keyed by
 //! IPC key and uses a dedicated ID allocator to assign semaphore identifiers.
@@ -17,7 +16,8 @@ use super::{
     ipc_ids::IpcIds,
     semaphore::system_v::{
         PermissionMode,
-        sem_set::{SEMMNI, SemaphoreSet},
+        sem_set::{SEMMNI, SemInfo, SemaphoreSet, SemidDs},
+        undo::UndoList,
     },
     shared_memory::{
         PermissionMode as ShmPermissionMode,
@@ -113,15 +113,54 @@ impl IpcNamespace {
         &self,
         semid: IpcId,
         required_perm: PermissionMode,
+        posix_thread: &PosixThread,
         op: F,
     ) -> Result<T>
     where
         F: FnOnce(&SemaphoreSet) -> Result<T>,
     {
         self.sem_ids.with(semid, |sem_set| {
-            Self::validate_sem_set(sem_set, required_perm)?;
+            self.validate_sem_set(sem_set, required_perm, posix_thread)?;
             op(sem_set)
         })?
+    }
+
+    /// Prepares a semop request under the table lock. Linux attaches the undo
+    /// record before checking indices and checks indices before permissions.
+    /// Only the authorized callback can perform the operation on the set.
+    pub(super) fn with_semop_set<T>(
+        self: &Arc<Self>,
+        id: IpcId,
+        max_num: u16,
+        undo: Option<&UndoList>,
+        required_perm: PermissionMode,
+        thread: &PosixThread,
+        op: impl FnOnce(&SemaphoreSet) -> Result<T>,
+    ) -> Result<T> {
+        self.sem_ids.with(id, |set| {
+            if let Some(undo) = undo {
+                undo.register(self, id, set);
+            }
+            if usize::from(max_num) >= set.num_sems() {
+                return Err(errno!(EFBIG, "the semaphore number is out of bounds"));
+            }
+            self.validate_sem_set(set, required_perm, thread)?;
+            op(set)
+        })?
+    }
+
+    pub(super) fn apply_sem_undo(
+        &self,
+        id: IpcId,
+        identity: &Weak<()>,
+        owner: u64,
+        pid: Pid,
+    ) {
+        let _ = self.sem_ids.with(id, |set| {
+            if Weak::ptr_eq(identity, &Arc::downgrade(&set.identity)) {
+                set.apply_undo(owner, pid);
+            }
+        });
     }
 
     /// Removes the semaphore set identified by `semid`.
@@ -130,28 +169,45 @@ impl IpcNamespace {
     /// semaphore set, or hold `CAP_SYS_ADMIN` in the owner user namespace.
     /// Otherwise, this method will fail.
     pub(crate) fn remove_sem_set(&self, semid: IpcId, posix_thread: &PosixThread) -> Result<()> {
+        self.sem_ids
+            .remove(semid, |set| self.check_sem_owner(set, posix_thread))
+    }
+
+    pub(crate) fn set_sem_permission(
+        &self,
+        semid: IpcId,
+        entry: SemidDs,
+        posix_thread: &PosixThread,
+    ) -> Result<()> {
+        self.sem_ids.with_mut(semid, |set| {
+            self.check_sem_owner(set, posix_thread)?;
+            set.set_permission(entry)
+        })
+    }
+
+    pub(crate) fn sem_info(&self, usage: bool) -> (i32, SemInfo) {
+        self.sem_ids.with_objects(|sets| {
+            let highest = sets.last_key_value().map_or(0, |(id, _)| id.get() as i32);
+            let stats = usage.then(|| {
+                let num_sems = sets.values().map(|set| set.num_sems() as i32).sum();
+                (sets.len() as i32, num_sems)
+            });
+            (highest, SemInfo::new(stats))
+        })
+    }
+
+    fn check_sem_owner(&self, sem_set: &SemaphoreSet, posix_thread: &PosixThread) -> Result<()> {
         let euid = posix_thread.credentials().euid();
-        let can_remove_fn = |sem_set: &SemaphoreSet| -> Result<()> {
-            let permission = sem_set.permission();
-            if euid != permission.uid()
-                && euid != permission.cuid()
-                && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                    self.owner.as_ref(),
-                    posix_thread,
-                    CapSet::SYS_ADMIN,
-                ))
-                .is_err()
-            {
-                return Err(errno!(
-                    EPERM,
-                    "the process does not have permission to remove the semaphore set"
-                ));
-            }
-
-            Ok(())
-        };
-
-        self.sem_ids.remove(semid, can_remove_fn)
+        let permission = sem_set.permission();
+        if euid == permission.uid() || euid == permission.cuid() {
+            return Ok(());
+        }
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self.owner.as_ref(),
+            posix_thread,
+            CapSet::SYS_ADMIN,
+        ))
+        .map_err(|_| errno!(EPERM, "semaphore ownership is required"))
     }
 
     /// Returns the existing semaphore set or creates a new one.
@@ -161,8 +217,9 @@ impl IpcNamespace {
         num_sems: usize,
         flags: IpcFlags,
         mode: u16,
-        credentials: Credentials<ReadOp>,
+        posix_thread: &PosixThread,
     ) -> Result<IpcId> {
+        let credentials = posix_thread.credentials();
         if key == IPC_PRIVATE {
             return self.create_sem_set(num_sems, mode, credentials);
         }
@@ -182,14 +239,21 @@ impl IpcNamespace {
                     return Err(errno!(ENOENT, "the key does not exist"));
                 }
 
-                Self::validate_sem_set(sem_set, PermissionMode::ALTER | PermissionMode::READ)?;
-
                 if flags.contains(IpcFlags::IPC_CREAT | IpcFlags::IPC_EXCL) {
                     return Err(errno!(
                         EEXIST,
                         "the semaphore set already exists with IPC_EXCL"
                     ));
                 }
+
+                // Linux ipcperms collapses the requested owner/group/other bits.
+                // A lookup with mode zero requests no access to the set itself.
+                let requested = (mode | (mode >> 3) | (mode >> 6)) & 0o7;
+                self.validate_sem_set(
+                    sem_set,
+                    PermissionMode::from_bits_truncate(requested),
+                    posix_thread,
+                )?;
 
                 if sem_set.num_sems() < num_sems {
                     return Err(errno!(EINVAL, "the semaphore set is too small"));
@@ -214,13 +278,40 @@ impl IpcNamespace {
         }
     }
 
-    fn validate_sem_set(_sem_set: &SemaphoreSet, required_perm: PermissionMode) -> Result<()> {
-        if !required_perm.is_empty() {
-            // TODO: Support permission check
-            warn!("Semaphore doesn't support permission check now");
+    fn validate_sem_set(
+        &self,
+        sem_set: &SemaphoreSet,
+        required_perm: PermissionMode,
+        posix_thread: &PosixThread,
+    ) -> Result<()> {
+        if required_perm.is_empty() {
+            return Ok(());
         }
 
-        Ok(())
+        let permission = sem_set.permission();
+        let credentials = posix_thread.credentials();
+        let euid = credentials.euid();
+        let egid = credentials.egid();
+        let granted = if euid == permission.uid() || euid == permission.cuid() {
+            permission.mode() >> 6
+        } else if egid == permission.gid() || egid == permission.cguid() || {
+            let groups = credentials.groups();
+            groups.contains(&permission.gid()) || groups.contains(&permission.cguid())
+        } {
+            permission.mode() >> 3
+        } else {
+            permission.mode()
+        };
+        if granted & required_perm.bits() == required_perm.bits() {
+            return Ok(());
+        }
+
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self.owner.as_ref(),
+            posix_thread,
+            CapSet::IPC_OWNER,
+        ))
+        .map_err(|_| errno!(EACCES, "semaphore access is denied"))
     }
 
     /// Creates a new semaphore set and returns its ID.

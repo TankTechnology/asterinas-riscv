@@ -46,16 +46,20 @@ bitflags! {
 #[derive(Clone, Copy, Debug, TryFromInt)]
 pub(crate) enum IpcControlCmd {
     IPC_RMID = 0,
-    // IPC_SET = 1,
+    IPC_SET = 1,
     IPC_STAT = 2,
+    IPC_INFO = 3,
 
     SEM_GETPID = 11,
     SEM_GETVAL = 12,
-    // SEM_GETALL = 13,
+    SEM_GETALL = 13,
     SEM_GETNCNT = 14,
     SEM_GETZCNT = 15,
     SEM_SETVAL = 16,
-    // SEM_SETALL = 17,
+    SEM_SETALL = 17,
+    SEM_STAT = 18,
+    SEM_INFO = 19,
+    SEM_STAT_ANY = 20,
 }
 
 #[padding_struct]

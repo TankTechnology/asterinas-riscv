@@ -39,12 +39,20 @@ pub(super) fn sys_setns(fd: RawFileDesc, flags: u32, ctx: &Context) -> Result<Sy
         file_table_locked.get_file(fd.try_into()?)?.clone()
     };
 
-    let new_ns_proxy = if let Some(pid_file) = file.downcast_ref::<PidFile>() {
-        build_proxy_from_pid_file(pid_file, ns_type_flags, ctx)?
+    let (new_ns_proxy, installed_ipc) = if let Some(pid_file) = file.downcast_ref::<PidFile>() {
+        (
+            build_proxy_from_pid_file(pid_file, ns_type_flags, ctx)?,
+            ns_type_flags.contains(CloneFlags::CLONE_NEWIPC),
+        )
     } else {
         build_proxy_from_ns_file(file.as_ref(), ns_type_flags, ctx)?
     };
 
+    // Detach only after every requested namespace has been validated. Even
+    // reinstalling the current IPC namespace detaches the task's undo list.
+    if installed_ipc {
+        ctx.posix_thread.sem_undo().detach(ctx.process.pid());
+    }
     // Install the newly created `NsProxy`.
     ctx.set_ns_proxy(Arc::new(new_ns_proxy));
 
@@ -115,7 +123,7 @@ fn build_proxy_from_ns_file(
     file: &dyn FileLike,
     flags: CloneFlags,
     ctx: &Context,
-) -> Result<NsProxy> {
+) -> Result<(NsProxy, bool)> {
     if flags.contains(CloneFlags::CLONE_NEWUSER) {
         return Err(errno!(EINVAL, "setting a user namespace is not supported"));
     }
@@ -129,13 +137,16 @@ fn build_proxy_from_ns_file(
     let current_proxy = ctx.thread_local.borrow_ns_proxy();
     let mut builder = NsProxyBuilder::new(&current_proxy);
 
+    let mut installed_ipc = false;
     #[expect(clippy::nonminimal_bool)]
     let applied = false
         || try_apply_ns_from_inode::<CgroupNamespace>(inode_handle, flags, |ns| {
             set_cgroup_ns(&mut builder, &ns, ctx)
         })?
         || try_apply_ns_from_inode::<IpcNamespace>(inode_handle, flags, |ns| {
-            set_ipc_ns(&mut builder, &ns, ctx)
+            set_ipc_ns(&mut builder, &ns, ctx)?;
+            installed_ipc = true;
+            Ok(())
         })?
         || try_apply_ns_from_inode::<MountNamespace>(inode_handle, flags, |ns| {
             set_mnt_ns(&mut builder, &ns, ctx)
@@ -149,7 +160,7 @@ fn build_proxy_from_ns_file(
         return Err(errno!(EINVAL, "invalid flags are specified with a ns file"));
     }
 
-    Ok(builder.build())
+    Ok((builder.build(), installed_ipc))
 }
 
 fn try_apply_ns_from_inode<T: NsCommonOps>(

@@ -229,6 +229,13 @@ impl CloneArgs {
             }
         }
 
+        if clone_flags.contains(CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_SYSVSEM) {
+            return Err(errno!(
+                EINVAL,
+                "a new IPC namespace cannot share semaphore adjustments"
+            ));
+        }
+
         // Reject invalid argument combinations related to the CLONE_SIGHAND flag.
         if clone_flags.contains(CloneFlags::CLONE_SIGHAND)
             && !clone_flags.contains(CloneFlags::CLONE_VM)
@@ -265,6 +272,7 @@ impl CloneFlags {
     fn check_unsupported_flags(&self) -> Result<()> {
         let supported_flags = CloneFlags::CLONE_VM
             | CloneFlags::CLONE_FS
+            | CloneFlags::CLONE_IO
             | CloneFlags::CLONE_FILES
             | CloneFlags::CLONE_SIGHAND
             | CloneFlags::CLONE_PIDFD
@@ -385,9 +393,6 @@ fn clone_child_task(
         ..
     } = ctx;
 
-    // Clone system V semaphore
-    clone_sysvsem(clone_flags)?;
-
     // Clone VMAR
     let child_vmar = thread_local
         .vmar()
@@ -464,6 +469,16 @@ fn clone_child_task(
         .fpu_context(child_fpu_context)
         .user_ns(child_user_ns)
         .ns_proxy(child_ns_proxy)
+        .sem_undo(
+            posix_thread
+                .sem_undo()
+                .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
+        )
+        .io_context(
+            posix_thread
+                .io_context()
+                .fork(clone_flags.contains(CloneFlags::CLONE_IO)),
+        )
         .default_timer_slack_ns(default_timer_slack_ns);
         #[cfg(target_arch = "x86_64")]
         {
@@ -538,9 +553,6 @@ fn clone_child_process(
         clone_args.clear_sighand,
     );
 
-    // Clone System V semaphore
-    clone_sysvsem(clone_flags)?;
-
     // Clone FPU context
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
 
@@ -603,6 +615,16 @@ fn clone_child_process(
             .fpu_context(child_fpu_context)
             .user_ns(child_user_ns.clone())
             .ns_proxy(child_ns_proxy)
+            .sem_undo(
+                posix_thread
+                    .sem_undo()
+                    .fork(clone_flags.contains(CloneFlags::CLONE_SYSVSEM)),
+            )
+            .io_context(
+                posix_thread
+                    .io_context()
+                    .fork(clone_flags.contains(CloneFlags::CLONE_IO)),
+            )
             .default_timer_slack_ns(default_timer_slack_ns)
         };
         #[cfg(target_arch = "x86_64")]
@@ -773,13 +795,6 @@ fn clone_sighand(
         }
         Arc::new(Mutex::new(sig_dispositions))
     }
-}
-
-fn clone_sysvsem(clone_flags: CloneFlags) -> Result<()> {
-    if clone_flags.contains(CloneFlags::CLONE_SYSVSEM) {
-        debug!("CLONE_SYSVSEM is not supported now");
-    }
-    Ok(())
 }
 
 fn clone_pidfd(

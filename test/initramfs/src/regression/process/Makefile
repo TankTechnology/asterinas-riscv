@@ -22,3 +22,5 @@ SUBDIRS += \
 endif
 
 include ../common/Makefile
+
+$(OBJ_OUTPUT_DIR)/kcmp $(OBJ_OUTPUT_DIR)/io_context: EXTRA_C_FLAGS += -pthread

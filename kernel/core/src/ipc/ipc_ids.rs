@@ -44,6 +44,16 @@ impl<T> IpcIds<T> {
         Ok(op(object))
     }
 
+    /// Updates an object while excluding permission checks and removal.
+    pub(super) fn with_mut<R>(&self, id: IpcId, op: impl FnOnce(&mut T) -> Result<R>) -> Result<R> {
+        let mut objects = self.objects.write();
+        op(objects.get_mut(&id).ok_or(IdNotExistError)?)
+    }
+
+    pub(super) fn with_objects<R>(&self, op: impl FnOnce(&BTreeMap<IpcId, T>) -> R) -> R {
+        op(&self.objects.read())
+    }
+
     /// Removes the object identified by `id`.
     pub(super) fn remove<F>(&self, id: IpcId, may_remove: F) -> Result<()>
     where

@@ -12,7 +12,7 @@ use ostd::{
 };
 use spin::Once;
 
-use super::{PosixThread, ThreadLocal};
+use super::{IoContext, PosixThread, ThreadLocal};
 use crate::{
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
     prelude::*,
@@ -48,6 +48,8 @@ pub(crate) struct PosixThreadBuilder {
     supp_user_context: SuppUserContext,
     user_ns: Option<Arc<UserNamespace>>,
     ns_proxy: Option<Arc<NsProxy>>,
+    io_context: IoContext,
+    sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
     default_timer_slack_ns: u64,
 }
 
@@ -76,12 +78,24 @@ impl PosixThreadBuilder {
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
+            io_context: IoContext::default(),
+            sem_undo: Default::default(),
             default_timer_slack_ns: 50_000, // 50 usec default slack
         }
     }
 
     pub(crate) fn process(mut self, process: Weak<Process>) -> Self {
         self.process = process;
+        self
+    }
+
+    pub(crate) fn sem_undo(mut self, undo: crate::ipc::semaphore::system_v::undo::SemUndo) -> Self {
+        self.sem_undo = undo;
+        self
+    }
+
+    pub(crate) fn io_context(mut self, io_context: IoContext) -> Self {
+        self.io_context = io_context;
         self
     }
 
@@ -166,6 +180,8 @@ impl PosixThreadBuilder {
             supp_user_context,
             user_ns,
             ns_proxy,
+            io_context,
+            sem_undo,
             default_timer_slack_ns,
         } = self;
 
@@ -198,7 +214,8 @@ impl PosixThreadBuilder {
                     prof_clock,
                     virtual_timer_manager,
                     prof_timer_manager,
-                    io_priority: AtomicU32::new(0),
+                    io_context,
+                    sem_undo,
                     ns_proxy: Mutex::new(Some(ns_proxy.clone())),
                     timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
                     default_timer_slack_ns: AtomicU64::new(default_timer_slack_ns),

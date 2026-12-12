@@ -33,6 +33,7 @@ mod builder;
 mod cpu_sync;
 mod exit;
 pub(crate) mod futex;
+mod io_context;
 mod personality;
 mod posix_thread_ext;
 pub(crate) mod ptrace;
@@ -42,6 +43,7 @@ mod thread_local;
 pub(crate) use builder::PosixThreadBuilder;
 pub(super) use exit::sigkill_other_threads;
 pub(crate) use exit::{do_exit, do_exit_group};
+pub(crate) use io_context::IoContext;
 pub(crate) use personality::Personality;
 pub use posix_thread_ext::AsPosixThread;
 pub(crate) use robust_list::RobustListHead;
@@ -86,8 +88,8 @@ pub struct PosixThread {
     /// A manager that manages timers based on the profiling clock of the current thread.
     prof_timer_manager: Arc<TimerManager>,
 
-    /// I/O Scheduling priority value
-    io_priority: AtomicU32,
+    io_context: IoContext,
+    sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
 
     /// The namespaces that the thread belongs to.
     ns_proxy: Mutex<Option<Arc<NsProxy>>>,
@@ -303,9 +305,14 @@ impl PosixThread {
         self.credentials.dup().restrict()
     }
 
-    /// Returns the I/O priority value of the thread.
-    pub(crate) fn io_priority(&self) -> &AtomicU32 {
-        &self.io_priority
+    /// Returns the thread's System V semaphore adjustment list handle.
+    pub(crate) fn sem_undo(&self) -> &crate::ipc::semaphore::system_v::undo::SemUndo {
+        &self.sem_undo
+    }
+
+    /// Returns the thread's I/O scheduling context.
+    pub(crate) fn io_context(&self) -> &IoContext {
+        &self.io_context
     }
 
     /// Returns the namespaces which the thread belongs to.

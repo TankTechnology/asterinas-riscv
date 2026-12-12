@@ -60,6 +60,9 @@ fn exit_internal(
     let thread_local = current_task.as_thread_local().unwrap();
     let posix_process = posix_thread.process();
 
+    // Apply adjustments before the last thread can publish group exit.
+    posix_thread.sem_undo().detach(posix_process.pid());
+
     let is_last_thread = {
         let mut tasks = posix_process.tasks().lock();
         let has_exited_group = tasks.has_exited_group();

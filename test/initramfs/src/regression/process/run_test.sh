@@ -16,6 +16,8 @@ fi
 ./clone3/clone_process
 
 ./cpu_affinity/cpu_affinity
+./io_context
+./kcmp
 ./cpu_affinity/permission
 
 ./execve/execve

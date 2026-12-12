@@ -12,5 +12,6 @@ set -e
 ./pipe/packet
 
 ./sem/sem
+./sem/undo_errors
 
 ./shm/posix_shm

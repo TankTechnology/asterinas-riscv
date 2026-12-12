@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::SyscallReturn;
+//! The `kcmp(2)` system call.
+
+use ostd::sync::RoArc;
+
 use crate::{
-    fs::file::{FileLike, file_table::FileDesc},
+    fs::file::{
+        FileLike,
+        file_table::{FileDesc, FileTable},
+    },
     prelude::*,
     process::{
         Pid, pid_table,
         posix_thread::{AsPosixThread, PosixThread, alien_access::AlienAccessMode},
     },
+    syscall::SyscallReturn,
 };
 
 const KCMP_FILE: u32 = 0;
@@ -15,9 +22,12 @@ const KCMP_VM: u32 = 1;
 const KCMP_FILES: u32 = 2;
 const KCMP_FS: u32 = 3;
 const KCMP_SIGHAND: u32 = 4;
+const KCMP_IO: u32 = 5;
+const KCMP_SYSVSEM: u32 = 6;
 const KCMP_TYPES: u32 = 8;
 const KCMP_UNEQUAL_NO_ORDER: isize = 3;
 
+/// Compares the identity of two tasks' kernel resources.
 pub(super) fn sys_kcmp(
     pid1: Pid,
     pid2: Pid,
@@ -26,26 +36,27 @@ pub(super) fn sys_kcmp(
     idx2: u64,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    debug!(
+        "pid1 = {}, pid2 = {}, type = {}, idx1 = {}, idx2 = {}",
+        pid1, pid2, comparison_type, idx1, idx2
+    );
+
     let (task1, task2) = {
         let table = pid_table::pid_table_mut();
-        let t1 = table
-            .get_thread(pid1)
-            .ok_or_else(|| errno!(ESRCH, "no such thread"))?;
-        let t2 = table
-            .get_thread(pid2)
-            .ok_or_else(|| errno!(ESRCH, "no such thread"))?;
-        (t1, t2)
+        let lookup = |tid| table.get_thread(tid).ok_or_else(|| errno!(ESRCH));
+        (lookup(pid1)?, lookup(pid2)?)
     };
     let thread1 = task1.as_posix_thread().unwrap();
     let thread2 = task2.as_posix_thread().unwrap();
+    // Keep each owner alive while inspecting a thread that may be exiting.
     let process1 = thread1
         .weak_process()
         .upgrade()
-        .ok_or_else(|| errno!(ESRCH, "process exited"))?;
+        .ok_or_else(|| errno!(ESRCH))?;
     let process2 = thread2
         .weak_process()
         .upgrade()
-        .ok_or_else(|| errno!(ESRCH, "process exited"))?;
+        .ok_or_else(|| errno!(ESRCH))?;
     thread1.check_alien_access_from(ctx.posix_thread, AlienAccessMode::READ_WITH_REAL_CREDS)?;
     thread2.check_alien_access_from(ctx.posix_thread, AlienAccessMode::READ_WITH_REAL_CREDS)?;
 
@@ -56,25 +67,48 @@ pub(super) fn sys_kcmp(
             Arc::ptr_eq(&first, &second)
         }
         KCMP_FILES => {
-            let first = file_table_ptr_for_thread(thread1)?;
-            let second = file_table_ptr_for_thread(thread2)?;
-            core::ptr::eq(first, second)
+            let first = file_table_for_thread(thread1)?;
+            first.ptr_eq(&file_table_for_thread(thread2)?)
         }
-        KCMP_VM => Arc::ptr_eq(&process1, &process2),
+        KCMP_VM if Arc::ptr_eq(&process1, &process2) => true,
+        KCMP_VM => {
+            let first = process1.lock_vmar().snapshot();
+            let second = process2.lock_vmar().snapshot();
+            first.ptr_eq(&second)
+        }
+        KCMP_FS if Arc::ptr_eq(&task1, &task2) => true,
         KCMP_FS => {
-            let f1 = thread1.read_fs().clone();
-            let f2 = thread2.read_fs().clone();
-            match (f1, f2) {
-                (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
-                _ => false,
-            }
+            let first = thread1.read_fs().clone();
+            matches!((first, thread2.read_fs().clone()), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b))
         }
+        KCMP_SIGHAND if Arc::ptr_eq(&process1, &process2) => true,
         KCMP_SIGHAND => {
             let first = process1.sig_dispositions().lock().clone();
             Arc::ptr_eq(&first, &process2.sig_dispositions().lock())
         }
-        KCMP_TYPES.. => return Err(errno!(EINVAL, "invalid kcmp comparison type")),
-        _ => return Err(errno!(EOPNOTSUPP, "kcmp comparison type not supported")),
+        KCMP_IO => thread1.io_context().shares_with(thread2.io_context()),
+        KCMP_SYSVSEM => {
+            let order = if core::ptr::eq(thread1, thread2) {
+                core::cmp::Ordering::Equal
+            } else {
+                thread1.sem_undo().id().cmp(&thread2.sem_undo().id())
+            };
+            let result = match order {
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Less => 1,
+                core::cmp::Ordering::Greater => 2,
+            };
+            return Ok(SyscallReturn::Return(result));
+        }
+        KCMP_TYPES.. => {
+            return Err(errno!(EINVAL, "invalid kcmp comparison type"));
+        }
+        _ => {
+            return Err(errno!(
+                EOPNOTSUPP,
+                "the kcmp comparison type is not supported"
+            ));
+        }
     };
 
     let comparison = if equal { 0 } else { KCMP_UNEQUAL_NO_ORDER };
@@ -82,23 +116,18 @@ pub(super) fn sys_kcmp(
 }
 
 fn file_for_thread(thread: &PosixThread, fd: FileDesc) -> Result<Arc<dyn FileLike>> {
-    let table_guard = thread.file_table().lock();
-    let table = table_guard
-        .as_ref()
-        .ok_or_else(|| errno!(ESRCH, "the thread file table is gone"))?;
+    let table = file_table_for_thread(thread)?;
     let file = table.read().get_file(fd)?.clone();
     Ok(file)
 }
 
-fn file_table_ptr_for_thread(
-    thread: &PosixThread,
-) -> Result<*const crate::fs::file::file_table::FileTable> {
-    let table_guard = thread.file_table().lock();
-    let table = table_guard
+fn file_table_for_thread(thread: &PosixThread) -> Result<RoArc<FileTable>> {
+    thread
+        .file_table()
+        .lock()
         .as_ref()
-        .ok_or_else(|| errno!(ESRCH, "the thread file table is gone"))?;
-    let read_guard = table.read();
-    Ok(&*read_guard as *const _)
+        .cloned()
+        .ok_or_else(|| errno!(ESRCH, "the thread file table is gone"))
 }
 
 fn file_desc(index: u64) -> Result<FileDesc> {

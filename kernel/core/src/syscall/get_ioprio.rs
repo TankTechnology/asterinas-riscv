@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::Ordering;
-
 use super::SyscallReturn;
 use crate::{
     prelude::*,
@@ -57,11 +55,7 @@ pub(super) fn sys_ioprio_get(which: u32, who: u32, ctx: &Context) -> Result<Sysc
 
     match ioprio_who {
         IoPrioWho::Thread(thread) => {
-            let prio = thread
-                .as_posix_thread()
-                .unwrap()
-                .io_priority()
-                .load(Ordering::Relaxed);
+            let prio = thread.as_posix_thread().unwrap().io_context().priority();
             Ok(SyscallReturn::Return(prio as _))
         }
         IoPrioWho::ProcessGroup(_) => {

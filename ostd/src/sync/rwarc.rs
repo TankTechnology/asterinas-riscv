@@ -111,7 +111,18 @@ impl<T: Clone> RwArc<T> {
     }
 }
 
+impl<T> Clone for RoArc<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 impl<T> RoArc<T> {
+    /// Returns whether both read-only handles refer to the same allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Acquires the read lock for immutable access.
     pub fn read(&self) -> RwLockReadGuard<'_, T, PreemptDisabled> {
         self.0.data.read()
