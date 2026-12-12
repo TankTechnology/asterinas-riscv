@@ -68,6 +68,8 @@ pub(crate) struct VmarMapOptions<'a, 'b> {
     /// Whether the mapping needs to handle surrounding pages when handling
     /// page fault.
     handle_page_faults_around: bool,
+    // Outer None means no MAP_LOCKED request. Inner None bypasses RLIMIT_MEMLOCK.
+    explicit_lock_limit: Option<Option<usize>>,
 }
 
 /// An offset within a VMAR where a new mapping will reside.
@@ -117,6 +119,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             align: PAGE_SIZE,
             map_mode: MmapMode::Private,
             handle_page_faults_around: false,
+            explicit_lock_limit: None,
         }
     }
 
@@ -213,6 +216,11 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
         self
     }
 
+    pub(crate) fn lock(mut self, limit: Option<usize>) -> Self {
+        self.explicit_lock_limit = Some(limit);
+        self
+    }
+
     /// Binds the file's [`MappableObject`] to the mapping and sets the file of
     /// the mapping.
     ///
@@ -264,9 +272,24 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             align,
             map_mode,
             handle_page_faults_around,
+            explicit_lock_limit,
         } = self;
 
         let mut inner = parent.inner.write();
+
+        let new_mapping_lock_limit = inner.new_mapping_lock_limit(explicit_lock_limit);
+
+        // Validate locked-memory accounting before `MAP_FIXED` removes any
+        // overlapping mappings, so a failed request leaves the address space
+        // unchanged.
+        if let (Some(max_locked_size), VmarMapOffset::FixedReplace(map_to_addr)) =
+            (new_mapping_lock_limit, offset)
+        {
+            inner.check_new_locked_mapping(
+                &(map_to_addr..map_to_addr + map_size),
+                max_locked_size,
+            )?;
+        }
 
         inner
             .check_extra_size_fits_rlimit(map_size)
@@ -325,6 +348,12 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             VmarMapOffset::Any => inner.alloc_free_region(map_size, align)?.start,
         };
 
+        if let Some(limit) = new_mapping_lock_limit
+            && !matches!(offset, VmarMapOffset::FixedReplace(_))
+        {
+            inner.check_new_locked_mapping(&(map_to_addr..map_to_addr + map_size), limit)?;
+        }
+
         // Parse the `Mappable` and prepare the `MappedMemory`.
         let (mapped_mem, device_mappable) = match mappable {
             Some(MappableObject::Vmo(vmo)) => {
@@ -372,6 +401,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             file,
             map_mode,
             handle_page_faults_around,
+            new_mapping_lock_limit.is_some(),
             perms | may_perms,
         );
 

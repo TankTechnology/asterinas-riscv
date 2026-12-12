@@ -84,6 +84,9 @@ fn do_sys_mmap(
 
     let map_addr = {
         let mut options = vmar.new_map(len, vm_perms);
+        if option.flags().contains(MMapFlags::MAP_LOCKED) {
+            options = options.lock(super::mlock::locked_memory_limit(ctx)?);
+        }
 
         if option.flags().is_fixed() {
             if option.flags().contains(MMapFlags::MAP_FIXED_NOREPLACE) {
@@ -169,6 +172,12 @@ fn do_sys_mmap(
         }
     };
 
+    if option.flags().contains(MMapFlags::MAP_LOCKED)
+        && !option.flags().contains(MMapFlags::MAP_NONBLOCK)
+    {
+        // MAP_LOCKED requests best-effort prefaulting.
+        let _ = vmar.populate_locked_range(map_addr..map_addr + len);
+    }
     Ok(map_addr)
 }
 

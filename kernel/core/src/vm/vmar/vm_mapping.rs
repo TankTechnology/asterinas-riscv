@@ -83,6 +83,8 @@ pub(crate) struct VmMapping {
     /// Whether the mapping needs to handle surrounding pages when handling
     /// page fault.
     handle_page_faults_around: bool,
+    /// Whether the mapping is locked in memory.
+    is_locked: bool,
     /// The permissions of pages in the mapping.
     ///
     /// All pages within the same `VmMapping` have the same permissions.
@@ -119,6 +121,7 @@ impl VmMapping {
         file: Option<Arc<dyn FileLike>>,
         map_mode: MmapMode,
         handle_page_faults_around: bool,
+        is_locked: bool,
         perms: VmPerms,
     ) -> Self {
         Self {
@@ -128,6 +131,7 @@ impl VmMapping {
             file,
             map_mode,
             handle_page_faults_around,
+            is_locked,
             perms,
         }
     }
@@ -136,6 +140,7 @@ impl VmMapping {
         VmMapping {
             mapped_mem: self.mapped_mem.dup(),
             file: self.file.clone(),
+            is_locked: false,
             ..*self
         }
     }
@@ -143,6 +148,7 @@ impl VmMapping {
     pub(super) fn clone_for_remap_at(&self, va: Vaddr) -> VmMapping {
         let mut vm_mapping = self.new_fork();
         vm_mapping.map_to_addr = va;
+        vm_mapping.is_locked = self.is_locked;
         vm_mapping
     }
 
@@ -175,6 +181,14 @@ impl VmMapping {
     /// Returns the permissions of pages in the mapping.
     pub(crate) fn perms(&self) -> VmPerms {
         self.perms
+    }
+
+    pub(super) fn is_locked(&self) -> bool {
+        self.is_locked
+    }
+
+    pub(super) fn is_device(&self) -> bool {
+        matches!(self.mapped_mem, MappedMemory::Device(_))
     }
 
     /// Returns the inode of the file that backs the mapping.
@@ -258,7 +272,7 @@ impl VmMapping {
     /// Device mappings cannot be expanded as they represent fixed-size MMIO
     /// regions.
     pub(super) fn can_expand(&self) -> bool {
-        !matches!(self.mapped_mem, MappedMemory::Device(_))
+        !self.is_device()
     }
 
     /// Prints the mapping information in the format of `/proc/[pid]/maps`.
@@ -872,6 +886,11 @@ impl VmMapping {
         }
     }
 
+    /// Changes whether the mapping is locked in memory.
+    pub(super) fn set_locked(self, is_locked: bool) -> Self {
+        Self { is_locked, ..self }
+    }
+
     /// Splits the mapping at the specified address.
     ///
     /// The address must be within the mapping and page-aligned. The address
@@ -1211,6 +1230,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
     let is_adjacent = left.map_end() == right.map_to_addr();
     let is_type_equal = left.map_mode == right.map_mode
         && left.handle_page_faults_around == right.handle_page_faults_around
+        && left.is_locked == right.is_locked
         && left.perms == right.perms
         && match (&left.file, &right.file) {
             (Some(left_file), Some(right_file)) => Arc::ptr_eq(left_file, right_file),

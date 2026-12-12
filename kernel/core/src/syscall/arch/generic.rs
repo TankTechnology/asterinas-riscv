@@ -88,7 +88,7 @@ macro_rules! import_generic_syscall_entries {
             mincore::sys_mincore,
             mkdir::sys_mkdirat,
             mknod::sys_mknodat,
-            mlock::{sys_mlock, sys_mlockall, sys_munlock, sys_munlockall},
+            mlock::{sys_mlock, sys_mlock2, sys_mlockall, sys_munlock, sys_munlockall},
             mmap::sys_mmap,
             mount::sys_mount,
             move_mount::sys_move_mount,
@@ -434,6 +434,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_FADVISE64 = 223              => sys_fadvise64(args[..4]);
             SYS_MPROTECT = 226               => sys_mprotect(args[..3]);
             SYS_MSYNC = 227                  => sys_msync(args[..3]);
+            SYS_MLOCK2 = 284                 => sys_mlock2(args[..3]);
             SYS_MLOCK = 228                  => sys_mlock(args[..2]);
             SYS_MUNLOCK = 229                => sys_munlock(args[..2]);
             SYS_MLOCKALL = 230               => sys_mlockall(args[..1]);
