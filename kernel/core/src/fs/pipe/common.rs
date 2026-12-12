@@ -458,7 +458,7 @@ impl PipeObj {
 
         // Shrinking remains permitted when a limit was lowered after creation.
         // Check against the current capacity while both endpoints are locked.
-        if new_capacity > consumer.bytes.capacity() && new_capacity > super::PIPE_MAX_SIZE {
+        if new_capacity > consumer.bytes.capacity() && new_capacity > super::pipe_max_size() {
             check_pipe_size_privilege(ctx.posix_thread)?;
         }
 
@@ -554,7 +554,7 @@ fn check_pipe_size_privilege(thread: &PosixThread) -> Result<()> {
 }
 
 fn new_pair() -> (PipeReader, PipeWriter) {
-    let limit = super::PIPE_MAX_SIZE;
+    let limit = super::pipe_max_size();
     let capacity = if DEFAULT_PIPE_BUF_SIZE > limit
         && let Some(thread) = Thread::current()
         && let Some(posix_thread) = thread.as_posix_thread()

@@ -18,6 +18,7 @@ use crate::{
 
 mod mqueue;
 mod nr_open;
+mod pipe_max_size;
 
 /// Represents the inode at `/proc/sys/fs`.
 pub(super) struct FsDirOps;
@@ -33,6 +34,11 @@ impl FsDirOps {
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
         ("mqueue", InodeType::Dir, mqueue::QueueLimitsDir::new_inode),
         ("nr_open", InodeType::File, NrOpenFileOps::new_inode),
+        (
+            "pipe-max-size",
+            InodeType::File,
+            pipe_max_size::PipeMaxSizeFileOps::new_inode,
+        ),
     ];
 }
 

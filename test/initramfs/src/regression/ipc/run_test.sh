@@ -14,6 +14,7 @@ set -e
 ./pipe/process_pipe_available
 ./pipe/short_rw
 ./pipe/packet
+./pipe/capacity
 
 ./sem/sem
 ./sem/undo_errors
