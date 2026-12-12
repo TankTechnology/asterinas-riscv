@@ -190,13 +190,25 @@ where
 pub(crate) struct TimerManager {
     clock: Arc<dyn Clock>,
     timer_callbacks: SpinLock<BinaryHeap<TimerCallback>>,
+    use_deadlines: bool,
 }
 
 impl TimerManager {
     /// Creates a `TimerManager` instance from a clock.
     pub(crate) fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::with_deadlines(clock, false)
+    }
+
+    /// Only continuously advancing clocks may drive one-shot hardware deadlines.
+    /// CPU time can stop while a task sleeps, and jiffies advance on ticks.
+    pub(crate) fn new_system_wide(clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::with_deadlines(clock, cfg!(target_arch = "riscv64"))
+    }
+
+    fn with_deadlines(clock: Arc<dyn Clock>, use_deadlines: bool) -> Arc<Self> {
         Arc::new(Self {
             clock,
+            use_deadlines,
             timer_callbacks: SpinLock::new(BinaryHeap::new()),
         })
     }
@@ -217,18 +229,26 @@ impl TimerManager {
         }
     }
 
+    fn request_interrupt_at(&self, expiry: Duration) {
+        if self.use_deadlines {
+            ostd::timer::request_interrupt_after(expiry.saturating_sub(self.clock.read_time()));
+        }
+    }
+
     fn insert(&self, timer_callback: TimerCallback) {
+        let expiry = timer_callback.expired_time;
         self.timer_callbacks
             .disable_irq()
             .lock()
             .push(timer_callback);
+        self.request_interrupt_at(expiry);
     }
 
     /// Checks and processes the managed timers.
     ///
     /// If any of the timers have timed out, call the corresponding callback functions.
     pub(crate) fn process_expired_timers(&self) {
-        let callbacks = {
+        let (callbacks, next) = {
             let mut timeout_list = self.timer_callbacks.disable_irq().lock();
             if timeout_list.is_empty() {
                 return;
@@ -243,8 +263,12 @@ impl TimerManager {
                     break;
                 }
             }
-            callbacks
+            (callbacks, timeout_list.peek().map(|t| t.expired_time))
         };
+
+        if let Some(expiry) = next {
+            self.request_interrupt_at(expiry);
+        }
 
         for callback in callbacks {
             callback.call();

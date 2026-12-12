@@ -32,6 +32,7 @@ pub(super) fn init() {
 }
 
 pub(super) fn init_on_each_cpu() {
+    softirq::init_on_each_cpu();
     cpu_time_stats::init_on_each_cpu();
 }
 
