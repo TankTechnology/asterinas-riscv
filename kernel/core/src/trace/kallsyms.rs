@@ -75,7 +75,7 @@ fn read_u64(at: usize) -> u64 {
 }
 
 /// Number of symbols in the table, zero when the image was not patched.
-pub fn symbol_count() -> usize {
+pub(crate) fn symbol_count() -> usize {
     if read_u32(0) != VERSION {
         return 0;
     }
@@ -86,7 +86,7 @@ pub fn symbol_count() -> usize {
 ///
 /// The table is sorted by address, not by name, so this is a scan; it is the
 /// bpf kallsyms helper's path and nothing hot.
-pub fn lookup_name(name: &str) -> Option<u64> {
+pub(crate) fn lookup_name(name: &str) -> Option<u64> {
     let mut found = None;
     for_each_symbol(|address, symbol| {
         if found.is_none() && symbol == name {
@@ -98,7 +98,7 @@ pub fn lookup_name(name: &str) -> Option<u64> {
 
 /// Answers whether an image carries a usable table.
 #[allow(dead_code)] // the bpf kallsyms helper and the trace interfaces ask this
-pub fn is_available() -> bool {
+pub(crate) fn is_available() -> bool {
     symbol_count() > 0
 }
 
@@ -172,7 +172,7 @@ fn normalize(addr: u64) -> u64 {
 /// the address, which is how a symbol table is normally read for a program
 /// counter.
 #[allow(dead_code)] // `lookup_with_offset` is what the interfaces use today
-pub fn lookup(addr: u64) -> Option<&'static str> {
+pub(crate) fn lookup(addr: u64) -> Option<&'static str> {
     let layout = layout()?;
     let target = normalize(addr);
 
@@ -194,7 +194,7 @@ pub fn lookup(addr: u64) -> Option<&'static str> {
 }
 
 /// Like [`lookup`], but also reports how far past the symbol the address is.
-pub fn lookup_with_offset(addr: u64) -> Option<(&'static str, u64)> {
+pub(crate) fn lookup_with_offset(addr: u64) -> Option<(&'static str, u64)> {
     let layout = layout()?;
     let target = normalize(addr);
 
@@ -216,7 +216,7 @@ pub fn lookup_with_offset(addr: u64) -> Option<(&'static str, u64)> {
 }
 
 /// Calls `visit` for every symbol, in address order, as `(addr, name)`.
-pub fn for_each_symbol<F: FnMut(u64, &'static str)>(mut visit: F) {
+pub(crate) fn for_each_symbol<F: FnMut(u64, &'static str)>(mut visit: F) {
     let Some(layout) = layout() else {
         return;
     };
@@ -231,7 +231,7 @@ pub fn for_each_symbol<F: FnMut(u64, &'static str)>(mut visit: F) {
 /// The file is read in 4 KiB chunks and every call starts from `offset`; a
 /// full table is several megabytes, so the entry index of the last read is
 /// cached: sequential readers (`cat`, `grep`) then cost the new lines only.
-pub fn render_from(offset: usize, writer: &mut VmWriter) -> Result<usize> {
+pub(crate) fn render_from(offset: usize, writer: &mut VmWriter) -> Result<usize> {
     // Cache the byte position together with the index. Reads may start inside
     // a line or use a buffer shorter than one line; neither means EOF.
     static CURSOR: SpinLock<(usize, usize)> = SpinLock::new((0, 0));

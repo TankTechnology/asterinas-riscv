@@ -37,11 +37,13 @@ macro_rules! import_generic_syscall_entries {
             exit_group::sys_exit_group,
             fadvise64::sys_fadvise64,
             fallocate::sys_fallocate,
+            fanotify::{sys_fanotify_init, sys_fanotify_mark},
             fcntl::sys_fcntl,
             flock::sys_flock,
             fsconfig::sys_fsconfig,
             fsmount::sys_fsmount,
             fsopen::sys_fsopen,
+            fspick::sys_fspick,
             fsync::{sys_fdatasync, sys_fsync},
             futex::{sys_futex, sys_futex_waitv},
             get_ioprio::sys_ioprio_get,
@@ -91,6 +93,7 @@ macro_rules! import_generic_syscall_entries {
             mlock::{sys_mlock, sys_mlock2, sys_mlockall, sys_munlock, sys_munlockall},
             mmap::sys_mmap,
             mount::sys_mount,
+            mount_setattr::sys_mount_setattr,
             move_mount::sys_move_mount,
             mprotect::sys_mprotect,
             mq::{
@@ -101,8 +104,10 @@ macro_rules! import_generic_syscall_entries {
             msg_queue::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd},
             msync::sys_msync,
             munmap::sys_munmap,
+            name_to_handle_at::{sys_name_to_handle_at, sys_open_by_handle_at},
             nanosleep::{sys_clock_nanosleep, sys_nanosleep},
             open::sys_openat,
+            open_tree::sys_open_tree,
             openat2::sys_openat2,
             perf_event_open::sys_perf_event_open,
             personality::sys_personality,
@@ -469,6 +474,10 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_RECVMMSG = 243               => sys_recvmmsg(args[..5]);
             SYS_WAIT4 = 260                  => sys_wait4(args[..4]);
             SYS_PRLIMIT64 = 261              => sys_prlimit64(args[..4]);
+            SYS_FANOTIFY_INIT = 262          => sys_fanotify_init(args[..2]);
+            SYS_FANOTIFY_MARK = 263          => sys_fanotify_mark(args[..5]);
+            SYS_NAME_TO_HANDLE_AT = 264      => sys_name_to_handle_at(args[..5]);
+            SYS_OPEN_BY_HANDLE_AT = 265      => sys_open_by_handle_at(args[..3]);
             SYS_CLOCK_ADJTIME = 266          => sys_clock_adjtime(args[..2]);
             SYS_SYNCFS = 267                 => sys_syncfs(args[..1]);
             SYS_SETNS = 268                  => sys_setns(args[..2]);
@@ -490,10 +499,12 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_STATX = 291                  => sys_statx(args[..5]);
             SYS_RSEQ = 293                   => sys_rseq(args[..4]);
             SYS_PIDFD_SEND_SIGNAL = 424      => sys_pidfd_send_signal(args[..4]);
+            SYS_OPEN_TREE = 428              => sys_open_tree(args[..3]);
             SYS_MOVE_MOUNT = 429             => sys_move_mount(args[..5]);
             SYS_FSOPEN = 430                 => sys_fsopen(args[..2]);
             SYS_FSCONFIG = 431               => sys_fsconfig(args[..5]);
             SYS_FSMOUNT = 432                => sys_fsmount(args[..3]);
+            SYS_FSPICK = 433                 => sys_fspick(args[..3]);
             SYS_PIDFD_OPEN = 434             => sys_pidfd_open(args[..2]);
             SYS_CLONE3 = 435                 => sys_clone3(args[..2], &user_ctx);
             SYS_CLOSE_RANGE = 436            => sys_close_range(args[..3]);
@@ -502,6 +513,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_FACCESSAT2 = 439             => sys_faccessat2(args[..4]);
             SYS_PROCESS_MADVISE = 440        => sys_process_madvise(args[..5]);
             SYS_EPOLL_PWAIT2 = 441           => sys_epoll_pwait2(args[..6]);
+            SYS_MOUNT_SETATTR = 442          => sys_mount_setattr(args[..5]);
             SYS_LANDLOCK_CREATE_RULESET = 444 => sys_landlock_create_ruleset(args[..3]);
             SYS_LANDLOCK_ADD_RULE = 445      => sys_landlock_add_rule(args[..4]);
             SYS_LANDLOCK_RESTRICT_SELF = 446 => sys_landlock_restrict_self(args[..2]);

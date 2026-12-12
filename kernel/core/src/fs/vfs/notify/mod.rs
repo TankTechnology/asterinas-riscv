@@ -13,6 +13,7 @@ use crate::{
     prelude::*,
 };
 
+pub(crate) mod fanotify;
 pub(crate) mod inotify;
 
 use crate::fs::vfs::{inode::Inode, inode_ext::InodeExt};

@@ -139,6 +139,7 @@ TEST_TMPDIR=/ext2 ./link/link_unlinked
 
 ./mount/listmount
 ./mount/mount_api
+./mount/mount_handles
 ./mount/mount_capability
 ./mount/mount_flag_enforcement
 ./mount/mount_move

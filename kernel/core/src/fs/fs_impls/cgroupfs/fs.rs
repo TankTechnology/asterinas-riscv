@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use aster_systree::EmptyNode;
 use ostd::task::Task;
@@ -8,6 +8,7 @@ use spin::Once;
 
 use super::inode::CgroupInode;
 use crate::{
+    errno,
     fs::{
         Result,
         pseudofs::AnonDeviceId,
@@ -71,6 +72,30 @@ impl FileSystem for CgroupFs {
         let cgroup_namespace = ns_proxy.cgroup_ns();
 
         CgroupInode::new_root(cgroup_namespace.root_node(), &self.sb)
+    }
+
+    fn directory_by_id(&self, ino: u64) -> Result<Arc<dyn Inode>> {
+        use aster_systree::SysBranchNode;
+        // Only branch directories have a zero attribute discriminator.
+        if ino & 0xff != 0 {
+            return Err(errno!(ESTALE));
+        }
+        let task = Task::current().unwrap();
+        let local = task.as_thread_local().unwrap();
+        let root = local.borrow_ns_proxy().cgroup_ns().root_node();
+        let mut stack: Vec<Arc<dyn SysBranchNode>> = vec![root];
+        while let Some(branch) = stack.pop() {
+            if branch.id().as_u64() == ino >> 8 {
+                return Ok(CgroupInode::new_root(branch, &self.sb));
+            }
+            stack.extend(
+                branch
+                    .children()
+                    .into_iter()
+                    .filter_map(|node| node.cast_to_branch()),
+            );
+        }
+        Err(errno!(ESTALE))
     }
 
     fn sb(&self) -> SuperBlock {

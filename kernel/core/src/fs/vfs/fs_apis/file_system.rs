@@ -37,6 +37,12 @@ pub(crate) trait FileSystem: Any + Sync + Send {
     /// context that performs the syscall.
     fn root_inode(&self) -> Arc<dyn Inode>;
 
+    /// Resolves a stable directory identifier within the caller's filesystem view.
+    /// Filesystems that recycle inode numbers cannot implement this without a generation.
+    fn directory_by_id(&self, _ino: u64) -> Result<Arc<dyn Inode>> {
+        Err(errno!(EOPNOTSUPP))
+    }
+
     /// Returns the super block of this file system.
     fn sb(&self) -> SuperBlock;
 

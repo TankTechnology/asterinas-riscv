@@ -30,12 +30,14 @@ use super::{
     exit_group::sys_exit_group,
     fadvise64::sys_fadvise64,
     fallocate::sys_fallocate,
+    fanotify::{sys_fanotify_init, sys_fanotify_mark},
     fcntl::sys_fcntl,
     flock::sys_flock,
     fork::{sys_fork, sys_vfork},
     fsconfig::sys_fsconfig,
     fsmount::sys_fsmount,
     fsopen::sys_fsopen,
+    fspick::sys_fspick,
     fsync::{sys_fdatasync, sys_fsync},
     futex::sys_futex,
     get_ioprio::sys_ioprio_get,
@@ -80,6 +82,7 @@ use super::{
     mlock::{sys_mlock, sys_mlock2, sys_mlockall, sys_munlock, sys_munlockall},
     mmap::sys_mmap,
     mount::sys_mount,
+    mount_setattr::sys_mount_setattr,
     move_mount::sys_move_mount,
     mprotect::sys_mprotect,
     mq::{sys_mq_getsetattr, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink},
@@ -87,8 +90,10 @@ use super::{
     msg_queue::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd},
     msync::sys_msync,
     munmap::sys_munmap,
+    name_to_handle_at::{sys_name_to_handle_at, sys_open_by_handle_at},
     nanosleep::{sys_clock_nanosleep, sys_nanosleep},
     open::{sys_creat, sys_open, sys_openat},
+    open_tree::sys_open_tree,
     pause::sys_pause,
     perf_event_open::sys_perf_event_open,
     personality::sys_personality,
@@ -442,7 +447,11 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_INOTIFY_INIT1 = 294     => sys_inotify_init1(args[..1]);
     SYS_PREADV = 295           => sys_preadv(args[..5]);
     SYS_PWRITEV = 296          => sys_pwritev(args[..5]);
+    SYS_FANOTIFY_INIT = 300 => sys_fanotify_init(args[..2]);
+    SYS_FANOTIFY_MARK = 301 => sys_fanotify_mark(args[..5]);
     SYS_PRLIMIT64 = 302        => sys_prlimit64(args[..4]);
+    SYS_NAME_TO_HANDLE_AT = 303 => sys_name_to_handle_at(args[..5]);
+    SYS_OPEN_BY_HANDLE_AT = 304 => sys_open_by_handle_at(args[..3]);
     SYS_SYNCFS = 306           => sys_syncfs(args[..1]);
     SYS_SENDMMSG = 307         => sys_sendmmsg(args[..4]);
     SYS_SETNS = 308            => sys_setns(args[..2]);
@@ -458,16 +467,19 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PWRITEV2 = 328         => sys_pwritev2(args[..6]);
     SYS_STATX = 332            => sys_statx(args[..5]);
     SYS_PIDFD_SEND_SIGNAL = 424 => sys_pidfd_send_signal(args[..4]);
+    SYS_OPEN_TREE = 428        => sys_open_tree(args[..3]);
     SYS_MOVE_MOUNT = 429        => sys_move_mount(args[..5]);
     SYS_FSOPEN = 430           => sys_fsopen(args[..2]);
     SYS_FSCONFIG = 431         => sys_fsconfig(args[..5]);
     SYS_FSMOUNT = 432          => sys_fsmount(args[..3]);
+    SYS_FSPICK = 433           => sys_fspick(args[..3]);
     SYS_PIDFD_OPEN = 434       => sys_pidfd_open(args[..2]);
     SYS_CLONE3 = 435           => sys_clone3(args[..2], &user_ctx);
     SYS_CLOSE_RANGE = 436      => sys_close_range(args[..3]);
     SYS_PIDFD_GETFD = 438      => sys_pidfd_getfd(args[..3]);
     SYS_FACCESSAT2 = 439       => sys_faccessat2(args[..4]);
     SYS_EPOLL_PWAIT2 = 441     => sys_epoll_pwait2(args[..6]);
+    SYS_MOUNT_SETATTR = 442    => sys_mount_setattr(args[..5]);
     SYS_FCHMODAT2 = 452        => sys_fchmodat2(args[..4]);
     SYS_STATMOUNT = 457        => sys_statmount(args[..4]);
     SYS_LISTMOUNT = 458        => sys_listmount(args[..4]);

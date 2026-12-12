@@ -87,6 +87,15 @@ impl FsConfigFile {
         }
     }
 
+    pub(crate) fn new_reconfiguring(
+        fs_type: &'static dyn DynFsType,
+        fs: Arc<dyn FileSystem>,
+    ) -> Self {
+        let file = Self::new(fs_type);
+        file.config.lock().state = FsConfigState::Reconfiguring(fs);
+        file
+    }
+
     /// Sets a flag-style filesystem configuration option.
     ///
     /// This is valid in the `Configuring` and `Reconfiguring` states.

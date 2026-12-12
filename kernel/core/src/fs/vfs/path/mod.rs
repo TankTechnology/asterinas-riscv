@@ -512,7 +512,7 @@ impl Path {
     }
 
     /// Returns true if the `Path` represents a pseudo file.
-    fn is_pseudo(&self) -> bool {
+    pub(crate) fn is_pseudo(&self) -> bool {
         self.dentry.is_pseudo()
     }
 
@@ -819,6 +819,40 @@ impl Path {
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
         Ok(())
+    }
+
+    /// Returns an unattached bind clone. Publish propagation state only after
+    /// the entire subtree has been copied.
+    pub(crate) fn clone_detached_mount_tree(
+        &self,
+        recursive: bool,
+        ctx: &Context,
+    ) -> Result<Arc<Mount>> {
+        if self.is_pseudo() {
+            return Err(errno!(EINVAL));
+        }
+        let ns = ctx.thread_local.borrow_ns_proxy();
+        let current = ns.mnt_ns();
+        current.check_admin(ctx.posix_thread)?;
+        if current.would_form_mnt_ns_loop(&self.dentry) {
+            return Err(errno!(EINVAL));
+        }
+        let mut topology = MountTopology::write_lock();
+        let mut pending = PendingPropagationChanges::default();
+        let mount = self.mount.clone_mount_tree_deferred(
+            &self.dentry,
+            &Weak::new(),
+            recursive,
+            MountTreeCloneMode::Bind,
+            &mut pending,
+            &topology,
+        )?;
+        pending.commit(&mut topology);
+        Ok(mount)
+    }
+
+    pub(crate) fn from_inode_and_mount(mount: Arc<Mount>, inode: Arc<dyn Inode>) -> Self {
+        Self::new_pseudo(mount, inode, |inode| inode.ino().to_string())
     }
 
     /// Moves a mount tree from the current path to the destination path.
