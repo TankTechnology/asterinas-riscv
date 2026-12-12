@@ -357,6 +357,12 @@ impl Observer<IoEvents> for Waker {
 /// have access to the internal [`Pollee`], but there is a method that provides the same semantics
 /// as [`Pollable::poll`] and we need to perform event-based operations using that method.
 pub trait Pollable {
+    /// Whether this object provides a poll operation that can be registered with epoll.
+    /// Objects that only return the default readiness mask may disable registration.
+    fn supports_epoll(&self) -> bool {
+        true
+    }
+
     /// Returns the interesting events now and monitors their occurrence in the future if the
     /// poller is provided.
     ///

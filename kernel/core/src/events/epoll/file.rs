@@ -74,6 +74,11 @@ impl EpollFile {
         let file = get_file_fast!(&mut file_table, fd).into_owned();
         drop(file_table);
 
+        file.check_not_path_only()?;
+        if !file.supports_epoll() {
+            return Err(errno!(EPERM, "the target does not support epoll"));
+        }
+
         // A deadlock can occur if an epoll file becomes ready, wakes up other epoll files, and then
         // loops back to itself. So we must reject all such loops in advance.
         //

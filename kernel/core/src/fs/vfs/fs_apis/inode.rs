@@ -414,6 +414,11 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Returns the inode type.
     fn type_(&self) -> InodeType;
 
+    /// Whether the inode provides poll events when there is no per-open file object.
+    fn supports_poll_events(&self) -> bool {
+        false
+    }
+
     /// Returns the inode's permission mode.
     fn mode(&self) -> Result<InodeMode>;
 

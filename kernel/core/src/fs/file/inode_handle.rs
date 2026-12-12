@@ -364,6 +364,17 @@ impl InodeHandle {
 }
 
 impl Pollable for InodeHandle {
+    fn supports_epoll(&self) -> bool {
+        let inode = self.path().inode();
+        if inode.type_().is_directory() {
+            return false;
+        }
+        match &self.open_file {
+            Some(file) => file.supports_epoll(),
+            None => inode.supports_poll_events(),
+        }
+    }
+
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
         if let Some(ref open_file) = self.open_file {
             return open_file.poll(mask, poller);

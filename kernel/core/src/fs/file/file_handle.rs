@@ -206,6 +206,14 @@ impl dyn FileLike {
         self.common().status_flags()
     }
 
+    /// Rejects path-only descriptors for operations that require an open file.
+    pub(crate) fn check_not_path_only(&self) -> Result<()> {
+        if self.status_flags().contains(StatusFlags::O_PATH) {
+            return Err(errno!(EBADF, "the descriptor was opened with O_PATH"));
+        }
+        Ok(())
+    }
+
     /// Updates file status flags atomically.
     ///
     /// `O_ASYNC` is ignored if it is not supported. An attempt to enable

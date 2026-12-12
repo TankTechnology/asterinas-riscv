@@ -73,6 +73,10 @@ impl<F: ProcFileOps + 'static> FileOps for ProcFile<F> {
 
 #[inherit_methods(from = "self.common")]
 impl<F: ProcFileOps + 'static> Inode for ProcFile<F> {
+    fn supports_poll_events(&self) -> bool {
+        true
+    }
+
     fn size(&self) -> usize;
     fn extension(&self) -> &Extension;
     fn ino(&self) -> u64;

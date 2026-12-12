@@ -90,6 +90,10 @@ impl MemFile {
 }
 
 impl Pollable for MemFile {
+    fn supports_epoll(&self) -> bool {
+        matches!(self, Self::Random | Self::Urandom)
+    }
+
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
         let events = IoEvents::IN | IoEvents::OUT;
         events & mask

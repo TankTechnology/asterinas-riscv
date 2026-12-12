@@ -90,6 +90,7 @@ pub(super) fn sys_epoll_ctl(
     // Drop `file_table` as `EpollFile::control` also performs `borrow_file_table_mut()`.
     drop(file_table);
 
+    file.check_not_path_only()?;
     let epoll_file = file
         .downcast_ref::<EpollFile>()
         .ok_or_else(|| errno!(EINVAL, "not epoll file"))?;

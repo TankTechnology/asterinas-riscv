@@ -397,6 +397,10 @@ impl<KInode: SysTreeInodeTy + Send + Sync + 'static> FileOps for KInode {
 }
 
 impl<KInode: SysTreeInodeTy + Send + Sync + 'static> Inode for KInode {
+    default fn supports_poll_events(&self) -> bool {
+        false
+    }
+
     default fn type_(&self) -> InodeType {
         self.metadata().type_
     }

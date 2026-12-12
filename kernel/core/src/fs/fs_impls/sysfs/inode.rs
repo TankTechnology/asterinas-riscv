@@ -89,6 +89,10 @@ impl SysTreeInodeTy for SysFsInode {
 }
 
 impl Inode for SysFsInode {
+    fn supports_poll_events(&self) -> bool {
+        self.type_().is_regular_file()
+    }
+
     fn fs(&self) -> Arc<dyn FileSystem> {
         SysFs::singleton().clone()
     }

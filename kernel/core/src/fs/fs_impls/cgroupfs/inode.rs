@@ -329,6 +329,10 @@ impl CgroupInode {
 }
 
 impl Inode for CgroupInode {
+    fn supports_poll_events(&self) -> bool {
+        self.type_().is_regular_file()
+    }
+
     fn metadata(&self) -> Result<Metadata> {
         let access = self.access.read();
         Ok(Metadata {
