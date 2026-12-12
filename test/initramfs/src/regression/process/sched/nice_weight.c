@@ -34,9 +34,10 @@ FN_TEST(setpriority_updates_fair_scheduler)
 }
 END_TEST()
 
-FN_TEST(setpriority_updates_existing_worker)
+FN_TEST(setpriority_only_updates_target_thread)
 {
 	pthread_t worker;
+	int inherited = getpriority(PRIO_PROCESS, 0);
 	struct sched_attr attr = { 0 };
 
 	CHECK_WITH(pthread_barrier_init(&worker_barrier, NULL, 2), _ret == 0);
@@ -45,9 +46,16 @@ FN_TEST(setpriority_updates_existing_worker)
 		   _ret == 0);
 	pthread_barrier_wait(&worker_barrier);
 	TEST_RES(setpriority(PRIO_PROCESS, 0, 10), _ret == 0);
+	/* A zero ID names the caller. The worker keeps its inherited nice. */
 	TEST_RES(syscall(SYS_sched_getattr, worker_tid, &attr, sizeof(attr), 0),
 		 _ret == 0 && attr.sched_policy == SCHED_NORMAL &&
-			 attr.sched_nice == 10);
+			 attr.sched_nice == inherited);
+	TEST_RES(setpriority(PRIO_PROCESS, worker_tid, 12), _ret == 0);
+	TEST_RES(getpriority(PRIO_PROCESS, worker_tid), _ret == 12);
+	TEST_RES(syscall(SYS_sched_getattr, worker_tid, &attr, sizeof(attr), 0),
+		 _ret == 0 && attr.sched_policy == SCHED_NORMAL &&
+			 attr.sched_nice == 12);
+	TEST_RES(getpriority(PRIO_PROCESS, 0), _ret == 10);
 	pthread_barrier_wait(&worker_barrier);
 	CHECK_WITH(pthread_join(worker, NULL), _ret == 0);
 	CHECK_WITH(pthread_barrier_destroy(&worker_barrier), _ret == 0);
