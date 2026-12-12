@@ -172,7 +172,7 @@ enum PollerResult {
 impl PollFiles<'_> {
     /// Registers the files with a poller, or exits early if some events are detected.
     fn register_poller(&self, timeout: Option<&Duration>) -> PollerResult {
-        let mut poller = Poller::new(timeout);
+        let mut poller = Poller::new_monotonic(timeout);
 
         for (index, poll_fd) in self.poll_fds.iter().enumerate() {
             let events = if let Some(file) = self.file_at(index) {

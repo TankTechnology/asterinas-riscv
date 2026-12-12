@@ -13,7 +13,11 @@ use ostd::{
 use crate::{
     events::{IoEvents, Observer, SyncSubject},
     prelude::*,
-    time::wait::TimeoutExt,
+    time::{
+        clocks::MonotonicClock,
+        timer::Timeout,
+        wait::{ManagedTimeout, TimeoutExt},
+    },
 };
 
 /// A pollee represents any I/O object (e.g., a file or socket) that can be polled.
@@ -295,9 +299,22 @@ impl Poller {
     ///
     /// [`ETIME`]: crate::error::Errno::ETIME
     pub(crate) fn new(timeout: Option<&Duration>) -> Self {
-        let (waiter, waker) = Waiter::new_pair();
+        Self::new_with_timeout(TimeoutExt::from(timeout))
+    }
 
-        let mut timeout_ext = TimeoutExt::from(timeout);
+    /// Uses a monotonic deadline for user-provided poll/select timeouts.
+    pub(crate) fn new_monotonic(timeout: Option<&Duration>) -> Self {
+        let timeout = timeout.map(|duration| {
+            ManagedTimeout::new_with_manager(
+                Timeout::After(*duration),
+                MonotonicClock::timer_manager(),
+            )
+        });
+        Self::new_with_timeout(timeout.into())
+    }
+
+    fn new_with_timeout(mut timeout_ext: TimeoutExt<'static>) -> Self {
+        let (waiter, waker) = Waiter::new_pair();
         timeout_ext.freeze();
 
         Self {
