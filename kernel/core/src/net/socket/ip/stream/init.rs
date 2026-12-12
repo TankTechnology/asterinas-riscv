@@ -146,10 +146,7 @@ impl InitStream {
                     .is_some_and(|address| address.is_unspecified() || address.is_loopback())
         );
 
-        let remote_endpoint =
-            super::super::common::resolve_loopback_wildcard_tcp_target(map_unspecified_to_localhost(
-                *remote_endpoint,
-            ));
+        let remote_endpoint = map_unspecified_to_localhost(*remote_endpoint);
         if is_broadcast_endpoint(&remote_endpoint) {
             return Err((
                 errno!(

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::{
-    collections::btree_map::{BTreeMap, Entry},
-    sync::Arc,
+    collections::{
+        BTreeSet,
+        btree_map::{BTreeMap, Entry},
+    },
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
@@ -36,6 +39,39 @@ use crate::{
     socket_table::{SocketTable, TcpSocketSnapshot, UdpSocketSnapshot},
 };
 
+/// Bindings shared by the interfaces of a single network namespace.
+/// TCP connections, device polling and transmit queues stay on their own interface.
+/// Acquire interface and socket-table locks before the shared indexes.
+/// Release the port lock before publishing or removing a listener.
+pub struct SocketBindings<E: Ext> {
+    used_ports: SpinLock<PortTable, BottomHalfDisabled>,
+    wildcards:
+        SpinLock<BTreeMap<(NormalizedAddress, u16), Arc<TcpListenerBg<E>>>, BottomHalfDisabled>,
+    datagrams: SpinLock<BTreeMap<u16, Arc<Vec<Arc<UdpSocketBg<E>>>>>, BottomHalfDisabled>,
+}
+
+impl<E: Ext> SocketBindings<E> {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            used_ports: SpinLock::new(PortTable::new()),
+            wildcards: SpinLock::new(BTreeMap::new()),
+            datagrams: SpinLock::new(BTreeMap::new()),
+        })
+    }
+
+    pub(super) fn wildcard(&self, addr: IpAddress, port: u16) -> Option<Arc<TcpListenerBg<E>>> {
+        let any = match addr {
+            IpAddress::Ipv4(_) => IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED),
+            IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
+        };
+        self.wildcards.lock().get(&(any.into(), port)).cloned()
+    }
+
+    pub(super) fn receivers(&self, port: u16) -> Option<Arc<Vec<Arc<UdpSocketBg<E>>>>> {
+        self.datagrams.lock().get(&port).cloned()
+    }
+}
+
 pub struct IfaceCommon<E: Ext> {
     index: u32,
     name: InterfaceName,
@@ -44,7 +80,8 @@ pub struct IfaceCommon<E: Ext> {
     stats: IfaceStats,
 
     interface: SpinLock<PollableIface<E>, BottomHalfDisabled>,
-    used_ports: SpinLock<PortTable, BottomHalfDisabled>,
+    pub(super) bindings: Arc<SocketBindings<E>>,
+    pub(super) owner: Weak<dyn Iface<E>>,
     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,
     sched_poll: E::ScheduleNextPoll,
 }
@@ -110,6 +147,8 @@ impl<E: Ext> IfaceCommon<E> {
         flags: InterfaceFlags,
         interface: smoltcp::iface::Interface,
         sched_poll: E::ScheduleNextPoll,
+        bindings: Arc<SocketBindings<E>>,
+        owner: Weak<dyn Iface<E>>,
     ) -> Self {
         let index = INTERFACE_INDEX_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
 
@@ -120,7 +159,8 @@ impl<E: Ext> IfaceCommon<E> {
             flags: AtomicU32::new(flags.bits()),
             stats: IfaceStats::default(),
             interface: SpinLock::new(PollableIface::new(interface)),
-            used_ports: SpinLock::new(PortTable::new()),
+            bindings,
+            owner,
             sockets: SpinLock::new(SocketTable::new()),
             sched_poll,
         }
@@ -231,7 +271,7 @@ impl<E: Ext> IfaceCommon<E> {
         protocol: PortProtocol,
     ) -> Result<BoundPort<E>, BindError> {
         let addr = config.addr();
-        let (port, can_reuse) = self.used_ports.lock().bind(config, protocol)?;
+        let (port, can_reuse) = self.bindings.used_ports.lock().bind(config, protocol)?;
         Ok(BoundPort {
             iface,
             addr,
@@ -243,7 +283,8 @@ impl<E: Ext> IfaceCommon<E> {
 
     /// Releases the port so that it can be used again.
     fn release_port(&self, addr: IpAddress, port: u16, can_reuse: bool, protocol: PortProtocol) {
-        self.used_ports
+        self.bindings
+            .used_ports
             .lock()
             .release(addr, port, can_reuse, protocol);
     }
@@ -252,17 +293,51 @@ impl<E: Ext> IfaceCommon<E> {
 impl<E: Ext> IfaceCommon<E> {
     pub(crate) fn register_udp_socket(&self, socket: Arc<UdpSocketBg<E>>) {
         let mut sockets = self.sockets.lock();
+        let port = socket.local_endpoint().port;
+        let mut datagrams = self.bindings.datagrams.lock();
+        Arc::make_mut(datagrams.entry(port).or_default()).push(socket.clone());
         sockets.insert_udp_socket(socket);
+    }
+
+    // Caller holds the interface socket table lock.
+    pub(crate) fn publish_listener(&self, socket: &Arc<TcpListenerBg<E>>) {
+        let local = socket.local_endpoint();
+        if local.addr.is_unspecified() {
+            let previous = self
+                .bindings
+                .wildcards
+                .lock()
+                .insert((local.addr.into(), local.port), socket.clone());
+            debug_assert!(previous.is_none());
+        }
     }
 
     pub(crate) fn remove_tcp_listener(&self, socket: &Arc<TcpListenerBg<E>>) {
         let mut sockets = self.sockets.lock();
+        let local = socket.local_endpoint();
+        if local.addr.is_unspecified() {
+            let removed = self
+                .bindings
+                .wildcards
+                .lock()
+                .remove(&(local.addr.into(), local.port));
+            debug_assert!(removed.is_some());
+        }
         let removed = sockets.remove_listener(socket.listener_key());
         debug_assert!(removed.is_some());
     }
 
     pub(crate) fn remove_udp_socket(&self, socket: &Arc<UdpSocketBg<E>>) {
         let mut sockets = self.sockets.lock();
+        let port = socket.local_endpoint().port;
+        let mut datagrams = self.bindings.datagrams.lock();
+        if let Entry::Occupied(mut entry) = datagrams.entry(port) {
+            let receivers = Arc::make_mut(entry.get_mut());
+            receivers.retain(|other| !Arc::ptr_eq(other, socket));
+            if receivers.is_empty() {
+                entry.remove();
+            }
+        }
         let removed = sockets.remove_udp_socket(socket);
         debug_assert!(removed.is_some());
     }
@@ -286,9 +361,7 @@ impl<E: Ext> IfaceCommon<E> {
         let mut sockets = self.sockets.lock();
         let mut socket_actions = Vec::new();
 
-        let stats = self.stats_ref();
-        let mut context =
-            PollContext::new(interface.as_mut(), &sockets, stats, &mut socket_actions);
+        let mut context = PollContext::new(interface.as_mut(), &sockets, self, &mut socket_actions);
         context.poll_ingress(device, phy);
         context.poll_egress(device, phy);
 
@@ -346,7 +419,7 @@ impl<E: Ext> BoundPort<E> {
     /// Sets whether the port can be reused.
     pub fn set_can_reuse(&self, can_reuse: bool) {
         let iface_common = self.iface.common();
-        let mut used_ports = iface_common.used_ports.lock();
+        let mut used_ports = iface_common.bindings.used_ports.lock();
 
         // Check after locking `used_ports` to avoid race conditions.
         if self.can_reuse.load(Ordering::Relaxed) == can_reuse {
@@ -365,6 +438,35 @@ impl<E: Ext> BoundPort<E> {
 }
 
 impl<E: Ext> BoundTcpPort<E> {
+    /// Serialize listen against binds and other listeners on every interface.
+    /// Reusable bindings may coexist until one overlapping address listens.
+    pub(crate) fn set_listening(&self, listening: bool) -> Result<(), BindError> {
+        let mut ports = self.iface().common().bindings.used_ports.lock();
+        let key = PortKey {
+            addr: NormalizedAddress::from(*self.addr()),
+            port: self.port(),
+            protocol: PortProtocol::Tcp,
+        };
+        if listening && let Some(addresses) = ports.port_addresses.get(&(key.port, key.protocol)) {
+            for &addr in addresses {
+                if port_addresses_conflict(addr, key.addr)
+                    && ports
+                        .used_ports
+                        .get(&PortKey { addr, ..key })
+                        .is_some_and(|state| state.listening)
+                {
+                    return Err(BindError::InUse);
+                }
+            }
+        }
+        let state = ports
+            .used_ports
+            .get_mut(&key)
+            .expect("a bound port must be registered");
+        state.listening = listening;
+        Ok(())
+    }
+
     /// Ensures that the bound address is a unicast address.
     ///
     /// The bound address will be converted to a unicast address belonging to the local interface if
@@ -377,7 +479,7 @@ impl<E: Ext> BoundTcpPort<E> {
 
         // Lock order: `interface` -> `used_ports`
         let iface_common = self.0.iface.common();
-        let mut used_ports = iface_common.used_ports.lock();
+        let mut used_ports = iface_common.bindings.used_ports.lock();
 
         let can_reuse = self.can_reuse.load(Ordering::Relaxed);
 
@@ -430,6 +532,7 @@ enum PortProtocol {
 }
 
 struct PortState {
+    listening: bool,
     nsocket: usize,
     /// The number of sockets that have enabled address reuse on this port.
     nreuse: usize,
@@ -438,7 +541,11 @@ struct PortState {
 impl PortState {
     pub(self) fn new(can_reuse: bool) -> Self {
         let nreuse = if can_reuse { 1 } else { 0 };
-        Self { nsocket: 1, nreuse }
+        Self {
+            nsocket: 1,
+            nreuse,
+            listening: false,
+        }
     }
 
     pub(self) fn can_reuse(&self) -> bool {
@@ -448,6 +555,11 @@ impl PortState {
 
 struct PortTable {
     used_ports: BTreeMap<PortKey, PortState>,
+    /// Addresses indexed by port and protocol for bounded conflict checks.
+    ///
+    /// Each address occurs exactly when the corresponding key occurs in
+    /// `used_ports`; multiple reusable owners still occupy one address entry.
+    port_addresses: BTreeMap<(u16, PortProtocol), BTreeSet<NormalizedAddress>>,
     next_ephemeral_port: u16,
 }
 
@@ -455,6 +567,7 @@ impl PortTable {
     fn new() -> Self {
         Self {
             used_ports: BTreeMap::new(),
+            port_addresses: BTreeMap::new(),
             next_ephemeral_port: IP_LOCAL_PORT_START,
         }
     }
@@ -476,6 +589,28 @@ impl PortTable {
             }
         };
 
+        if !config.is_backlog()
+            && let Some(addresses) = self.port_addresses.get(&(port, protocol))
+        {
+            for existing_addr in addresses {
+                if !port_addresses_conflict(*existing_addr, addr) {
+                    continue;
+                }
+                let existing = PortKey {
+                    addr: *existing_addr,
+                    port,
+                    protocol,
+                };
+                let Some(state) = self.used_ports.get(&existing) else {
+                    debug_assert!(false, "port address index must mirror the port table");
+                    return Err(BindError::InUse);
+                };
+                if state.listening || !config_can_reuse || !state.can_reuse() {
+                    return Err(BindError::InUse);
+                }
+            }
+        }
+
         let key = PortKey {
             addr,
             port,
@@ -485,9 +620,6 @@ impl PortTable {
         match entry {
             Entry::Occupied(mut occupied) => {
                 let port_state = occupied.get_mut();
-                // FIXME: If the socket is not a backlog socket,
-                // we should check whether there is a listening socket on the port.
-                // If there is, the socket cannot be bound to that port.
                 let can_reuse = config.is_backlog() || (port_state.can_reuse() & config_can_reuse);
                 if can_reuse {
                     port_state.nsocket += 1;
@@ -503,6 +635,11 @@ impl PortTable {
                 vacant.insert(port_state);
             }
         };
+
+        self.port_addresses
+            .entry((port, protocol))
+            .or_default()
+            .insert(addr);
 
         Ok((port, config_can_reuse))
     }
@@ -531,16 +668,18 @@ impl PortTable {
             }
         }
 
-        let mut key = PortKey {
-            addr,
-            port: 0,
-            protocol,
-        };
         let start_port = self.next_ephemeral_port;
         let mut port = start_port;
         loop {
-            key.port = port;
-            if !self.used_ports.contains_key(&key) {
+            let address_conflict =
+                self.port_addresses
+                    .get(&(port, protocol))
+                    .is_some_and(|addresses| {
+                        addresses
+                            .iter()
+                            .any(|existing| port_addresses_conflict(*existing, addr))
+                    });
+            if !address_conflict {
                 self.next_ephemeral_port = next_ephemeral_port_after(port);
                 return Some(port);
             }
@@ -573,6 +712,10 @@ impl PortTable {
             }
             Entry::Vacant(vacant) => {
                 vacant.insert(PortState::new(can_reuse));
+                self.port_addresses
+                    .entry((port, protocol))
+                    .or_default()
+                    .insert(key.addr);
             }
         }
     }
@@ -594,6 +737,15 @@ impl PortTable {
         }
         if port_state.nsocket == 0 {
             occupied.remove();
+            if let Some(addresses) = self.port_addresses.get_mut(&(port, protocol)) {
+                let removed = addresses.remove(&key.addr);
+                debug_assert!(removed, "port address index must mirror the port table");
+                if addresses.is_empty() {
+                    self.port_addresses.remove(&(port, protocol));
+                }
+            } else {
+                debug_assert!(false, "port address index must mirror the port table");
+            }
         }
     }
 
@@ -607,6 +759,112 @@ impl PortTable {
         } else {
             port_state.nreuse -= 1;
         }
+    }
+}
+
+/// Returns whether two normalized addresses share the same bind namespace.
+///
+/// IPv4 addresses are stored as IPv4-mapped IPv6 values, so the mapped family
+/// must be kept separate from native IPv6 when applying wildcard rules.
+fn port_addresses_conflict(left: NormalizedAddress, right: NormalizedAddress) -> bool {
+    let left_bits = left.0.to_bits();
+    let right_bits = right.0.to_bits();
+    let left_is_v4 = left_bits >> 32 == 0xffff;
+    let right_is_v4 = right_bits >> 32 == 0xffff;
+    if left_is_v4 != right_is_v4 {
+        return false;
+    }
+    if left_is_v4 {
+        left_bits == right_bits || left_bits & 0xffff_ffff == 0 || right_bits & 0xffff_ffff == 0
+    } else {
+        left_bits == right_bits || left_bits == 0 || right_bits == 0
+    }
+}
+
+#[cfg(ktest)]
+mod port_table_tests {
+    use ostd::prelude::*;
+    use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
+
+    use super::{BindError, BindPortConfig, NormalizedAddress, PortProtocol, PortTable};
+
+    const PORT: u16 = 40_000;
+
+    fn ipv4(last_octet: u8) -> IpAddress {
+        IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, last_octet))
+    }
+
+    fn bind_config(address: IpAddress, port: u16, can_reuse: bool) -> BindPortConfig {
+        BindPortConfig::new(IpEndpoint::new(address, port), can_reuse)
+    }
+
+    #[ktest]
+    fn explicit_bind_requires_reuse_from_every_conflicting_owner() {
+        for (first_reuse, second_reuse, expected) in [
+            (false, false, Err(BindError::InUse)),
+            (false, true, Err(BindError::InUse)),
+            (true, false, Err(BindError::InUse)),
+            (true, true, Ok((PORT, true))),
+        ] {
+            let mut table = PortTable::new();
+            table
+                .bind(bind_config(ipv4(1), PORT, first_reuse), PortProtocol::Tcp)
+                .unwrap();
+
+            assert_eq!(
+                table.bind(bind_config(ipv4(1), PORT, second_reuse), PortProtocol::Tcp,),
+                expected,
+            );
+        }
+    }
+
+    #[ktest]
+    fn address_index_tracks_first_bind_and_last_release() {
+        let address = ipv4(1);
+        let normalized = NormalizedAddress::from(address);
+        let mut table = PortTable::new();
+
+        table
+            .bind(bind_config(address, PORT, true), PortProtocol::Udp)
+            .unwrap();
+        table
+            .bind(bind_config(address, PORT, true), PortProtocol::Udp)
+            .unwrap();
+        assert_eq!(
+            table.port_addresses.get(&(PORT, PortProtocol::Udp)),
+            Some(&[normalized].into_iter().collect()),
+        );
+
+        table.release(address, PORT, true, PortProtocol::Udp);
+        assert!(
+            table
+                .port_addresses
+                .contains_key(&(PORT, PortProtocol::Udp))
+        );
+        table.release(address, PORT, true, PortProtocol::Udp);
+        assert!(
+            !table
+                .port_addresses
+                .contains_key(&(PORT, PortProtocol::Udp))
+        );
+    }
+
+    #[ktest]
+    fn ephemeral_bind_uses_address_index_to_skip_wildcard_conflict() {
+        let mut table = PortTable::new();
+        table
+            .bind(
+                bind_config(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), PORT, false),
+                PortProtocol::Tcp,
+            )
+            .unwrap();
+        table.next_ephemeral_port = PORT;
+
+        let (allocated, _) = table
+            .bind(bind_config(ipv4(1), 0, false), PortProtocol::Tcp)
+            .unwrap();
+
+        assert_eq!(allocated, PORT + 1);
     }
 }
 

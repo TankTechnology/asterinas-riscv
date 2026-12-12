@@ -30,6 +30,7 @@ pub type TcpListener<E> = Socket<TcpListenerInner<E>, E>;
 pub(super) struct TcpBacklog<E: Ext> {
     socket: Box<RawTcpSocket>,
     max_conn: usize,
+    closed: bool,
     pub(super) connecting: BTreeMap<ConnectionKey, TcpConnection<E>>,
     pub(super) connected: Vec<TcpConnection<E>>,
 }
@@ -105,6 +106,7 @@ impl<E: Ext> TcpListener<E> {
             let backlog = TcpBacklog {
                 socket,
                 max_conn,
+                closed: false,
                 connecting: BTreeMap::new(),
                 connected: Vec::new(),
             };
@@ -112,11 +114,15 @@ impl<E: Ext> TcpListener<E> {
             TcpListenerInner::new(backlog, listener_key)
         };
 
+        if bound.set_listening(true).is_err() {
+            return Err((bound, ListenError::AddressInUse));
+        }
         let listener = Self::new(bound, inner);
         listener.init_observer(observer);
         let res = sockets.insert_listener(listener.inner().clone());
         debug_assert!(res.is_ok());
 
+        iface.common().publish_listener(listener.inner());
         Ok(listener)
     }
 
@@ -160,9 +166,14 @@ impl<E: Ext> TcpListener<E> {
     pub fn close(&self) {
         // A TCP listener can be removed immediately.
         self.0.bound.iface().common().remove_tcp_listener(&self.0);
+        self.0
+            .bound
+            .set_listening(false)
+            .expect("unregistering an active listener");
 
         let (connecting, connected) = {
             let mut socket = self.0.inner.backlog.lock();
+            socket.closed = true;
             (
                 core::mem::take(&mut socket.connecting),
                 core::mem::take(&mut socket.connected),
@@ -201,15 +212,18 @@ impl<E: Ext> TcpListenerBg<E> {
     pub(crate) fn process(
         self: &Arc<Self>,
         iface: &mut PollableIfaceMut<E>,
+        ingress: Arc<dyn crate::iface::Iface<E>>,
         ip_repr: &IpRepr,
         tcp_repr: &TcpRepr,
         payload: PacketSlice<'_>,
     ) -> (TcpProcessResult, Option<Arc<TcpConnectionBg<E>>>) {
         let mut backlog = self.inner.backlog.lock();
 
-        if !backlog
-            .socket
-            .accepts(iface.context_mut(), ip_repr, tcp_repr)
+        // A lookup on another interface may have raced with close.
+        if backlog.closed
+            || !backlog
+                .socket
+                .accepts(iface.context_mut(), ip_repr, tcp_repr)
         {
             return (TcpProcessResult::NotProcessed, None);
         }
@@ -241,9 +255,11 @@ impl<E: Ext> TcpListenerBg<E> {
         };
 
         let conn = TcpConnection::new_cyclic(
-            self.bound
-                .iface()
-                .bind_tcp(BindPortConfig::new_backlog(self.bound.endpoint()))
+            ingress
+                .bind_tcp(BindPortConfig::new_backlog(IpEndpoint::new(
+                    ip_repr.dst_addr(),
+                    tcp_repr.dst_port,
+                )))
                 .unwrap(),
             |weak| {
                 TcpConnectionInner::new(

@@ -255,7 +255,8 @@ pub(crate) fn init() {
         let mut ifaces = Vec::with_capacity(devices.len() + 1);
 
         // Keep loopback first so physical interface indexes are deterministic.
-        ifaces.push(new_loopback());
+        let bindings = aster_bigtcp::iface::SocketBindings::new();
+        ifaces.push(new_loopback(bindings.clone()));
 
         for (index, (key, is_link_up, device)) in devices.into_iter().enumerate() {
             let profile = profiles
@@ -272,7 +273,15 @@ pub(crate) fn init() {
                 })
                 .collect();
 
-            let iface = new_ethernet(&key, is_link_up, device, index, profile, &static_neighbors);
+            let iface = new_ethernet(
+                bindings.clone(),
+                &key,
+                is_link_up,
+                device,
+                index,
+                profile,
+                &static_neighbors,
+            );
             let recv_iface = iface.clone();
             aster_network::register_recv_callback(&key, move || recv_iface.poll());
             let send_iface = iface.clone();
@@ -286,7 +295,9 @@ pub(crate) fn init() {
     poll_ifaces();
 }
 
-fn new_loopback() -> Arc<Iface> {
+type SocketBindings = aster_bigtcp::iface::SocketBindings<super::ext::BigtcpExt>;
+
+fn new_loopback(bindings: Arc<SocketBindings>) -> Arc<Iface> {
     const LOOPBACK_ADDRESS: Ipv4Address = Ipv4Address::new(127, 0, 0, 1);
     const LOOPBACK_ADDRESS_PREFIX_LEN: u8 = 8;
     const LOOPBACK_IPV6_ADDRESS: Ipv6Address = Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1);
@@ -313,6 +324,7 @@ fn new_loopback() -> Arc<Iface> {
 
     IpIface::new(
         Wrapper(Mutex::new(Loopback::new())),
+        bindings,
         Ipv4Cidr::new(LOOPBACK_ADDRESS, LOOPBACK_ADDRESS_PREFIX_LEN),
         Some(Ipv6Cidr::new(
             LOOPBACK_IPV6_ADDRESS,
@@ -326,6 +338,7 @@ fn new_loopback() -> Arc<Iface> {
 }
 
 fn new_ethernet(
+    bindings: Arc<SocketBindings>,
     key: &str,
     is_link_up: bool,
     device: Arc<SpinLock<dyn AnyNetworkDevice, BottomHalfDisabled>>,
@@ -386,6 +399,7 @@ fn new_ethernet(
 
     EtherIface::new(
         Wrapper { device, is_virtio },
+        bindings,
         ether_addr,
         ip_cidr,
         gateway,

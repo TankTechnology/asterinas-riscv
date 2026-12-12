@@ -12,7 +12,7 @@ use crate::{
     fs::file::file_table::RawFileDesc,
     net::socket::util::RecvFlags,
     prelude::*,
-    time::{Clock, clocks::MonotonicClock, timespec_t},
+    time::{clocks::MonotonicClock, timespec_t},
     util::net::{CUserMmsgHdr, CUserMsgHdr, MSG_CMSG_COMPAT},
 };
 

@@ -12,10 +12,9 @@ use smoltcp::{
 };
 
 use super::{
-    common::{PhyProcessResult, PollPhy, TxPacketWithDst},
+    common::{IfaceCommon, PhyProcessResult, PollPhy, TxPacketWithDst},
     packet_slice::PacketSlice,
     poll_iface::PollableIfaceMut,
-    stats::IfaceStats,
     wire::{
         icmp,
         ip::{self, IpReprWithLen},
@@ -34,7 +33,7 @@ use crate::{
 pub(super) struct PollContext<'a, E: Ext> {
     iface: PollableIfaceMut<'a, E>,
     sockets: &'a SocketTable<E>,
-    stats: &'a IfaceStats,
+    common: &'a IfaceCommon<E>,
     actions: &'a mut Vec<SocketTableAction<E>>,
 }
 
@@ -51,13 +50,13 @@ impl<'a, E: Ext> PollContext<'a, E> {
     pub(super) fn new(
         iface: PollableIfaceMut<'a, E>,
         sockets: &'a SocketTable<E>,
-        stats: &'a IfaceStats,
+        common: &'a IfaceCommon<E>,
         actions: &'a mut Vec<SocketTableAction<E>>,
     ) -> Self {
         Self {
             iface,
             sockets,
-            stats,
+            common,
             actions,
         }
     }
@@ -70,7 +69,7 @@ impl<E: Ext> PollContext<'_, E> {
             ostd::error!("failed to send a network packet: {:?}", err);
             return false;
         }
-        self.stats.record_tx(bytes);
+        self.common.stats_ref().record_tx(bytes);
         true
     }
 
@@ -85,7 +84,7 @@ impl<E: Ext> PollContext<'_, E> {
                 }
             };
 
-            self.stats.record_rx(rx_packet.len());
+            self.common.stats_ref().record_rx(rx_packet.len());
 
             let Some(processed) = phy.process(rx_packet, self.iface.context_mut()) else {
                 continue;
@@ -249,17 +248,26 @@ impl<E: Ext> PollContext<'_, E> {
         // Process packets that request to create new connections second.
         if tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none() {
             let listener_key = ListenerKey::new(ip_repr.dst_addr(), tcp_repr.dst_port);
-            let listener = self.sockets.lookup_listener(&listener_key).or_else(|| {
-                let wildcard_addr = match ip_repr.dst_addr() {
-                    IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
-                    IpAddress::Ipv6(_) => IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED),
-                };
-                let wildcard_key = ListenerKey::new(wildcard_addr, tcp_repr.dst_port);
-                self.sockets.lookup_listener(&wildcard_key)
-            });
+            let listener = self
+                .sockets
+                .lookup_listener(&listener_key)
+                .cloned()
+                .or_else(|| {
+                    self.common
+                        .bindings
+                        .wildcard(ip_repr.dst_addr(), tcp_repr.dst_port)
+                });
             if let Some(listener) = listener {
-                let (processed, new_tcp_conn) =
-                    listener.process(&mut self.iface, ip_repr, tcp_repr, payload.clone());
+                let (processed, new_tcp_conn) = listener.process(
+                    &mut self.iface,
+                    self.common
+                        .owner
+                        .upgrade()
+                        .expect("the polled interface is live"),
+                    ip_repr,
+                    tcp_repr,
+                    payload.clone(),
+                );
 
                 if let Some(tcp_conn) = new_tcp_conn {
                     self.actions.push(SocketTableAction::AddTcpConn(tcp_conn));
@@ -321,7 +329,12 @@ impl<E: Ext> PollContext<'_, E> {
         let mut processed = false;
         let is_unicast = self.iface.context().is_unicast(ip_repr.dst_addr());
 
-        for socket in self.sockets.udp_socket_iter() {
+        // Snapshot the port before entering socket code. A concurrent close can
+        // remove the registration while the receiver checks its open state.
+        let Some(receivers) = self.common.bindings.receivers(udp_repr.dst_port) else {
+            return false;
+        };
+        for socket in receivers.iter() {
             if !socket.can_process(udp_repr.dst_port) {
                 continue;
             }
@@ -514,7 +527,7 @@ impl<E: Ext> PollContext<'_, E> {
 
             let (reply, became_dead) =
                 TcpConnectionBg::dispatch(&socket, &mut self.iface, |iface, ip_repr, tcp_repr| {
-                    let mut this = PollContext::new(iface, self.sockets, self.stats, self.actions);
+                    let mut this = PollContext::new(iface, self.sockets, self.common, self.actions);
 
                     if !this.iface.context().is_unicast_local(ip_repr.dst_addr()) {
                         tx_packet = this.emit_tcp(phy, ip_repr, tcp_repr);
@@ -601,25 +614,24 @@ impl<E: Ext> PollContext<'_, E> {
             let (cx, pending) = self.iface.inner_mut();
             socket.dispatch(cx, |cx, ip_repr, udp_repr, udp_payload| {
                 let iface = PollableIfaceMut::new(cx, pending);
-                let mut this = PollContext::new(iface, self.sockets, self.stats, &mut actions);
+                let mut this = PollContext::new(iface, self.sockets, self.common, &mut actions);
 
                 let is_broadcast = this.iface.context().is_broadcast(&ip_repr.dst_addr());
-                if is_broadcast || !this.iface.context().is_unicast_local(ip_repr.dst_addr()) {
+                let loopback = match ip_repr.dst_addr() {
+                    IpAddress::Ipv4(addr) => addr.is_loopback(),
+                    IpAddress::Ipv6(addr) => addr.is_loopback(),
+                };
+                if is_broadcast
+                    || (!loopback && !this.iface.context().is_unicast_local(ip_repr.dst_addr()))
+                {
                     tx_packet = this.emit_udp(phy, ip_repr, udp_repr, udp_payload);
                     if !is_broadcast {
                         return;
                     }
                 }
 
-                if !socket.can_process(udp_repr.dst_port) {
-                    // TODO: Generate the ICMP message here once we're able to handle incoming ICMP
-                    // messages.
-                    let _ = this.process_udp(ip_repr, udp_repr, PacketSlice::from(udp_payload));
-                    return;
-                }
-
-                // We cannot call `process_udp` now because it may cause deadlocks. We will copy
-                // the payload and call `process_udp` after releasing the socket lock.
+                // A local receiver may be transmitting on a different interface.
+                // Do not nest its lock inside the transmitting socket lock.
                 deferred = Some((ip_repr.clone(), *udp_repr, udp_payload.to_vec()));
             });
 

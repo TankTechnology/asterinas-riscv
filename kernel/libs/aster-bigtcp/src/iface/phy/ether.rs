@@ -32,9 +32,10 @@ pub struct EtherIface<D, E: Ext> {
     arp_table: SpinLock<BTreeMap<Ipv4Address, EthernetAddress>, BottomHalfDisabled>,
 }
 
-impl<D: WithDevice, E: Ext> EtherIface<D, E> {
+impl<D: WithDevice + 'static, E: Ext + 'static> EtherIface<D, E> {
     pub fn new(
         driver: D,
+        bindings: Arc<crate::iface::SocketBindings<E>>,
         ether_addr: EthernetAddress,
         ip_cidr: Option<Ipv4Cidr>,
         gateway: Option<Ipv4Address>,
@@ -63,14 +64,24 @@ impl<D: WithDevice, E: Ext> EtherIface<D, E> {
             interface
         });
 
-        let common = IfaceCommon::new(name, InterfaceType::ETHER, flags, interface, sched_poll);
-        let arp_table = static_neighbors.iter().copied().collect();
+        Arc::new_cyclic(|owner: &alloc::sync::Weak<Self>| {
+            let common = IfaceCommon::new(
+                name,
+                InterfaceType::ETHER,
+                flags,
+                interface,
+                sched_poll,
+                bindings,
+                owner.clone(),
+            );
+            let arp_table = static_neighbors.iter().copied().collect();
 
-        Arc::new(Self {
-            driver,
-            common,
-            ether_addr,
-            arp_table: SpinLock::new(arp_table),
+            Self {
+                driver,
+                common,
+                ether_addr,
+                arp_table: SpinLock::new(arp_table),
+            }
         })
     }
 }

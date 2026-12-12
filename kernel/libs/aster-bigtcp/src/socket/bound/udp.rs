@@ -86,8 +86,13 @@ impl<E: Ext> UdpSocketBg<E> {
         if bound_addr.is_unspecified() {
             matches!(
                 (bound_addr, ip_repr.dst_addr()),
-                (smoltcp::wire::IpAddress::Ipv4(_), smoltcp::wire::IpAddress::Ipv4(_))
-                    | (smoltcp::wire::IpAddress::Ipv6(_), smoltcp::wire::IpAddress::Ipv6(_))
+                (
+                    smoltcp::wire::IpAddress::Ipv4(_),
+                    smoltcp::wire::IpAddress::Ipv4(_)
+                ) | (
+                    smoltcp::wire::IpAddress::Ipv6(_),
+                    smoltcp::wire::IpAddress::Ipv6(_)
+                )
             )
         } else {
             ip_repr.dst_addr() == bound_addr
@@ -190,6 +195,15 @@ impl<E: Ext> UdpSocket<E> {
             return Err(SendError::TooLarge);
         }
 
+        let mut meta = meta.into();
+        if self.0.bound.addr().is_unspecified() && meta.local_address.is_none() {
+            use smoltcp::wire::{IpAddress, Ipv4Address, Ipv6Address};
+            meta.local_address = match meta.endpoint.addr {
+                IpAddress::Ipv4(addr) if addr.is_loopback() => Some(Ipv4Address::LOCALHOST.into()),
+                IpAddress::Ipv6(addr) if addr.is_loopback() => Some(Ipv6Address::LOCALHOST.into()),
+                _ => None,
+            };
+        }
         let buffer = socket.send(size, meta)?;
         let result = f(buffer);
 

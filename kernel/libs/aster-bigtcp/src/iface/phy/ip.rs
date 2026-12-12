@@ -26,10 +26,11 @@ pub struct IpIface<D, E: Ext> {
     common: IfaceCommon<E>,
 }
 
-impl<D: WithDevice, E: Ext> IpIface<D, E> {
+impl<D: WithDevice + 'static, E: Ext + 'static> IpIface<D, E> {
     // TODO: Support interfaces with multiple IPv4/IPv6 addresses or without IPv4 addresses.
     pub fn new(
         driver: D,
+        bindings: Arc<crate::iface::SocketBindings<E>>,
         ip_cidr: Ipv4Cidr,
         ipv6_cidr: Option<Ipv6Cidr>,
         name: InterfaceName,
@@ -52,9 +53,19 @@ impl<D: WithDevice, E: Ext> IpIface<D, E> {
             interface
         });
 
-        let common = IfaceCommon::new(name, type_, flags, interface, sched_poll);
+        Arc::new_cyclic(|owner: &alloc::sync::Weak<Self>| {
+            let common = IfaceCommon::new(
+                name,
+                type_,
+                flags,
+                interface,
+                sched_poll,
+                bindings,
+                owner.clone(),
+            );
 
-        Arc::new(Self { driver, common })
+            Self { driver, common }
+        })
     }
 }
 
