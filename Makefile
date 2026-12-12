@@ -552,6 +552,8 @@ clean:
 
 # RISC-V host checks and explicitly requested board workflows.
 HOST_TEST_JOBS ?= 4
+RISCV_LTP_SMP ?= 4
+RISCV_LTP_SUITE ?= syscalls
 
 MEGREZ_FIREFOX_DAILY_USE_PLAN ?=
 MEGREZ_FIREFOX_DAILY_USE_DEVICE ?=
@@ -591,7 +593,7 @@ test_riscv_host_list:
 
 .PHONY: test_riscv_ltp_unit
 test_riscv_ltp_unit:
-	@PYTHONPATH=tools/riscv:tools/riscv/qemu python3 -m unittest \
+	@PYTHONPATH="$(CURDIR):$(CURDIR)/tools/riscv:$(CURDIR)/tools/riscv/qemu" python3 -m unittest \
 		tools.riscv.tests.test_ltp_result \
 		tools.riscv.tests.test_ltp_manifest \
 		tools.riscv.tests.test_ltp_suite \
@@ -749,3 +751,11 @@ prepare_riscv_megrez_firefox_daily_use:
 			--mmc-dtb "$(MEGREZ_FIREFOX_DAILY_USE_MMC_DTB)"; \
 	fi; \
 	"$$@" --prepare-only
+
+.PHONY: test_riscv_ltp
+test_riscv_ltp: test_riscv_ltp_unit
+	@test -n "$(ASTERINAS_RISCV_BOOTI)" || \
+		{ echo "ASTERINAS_RISCV_BOOTI is required" >&2; exit 2; }
+	@tools/riscv/rt ltp-run run \
+		--kernel "$(ASTERINAS_RISCV_BOOTI)" --smp "$(RISCV_LTP_SMP)" \
+		--suite "$(RISCV_LTP_SUITE)"

@@ -133,7 +133,7 @@ While a gate is running, inspect its current test and mutually exclusive
 counts from another shell:
 
 ```bash
-python3 tools/riscv/ltp_gate.py status --run-id arch-riscv64-m1-smp4
+python3 -m tools.riscv.ltp.ltp_gate status --run-id arch-riscv64-m1-smp4
 tail -f target/ltp/results/arch-riscv64-m1-smp4/progress.log
 ```
 
@@ -149,7 +149,7 @@ waiting for the global QEMU timeout.
 Routine gates default to SMP=4. Record the focused architecture baseline with:
 
 ```bash
-python3 tools/riscv/ltp_gate.py run \
+python3 -m tools.riscv.ltp.ltp_gate run \
   --kernel target/osdk/aster-kernel-osdk-bin.Image \
   --suite arch-riscv64 --smp 4 \
   --run-id arch-riscv64-m1-smp4 --skip-build --baseline \
@@ -168,7 +168,7 @@ tools/riscv/ltp/guest/build_ltp.sh --skip-compile --suite syscalls
 For the full syscall suite, start with the five-test SMP=4 smoke run:
 
 ```bash
-python3 tools/riscv/ltp_gate.py run \
+python3 -m tools.riscv.ltp.ltp_gate run \
   --kernel target/osdk/aster-kernel-osdk-bin.Image \
   --suite syscalls --smp 4 \
   --run-id baseline-m1-smp4-smoke --skip-build --baseline \
@@ -187,7 +187,7 @@ The default mode is strict.
 It returns nonzero for either an infrastructure failure or any LTP failure:
 
 ```bash
-python3 tools/riscv/ltp_gate.py run \
+python3 -m tools.riscv.ltp.ltp_gate run \
   --kernel target/osdk/aster-kernel-osdk-bin.Image \
   --suite syscalls --smp 4 --run-id strict-smp4 --skip-build
 ```
@@ -196,7 +196,7 @@ If the smoke completes without a kernel panic or hang,
 record the full SMP=4 baseline:
 
 ```bash
-python3 tools/riscv/ltp_gate.py run \
+python3 -m tools.riscv.ltp.ltp_gate run \
   --kernel target/osdk/aster-kernel-osdk-bin.Image \
   --suite syscalls --smp 4 \
   --run-id baseline-m1-smp4 --skip-build --baseline \

@@ -37,9 +37,7 @@ OPERATOR_GUIDE = REPO / "tools/riscv/ltp/README.md"
 ARCH_REPORT = REPO / "tools/riscv/ltp/ARCH-RISCV64-M1-report.md"
 BUSYBOX_BUILDER = REPO / "tools/riscv/ltp/build_busybox.sh"
 REPO_MAKEFILE = REPO / "Makefile"
-IMPLEMENTATION_PLAN = (
-    REPO / "docs/superpowers/plans/2026-08-20-riscv-ltp-gate-baseline.md"
-)
+BUILD_GUIDE = REPO / "tools/riscv/ltp/BUILD.md"
 
 
 class LtpGatePolicyTests(unittest.TestCase):
@@ -598,7 +596,7 @@ class LtpGateDocumentationTests(unittest.TestCase):
         )
 
     def test_container_commands_do_not_override_the_image_vdso_directory(self) -> None:
-        for document in (OPERATOR_GUIDE, IMPLEMENTATION_PLAN):
+        for document in (OPERATOR_GUIDE, BUILD_GUIDE):
             with self.subTest(document=document):
                 self.assertNotIn(
                     "/root/.local/share/linux_vdso",
@@ -606,7 +604,7 @@ class LtpGateDocumentationTests(unittest.TestCase):
                 )
 
     def test_ltp_build_uses_the_cross_image_and_pinned_musl_package(self) -> None:
-        for document in (OPERATOR_GUIDE, IMPLEMENTATION_PLAN):
+        for document in (OPERATOR_GUIDE, BUILD_GUIDE):
             with self.subTest(document=document):
                 source = document.read_text()
                 self.assertNotIn("asterinas-env:nixos-build", source)
