@@ -179,6 +179,12 @@ impl UserContext {
 impl UserContextApiInternal for UserContext {
     fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
         loop {
+            // A timer interrupt can return to the same user task without
+            // switching tasks or entering idle. Report a quiescent state
+            // here so that such a hart cannot stall reclamation on others.
+            crate::task::atomic_mode::might_sleep();
+            // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
+            unsafe { crate::sync::finish_grace_period() };
             crate::task::scheduler::might_preempt();
 
             let irq_guard = crate::irq::disable_local();
