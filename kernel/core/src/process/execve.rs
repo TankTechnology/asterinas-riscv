@@ -46,8 +46,15 @@ pub(crate) fn do_execve(
     // `MAX_LEN_STRING_ARG` in length, without first verifying the total combined size.
     // To prevent excessive memory allocation, a preliminary check should sum the lengths
     // of all strings to enforce a sensible overall limit.
-    let argv = read_cstring_vec(argv_ptr_ptr, MAX_NR_STRING_ARGS, MAX_LEN_STRING_ARG, ctx)?;
+    let mut argv = read_cstring_vec(argv_ptr_ptr, MAX_NR_STRING_ARGS, MAX_LEN_STRING_ARG, ctx)?;
     let envp = read_cstring_vec(envp_ptr_ptr, MAX_NR_STRING_ARGS, MAX_LEN_STRING_ARG, ctx)?;
+
+    // Linux supplies an empty argv[0] when the caller passes no arguments, so userspace
+    // cannot mistake the environment for arguments. Normalize before shebang handling.
+    // Reference: <https://github.com/torvalds/linux/commit/dcd46d897adb>.
+    if argv.is_empty() {
+        argv.push(CString::from(c""));
+    }
 
     let fs_ref = ctx.thread_local.borrow_fs();
     let path_resolver = fs_ref.resolver().read();

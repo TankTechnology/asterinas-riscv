@@ -27,7 +27,11 @@ pub(super) fn sys_socket(
 ) -> Result<SyscallReturn> {
     let domain = CSocketAddrFamily::try_from(domain)?;
     let sock_type = SockType::try_from(type_ & SOCK_TYPE_MASK)?;
-    let sock_flags = SockFlags::from_bits_truncate(type_ & !SOCK_TYPE_MASK);
+    let sock_flags = SockFlags::from_bits(type_ & !SOCK_TYPE_MASK)
+        .ok_or_else(|| errno!(EINVAL, "unknown socket flags"))?;
+    if domain == CSocketAddrFamily::AF_UNIX && protocol != 0 {
+        return Err(errno!(EPROTONOSUPPORT, "unsupported UNIX protocol"));
+    }
     debug!(
         "domain = {:?}, sock_type = {:?}, sock_flags = {:?}",
         domain, sock_type, sock_flags
@@ -73,6 +77,11 @@ pub(super) fn sys_socket(
                 }
                 _ => return Err(errno!(EPROTONOSUPPORT, "unsupported protocol")),
             }
+        }
+        (CSocketAddrFamily::AF_INET | CSocketAddrFamily::AF_INET6, SockType::SOCK_RAW)
+            if protocol == 0 =>
+        {
+            return Err(errno!(EPROTONOSUPPORT, "raw sockets require a protocol"));
         }
         (CSocketAddrFamily::AF_NETLINK, SockType::SOCK_RAW | SockType::SOCK_DGRAM) => {
             let netlink_family = StandardNetlinkProtocol::try_from(protocol as u32);

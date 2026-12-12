@@ -4,6 +4,8 @@
 
 set -e
 
+./socket_creation_errors
+
 ./tcp_server &
 sleep 0.2
 ./tcp_client

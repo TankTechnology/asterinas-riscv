@@ -23,6 +23,7 @@ fi
 ./cpu_affinity/permission
 
 ./execve/execve
+./execve/empty_argv
 ./execve/execve_comm
 ./execve/execve_dir
 ./execve/execve_err
