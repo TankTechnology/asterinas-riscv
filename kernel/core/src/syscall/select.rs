@@ -12,7 +12,8 @@ use crate::{
     events::IoEvents,
     fs::file::file_table::{FileDesc, RawFileDesc},
     prelude::*,
-    time::timeval_t,
+    process::posix_thread::Personality,
+    time::{clocks::MonotonicClock, timeval_t},
 };
 
 pub(super) fn sys_select(
@@ -33,14 +34,58 @@ pub(super) fn sys_select(
         Some(Duration::try_from(timeval)?)
     };
 
-    do_sys_select(
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        timeout,
-        ctx,
-    )
+    with_poll_select_timeout::<timeval_t>(timeout, timeval_addr, ctx, || {
+        do_sys_select(
+            nfds,
+            readfds_addr,
+            writefds_addr,
+            exceptfds_addr,
+            timeout,
+            ctx,
+        )
+    })
+}
+
+/// Applies Linux timeout copyback and restart semantics for select and poll waits.
+pub(super) fn with_poll_select_timeout<T: Pod + From<Duration>>(
+    timeout: Option<Duration>,
+    address: Vaddr,
+    ctx: &Context,
+    wait: impl FnOnce() -> Result<SyscallReturn>,
+) -> Result<SyscallReturn> {
+    let clock = MonotonicClock::timer_manager().clock();
+    let deadline = timeout
+        .filter(|duration| !duration.is_zero())
+        .map(|duration| clock.read_time().saturating_add(duration));
+    let result = wait();
+
+    if timeout.is_some() {
+        if Personality::from_bits_truncate(ctx.posix_thread.personality())
+            .contains(Personality::STICKY_TIMEOUTS)
+        {
+            return result;
+        }
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_sub(clock.read_time());
+            if ctx
+                .user_space()
+                .write_val(address, &T::from(remaining))
+                .is_err()
+            {
+                // A successful wait still succeeds when the timeout is read-only.
+                // An interrupted wait must not restart with the original duration.
+                return result;
+            }
+        }
+    }
+
+    result.map_err(|err| {
+        if err.error() == Errno::EINTR {
+            Error::new(Errno::ERESTARTNOHAND)
+        } else {
+            err
+        }
+    })
 }
 
 pub(super) fn do_sys_select(
@@ -82,11 +127,6 @@ pub(super) fn do_sys_select(
         timeout.as_ref(),
         ctx,
     )?;
-
-    // FIXME: The Linux select() and pselect6() system call
-    // modifies its timeout argument to reflect the amount of time not slept.
-    // However, the glibc wrapper function hides this behavior.
-    // Maybe we should follow the Linux behavior.
 
     let set_fdset = |fdset_addr: Vaddr, fdset: Option<FdSet>| -> Result<()> {
         if let Some(fdset) = fdset {

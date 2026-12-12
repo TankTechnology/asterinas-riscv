@@ -40,6 +40,7 @@ fi
 ./getpid/getpid
 
 ./personality/personality
+./personality/sticky_timeouts
 
 ./prctl/capbset
 ./prctl/keepcaps_exec

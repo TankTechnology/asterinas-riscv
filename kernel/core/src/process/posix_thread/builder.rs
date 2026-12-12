@@ -50,6 +50,7 @@ pub(crate) struct PosixThreadBuilder {
     ns_proxy: Option<Arc<NsProxy>>,
     io_context: IoContext,
     sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
+    personality: u32,
     default_timer_slack_ns: u64,
 }
 
@@ -80,6 +81,7 @@ impl PosixThreadBuilder {
             ns_proxy: None,
             io_context: IoContext::default(),
             sem_undo: Default::default(),
+            personality: 0,
             default_timer_slack_ns: 50_000, // 50 usec default slack
         }
     }
@@ -89,6 +91,11 @@ impl PosixThreadBuilder {
             policy @ (SchedPolicy::Fair(_) | SchedPolicy::Batch(_)) => policy,
             _ => SchedPolicy::Fair(parent.nice()),
         };
+        self
+    }
+
+    pub(crate) fn personality(mut self, personality: u32) -> Self {
+        self.personality = personality;
         self
     }
 
@@ -190,6 +197,7 @@ impl PosixThreadBuilder {
             ns_proxy,
             io_context,
             sem_undo,
+            personality,
             default_timer_slack_ns,
         } = self;
 
@@ -234,7 +242,7 @@ impl PosixThreadBuilder {
                     tracee_status: Once::new(),
                     tracees: Once::new(),
                     exit_code: AtomicU32::new(0),
-                    personality: AtomicU32::new(0),
+                    personality: AtomicU32::new(personality),
                 }
             };
 

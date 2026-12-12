@@ -7,7 +7,7 @@ use ostd::mm::VmIo;
 use super::{
     SyscallReturn,
     rt_sigprocmask::{RequireFullSize, UserSigSetPtr},
-    select::do_sys_select,
+    select::{do_sys_select, with_poll_select_timeout},
 };
 use crate::{
     fs::file::file_table::RawFileDesc,
@@ -46,14 +46,16 @@ pub(super) fn sys_pselect6(
         }
     }
 
-    do_sys_select(
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        timeout,
-        ctx,
-    )
+    with_poll_select_timeout::<timespec_t>(timeout, timespec_addr, ctx, || {
+        do_sys_select(
+            nfds,
+            readfds_addr,
+            writefds_addr,
+            exceptfds_addr,
+            timeout,
+            ctx,
+        )
+    })
 }
 
 // Reference: <https://elixir.bootlin.com/linux/v6.19.8/source/fs/select.c#L763-L772>

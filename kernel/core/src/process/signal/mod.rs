@@ -57,7 +57,13 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     // spent stopped counts against the original deadline.
     let restart_wait = ctx.thread_local.orig_syscall_ret().is_some()
         && user_ctx.syscall_ret() == -(Errno::ERESTART_RESTARTBLOCK as i32) as usize;
-    if restart_wait {
+    // Raw select/ppoll already copied the remaining interval to user space.
+    // Re-execute the original syscall only when no user handler is invoked.
+    let restart_no_handler = ctx
+        .thread_local
+        .orig_syscall_ret()
+        .filter(|_| user_ctx.syscall_ret() == -(Errno::ERESTARTNOHAND as i32) as usize);
+    if restart_wait || restart_no_handler.is_some() {
         user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
     }
     let syscall_restart = if let Some(orig_syscall_ret) = ctx.thread_local.orig_syscall_ret()
@@ -71,12 +77,16 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     };
 
     let resume_wait = |user_ctx: &mut UserContext| {
-        if !restart_wait {
+        if !restart_wait && restart_no_handler.is_none() {
             return;
         }
         let instruction_len = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
         if let Some(pc) = user_ctx.instruction_pointer().checked_sub(instruction_len) {
-            user_ctx.set_syscall_num(crate::syscall::SYS_RESTART_SYSCALL as usize);
+            if let Some(original) = restart_no_handler {
+                user_ctx.set_syscall_ret(original);
+            } else {
+                user_ctx.set_syscall_num(crate::syscall::SYS_RESTART_SYSCALL as usize);
+            }
             user_ctx.set_instruction_pointer(pc);
         }
     };

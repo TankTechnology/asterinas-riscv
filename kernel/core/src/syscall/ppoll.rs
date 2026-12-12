@@ -8,6 +8,7 @@ use super::{
     SyscallReturn,
     poll::do_sys_poll,
     rt_sigprocmask::{RequireFullSize, UserSigSetPtr},
+    select::with_poll_select_timeout,
 };
 use crate::{prelude::*, process::posix_thread::ContextPthreadAdminApi, time::timespec_t};
 
@@ -37,14 +38,7 @@ pub(super) fn sys_ppoll(
         ctx.save_and_set_sig_mask(sigmask);
     }
 
-    do_sys_poll(fds, nfds, timeout, ctx)
-
-    // TODO: Write back the remaining time to `timespec_addr`.
-    //
-    // The ppoll system call should write back the remaining time,
-    // yet the function counterpart in libc hides this behavior to
-    // make the API more portable across different UNIX-like OSes.
-    // For the maximized Linux compatibility, we should follow Linux's behavior.
-    // But this cannot be readily achieved given how our internal synchronization primitives
-    // such as `Pause` and `WaitTimeout` work.
+    with_poll_select_timeout::<timespec_t>(timeout, timespec_addr, ctx, || {
+        do_sys_poll(fds, nfds, timeout, ctx)
+    })
 }

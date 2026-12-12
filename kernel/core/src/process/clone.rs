@@ -490,6 +490,7 @@ fn clone_child_task(
         )
         .process(posix_thread.weak_process().clone())
         .inherit_scheduling(ctx.thread.sched_attr())
+        .personality(ctx.posix_thread.personality())
         .sig_mask(sig_mask)
         .file_table(child_file_table)
         .fs(child_fs)
@@ -637,6 +638,7 @@ fn clone_child_process(
                 child_vmar,
             )
             .inherit_scheduling(ctx.thread.sched_attr())
+            .personality(ctx.posix_thread.personality())
             .sig_mask(child_sig_mask)
             .file_table(child_file_table)
             .fs(child_fs)
