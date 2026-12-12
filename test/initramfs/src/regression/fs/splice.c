@@ -161,9 +161,10 @@ FN_TEST(splice_full_pipe_preserves_input)
 	CHECK(pipe2(src, O_DIRECT));
 	CHECK(pipe2(dst, O_NONBLOCK));
 	char page[4096] = { 0 };
-	while (write(dst[1], page, sizeof(page)) == sizeof(page)) {
-	}
-	CHECK_WITH(errno, _ret == EAGAIN);
+	int capacity = CHECK(fcntl(dst[1], F_GETPIPE_SZ));
+	for (int i = 0; i < capacity; i += sizeof(page))
+		CHECK_WITH(write(dst[1], page, sizeof(page)),
+			   _ret == sizeof(page));
 	CHECK_WITH(write(src[1], "abcd", 4), _ret == 4);
 	TEST_ERRNO(splice(src[0], NULL, dst[1], NULL, 2, SPLICE_F_NONBLOCK),
 		   EAGAIN);
@@ -175,9 +176,9 @@ FN_TEST(splice_full_pipe_preserves_input)
 	CHECK(close(fd));
 	CHECK(unlink(TEST_FILE));
 
-	while (read(dst[0], page, sizeof(page)) == sizeof(page)) {
-	}
-	CHECK_WITH(errno, _ret == EAGAIN);
+	for (int i = 0; i < capacity; i += sizeof(page))
+		CHECK_WITH(read(dst[0], page, sizeof(page)),
+			   _ret == sizeof(page));
 	TEST_RES(splice(src[0], NULL, dst[1], NULL, 2, SPLICE_F_NONBLOCK),
 		 _ret == 2);
 	TEST_RES(read(dst[0], page, sizeof(page)), _ret == 2);
