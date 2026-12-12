@@ -20,6 +20,9 @@ the kernel (`kernel/`) is entirely safe Rust.
 | `tools/`     | Utility scripts (formatting, Docker, benchmarking, etc.) |
 | `book/`      | The Asterinas Book (mdBook documentation)                |
 
+For Megrez integration and branch cleanup, follow the
+[single-mainline goal](tools/riscv/README.md#megrez-single-mainline-goal).
+
 ## Building and Running
 
 All development is done inside the project Docker container:

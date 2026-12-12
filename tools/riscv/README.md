@@ -8,6 +8,28 @@ This directory validates the firmware-to-kernel handoff without modeling a singl
 The same runner describes a machine contract, a boot flow, and the observable milestones expected from the guest.
 The registered profiles currently cover QEMU `virt`, SiFive U, Sv39, and the Sv48/Svade/Svadu envelope used by the Megrez integration.
 
+## Megrez single-mainline goal
+
+After the upstream migration, use `main` as the only long-lived development branch.
+Track official Asterinas changes through `upstream/main`.
+Use annotated Git tags for validated releases and rollback points.
+Reserve short-lived integration branches for major migrations.
+
+During this migration, keep integration work on `rebase/upstream-main-megrez`.
+Keep the current `main` and the board's default boot entry available for recovery.
+Complete the following steps before retiring the integration branch.
+
+1. Compare the candidate with `main`, `develop/megrez`, and `develop/megrez-ltp-desktop-15w`.
+   Account for each unique feature with a port, an equivalent implementation, or a documented decision to retire it.
+   Check behavior as well as syscall entries, including board drivers, desktop, perf, and eBPF.
+2. Run the frozen LTP batches, targeted compatibility probes, and ext2 fault tests in QEMU.
+   Resolve the board's storage errors before booting the candidate on Megrez.
+   Use a one-time boot with a watchdog and fallback, then verify storage, networking, persistent logs, and desktop use.
+   Record the tested commit, image digest, and results.
+3. Tag the previous `main` for rollback and integrate the verified changes into `main`.
+   Compare the resulting tree with the tested candidate and retest any differences before tagging the release.
+   Archive and remove superseded branches only after verifying that no unique work remains.
+
 ## Index
 
 Start here: [LAYOUT.md](LAYOUT.md) (where files live) ·
