@@ -51,6 +51,87 @@ pub(crate) use robust_list::RobustListHead;
 pub(crate) use thread_local::SuppUserContext;
 pub(crate) use thread_local::{AsThreadLocal, FileTableRefMut, ThreadLocal};
 
+use crate::util::bpf::SockFilter;
+
+/// An immutable node in a thread's seccomp filter tree.
+///
+/// Nodes are identity-bearing: installing identical BPF programs twice still
+/// creates distinct nodes, matching Linux's filter-tree ancestry semantics.
+#[derive(Debug)]
+pub(crate) struct SeccompFilter {
+    program: Arc<[SockFilter]>,
+    parent: Option<Arc<SeccompFilter>>,
+    path_instructions: usize,
+}
+
+impl SeccompFilter {
+    /// Linux limits a filter path to 32K instructions. Each existing node
+    /// contributes an additional four-instruction accounting overhead when a
+    /// new node is appended.
+    pub(crate) const MAX_INSNS_PER_PATH: usize = 1 << 15;
+
+    pub(crate) fn try_new(
+        program: Arc<[SockFilter]>,
+        parent: Option<Arc<SeccompFilter>>,
+    ) -> Option<Arc<Self>> {
+        let ancestor_cost = match parent.as_ref() {
+            Some(parent) => parent.path_instructions.checked_add(4)?,
+            None => 0,
+        };
+        let path_instructions = ancestor_cost.checked_add(program.len())?;
+        if path_instructions > Self::MAX_INSNS_PER_PATH {
+            return None;
+        }
+        Some(Arc::new(Self {
+            program,
+            parent,
+            path_instructions,
+        }))
+    }
+
+    pub(crate) fn program(&self) -> &[SockFilter] {
+        &self.program
+    }
+
+    pub(crate) fn parent(&self) -> Option<&Arc<SeccompFilter>> {
+        self.parent.as_ref()
+    }
+
+    /// Returns whether `ancestor` is the root of, or a node in, `descendant`.
+    /// The empty chain is the root ancestor of every chain.
+    pub(crate) fn is_ancestor(
+        ancestor: Option<&Arc<SeccompFilter>>,
+        descendant: Option<&Arc<SeccompFilter>>,
+    ) -> bool {
+        let Some(ancestor) = ancestor else {
+            return true;
+        };
+        let mut current = descendant;
+        while let Some(node) = current {
+            if Arc::ptr_eq(ancestor, node) {
+                return true;
+            }
+            current = node.parent();
+        }
+        false
+    }
+}
+
+impl Drop for SeccompFilter {
+    fn drop(&mut self) {
+        // Arc's normal recursive destruction can exhaust the kernel stack for
+        // a long uniquely-owned chain. Iteratively peel unique ancestors;
+        // stop as soon as an ancestor is shared by another thread/snapshot.
+        let mut parent = self.parent.take();
+        while let Some(parent_arc) = parent {
+            let Ok(mut parent_node) = Arc::try_unwrap(parent_arc) else {
+                break;
+            };
+            parent = parent_node.parent.take();
+        }
+    }
+}
+
 pub struct PosixThread {
     // Immutable part
     process: Weak<Process>,
@@ -63,6 +144,8 @@ pub struct PosixThread {
 
     /// Process credentials. At the kernel level, credentials are a per-thread attribute.
     credentials: Credentials,
+    seccomp_mode: AtomicU32,
+    seccomp_filter: Mutex<Option<Arc<SeccompFilter>>>,
 
     /// The file system information of the thread.
     fs: RwMutex<Option<Arc<ThreadFsInfo>>>,
@@ -115,6 +198,37 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    pub(crate) fn seccomp_mode(&self) -> u32 {
+        self.seccomp_mode.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_seccomp_mode(&self, mode: u32) {
+        self.seccomp_mode.store(mode, Ordering::Release);
+    }
+
+    pub(crate) fn seccomp_filter(&self) -> Option<Arc<SeccompFilter>> {
+        self.seccomp_filter.lock().clone()
+    }
+
+    pub(crate) fn set_seccomp_filter(&self, filter: Arc<SeccompFilter>) {
+        *self.seccomp_filter.lock() = Some(filter);
+    }
+
+    pub(crate) fn set_no_new_privs(&self) {
+        self.credentials.set_no_new_privs();
+    }
+
+    /// Called under the parent's task-set lock before the child can run.
+    pub(super) fn inherit_seccomp(&self, parent: &Self) {
+        if parent.credentials.no_new_privs() {
+            self.set_no_new_privs();
+        }
+        if let Some(filter) = parent.seccomp_filter() {
+            self.set_seccomp_filter(filter);
+        }
+        self.set_seccomp_mode(parent.seccomp_mode());
+    }
+
     pub(crate) fn perf_counters(&self) -> &crate::perf::TaskCounters {
         &self.perf_counters
     }

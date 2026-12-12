@@ -214,6 +214,8 @@ impl PosixThreadBuilder {
                     tid: AtomicU32::new(tid),
                     name: Mutex::new(thread_name),
                     credentials,
+                    seccomp_filter: Mutex::new(None),
+                    seccomp_mode: AtomicU32::new(0),
                     fs: RwMutex::new(Some(fs.clone())),
                     file_table: Mutex::new(Some(file_table.clone_ro())),
                     sig_mask,

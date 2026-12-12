@@ -199,6 +199,12 @@ impl ProcFileOps for StatusFileOps {
             credentials.ambient_capset().bits()
         )?;
 
+        writeln!(
+            printer,
+            "NoNewPrivs:\t{}",
+            u8::from(credentials.no_new_privs())
+        )?;
+        writeln!(printer, "Seccomp:\t{}", posix_thread.seccomp_mode())?;
         Ok(printer.bytes_written())
     }
 }

@@ -40,7 +40,23 @@ pub(crate) struct siginfo_t {
     siginfo_fields: siginfo_fields_t,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct siginfo_sigsys_t {
+    addr: Vaddr,
+    syscall: i32,
+    arch: u32,
+}
+
 impl siginfo_t {
+    pub(crate) fn set_seccomp_fields(&mut self, addr: Vaddr, syscall: i32, arch: u32) {
+        self.siginfo_fields = siginfo_fields_t::new_sigsys(siginfo_sigsys_t {
+            addr,
+            syscall,
+            arch,
+        });
+    }
+
     pub(crate) fn new(num: SigNum, code: i32) -> Self {
         siginfo_t {
             si_signo: num.as_u8() as i32,
@@ -104,6 +120,7 @@ union siginfo_fields_t {
     bytes: [u8; 128 - size_of::<i32>() * 4],
     common: siginfo_common_t,
     sigfault: siginfo_sigfault_t,
+    sigsys: siginfo_sigsys_t,
 }
 
 impl Default for siginfo_fields_t {

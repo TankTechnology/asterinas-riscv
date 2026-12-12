@@ -436,6 +436,36 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         records_pid,
     };
     let nr = syscall_frame.syscall_number;
+    if ctx.posix_thread.seccomp_mode() != seccomp::SECCOMP_MODE_DISABLED {
+        use ostd::user::UserContextApi;
+
+        use crate::process::{
+            TermStatus,
+            posix_thread::{do_exit, do_exit_group},
+            signal::{constants::SIGSYS, signals::Signal},
+        };
+        let ip = user_ctx.instruction_pointer();
+        match seccomp::check(ctx, nr, &syscall_frame.args, ip) {
+            seccomp::SeccompDecision::Allow => {}
+            seccomp::SeccompDecision::Kill => {
+                do_exit_group(TermStatus::Killed(SIGSYS), ctx, user_ctx);
+                return;
+            }
+            seccomp::SeccompDecision::KillThread => {
+                do_exit(TermStatus::Killed(SIGSYS), ctx, user_ctx);
+                return;
+            }
+            seccomp::SeccompDecision::Trap(data) => {
+                let signal = seccomp::SigsysSignal::new(nr as u32, ip, data);
+                crate::process::signal::deliver_seccomp_trap(ctx, user_ctx, signal.to_info());
+                return;
+            }
+            seccomp::SeccompDecision::Errno(errno) => {
+                user_ctx.set_syscall_ret((-errno) as usize);
+                return;
+            }
+        }
+    }
     if SYS_ENTER.enabled() && records_pid(ctx.process.pid()) {
         SYS_ENTER.trace(
             ctx.process.pid(),

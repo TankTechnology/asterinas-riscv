@@ -520,17 +520,20 @@ fn clone_child_task(
         thread_builder.build()
     };
 
-    process
-        .tasks()
-        .lock()
-        .insert(child_task.clone())
-        .map_err(|_| {
-            errno!(
-                EINTR,
-                "the process has exited or has already executed a new program",
-            )
-        })?;
+    // Serialize the snapshot and publication with filter synchronization.
+    let mut tasks = process.tasks().lock();
+    child_task
+        .as_posix_thread()
+        .unwrap()
+        .inherit_seccomp(posix_thread);
+    tasks.insert(child_task.clone()).map_err(|_| {
+        errno!(
+            EINTR,
+            "the process has exited or has already executed a new program",
+        )
+    })?;
 
+    drop(tasks);
     let child_thread = child_task.as_thread().unwrap();
     pid_table::pid_table_mut().insert_thread(child_tid, child_thread);
 
@@ -667,6 +670,7 @@ fn clone_child_process(
             clone_child_settid(child_thread_builder, clone_args.child_tid, clone_flags);
 
         create_child_process(
+            ctx,
             child_tid,
             child_vmar_arc,
             child_resource_limits,
@@ -883,7 +887,9 @@ fn clone_ns_proxy(
     parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn create_child_process(
+    ctx: &Context,
     pid: Pid,
     vmar: Arc<Vmar>,
     resource_limits: ResourceLimits,
@@ -902,6 +908,13 @@ fn create_child_process(
     );
 
     let child_task = thread_builder.process(Arc::downgrade(&child_proc)).build();
+    {
+        let _parent_tasks = ctx.process.tasks().lock();
+        child_task
+            .as_posix_thread()
+            .unwrap()
+            .inherit_seccomp(ctx.posix_thread);
+    }
     child_proc.tasks().lock().insert(child_task).unwrap();
 
     child_proc

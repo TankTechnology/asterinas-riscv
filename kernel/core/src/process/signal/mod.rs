@@ -310,6 +310,46 @@ fn get_sig_action(ctx: &Context, sig_num: SigNum) -> SigAction {
     sig_dispositions.get(sig_num)
 }
 
+pub(crate) fn deliver_seccomp_trap(ctx: &Context, user_ctx: &mut UserContext, info: siginfo_t) {
+    let sig_num = constants::SIGSYS;
+    if ctx.posix_thread.sig_mask().contains(sig_num) {
+        do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+        return;
+    }
+    let SigAction::User {
+        handler_addr,
+        flags,
+        restorer_addr,
+        mask,
+    } = get_sig_action(ctx, sig_num)
+    else {
+        do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+        return;
+    };
+    if flags.contains(SigActionFlags::SA_RESETHAND) {
+        ctx.process
+            .sig_dispositions()
+            .lock()
+            .lock()
+            .set_default(sig_num);
+    }
+    if handle_user_signal(
+        ctx,
+        sig_num,
+        handler_addr,
+        flags,
+        restorer_addr,
+        mask,
+        None,
+        user_ctx,
+        info,
+    )
+    .is_err()
+    {
+        do_exit_group(TermStatus::Killed(SIGSEGV), ctx, user_ctx);
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn handle_user_signal(
     ctx: &Context,
