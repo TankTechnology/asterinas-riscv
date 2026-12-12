@@ -1165,7 +1165,14 @@ impl PollingUsbHidHost {
     /// A controller may contribute a keyboard, a mouse, or both. This permits boards whose
     /// physical USB sockets are wired to separate xHCI controllers while preserving the shared
     /// keyboard-and-mouse fast path used by QEMU.
-    pub fn open(mmio: IoMem, dma_window: DmaWindow) -> Result<Self, UsbKeyboardError> {
+    ///
+    /// `wait_for_retry` must wake periodically even when no device is connected.
+    /// It runs between completed probes, never while driving a controller request.
+    pub fn open(
+        mmio: IoMem,
+        dma_window: DmaWindow,
+        mut wait_for_retry: impl FnMut(),
+    ) -> Result<Self, UsbKeyboardError> {
         let mut xhci = XhciHost::new(mmio, dma_window)?;
         let events = xhci.host.create_event_handler();
 
@@ -1245,7 +1252,7 @@ impl PollingUsbHidHost {
                     .is_some_and(|deadline| deadline.expired()),
                 discovery_deadline.expired(),
             ) {
-                DiscoveryDecision::Continue => Task::yield_now(),
+                DiscoveryDecision::Continue => wait_for_retry(),
                 DiscoveryDecision::Complete => break,
                 DiscoveryDecision::Missing => {
                     abandon_host(xhci, events);

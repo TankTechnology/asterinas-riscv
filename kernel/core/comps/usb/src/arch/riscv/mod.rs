@@ -531,7 +531,25 @@ fn run_hid_interrupt_driven(
     resources: HostResources,
     host_slot: &'static Once<Mutex<PollingUsbHidHost>>,
 ) {
-    let host = match PollingUsbHidHost::open(resources.mmio, resources.dma_window) {
+    // Arm the periodic wakeup before discovery. Yielding on an otherwise idle
+    // CPU can immediately reselect this worker for the entire discovery window,
+    // starving RCU while an empty controller is repeatedly probed.
+    let (waiter, waker) = Waiter::new_pair();
+    let poll_waker = Arc::downgrade(&waker);
+
+    // Keep a 250 Hz (4 ms) periodic timer wakeup active alongside the platform
+    // IRQ callback. On EIC7700 DWC3 (Megrez), a single latched startup IRQ can
+    // fire when the PLIC pin is first unmasked while runtime HID transfer
+    // completions do not raise the PLIC line; relying on one-way IRQ probing or
+    // per-CPU one-shot timers across task migrations can strand HID input.
+    timer::register_callback_on_cpu(move || {
+        if let Some(waker) = poll_waker.upgrade() {
+            waker.wake_up();
+        }
+    });
+
+    let host = match PollingUsbHidHost::open(resources.mmio, resources.dma_window, || waiter.wait())
+    {
         Ok(host) => Mutex::new(host),
         Err(error) => {
             ostd::warn!("xHCI HID startup failed: {:?}", error);
@@ -541,9 +559,6 @@ fn run_hid_interrupt_driven(
     let mut state = DeferredHidState::new(host.lock().info());
     host_slot.call_once(|| host);
     let host = host_slot.get().unwrap();
-
-    let (waiter, waker) = Waiter::new_pair();
-    let poll_waker = Arc::downgrade(&waker);
 
     // Map the xHCI event-ring interrupt while both the PLIC source and the
     // controller IRQ are disabled.
@@ -592,17 +607,6 @@ fn run_hid_interrupt_driven(
             return;
         }
     };
-
-    // Keep a 250 Hz (4 ms) periodic timer wakeup active alongside the platform
-    // IRQ callback. On EIC7700 DWC3 (Megrez), a single latched startup IRQ can
-    // fire when the PLIC pin is first unmasked while runtime HID transfer
-    // completions do not raise the PLIC line; relying on one-way IRQ probing or
-    // per-CPU one-shot timers across task migrations can strand HID input.
-    timer::register_callback_on_cpu(move || {
-        if let Some(waker) = poll_waker.upgrade() {
-            waker.wake_up();
-        }
-    });
 
     ostd::info!("USB HID interrupt-driven loop started (250 Hz timer fallback active)");
 
