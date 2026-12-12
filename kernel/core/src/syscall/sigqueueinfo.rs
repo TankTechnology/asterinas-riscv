@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Queues a signal with a caller-supplied `siginfo` to the process `pid`.
-pub fn sys_rt_sigqueueinfo(
+pub(super) fn sys_rt_sigqueueinfo(
     pid: Pid,
     sig_num: i32,
     info_ptr: Vaddr,
@@ -38,7 +38,7 @@ pub fn sys_rt_sigqueueinfo(
 }
 
 /// Queues a signal with a caller-supplied `siginfo` to the thread `tid`.
-pub fn sys_rt_tgsigqueueinfo(
+pub(super) fn sys_rt_tgsigqueueinfo(
     tgid: Pid,
     tid: Tid,
     sig_num: i32,

@@ -5,7 +5,7 @@ use ostd::mm::VmIo;
 use super::{SyscallReturn, sched_getattr::access_sched_attr_with};
 use crate::{prelude::*, sched::SchedPolicy, thread::Tid, time::timespec_t};
 
-pub fn sys_sched_rr_get_interval(
+pub(super) fn sys_sched_rr_get_interval(
     tid: Tid,
     interval_addr: Vaddr,
     ctx: &Context,

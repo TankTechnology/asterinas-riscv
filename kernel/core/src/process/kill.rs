@@ -35,12 +35,17 @@ pub(crate) fn kill(pid: Pid, signal: Option<Box<dyn Signal>>, ctx: &Context) -> 
         return kill_process(ctx.process.as_ref(), Some(signal), ctx);
     }
 
-    // Slow path
-    let process = pid_table::pid_table_mut()
-        .get_process(pid)
-        .ok_or_else(|| errno!(ESRCH, "the target process does not exist"))?;
-
-    kill_process(&process, signal, ctx)
+    // Positive IDs can also name nonleaders. Check the selected task's
+    // credentials, then deliver to its thread group.
+    let thread = pid_table::pid_table_mut()
+        .get_thread(pid)
+        .ok_or_else(|| errno!(ESRCH, "the target thread does not exist"))?;
+    let target = thread.as_posix_thread().ok_or_else(|| errno!(ESRCH))?;
+    check_signal_perm(target, ctx, signal.as_ref().map(|s| s.num()))?;
+    if let Some(signal) = signal {
+        target.process().enqueue_signal(signal);
+    }
+    Ok(())
 }
 
 /// Sends a signal to all processes in a group, using the current process
