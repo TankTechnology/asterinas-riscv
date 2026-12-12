@@ -229,8 +229,8 @@ impl super::SubControl for CpuController {
                     return Err(Error::InvalidOperation);
                 }
 
-                // TODO: Enforce cgroup CPU weight for scheduling and remove this warning.
-                warn!(
+                // TODO: Enforce cgroup CPU weight for scheduling and remove this log.
+                debug!(
                     "`cpu.weight` is accepted but not enforced yet; weight = {}",
                     weight
                 );
@@ -287,8 +287,8 @@ impl super::SubControl for CpuController {
                     None
                 };
 
-                // TODO: Enforce CPU bandwidth throttling and remove this warning.
-                warn!(
+                // TODO: Enforce CPU bandwidth throttling and remove this log.
+                debug!(
                     "`cpu.max` is accepted but not enforced yet; quota = {}, period = {:?}",
                     quota_usec, period_usec
                 );
