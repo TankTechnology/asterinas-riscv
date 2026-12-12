@@ -48,6 +48,17 @@ pub(crate) trait SignalContext {
 
 /// Handles a pending signal for the current process.
 pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
+    loop {
+        handle_one_pending_signal(user_ctx, ctx);
+        // A default SIGCONT may precede a signal unblocked only by the
+        // temporary mask. Deliver it before restoring the original mask.
+        if ctx.thread_local.sig_mask_saved().get().is_none() || ctx.process.is_stopped() {
+            break;
+        }
+    }
+}
+
+fn handle_one_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     // FIXME: This function may handle or suppress only one signal per trap, delaying
     // other pending unmasked signals until the next trap. Consider a looped scan.
     //
@@ -235,8 +246,29 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                     do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
                 }
                 SigDefaultAction::Ign => {}
-                SigDefaultAction::Stop => ctx.process.stop(sig_num),
-                SigDefaultAction::Cont => ctx.process.resume(),
+                SigDefaultAction::Stop => {
+                    ctx.process.stop(sig_num);
+                    // An interrupted wait with a read-only or sticky timeout
+                    // will not reinstall its temporary mask by replaying.
+                    if syscall_restart.is_none()
+                        && !restart_wait
+                        && restart_no_handler.is_none()
+                        && user_ctx.syscall_ret() == -(Errno::EINTR as i32) as usize
+                        && let Some(saved) = restore_sig_mask.take()
+                    {
+                        ctx.thread_local
+                            .sig_mask_saved()
+                            .set(Some(saved.into_mask()));
+                    }
+                }
+                SigDefaultAction::Cont => {
+                    ctx.process.resume();
+                    if let Some(saved) = restore_sig_mask.take() {
+                        ctx.thread_local
+                            .sig_mask_saved()
+                            .set(Some(saved.into_mask()));
+                    }
+                }
             }
         }
     }
