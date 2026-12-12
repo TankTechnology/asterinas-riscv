@@ -415,7 +415,7 @@ impl FileLike for InotifyFile {
 
 /// Checks if the event type is mergeable.
 fn is_mergeable_event_type(event: u32) -> bool {
-    event & (FsEvents::MODIFY | FsEvents::ATTRIB | FsEvents::ACCESS).bits() != 0
+    event & (FsEvents::MODIFY | FsEvents::ATTRIB | FsEvents::ACCESS | FsEvents::MOVE_SELF).bits() != 0
 }
 
 /// Checks if two inotify events can be merged.
