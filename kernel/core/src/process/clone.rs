@@ -310,6 +310,10 @@ pub(crate) fn clone_child(
         let child_task = clone_child_task(ctx, parent_context, clone_args)?;
         let child_thread = child_task.as_thread().unwrap();
         {
+            child_thread.atomic_cpu_affinity().store(
+                &ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
             let child = child_thread.as_posix_thread().unwrap();
             child.perf_counters().inherit_from(
                 ctx.posix_thread.perf_counters(),
@@ -371,6 +375,10 @@ pub(crate) fn clone_child(
 
         {
             let thread = child_process.main_thread();
+            thread.atomic_cpu_affinity().store(
+                &ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
             let child = thread.as_posix_thread().unwrap();
             child.perf_counters().inherit_from(
                 ctx.posix_thread.perf_counters(),

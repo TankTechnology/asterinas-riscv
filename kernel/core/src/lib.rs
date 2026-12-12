@@ -63,6 +63,7 @@ pub mod security;
 mod syscall;
 mod thread;
 mod time;
+mod trace;
 pub mod util;
 // TODO: Add vDSO support for LoongArch.
 #[cfg(not(target_arch = "loongarch64"))]

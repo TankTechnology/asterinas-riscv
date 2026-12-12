@@ -46,6 +46,7 @@ mod cmdline;
 mod cpuinfo;
 mod drm_scanout;
 mod filesystems;
+mod kallsyms;
 mod loadavg;
 mod meminfo;
 mod mounts;
@@ -164,6 +165,11 @@ impl RootDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "kallsyms",
+            InodeType::File,
+            kallsyms::KallsymsFileOps::new_inode,
+        ),
         ("sysvipc", InodeType::Dir, sysvipc::SysvipcDirOps::new_inode),
         (
             "asterinas_drm_scanout",
