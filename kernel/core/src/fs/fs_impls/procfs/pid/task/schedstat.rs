@@ -10,12 +10,14 @@ use alloc::format;
 
 use super::TidDirOps;
 use crate::{
+    events::IoEvents,
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags, mkmod},
-        procfs::template::{ProcFile, ProcFileOps},
-        vfs::inode::Inode,
+        procfs::template::{ProcFile, ProcFileOpsByHandle},
+        vfs::inode::{FileOps, Inode},
     },
     prelude::*,
+    process::signal::{PollHandle, Pollable},
     thread::Thread,
 };
 
@@ -29,13 +31,34 @@ impl SchedstatFileOps {
     }
 }
 
-impl ProcFileOps for SchedstatFileOps {
+impl ProcFileOpsByHandle for SchedstatFileOps {
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.0.thread()
     }
 
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
-        let Some((thread, _)) = self.0.thread_and_process() else {
+    fn open(
+        &self,
+        access_mode: AccessMode,
+        _status_flags: StatusFlags,
+    ) -> Result<Box<dyn PerOpenFileOps>> {
+        if access_mode.is_writable() {
+            return Err(errno!(EACCES, "schedstat is not writable"));
+        }
+        Ok(Box::new(SchedstatHandle {
+            dir: self.0.clone(),
+            record: Mutex::new(None),
+        }))
+    }
+}
+
+struct SchedstatHandle {
+    dir: TidDirOps,
+    record: Mutex<Option<Arc<str>>>,
+}
+
+impl SchedstatHandle {
+    fn snapshot(&self) -> Result<Arc<str>> {
+        let Some((thread, _)) = self.dir.thread_and_process() else {
             return Err(errno!(ESRCH, "the thread or the process does not exist"));
         };
 
@@ -53,19 +76,53 @@ impl ProcFileOps for SchedstatFileOps {
             snapshot.run_delay_ns,
             snapshot.dispatches,
         );
-        let mut reader = VmReader::from(&output.as_bytes()[offset.min(output.len())..]);
+        Ok(output.into())
+    }
+}
 
+impl Pollable for SchedstatHandle {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for SchedstatHandle {
+    fn read_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        // Keep partial reads and EOF on the same record even if a counter
+        // gains a digit. A new read from the beginning refreshes the sample.
+        let output = {
+            let mut record = self.record.lock();
+            if offset == 0 || record.is_none() {
+                *record = Some(self.snapshot()?);
+            }
+            record.as_ref().unwrap().clone()
+        };
+        let mut reader = VmReader::from(&output.as_bytes()[offset.min(output.len())..]);
         Ok(writer.write_fallible(&mut reader).map_err(|(err, _)| err)?)
     }
 
-    fn open(
+    fn write_at(
         &self,
-        access_mode: AccessMode,
+        _offset: usize,
+        _reader: &mut VmReader,
         _status_flags: StatusFlags,
-    ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
-        access_mode
-            .is_writable()
-            .then(|| Err(errno!(EACCES, "schedstat is not writable")))
+    ) -> Result<usize> {
+        Err(errno!(EACCES, "schedstat is not writable"))
+    }
+}
+
+impl PerOpenFileOps for SchedstatHandle {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
     }
 }
 
