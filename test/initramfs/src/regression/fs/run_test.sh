@@ -168,6 +168,7 @@ TEST_TMPDIR=/ext2 ./name_max/name_max
 ./procfs/mounts
 ./procfs/mountstats
 ./procfs/pid_mem
+./procfs/proc_status_sandbox
 ./procfs/proc_fd_open_fifo_after_setid
 ./procfs/proc_sys_kernel
 ./procfs/tid
