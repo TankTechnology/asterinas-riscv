@@ -21,7 +21,7 @@ use crate::{
         posix_thread::{ThreadName, thread_local::SuppUserContext},
         signal::{sig_mask::AtomicSigMask, sig_queues::SigQueues},
     },
-    sched::{Nice, SchedPolicy},
+    sched::{Nice, SchedAttr, SchedPolicy},
     thread::{Thread, Tid, task},
     time::{TimerManager, clocks::ProfClock},
     vm::vmar::VmarHandle,
@@ -44,7 +44,7 @@ pub(crate) struct PosixThreadBuilder {
     fs: Option<Arc<ThreadFsInfo>>,
     sig_mask: AtomicSigMask,
     sig_queues: SigQueues,
-    sched_policy: SchedPolicy,
+    scheduling: (SchedPolicy, Nice),
     supp_user_context: SuppUserContext,
     user_ns: Option<Arc<UserNamespace>>,
     ns_proxy: Option<Arc<NsProxy>>,
@@ -75,7 +75,7 @@ impl PosixThreadBuilder {
             fs: None,
             sig_mask: AtomicSigMask::new_empty(),
             sig_queues: SigQueues::new(),
-            sched_policy: SchedPolicy::Fair(Nice::default()),
+            scheduling: (SchedPolicy::default(), Nice::default()),
             supp_user_context: SuppUserContext::new(),
             user_ns: None,
             ns_proxy: None,
@@ -86,11 +86,8 @@ impl PosixThreadBuilder {
         }
     }
 
-    pub(crate) fn inherit_scheduling(mut self, parent: &crate::sched::SchedAttr) -> Self {
-        self.sched_policy = match parent.policy() {
-            policy @ (SchedPolicy::Fair(_) | SchedPolicy::Batch(_)) => policy,
-            _ => SchedPolicy::Fair(parent.nice()),
-        };
+    pub(crate) fn inherit_scheduling(mut self, parent: &SchedAttr) -> Self {
+        self.scheduling = parent.fork_child_policy();
         self
     }
 
@@ -191,7 +188,7 @@ impl PosixThreadBuilder {
             fs,
             sig_mask,
             sig_queues,
-            sched_policy,
+            scheduling: (policy, nice),
             supp_user_context,
             user_ns,
             ns_proxy,
@@ -251,7 +248,7 @@ impl PosixThreadBuilder {
                 weak_task.clone(),
                 posix_thread,
                 cpu_affinity,
-                sched_policy,
+                SchedAttr::new(policy, nice),
             ));
 
             let thread_local = ThreadLocal::new(

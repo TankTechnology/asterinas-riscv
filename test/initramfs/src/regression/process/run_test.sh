@@ -67,6 +67,8 @@ fi
 ./sched/sched_attr_getset
 ./sched/sched_param_getset
 ./sched/sched_param_idle
+./sched/sched_permissions
+./sched/sched_policy
 ./sched/sched_set_permission
 ./sched/setpriority_permission
 

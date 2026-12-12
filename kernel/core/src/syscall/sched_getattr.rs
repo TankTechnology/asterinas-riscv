@@ -48,6 +48,9 @@ const SCHED_ATTR_SIZE_VER1: u32 = 56;
 
 const_assert!(size_of::<LinuxSchedAttr>() == SCHED_ATTR_SIZE_VER1 as usize);
 
+pub(super) const SCHED_FLAG_RESET_ON_FORK: u64 = 1;
+pub(super) const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+
 impl TryFrom<SchedPolicy> for LinuxSchedAttr {
     type Error = Error;
 
@@ -175,8 +178,6 @@ pub(super) fn read_linux_sched_attr_from_user(
     // If `attr.size` is modified concurrently, we should use the original size.
     attr.size = user_size;
 
-    // TODO: Check whether `sched_flags` is valid.
-
     Ok(attr)
 }
 
@@ -239,10 +240,11 @@ pub(super) fn sys_sched_getattr(
         return Err(errno!(EINVAL, "invalid flags"));
     }
 
-    let policy = access_sched_attr_with(tid, ctx, |attr| Ok(attr.policy()))?;
-    let attr: LinuxSchedAttr = policy
-        .try_into()
-        .expect("all user-visible scheduling attributes should be valid");
+    let (policy, reset) = access_sched_attr_with(tid, ctx, |attr| Ok(attr.policy_and_reset()))?;
+    let mut attr = LinuxSchedAttr::try_from(policy)?;
+    if reset {
+        attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+    }
     write_linux_sched_attr_to_user(attr, addr, user_size, ctx)?;
 
     Ok(SyscallReturn::Return(0))

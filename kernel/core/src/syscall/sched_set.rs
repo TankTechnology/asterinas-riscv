@@ -16,6 +16,7 @@ use crate::{
 pub(super) fn update_sched_policy(
     tid: Tid,
     ctx: &Context,
+    reset_on_fork: Option<bool>,
     update_fn: impl FnOnce(SchedPolicy, i32) -> Result<SchedPolicy>,
 ) -> Result<()> {
     if tid.cast_signed() < 0 {
@@ -54,7 +55,7 @@ pub(super) fn update_sched_policy(
         .resource_limits()
         .get_rlimit(ResourceType::RLIMIT_NICE)
         .get_cur();
-    thread.sched_attr().update_policy(|old| {
+    thread.sched_attr().update_policy(|old, reset| {
         let saved_nice = i32::from(thread.sched_attr().nice().value().get());
         let new = update_fn(*old, saved_nice)?;
         let previous = LinuxSchedAttr::try_from(*old)?;
@@ -73,11 +74,15 @@ pub(super) fn update_sched_policy(
             }
             _ => true,
         };
-        if !capable && (!same_owner || !rt_allowed || !nice_allowed) {
+        let clearing_reset = *reset && reset_on_fork == Some(false);
+        if !capable && (!same_owner || !rt_allowed || !nice_allowed || clearing_reset) {
             return Err(errno!(
                 EPERM,
                 "changing scheduling parameters is not permitted"
             ));
+        }
+        if let Some(flag) = reset_on_fork {
+            *reset = flag;
         }
         *old = new;
         Ok(())

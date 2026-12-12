@@ -12,7 +12,7 @@ pub(super) fn sys_sched_setparam(tid: Tid, addr: Vaddr, ctx: &Context) -> Result
 
     let prio: i32 = ctx.user_space().read_val(addr)?;
 
-    update_sched_policy(tid, ctx, |mut policy, _| {
+    update_sched_policy(tid, ctx, None, |mut policy, _| {
         match &mut policy {
             SchedPolicy::RealTime { rt_prio, .. } => {
                 *rt_prio = static_to_rt(prio as u32)?;

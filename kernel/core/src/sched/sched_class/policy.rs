@@ -103,14 +103,24 @@ impl From<SchedPolicyKind> for u8 {
 #[derive(Debug)]
 pub(super) struct SchedPolicyState {
     kind: AtomicSchedPolicyKind,
-    policy: SpinLock<SchedPolicy>,
+    settings: SpinLock<PolicySettings>,
+}
+
+// A fork or permission check must see the reset flag and policy together.
+#[derive(Clone, Copy, Debug)]
+struct PolicySettings {
+    policy: SchedPolicy,
+    reset_on_fork: bool,
 }
 
 impl SchedPolicyState {
     pub(crate) fn new(policy: SchedPolicy) -> Self {
         Self {
             kind: AtomicSchedPolicyKind::new(policy.kind()),
-            policy: SpinLock::new(policy),
+            settings: SpinLock::new(PolicySettings {
+                policy,
+                reset_on_fork: false,
+            }),
         }
     }
 
@@ -118,18 +128,22 @@ impl SchedPolicyState {
         self.kind.load(Relaxed)
     }
 
-    pub(crate) fn get(&self) -> SchedPolicy {
-        *self.policy.disable_irq().lock()
+    pub(super) fn read<R>(&self, f: impl FnOnce(SchedPolicy, bool) -> R) -> R {
+        let settings = self.settings.disable_irq().lock();
+        f(settings.policy, settings.reset_on_fork)
     }
 
     pub(crate) fn update<E>(
         &self,
-        change: impl FnOnce(&mut SchedPolicy) -> Result<(), E>,
+        change: impl FnOnce(&mut SchedPolicy, &mut bool) -> Result<(), E>,
         update: impl FnOnce(SchedPolicy),
     ) -> Result<(), E> {
-        let mut this = self.policy.disable_irq().lock();
-        let mut policy = *this;
-        change(&mut policy)?;
+        let mut this = self.settings.disable_irq().lock();
+        let PolicySettings {
+            mut policy,
+            mut reset_on_fork,
+        } = *this;
+        change(&mut policy, &mut reset_on_fork)?;
 
         // Keep the old base slice factor if the new policy doesn't specify one.
         if let (
@@ -144,14 +158,17 @@ impl SchedPolicyState {
                 rt_policy: RealTimePolicy::RoundRobin { base_slice_factor },
                 ..
             },
-        ) = (*this, &mut policy)
+        ) = (this.policy, &mut policy)
         {
             *base_slice_factor = slot.or(*base_slice_factor);
         }
 
         update(policy);
         self.kind.store(policy.kind(), Relaxed);
-        *this = policy;
+        *this = PolicySettings {
+            policy,
+            reset_on_fork,
+        };
         Ok(())
     }
 }

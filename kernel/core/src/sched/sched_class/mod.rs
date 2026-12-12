@@ -155,12 +155,12 @@ pub(crate) struct SchedAttr {
 
 impl SchedAttr {
     /// Constructs a new `SchedAttr` with the given scheduling policy.
-    pub(crate) fn new(policy: SchedPolicy) -> Self {
+    pub(crate) fn new(policy: SchedPolicy, saved_nice: Nice) -> Self {
         Self {
             policy: SchedPolicyState::new(policy),
             nice: crate::sched::AtomicNice::new(match policy {
                 SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => nice,
-                _ => Nice::default(),
+                _ => saved_nice,
             }),
             sched_info: sched_info::SchedInfo::new(),
             last_cpu: AtomicCpuId::default(),
@@ -180,7 +180,34 @@ impl SchedAttr {
 
     /// Retrieves the current scheduling policy of the thread.
     pub(crate) fn policy(&self) -> SchedPolicy {
-        self.policy.get()
+        self.policy.read(|policy, _| policy)
+    }
+
+    pub(crate) fn policy_and_reset(&self) -> (SchedPolicy, bool) {
+        self.policy.read(|policy, reset| (policy, reset))
+    }
+
+    /// Snapshot the policy and saved nice value before publishing a new task.
+    /// The reset flag itself is never passed on to the child.
+    pub(crate) fn fork_child_policy(&self) -> (SchedPolicy, Nice) {
+        self.policy.read(|policy, reset| {
+            let nice = self.nice();
+            if !reset {
+                return (policy, nice);
+            }
+            match policy {
+                SchedPolicy::RealTime { .. } => (SchedPolicy::default(), Nice::default()),
+                SchedPolicy::Fair(_) => {
+                    let nice = nice.max(Nice::default());
+                    (SchedPolicy::Fair(nice), nice)
+                }
+                SchedPolicy::Batch(_) => {
+                    let nice = nice.max(Nice::default());
+                    (SchedPolicy::Batch(nice), nice)
+                }
+                _ => (policy, nice),
+            }
+        })
     }
 
     fn policy_kind(&self) -> SchedPolicyKind {
@@ -197,7 +224,7 @@ impl SchedAttr {
         nice: Nice,
         check: impl FnOnce(Nice) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.update_policy(|policy| {
+        self.update_policy(|policy, _| {
             check(self.nice())?;
             if let SchedPolicy::Fair(current) | SchedPolicy::Batch(current) = policy {
                 *current = nice;
@@ -211,7 +238,7 @@ impl SchedAttr {
     /// Check against the current policy and publish only a successful update.
     pub(crate) fn update_policy<E>(
         &self,
-        change: impl FnOnce(&mut SchedPolicy) -> Result<(), E>,
+        change: impl FnOnce(&mut SchedPolicy, &mut bool) -> Result<(), E>,
     ) -> Result<(), E> {
         self.policy.update(change, |policy| match policy {
             SchedPolicy::RealTime { rt_prio, rt_policy } => {
