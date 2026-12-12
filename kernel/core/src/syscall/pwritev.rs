@@ -149,6 +149,16 @@ fn do_sys_writev(
 
     let user_space = ctx.user_space();
     let mut reader_array = VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    if !reader_array.readers_mut().is_empty()
+        && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
+    {
+        let len = pipe.write(&mut reader_array, inode.status_flags())?;
+        if len > 0 {
+            fs::vfs::notify::on_modify(&file);
+        }
+        return Ok(len);
+    }
     for reader in reader_array.readers_mut() {
         debug_assert!(reader.has_remain());
 

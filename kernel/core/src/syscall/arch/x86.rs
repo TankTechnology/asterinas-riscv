@@ -166,6 +166,7 @@ use super::{
     statx::sys_statx,
     symlink::{sys_symlink, sys_symlinkat},
     sync::{sys_sync, sys_syncfs},
+    sync_file_range::sys_sync_file_range,
     sysinfo::sys_sysinfo,
     syslog::sys_syslog,
     tgkill::{sys_tgkill, sys_tkill},
@@ -175,6 +176,7 @@ use super::{
     timerfd_create::sys_timerfd_create,
     timerfd_gettime::sys_timerfd_gettime,
     timerfd_settime::sys_timerfd_settime,
+    times::sys_times,
     truncate::{sys_ftruncate, sys_truncate},
     umask::sys_umask,
     umount::sys_umount,
@@ -279,6 +281,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_GETRLIMIT = 97         => sys_getrlimit(args[..2]);
     SYS_GETRUSAGE = 98         => sys_getrusage(args[..2]);
     SYS_SYSINFO = 99           => sys_sysinfo(args[..1]);
+    SYS_TIMES = 100            => sys_times(args[..1]);
     SYS_PTRACE = 101           => sys_ptrace(args[..4]);
     SYS_GETUID = 102           => sys_getuid(args[..0]);
     SYS_SYSLOG = 103           => sys_syslog(args[..3]);
@@ -390,6 +393,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_PPOLL = 271            => sys_ppoll(args[..5]);
     SYS_UNSHARE = 272          => sys_unshare(args[..1]);
     SYS_SET_ROBUST_LIST = 273  => sys_set_robust_list(args[..2]);
+    SYS_SYNC_FILE_RANGE = 277  => sys_sync_file_range(args[..4]);
     SYS_UTIMENSAT = 280        => sys_utimensat(args[..4]);
     SYS_EPOLL_PWAIT = 281      => sys_epoll_pwait(args[..6]);
     SYS_SIGNALFD = 282         => sys_signalfd(args[..3]);

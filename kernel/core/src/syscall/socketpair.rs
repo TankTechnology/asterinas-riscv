@@ -22,8 +22,29 @@ pub(super) fn sys_socketpair(
 ) -> Result<SyscallReturn> {
     let domain = CSocketAddrFamily::try_from(domain)?;
     let sock_type = SockType::try_from(type_ & SOCK_TYPE_MASK)?;
-    let sock_flags = SockFlags::from_bits_truncate(type_ & !SOCK_TYPE_MASK);
-    let protocol = Protocol::try_from(protocol)?;
+    let sock_flags = SockFlags::from_bits(type_ & !SOCK_TYPE_MASK)
+        .ok_or_else(|| errno!(EINVAL, "unknown socket flags"))?;
+    if matches!(
+        domain,
+        CSocketAddrFamily::AF_INET | CSocketAddrFamily::AF_INET6
+    ) {
+        let valid_protocol = match sock_type {
+            SockType::SOCK_STREAM => protocol == 0 || protocol == Protocol::IPPROTO_TCP as i32,
+            SockType::SOCK_DGRAM => protocol == 0 || protocol == Protocol::IPPROTO_UDP as i32,
+            _ => false,
+        };
+        return Err(if valid_protocol {
+            errno!(EOPNOTSUPP, "IP sockets do not support socketpair")
+        } else {
+            errno!(EPROTONOSUPPORT, "unsupported IP protocol")
+        });
+    }
+    if domain != CSocketAddrFamily::AF_UNIX {
+        return Err(errno!(EAFNOSUPPORT, "socketpair family is not supported"));
+    }
+    if protocol != 0 {
+        return Err(errno!(EPROTONOSUPPORT, "unsupported UNIX protocol"));
+    }
     debug!(
         "domain = {:?}, sock_type = {:?}, sock_flags = {:?}, protocol = {:?}",
         domain, sock_type, sock_flags, protocol
@@ -49,7 +70,7 @@ pub(super) fn sys_socketpair(
         }
         _ => {
             return Err(errno!(
-                EAFNOSUPPORT,
+                ESOCKTNOSUPPORT,
                 "creating a socket pair for this family is not supported"
             ));
         }

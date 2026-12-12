@@ -185,6 +185,7 @@ macro_rules! import_generic_syscall_entries {
             statx::sys_statx,
             symlink::sys_symlinkat,
             sync::{sys_sync, sys_syncfs},
+            sync_file_range::sys_sync_file_range,
             sysinfo::sys_sysinfo,
             syslog::sys_syslog,
             tgkill::{sys_tgkill, sys_tkill},
@@ -193,6 +194,7 @@ macro_rules! import_generic_syscall_entries {
             timerfd_create::sys_timerfd_create,
             timerfd_gettime::sys_timerfd_gettime,
             timerfd_settime::sys_timerfd_settime,
+            times::sys_times,
             truncate::{sys_ftruncate, sys_truncate},
             umask::sys_umask,
             umount::sys_umount,
@@ -305,6 +307,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_SYNC = 81                    => sys_sync(args[..0]);
             SYS_FSYNC = 82                   => sys_fsync(args[..1]);
             SYS_FDATASYNC = 83               => sys_fdatasync(args[..1]);
+            SYS_SYNC_FILE_RANGE = 84         => sys_sync_file_range(args[..4]);
             SYS_TIMERFD_CREATE = 85          => sys_timerfd_create(args[..2]);
             SYS_TIMERFD_SETTIME = 86         => sys_timerfd_settime(args[..4]);
             SYS_TIMERFD_GETTIME = 87         => sys_timerfd_gettime(args[..2]);
@@ -365,6 +368,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_GETRESGID = 150              => sys_getresgid(args[..3]);
             SYS_SETFSUID = 151               => sys_setfsuid(args[..1]);
             SYS_SETFSGID = 152               => sys_setfsgid(args[..1]);
+            SYS_TIMES = 153                  => sys_times(args[..1]);
             SYS_SETPGID = 154                => sys_setpgid(args[..2]);
             SYS_GETPGID = 155                => sys_getpgid(args[..1]);
             SYS_GETSID = 156                 => sys_getsid(args[..1]);

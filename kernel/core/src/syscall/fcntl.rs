@@ -6,9 +6,10 @@ use super::SyscallReturn;
 use crate::{
     fs::{
         file::{
-            FileLike, StatusFlags, StatusFlagsUpdate,
+            FileLike, InodeHandle, StatusFlags, StatusFlagsUpdate,
             file_table::{FdFlags, FileDesc, FileTable, RawFileDesc, WithFileTable, get_file_fast},
         },
+        pipe::PipeHandle,
         ramfs::memfd::{FileSeals, MemfdInodeHandle},
         vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockType},
     },
@@ -37,9 +38,33 @@ pub(super) fn sys_fcntl(
         FcntlCmd::F_SETLKW => handle_setlk(fd, arg, false, ctx),
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
+        FcntlCmd::F_GETPIPE_SZ => handle_pipe_size(fd, None, ctx),
+        FcntlCmd::F_SETPIPE_SZ => handle_pipe_size(fd, Some(arg as u32 as usize), ctx),
         FcntlCmd::F_ADD_SEALS => handle_addseal(fd, arg, ctx),
         FcntlCmd::F_GET_SEALS => handle_getseal(fd, ctx),
     }
+}
+
+fn handle_pipe_size(
+    fd: FileDesc,
+    requested: Option<usize>,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let file = {
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut file_table, fd).into_owned()
+    };
+    let pipe = file
+        .downcast_ref::<InodeHandle>()
+        .ok_or_else(|| errno!(EBADF, "the file is not a pipe"))?
+        .downcast_open_file::<PipeHandle>()?
+        .ok_or_else(|| errno!(EBADF, "the file is not a pipe"))?;
+    let capacity = if let Some(requested) = requested {
+        pipe.resize_buffer(requested, ctx)?
+    } else {
+        pipe.buffer_capacity()
+    };
+    Ok(SyscallReturn::Return(capacity as _))
 }
 
 fn handle_dupfd(fd: FileDesc, arg: u64, flags: FdFlags, ctx: &Context) -> Result<SyscallReturn> {
@@ -244,6 +269,8 @@ enum FcntlCmd {
     F_SETOWN = 8,
     F_GETOWN = 9,
     F_DUPFD_CLOEXEC = 1030,
+    F_SETPIPE_SZ = 1031,
+    F_GETPIPE_SZ = 1032,
     F_ADD_SEALS = 1033,
     F_GET_SEALS = 1034,
 }
