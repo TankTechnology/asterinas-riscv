@@ -25,6 +25,9 @@ pub(super) fn exit_process(current_process: &Process) {
     // parent when they receive the signal.
     let children = move_children_to_reaper_process(current_process);
     send_parent_death_signal(&children);
+    for child in children.values() {
+        super::wait::recheck_zombie(child);
+    }
     drop(children);
 
     // Mark the current process as a zombie. After this point, it may be reaped concurrently and
@@ -33,16 +36,17 @@ pub(super) fn exit_process(current_process: &Process) {
     //
     // This must happen after `move_children_to_reaper_process`. See the comments in
     // `find_reaper_process` for details.
-    current_process.status().set_zombie();
+    {
+        let mut membership = CgroupMembership::write_lock();
+        membership.move_process_to_root(current_process);
+    }
+    let parent = super::wait::publish_child_exit(current_process);
 
     current_process.pidfile_pollee.notify(IoEvents::IN);
 
-    send_child_death_signal(current_process);
-
-    // Remove the process from the cgroup.
-    let mut cgroup_guard = CgroupMembership::write_lock();
-    cgroup_guard.move_process_to_root(current_process);
-    drop(cgroup_guard);
+    if let Some(parent) = parent {
+        send_child_death_signal(current_process, &parent);
+    }
 }
 
 /// Drops a value after releasing the lock or borrow guard.
@@ -175,11 +179,7 @@ fn send_parent_death_signal(children: &BTreeMap<Pid, Arc<Process>>) {
 }
 
 /// Sends a child-death signal to the parent.
-fn send_child_death_signal(current_process: &Process) {
-    let Some(parent) = current_process.parent().lock().process().upgrade() else {
-        return;
-    };
-
+fn send_child_death_signal(current_process: &Process, parent: &Process) {
     if let Some(signal) = current_process.exit_signal().map(KernelSignal::new) {
         parent.enqueue_signal(Box::new(signal));
     };

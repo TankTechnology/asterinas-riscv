@@ -6,12 +6,10 @@ use crate::{fs::file::file_table::FileTable, prelude::*, process::CloneFlags};
 pub(crate) trait ContextUnshareAdminApi {
     /// Unshares the file table.
     fn unshare_files(&self);
-    /// Unshares filesystem attributes.
-    fn unshare_fs(&self);
     /// Unshares System V semaphore.
     fn unshare_sysvsem(&self);
     /// Creates and enters new namespaces as specified by the `flags` argument.
-    fn unshare_namespaces(&self, flags: CloneFlags) -> Result<()>;
+    fn unshare_fs_and_namespaces(&self, flags: CloneFlags) -> Result<()>;
 }
 
 impl ContextUnshareAdminApi for Context<'_> {
@@ -25,18 +23,11 @@ impl ContextUnshareAdminApi for Context<'_> {
         *thread_local_file_table = new_file_table;
     }
 
-    fn unshare_fs(&self) {
-        let mut fs_ref = self.thread_local.borrow_fs_mut();
-        let new_fs = fs_ref.as_ref().clone();
-        *fs_ref = Arc::new(new_fs);
-        self.posix_thread.set_fs(fs_ref.clone());
-    }
-
     fn unshare_sysvsem(&self) {
         self.posix_thread.sem_undo().detach(self.process.pid());
     }
 
-    fn unshare_namespaces(&self, flags: CloneFlags) -> Result<()> {
+    fn unshare_fs_and_namespaces(&self, flags: CloneFlags) -> Result<()> {
         if flags.contains(CloneFlags::CLONE_NEWUSER) {
             return Err(errno!(
                 EINVAL,
@@ -56,12 +47,17 @@ impl ContextUnshareAdminApi for Context<'_> {
             flags,
         )?;
 
-        if flags.contains(CloneFlags::CLONE_NEWNS) {
-            self.thread_local
-                .borrow_fs()
-                .resolver()
-                .write()
-                .switch_to_mnt_ns(new_ns_proxy.mnt_ns())?;
+        if flags.contains(CloneFlags::CLONE_FS) {
+            let mut fs = self.thread_local.borrow_fs_mut();
+            let new_fs = Arc::new(fs.as_ref().clone());
+            if flags.contains(CloneFlags::CLONE_NEWNS) {
+                new_fs
+                    .resolver()
+                    .write()
+                    .switch_to_mnt_ns(new_ns_proxy.mnt_ns())?;
+            }
+            self.posix_thread.set_fs(new_fs.clone());
+            *fs = new_fs;
         }
 
         *pthread_ns_proxy = Some(new_ns_proxy.clone());

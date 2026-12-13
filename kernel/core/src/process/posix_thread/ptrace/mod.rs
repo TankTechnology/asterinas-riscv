@@ -343,6 +343,7 @@ impl PosixThread {
         };
 
         let mut tracees_to_kill = Vec::new();
+        let mut detached = Vec::new();
 
         // Lock order: tracer.tracees -> tracee.tracee_status
         let tracees = tracees.lock();
@@ -354,12 +355,20 @@ impl PosixThread {
                     needs_kill = true;
                 }
             });
+            if let Some(process) = tracee.weak_process().upgrade() {
+                detached.push(process);
+            }
             if needs_kill {
                 tracees_to_kill.push(tracee_thread.clone());
             }
         }
 
         drop(tracees);
+
+        // Never acquire the parent children lock under the tracees lock.
+        for process in detached {
+            crate::process::wait::recheck_zombie(&process);
+        }
 
         for tracee in tracees_to_kill {
             let tracee = tracee.as_posix_thread().unwrap();

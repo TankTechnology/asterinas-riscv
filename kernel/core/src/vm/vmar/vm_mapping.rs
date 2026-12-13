@@ -214,6 +214,10 @@ impl VmMapping {
         self.map_mode.is_shared()
     }
 
+    pub(crate) fn is_private_anonymous(&self) -> bool {
+        matches!(&self.mapped_mem, MappedMemory::Anonymous) && !self.map_mode.is_shared()
+    }
+
     /// Returns a reference to the VMO if this mapping is VMO-backed.
     pub(super) fn vmo(&self) -> Option<&MappedVmo> {
         match &self.mapped_mem {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use int_to_c_enum::TryFromInt;
-use ostd::mm::{PAGE_SIZE, VmIo};
+use ostd::mm::VmIo;
 
 use super::SyscallReturn;
 use crate::{prelude::*, process::WaitStatus, time::timeval_t};
@@ -107,7 +107,7 @@ pub(super) struct rusage_t {
     pub ru_msgrcv: u64,
     /// signals received
     pub ru_nsignals: u64,
-    /// voluntary ctx usage
+    /// voluntary context switches
     pub ru_nvcsw: u64,
     /// involuntary
     pub ru_nivcsw: u64,

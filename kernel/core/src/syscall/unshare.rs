@@ -14,17 +14,13 @@ pub(super) fn sys_unshare(unshare_flags: u32, ctx: &Context) -> Result<SyscallRe
     apply_implied_flags(&mut flags);
     check_flags(flags, ctx)?;
 
+    // Do not detach shared state before the fallible namespace work succeeds.
+    if flags.intersects(CloneFlags::CLONE_FS | CloneFlags::CLONE_NS_FLAGS) {
+        ctx.unshare_fs_and_namespaces(flags)?;
+    }
+
     if flags.contains(CloneFlags::CLONE_FILES) {
         ctx.unshare_files();
-    }
-
-    if flags.contains(CloneFlags::CLONE_FS) {
-        ctx.unshare_fs();
-    }
-
-    let ns_flags = flags.intersection(CloneFlags::CLONE_NS_FLAGS);
-    if !ns_flags.is_empty() {
-        ctx.unshare_namespaces(ns_flags)?;
     }
 
     if flags.contains(CloneFlags::CLONE_SYSVSEM) {

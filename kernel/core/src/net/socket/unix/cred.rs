@@ -8,6 +8,7 @@ use crate::{
     process::{Credentials, Gid, Pid, Uid, posix_thread::AsPosixThread},
 };
 
+/// A peer snapshot at connection time, independent of subsequent credential changes.
 pub(super) struct SocketCred<R = ReadOp> {
     pid: Pid,
     cred: Credentials<R>,
@@ -18,7 +19,10 @@ impl SocketCred<ReadOp> {
         let pid = current!().pid();
         let cred = current_thread!().as_posix_thread().unwrap().credentials();
 
-        Self { pid, cred }
+        Self {
+            pid,
+            cred: Credentials::new_from(&cred),
+        }
     }
 }
 
@@ -30,7 +34,10 @@ impl SocketCred<ReadDupOp> {
             .unwrap()
             .credentials_dup();
 
-        Self { pid, cred }
+        Self {
+            pid,
+            cred: Credentials::new_from(&cred),
+        }
     }
 }
 
@@ -42,16 +49,6 @@ impl<R: TRights> SocketCred<R> {
             pid: self.pid,
             uid: self.cred.euid(),
             gid: self.cred.egid(),
-        }
-    }
-
-    /// Converts to a [`CUserCred`] with the PID and the _real_ UID/GID.
-    #[require(R > Read)]
-    pub(super) fn to_real_c_cred(&self) -> CUserCred {
-        CUserCred {
-            pid: self.pid,
-            uid: self.cred.ruid(),
-            gid: self.cred.rgid(),
         }
     }
 
@@ -90,6 +87,16 @@ pub(crate) struct CUserCred {
 }
 
 impl CUserCred {
+    /// Snapshot only the fields delivered by SCM_CREDENTIALS at send time.
+    pub(super) fn current_real() -> Self {
+        let cred = current_thread!().as_posix_thread().unwrap().credentials();
+        Self {
+            pid: current!().pid(),
+            uid: cred.ruid(),
+            gid: cred.rgid(),
+        }
+    }
+
     pub(in crate::net) const fn new_invalid() -> Self {
         Self {
             pid: 0,

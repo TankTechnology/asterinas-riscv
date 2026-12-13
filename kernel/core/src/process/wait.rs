@@ -286,17 +286,18 @@ fn cleanup_exited_tracee(
     let tracee_parent = process.parent().lock().process().clone();
     let is_our_child = core::ptr::eq(Weak::as_ptr(&tracee_parent), Arc::as_ptr(&ctx.process));
     if !is_our_child {
-        if let Some(parent) = tracee_parent.upgrade() {
-            parent.children_wait_queue().wake_all();
-        }
+        recheck_zombie(process);
         return;
     }
 
-    reap_zombie_child(
-        process.pid(),
-        ctx.process.children().lock().as_mut().unwrap(),
-        ctx.process.reaped_children_stats(),
-    );
+    let mut children = ctx.process.children().lock();
+    if let Some(children) = children.as_mut()
+        && children
+            .get(&process.pid())
+            .is_some_and(|child| Arc::ptr_eq(child, process))
+    {
+        reap_zombie_child(process.pid(), children, ctx.process.reaped_children_stats());
+    }
 }
 
 /// Checks children for zombie or stopped/continued events.
@@ -370,11 +371,28 @@ fn reap_zombie_child(
     children_lock: &mut BTreeMap<Pid, Arc<Process>>,
     reaped_children_stats: &Mutex<ReapedChildrenStats>,
 ) -> ExitCode {
+    let child_process = unlink_zombie_child(child_pid, children_lock);
+    let usage = family_usage_counts(&child_process);
+    let peak = family_peak_rss_pages(&child_process);
+    let (mut user_time, mut kernel_time) = child_process.reaped_children_stats().lock().get();
+    user_time += child_process.prof_clock().user_clock().read_time();
+    kernel_time += child_process.prof_clock().kernel_clock().read_time();
+    reaped_children_stats
+        .lock()
+        .add(user_time, kernel_time, usage, peak);
+
+    child_process.status().exit_code()
+}
+
+/// Removes a zombie from the process tree. Only an explicit wait charges its
+/// statistics to the parent.
+fn unlink_zombie_child(
+    child_pid: Pid,
+    children_lock: &mut BTreeMap<Pid, Arc<Process>>,
+) -> Arc<Process> {
     let child_process = children_lock.remove(&child_pid).unwrap();
     assert!(child_process.status().is_zombie());
 
-    let usage = family_usage_counts(&child_process);
-    let peak = family_peak_rss_pages(&child_process);
     let mut pid_table = pid_table::pid_table_mut();
 
     // Lock order: children of process -> PID table -> tasks of process
@@ -397,12 +415,68 @@ fn reap_zombie_child(
     let mut child_group_mut = child_process.process_group.lock();
     child_process.clear_old_group_and_session(&mut child_group_mut, &mut pid_table);
 
-    let (mut user_time, mut kernel_time) = child_process.reaped_children_stats().lock().get();
-    user_time += child_process.prof_clock().user_clock().read_time();
-    kernel_time += child_process.prof_clock().kernel_clock().read_time();
-    reaped_children_stats
-        .lock()
-        .add(user_time, kernel_time, usage, peak);
+    drop(child_group_mut);
+    drop(pid_table);
+    child_process
+}
 
-    child_process.status().exit_code()
+/// Publishes the zombie and decides whether it is waitable under the same
+/// children lock used by wait and reparenting.
+pub(super) fn publish_child_exit(child: &Process) -> Option<Arc<Process>> {
+    let parent = with_parent_children(child, |parent, children| {
+        child.status().set_zombie();
+        auto_reap_if_requested(parent, child, children);
+    });
+    if parent.is_none() {
+        child.status().set_zombie();
+    }
+    parent
+}
+
+/// A zombie can become eligible for automatic reaping when adopted or detached.
+pub(in crate::process) fn recheck_zombie(child: &Process) {
+    if child.status().is_zombie()
+        && let Some(parent) = with_parent_children(child, |parent, children| {
+            auto_reap_if_requested(parent, child, children);
+        })
+    {
+        parent.children_wait_queue().wake_all();
+    }
+}
+
+fn with_parent_children(
+    child: &Process,
+    act: impl FnOnce(&Process, &mut BTreeMap<Pid, Arc<Process>>),
+) -> Option<Arc<Process>> {
+    loop {
+        let parent = child.parent().lock().process().upgrade()?;
+        let mut children = parent.children().lock();
+        if let Some(children) = children.as_mut()
+            && children
+                .get(&child.pid())
+                .is_some_and(|member| core::ptr::eq(Arc::as_ptr(member), child))
+        {
+            act(&parent, children);
+            return Some(parent.clone());
+        }
+        // Reparenting changes both the map and the child's parent while holding
+        // the map lock. A child absent from its current parent's map was reaped.
+        if Weak::ptr_eq(child.parent().lock().process(), &Arc::downgrade(&parent)) {
+            return None;
+        }
+    }
+}
+
+fn auto_reap_if_requested(
+    parent: &Process,
+    child: &Process,
+    children: &mut BTreeMap<Pid, Arc<Process>>,
+) {
+    if child.exit_signal() != Some(SIGCHLD) {
+        return;
+    }
+    let action = parent.sig_dispositions().lock().lock().get(SIGCHLD);
+    if action.auto_reaps_children() && !child.main_thread().as_posix_thread().unwrap().is_traced() {
+        unlink_zombie_child(child.pid(), children);
+    }
 }

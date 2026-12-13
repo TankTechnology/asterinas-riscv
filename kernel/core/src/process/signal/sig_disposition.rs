@@ -49,7 +49,7 @@ impl SigDispositions {
 
     pub(crate) fn set_default(&mut self, num: SigNum) {
         let idx = Self::num_to_idx(num);
-        self.map[idx] = SigAction::Dfl;
+        self.map[idx] = SigAction::default();
     }
 
     /// man 7 signal:
@@ -59,7 +59,7 @@ impl SigDispositions {
     pub(crate) fn inherit(&mut self) {
         for sigaction in &mut self.map {
             if let SigAction::User { .. } = sigaction {
-                *sigaction = SigAction::Dfl;
+                *sigaction = SigAction::default();
             }
         }
     }

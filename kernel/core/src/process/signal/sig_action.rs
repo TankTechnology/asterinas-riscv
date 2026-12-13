@@ -10,13 +10,20 @@ use super::{
 };
 use crate::prelude::*;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// A signal disposition, including metadata retained for default/ignored handlers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SigAction {
-    #[default]
-    Dfl, // Default action
-    Ign, // Ignore this signal
+    Dfl {
+        flags: SigActionFlags,
+        restorer_addr: usize,
+        mask: SigMask,
+    },
+    Ign {
+        flags: SigActionFlags,
+        restorer_addr: usize,
+        mask: SigMask,
+    },
     User {
-        // User-given handler
         handler_addr: usize,
         flags: SigActionFlags,
         restorer_addr: usize,
@@ -24,70 +31,87 @@ pub(crate) enum SigAction {
     },
 }
 
+impl Default for SigAction {
+    fn default() -> Self {
+        Self::from(sigaction_t::default())
+    }
+}
+
 impl From<sigaction_t> for SigAction {
     fn from(input: sigaction_t) -> Self {
+        let flags = SigActionFlags::from_bits_truncate(input.flags);
+        let mask = SigSet::from(input.mask);
+        let restorer_addr = input.restorer_ptr;
         match input.handler_ptr {
-            SIG_DFL => SigAction::Dfl,
-            SIG_IGN => SigAction::Ign,
-            _ => {
-                let flags = SigActionFlags::from_bits_truncate(input.flags);
-                let mask = SigSet::from(input.mask);
-                SigAction::User {
-                    handler_addr: input.handler_ptr,
-                    flags,
-                    restorer_addr: input.restorer_ptr,
-                    mask,
-                }
-            }
+            SIG_DFL => Self::Dfl {
+                flags,
+                restorer_addr,
+                mask,
+            },
+            SIG_IGN => Self::Ign {
+                flags,
+                restorer_addr,
+                mask,
+            },
+            handler_addr => Self::User {
+                handler_addr,
+                flags,
+                restorer_addr,
+                mask,
+            },
         }
     }
 }
 
 impl SigAction {
-    pub(crate) fn as_c_type(&self) -> sigaction_t {
+    /// An explicit SIGCHLD ignore or SA_NOCLDWAIT discards a child's exit status.
+    pub(crate) fn auto_reaps_children(&self) -> bool {
         match self {
-            SigAction::Dfl => sigaction_t {
-                handler_ptr: SIG_DFL,
-                flags: 0,
-                restorer_ptr: 0,
-                mask: 0,
-                ..Default::default()
-            },
-            SigAction::Ign => sigaction_t {
-                handler_ptr: SIG_IGN,
-                flags: 0,
-                restorer_ptr: 0,
-                mask: 0,
-                ..Default::default()
-            },
-            SigAction::User {
-                handler_addr,
-                flags,
-                restorer_addr,
-                mask,
-            } => sigaction_t {
-                handler_ptr: *handler_addr,
-                flags: flags.as_u32(),
-                restorer_ptr: *restorer_addr,
-                mask: (*mask).into(),
-                ..Default::default()
-            },
+            Self::Ign { .. } => true,
+            Self::Dfl { flags, .. } | Self::User { flags, .. } => {
+                flags.contains(SigActionFlags::SA_NOCLDWAIT)
+            }
         }
     }
 
-    /// Returns whether signals will be ignored.
-    ///
-    /// Signals will be ignored because either
-    ///  * the signal action is explicitly set to ignore the signals, or
-    ///  * the signal action is default and the default action is to ignore the signals.
+    pub(crate) fn as_c_type(&self) -> sigaction_t {
+        let handler_ptr = match self {
+            Self::Dfl { .. } => SIG_DFL,
+            Self::Ign { .. } => SIG_IGN,
+            Self::User { handler_addr, .. } => *handler_addr,
+        };
+        let (Self::Dfl {
+            flags,
+            restorer_addr,
+            mask,
+        }
+        | Self::Ign {
+            flags,
+            restorer_addr,
+            mask,
+        }
+        | Self::User {
+            flags,
+            restorer_addr,
+            mask,
+            ..
+        }) = self;
+        sigaction_t {
+            handler_ptr,
+            flags: flags.as_u32(),
+            restorer_ptr: *restorer_addr,
+            mask: (*mask).into(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn will_ignore(&self, signum: SigNum) -> bool {
         match self {
-            SigAction::Dfl => {
-                let default_action = SigDefaultAction::from_signum(signum);
-                matches!(default_action, SigDefaultAction::Ign)
+            Self::Dfl { .. } => {
+                matches!(SigDefaultAction::from_signum(signum), SigDefaultAction::Ign)
             }
-            SigAction::Ign => true,
-            SigAction::User { .. } => false,
+            Self::Ign { .. } => true,
+            Self::User { .. } => false,
         }
     }
 }
@@ -122,7 +146,7 @@ impl SigActionFlags {
     }
 
     pub(crate) fn contains_unsupported_flag(&self) -> bool {
-        self.intersects(SigActionFlags::SA_NOCLDSTOP | SigActionFlags::SA_NOCLDWAIT)
+        self.intersects(SigActionFlags::SA_NOCLDSTOP)
     }
 }
 

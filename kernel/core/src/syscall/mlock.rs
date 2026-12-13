@@ -91,7 +91,7 @@ pub(super) fn sys_munlockall(ctx: &Context) -> Result<SyscallReturn> {
 }
 
 fn checked_lock_range(addr: Vaddr, len: usize) -> Result<Option<core::ops::Range<Vaddr>>> {
-    if len == 0 {
+    if len == 0 && addr.is_multiple_of(PAGE_SIZE) {
         return Ok(None);
     }
 
@@ -107,7 +107,7 @@ fn checked_lock_range(addr: Vaddr, len: usize) -> Result<Option<core::ops::Range
         return Err(errno!(ENOMEM, "the mapping length overflows"));
     };
     let Some(end) = aligned_addr.checked_add(aligned_len) else {
-        return Err(errno!(ENOMEM, "the mapping range overflows"));
+        return Err(errno!(EINVAL, "the mapping range overflows"));
     };
     if end > VMAR_CAP_ADDR {
         return Err(errno!(ENOMEM, "the mapping range is not in userspace"));

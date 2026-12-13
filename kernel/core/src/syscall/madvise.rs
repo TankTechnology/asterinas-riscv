@@ -45,6 +45,16 @@ pub(super) fn sys_madvise(
                     "the range contains pages that are not mapped"
                 ));
             }
+            if behavior == MadviseBehavior::MADV_FREE
+                && query_guard
+                    .iter()
+                    .any(|mapping| !mapping.is_private_anonymous())
+            {
+                return Err(errno!(
+                    EINVAL,
+                    "MADV_FREE requires private anonymous memory"
+                ));
+            }
             // For `DUMMY_MADVISE`, doing nothing is correct, though it may not be efficient.
         }
         _ => return Err(errno!(EINVAL, "the madvise behavior is not supported yet")),
