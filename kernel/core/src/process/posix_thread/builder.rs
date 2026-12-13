@@ -227,6 +227,7 @@ impl PosixThreadBuilder {
                     sig_queues,
                     signalled_waker: SpinLock::new(None),
                     prof_clock,
+                    usage: Default::default(),
                     perf_counters: crate::perf::TaskCounters::new(),
                     virtual_timer_manager,
                     prof_timer_manager,

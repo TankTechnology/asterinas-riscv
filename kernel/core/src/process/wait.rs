@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{
-    ExitCode, Pid, Process,
+    ExitCode, Pid, Process, UsageCounts,
     process_filter::ProcessFilter,
     signal::{constants::SIGCHLD, with_sigmask_changed},
 };
@@ -121,8 +121,8 @@ pub(crate) enum WaitStatus {
     Zombie(Arc<Process>),
     Stop(Arc<Process>, SigNum),
     Continue(Arc<Process>),
-    TraceeExit(Arc<Thread>),
-    TraceeStop(Arc<Thread>, PtraceWaitStatus),
+    TraceeExit(Arc<Thread>, Arc<Process>),
+    TraceeStop(Arc<Thread>, Arc<Process>, PtraceWaitStatus),
 }
 
 impl WaitStatus {
@@ -152,12 +152,30 @@ impl WaitStatus {
         }
     }
 
+    pub(crate) fn peak_rss_pages(&self) -> usize {
+        match self {
+            Self::Zombie(process) | Self::Stop(process, _) | Self::Continue(process) => {
+                family_peak_rss_pages(process)
+            }
+            Self::TraceeExit(_, process) | Self::TraceeStop(_, process, _) => {
+                process.lock_vmar().peak_rss_pages()
+            }
+        }
+    }
+
+    pub(crate) fn usage_counts(&self) -> UsageCounts {
+        match self.source() {
+            WaitStatusSource::Process(process) => family_usage_counts(process),
+            WaitStatusSource::Thread(thread) => thread.usage.snapshot(),
+        }
+    }
+
     fn source(&self) -> WaitStatusSource<'_> {
         match self {
             WaitStatus::Zombie(process)
             | WaitStatus::Stop(process, _)
             | WaitStatus::Continue(process) => WaitStatusSource::Process(process.as_ref()),
-            WaitStatus::TraceeExit(thread) | WaitStatus::TraceeStop(thread, _) => {
+            WaitStatus::TraceeExit(thread, _) | WaitStatus::TraceeStop(thread, _, _) => {
                 WaitStatusSource::Thread(thread.as_posix_thread().unwrap())
             }
         }
@@ -236,12 +254,12 @@ fn try_wait_tracees(
             if !wait_options.contains(WaitOptions::WNOWAIT) {
                 cleanup_exited_tracee(&process, &thread, tracees, ctx);
             }
-            return WaitResult::Found(WaitStatus::TraceeExit(thread));
+            return WaitResult::Found(WaitStatus::TraceeExit(thread, process));
         }
 
         // Waiting for ptrace-stops does not require `WaitOptions::WSTOPPED`.
         if let Some(sig_num) = tracee.wait_ptrace_stopped(wait_options) {
-            return WaitResult::Found(WaitStatus::TraceeStop(thread.clone(), sig_num));
+            return WaitResult::Found(WaitStatus::TraceeStop(thread.clone(), process, sig_num));
         }
     }
 
@@ -335,6 +353,17 @@ fn try_wait_children(
     fallback_result
 }
 
+fn family_peak_rss_pages(process: &Process) -> usize {
+    let pages = process.lock_vmar().peak_rss_pages();
+    pages.max(process.reaped_children_stats().lock().max_rss_pages)
+}
+
+fn family_usage_counts(process: &Process) -> UsageCounts {
+    let mut counts = process.tasks().lock().usage_counts();
+    counts += process.reaped_children_stats().lock().usage;
+    counts
+}
+
 /// Free zombie child with `child_pid`, returns the exit code of child process.
 fn reap_zombie_child(
     child_pid: Pid,
@@ -344,6 +373,8 @@ fn reap_zombie_child(
     let child_process = children_lock.remove(&child_pid).unwrap();
     assert!(child_process.status().is_zombie());
 
+    let usage = family_usage_counts(&child_process);
+    let peak = family_peak_rss_pages(&child_process);
     let mut pid_table = pid_table::pid_table_mut();
 
     // Lock order: children of process -> PID table -> tasks of process
@@ -369,7 +400,9 @@ fn reap_zombie_child(
     let (mut user_time, mut kernel_time) = child_process.reaped_children_stats().lock().get();
     user_time += child_process.prof_clock().user_clock().read_time();
     kernel_time += child_process.prof_clock().kernel_clock().read_time();
-    reaped_children_stats.lock().add(user_time, kernel_time);
+    reaped_children_stats
+        .lock()
+        .add(user_time, kernel_time, usage, peak);
 
     child_process.status().exit_code()
 }

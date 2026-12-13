@@ -168,11 +168,13 @@ impl ProcFileOps for StatFileOps {
 
         // Placeholder: kernel flags are not exposed yet.
         let flags = 0;
-        // Placeholder: page-fault counters are not tracked per process/thread yet.
-        let min_flt = 0;
-        let cmin_flt = 0;
-        let maj_flt = 0;
-        let cmaj_flt = 0;
+        let usage = match self.mode {
+            StatMode::Process => process.tasks().lock().usage_counts(),
+            StatMode::Thread => posix_thread.usage.snapshot(),
+        };
+        let children = process.reaped_children_stats().lock().usage;
+        let (min_flt, maj_flt) = (usage.minor_faults, usage.major_faults);
+        let (cmin_flt, cmaj_flt) = (children.minor_faults, children.major_faults);
 
         let (utime, stime) = {
             let prof_clock = match self.mode {

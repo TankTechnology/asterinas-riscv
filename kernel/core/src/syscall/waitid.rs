@@ -22,10 +22,9 @@ pub(super) fn sys_waitid(
     upid: u64,
     infoq_addr: u64,
     options: u64,
-    _rusage_addr: u64,
+    rusage_addr: u64,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    // FIXME: what does rusage use for?
     let process_filter = ProcessFilter::from_which_and_id(which, upid as _, ctx)?;
     let wait_options =
         WaitOptions::from_bits(options as u32).ok_or_else(|| errno!(EINVAL, "invalid options"))?;
@@ -45,6 +44,11 @@ pub(super) fn sys_waitid(
     let Some(wait_status) = wait_status else {
         return Ok(SyscallReturn::Return(0));
     };
+
+    if rusage_addr != 0 {
+        let usage = super::getrusage::rusage_t::from_wait_status(&wait_status);
+        ctx.user_space().write_val(rusage_addr as usize, &usage)?;
+    }
 
     if infoq_addr != 0 {
         let siginfo = {
@@ -87,10 +91,10 @@ fn calculate_si_code_and_si_status(wait_status: &WaitStatus) -> (i32, i32) {
         }
         WaitStatus::Stop(_process, signum) => (CLD_STOPPED, signum.as_u8() as i32),
         WaitStatus::Continue(_) => (CLD_CONTINUED, SIGCONT.as_u8() as i32),
-        WaitStatus::TraceeExit(thread) => {
+        WaitStatus::TraceeExit(thread, _) => {
             let exit_code = thread.as_posix_thread().unwrap().exit_code();
             parse_exit_code(exit_code)
         }
-        WaitStatus::TraceeStop(_, status) => (CLD_TRAPPED, status.to_waitid_si_status()),
+        WaitStatus::TraceeStop(_, _, status) => (CLD_TRAPPED, status.to_waitid_si_status()),
     }
 }

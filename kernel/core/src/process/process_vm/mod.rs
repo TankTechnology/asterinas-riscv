@@ -179,6 +179,21 @@ impl ProcessVm {
     }
 }
 
+/// The active address space and the largest RSS of any earlier image of this process.
+pub(super) struct ProcessVmarState {
+    current: Option<Arc<Vmar>>,
+    previous_peak_pages: usize,
+}
+
+impl ProcessVmarState {
+    pub(super) fn new(vmar: Arc<Vmar>) -> Self {
+        Self {
+            current: Some(vmar),
+            previous_peak_pages: 0,
+        }
+    }
+}
+
 /// A guard to the [`Vmar`] used by a process.
 ///
 /// It is bound to a [`Process`] and can only be obtained from
@@ -187,7 +202,7 @@ impl ProcessVm {
 /// [`Process`]: super::process::Process
 /// [`Process::lock_vmar`]: super::process::Process::lock_vmar
 pub(crate) struct ProcessVmarGuard<'a> {
-    inner: MutexGuard<'a, Option<Arc<Vmar>>>,
+    inner: MutexGuard<'a, ProcessVmarState>,
 }
 
 /// A snapshot of the process VMAR identity.
@@ -220,7 +235,7 @@ impl<'a> ProcessVmarGuard<'a> {
     /// This method should only used by [`Process::lock_vmar`].
     ///
     /// [`Process::lock_vmar`]: super::process::Process::lock_vmar
-    pub(super) fn new(inner: MutexGuard<'a, Option<Arc<Vmar>>>) -> Self {
+    pub(super) fn new(inner: MutexGuard<'a, ProcessVmarState>) -> Self {
         Self { inner }
     }
 
@@ -230,26 +245,38 @@ impl<'a> ProcessVmarGuard<'a> {
     ///
     /// This method will panic if the process has exited and its VMAR has been dropped.
     pub(crate) fn unwrap(&self) -> &Vmar {
-        self.inner.as_ref().unwrap()
+        self.inner.current.as_ref().unwrap()
     }
 
     /// Returns a reference to the process VMAR if it exists.
     ///
     /// Returns `None` if the process has exited and its VMAR has been dropped.
     pub(crate) fn as_ref(&self) -> Option<&Vmar> {
-        self.inner.as_ref().map(|v| &**v)
+        self.inner.current.as_ref().map(|v| &**v)
     }
 
     /// Takes a snapshot of the current VMAR identity.
     pub(crate) fn snapshot(&self) -> VmarSnapshot {
-        VmarSnapshot(self.inner.as_ref().map(Arc::downgrade).unwrap_or_default())
+        VmarSnapshot(
+            self.inner
+                .current
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        )
     }
 
     /// Returns whether the current VMAR has the same identity as the `snapshot`.
     pub(crate) fn is_same_as(&self, snapshot: &VmarSnapshot) -> bool {
         self.inner
+            .current
             .as_ref()
             .is_some_and(|vmar| core::ptr::eq(Arc::as_ptr(vmar), Weak::as_ptr(&snapshot.0)))
+    }
+
+    pub(crate) fn peak_rss_pages(&self) -> usize {
+        let current = self.as_ref().map_or(0, Vmar::peak_rss_pages);
+        current.max(self.inner.previous_peak_pages)
     }
 
     /// Sets a new VMAR for the binding process.
@@ -259,7 +286,8 @@ impl<'a> ProcessVmarGuard<'a> {
     /// If the `new_vmar` is `None`, this method will remove the
     /// current VMAR.
     pub(super) fn set_vmar(&mut self, new_vmar: Option<Arc<Vmar>>) -> Option<Arc<Vmar>> {
-        core::mem::replace(&mut *self.inner, new_vmar)
+        self.inner.previous_peak_pages = self.peak_rss_pages();
+        core::mem::replace(&mut self.inner.current, new_vmar)
     }
 
     /// Returns a reader for reading contents from

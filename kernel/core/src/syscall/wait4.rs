@@ -44,11 +44,7 @@ pub(super) fn sys_wait4(
     }
 
     if rusage_addr != 0 {
-        let rusage = rusage_t {
-            ru_utime: wait_status.prof_clock().user_clock().read_time().into(),
-            ru_stime: wait_status.prof_clock().kernel_clock().read_time().into(),
-            ..Default::default()
-        };
+        let rusage = rusage_t::from_wait_status(&wait_status);
 
         ctx.user_space().write_val(rusage_addr, &rusage)?;
     }
@@ -61,7 +57,7 @@ fn calculate_status_code(wait_status: &WaitStatus) -> u32 {
         WaitStatus::Zombie(process) => process.status().exit_code(),
         WaitStatus::Stop(_, sig_num) => ((sig_num.as_u8() as u32) << 8) | 0x7f,
         WaitStatus::Continue(_) => 0xffff,
-        WaitStatus::TraceeExit(thread) => thread.as_posix_thread().unwrap().exit_code(),
-        WaitStatus::TraceeStop(_, status) => status.to_wait4_status(),
+        WaitStatus::TraceeExit(thread, _) => thread.as_posix_thread().unwrap().exit_code(),
+        WaitStatus::TraceeStop(_, _, status) => status.to_wait4_status(),
     }
 }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use int_to_c_enum::TryFromInt;
-use ostd::mm::VmIo;
+use ostd::mm::{PAGE_SIZE, VmIo};
 
 use super::SyscallReturn;
-use crate::{prelude::*, time::timeval_t};
+use crate::{prelude::*, process::WaitStatus, time::timeval_t};
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, TryFromInt)]
@@ -26,36 +26,52 @@ pub(super) fn sys_getrusage(
         rusage_target, rusage_addr,
     );
 
-    if rusage_addr != 0 {
-        let rusage = match rusage_target {
-            RusageTarget::ForSelf => {
-                let process = ctx.process.as_ref();
-                rusage_t {
-                    ru_utime: process.prof_clock().user_clock().read_time().into(),
-                    ru_stime: process.prof_clock().kernel_clock().read_time().into(),
-                    ..Default::default()
-                }
+    let rusage = match rusage_target {
+        RusageTarget::ForSelf => {
+            let process = ctx.process.as_ref();
+            let usage = process.tasks().lock().usage_counts();
+            rusage_t {
+                ru_minflt: usage.minor_faults,
+                ru_majflt: usage.major_faults,
+                ru_nvcsw: usage.voluntary,
+                ru_nivcsw: usage.involuntary,
+                ru_utime: process.prof_clock().user_clock().read_time().into(),
+                ru_maxrss: (process.lock_vmar().peak_rss_pages() * (PAGE_SIZE / 1024)) as u64,
+                ru_stime: process.prof_clock().kernel_clock().read_time().into(),
+                ..Default::default()
             }
-            RusageTarget::Thread => {
-                let posix_thread = ctx.posix_thread;
-                rusage_t {
-                    ru_utime: posix_thread.prof_clock().user_clock().read_time().into(),
-                    ru_stime: posix_thread.prof_clock().kernel_clock().read_time().into(),
-                    ..Default::default()
-                }
+        }
+        RusageTarget::Thread => {
+            let posix_thread = ctx.posix_thread;
+            let usage = posix_thread.usage.snapshot();
+            rusage_t {
+                ru_minflt: usage.minor_faults,
+                ru_majflt: usage.major_faults,
+                ru_nvcsw: usage.voluntary,
+                ru_nivcsw: usage.involuntary,
+                ru_utime: posix_thread.prof_clock().user_clock().read_time().into(),
+                ru_maxrss: (ctx.process.lock_vmar().peak_rss_pages() * (PAGE_SIZE / 1024)) as u64,
+                ru_stime: posix_thread.prof_clock().kernel_clock().read_time().into(),
+                ..Default::default()
             }
-            RusageTarget::Children => {
-                let (user_time, kernel_time) = ctx.process.reaped_children_stats().lock().get();
-                rusage_t {
-                    ru_utime: user_time.into(),
-                    ru_stime: kernel_time.into(),
-                    ..Default::default()
-                }
+        }
+        RusageTarget::Children => {
+            let children = ctx.process.reaped_children_stats().lock();
+            let (user_time, kernel_time) = children.get();
+            rusage_t {
+                ru_maxrss: (children.max_rss_pages * (PAGE_SIZE / 1024)) as u64,
+                ru_minflt: children.usage.minor_faults,
+                ru_majflt: children.usage.major_faults,
+                ru_nvcsw: children.usage.voluntary,
+                ru_nivcsw: children.usage.involuntary,
+                ru_utime: user_time.into(),
+                ru_stime: kernel_time.into(),
+                ..Default::default()
             }
-        };
+        }
+    };
 
-        ctx.user_space().write_val(rusage_addr, &rusage)?;
-    }
+    ctx.user_space().write_val(rusage_addr, &rusage)?;
 
     Ok(SyscallReturn::Return(0))
 }
@@ -91,8 +107,25 @@ pub(super) struct rusage_t {
     pub ru_msgrcv: u64,
     /// signals received
     pub ru_nsignals: u64,
-    /// voluntary ctx switches
+    /// voluntary ctx usage
     pub ru_nvcsw: u64,
     /// involuntary
     pub ru_nivcsw: u64,
+}
+
+impl rusage_t {
+    pub(super) fn from_wait_status(status: &WaitStatus) -> Self {
+        let clock = status.prof_clock();
+        let usage = status.usage_counts();
+        Self {
+            ru_minflt: usage.minor_faults,
+            ru_majflt: usage.major_faults,
+            ru_nvcsw: usage.voluntary,
+            ru_nivcsw: usage.involuntary,
+            ru_maxrss: (status.peak_rss_pages() * (PAGE_SIZE / 1024)) as u64,
+            ru_utime: clock.user_clock().read_time().into(),
+            ru_stime: clock.kernel_clock().read_time().into(),
+            ..Default::default()
+        }
+    }
 }

@@ -167,6 +167,7 @@ pub struct PosixThread {
     /// A profiling clock measures the user CPU time and kernel CPU time in the thread.
     prof_clock: Arc<ProfClock>,
     perf_counters: crate::perf::TaskCounters,
+    pub(crate) usage: super::stats::TaskUsageCounts,
     /// A manager that manages timers based on the user CPU time of the current thread.
     virtual_timer_manager: Arc<TimerManager>,
     /// A manager that manages timers based on the profiling clock of the current thread.

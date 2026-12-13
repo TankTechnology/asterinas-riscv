@@ -7,11 +7,13 @@ use ostd::{
     task::{CurrentTask, Task},
 };
 
+use super::{UsageCounts, posix_thread::AsPosixThread};
 use crate::prelude::*;
 
 /// A task set that maintains all tasks in a POSIX process.
 pub(crate) struct TaskSet {
     tasks: Vec<Arc<Task>>,
+    retired_usage: UsageCounts,
     has_exited_main: bool,
     has_exited_group: bool,
     in_execve: bool,
@@ -23,6 +25,7 @@ impl TaskSet {
     pub(super) fn new() -> Self {
         Self {
             tasks: Vec::new(),
+            retired_usage: UsageCounts::default(),
             has_exited_main: false,
             has_exited_group: false,
             in_execve: false,
@@ -64,7 +67,7 @@ impl TaskSet {
             assert!(!self.has_exited_main);
             self.has_exited_main = true;
         } else {
-            self.tasks.swap_remove(position);
+            self.retire(position);
         }
 
         if let Some(waker) = self.execve_waker.as_ref() {
@@ -72,6 +75,19 @@ impl TaskSet {
         }
 
         self.has_exited_main && self.tasks.len() == 1
+    }
+
+    fn retire(&mut self, position: usize) {
+        let task = self.tasks.swap_remove(position);
+        self.retired_usage += task.as_posix_thread().unwrap().usage.snapshot();
+    }
+
+    pub(crate) fn usage_counts(&self) -> UsageCounts {
+        let mut counts = self.retired_usage;
+        for task in &self.tasks {
+            counts += task.as_posix_thread().unwrap().usage.snapshot();
+        }
+        counts
     }
 
     /// Return whether the main thread has exited.
@@ -86,7 +102,7 @@ impl TaskSet {
         // This is an extremely internal method. The caller must uphold certain invariants, update
         // the thread status, modify the PID table entry, etc.
 
-        self.tasks.swap_remove(0);
+        self.retire(0);
         self.has_exited_main = false;
     }
 

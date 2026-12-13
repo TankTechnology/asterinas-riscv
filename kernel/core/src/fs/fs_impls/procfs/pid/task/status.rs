@@ -162,10 +162,11 @@ impl ProcFileOps for StatusFileOps {
             let rss = anon + file;
             writeln!(
                 printer,
-                "VmPeak:\t{} kB\nVmSize:\t{} kB\nVmLck:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB",
+                "VmPeak:\t{} kB\nVmSize:\t{} kB\nVmLck:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB\nVmSwap:\t0 kB",
                 peak / 1024,
                 vsize / 1024,
                 locked,
+                vmar_ref.peak_rss_pages() * (PAGE_SIZE / 1024),
                 rss,
                 anon,
                 file
@@ -210,6 +211,15 @@ impl ProcFileOps for StatusFileOps {
             u8::from(credentials.no_new_privs())
         )?;
         writeln!(printer, "Seccomp:\t{}", posix_thread.seccomp_mode())?;
+
+        let usage = posix_thread.usage.snapshot();
+        writeln!(printer, "voluntary_ctxt_switches:\t{}", usage.voluntary)?;
+        writeln!(
+            printer,
+            "nonvoluntary_ctxt_switches:\t{}",
+            usage.involuntary
+        )?;
+
         Ok(printer.bytes_written())
     }
 }

@@ -7,6 +7,11 @@ use crate::{prelude::*, vm::perms::VmPerms};
 
 impl Vmar {
     pub(crate) fn handle_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {
+        self.resolve_page_fault(page_fault_info).map(|_| ())
+    }
+
+    /// Resolves a fault and reports whether the demand page missed in the file cache.
+    pub(crate) fn resolve_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<bool> {
         let inner = self.inner.read();
 
         let address = page_fault_info.address;
@@ -14,7 +19,17 @@ impl Vmar {
             debug_assert!(vm_mapping.range().contains(&address));
 
             let mut rss_delta = RssDelta::new(self);
-            return vm_mapping.handle_page_fault(&self.vm_space, page_fault_info, &mut rss_delta);
+            // Observe the demand page before fault-around or readahead populates it.
+            // Speculatively read neighbours must not count as separate faults.
+            let major = vm_mapping.vmo().is_some_and(|mapping| {
+                let offset = address - vm_mapping.map_to_addr();
+                mapping.vmo().has_backend()
+                    && mapping.offset().checked_add(offset).is_some_and(|index| {
+                        index < mapping.vmo().size() && !mapping.vmo().is_page_resident(index)
+                    })
+            });
+            vm_mapping.handle_page_fault(&self.vm_space, page_fault_info, &mut rss_delta)?;
+            return Ok(major);
         }
 
         Err(errno!(

@@ -23,4 +23,4 @@ endif
 
 include ../common/Makefile
 
-$(OBJ_OUTPUT_DIR)/robust_list $(OBJ_OUTPUT_DIR)/kcmp $(OBJ_OUTPUT_DIR)/io_context: EXTRA_C_FLAGS += -pthread
+$(OBJ_OUTPUT_DIR)/robust_list $(OBJ_OUTPUT_DIR)/kcmp $(OBJ_OUTPUT_DIR)/io_context $(OBJ_OUTPUT_DIR)/rusage_switches: EXTRA_C_FLAGS += -pthread

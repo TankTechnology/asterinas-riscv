@@ -593,7 +593,7 @@ impl Vmo {
     }
 
     /// Returns whether this VMO has a backend.
-    fn has_backend(&self) -> bool {
+    pub(crate) fn has_backend(&self) -> bool {
         self.backend.is_some()
     }
 

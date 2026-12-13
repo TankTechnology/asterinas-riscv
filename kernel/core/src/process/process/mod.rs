@@ -9,7 +9,7 @@ use self::timer_manager::PosixTimerManager;
 use super::{
     pid_table::{self, PidTable},
     posix_thread::{AsPosixThread, FIRST_POSIX_TID},
-    process_vm::ProcessVmarGuard,
+    process_vm::{ProcessVmarGuard, ProcessVmarState},
     rlimit::ResourceLimits,
     signal::{
         sig_disposition::SigDispositions,
@@ -24,7 +24,7 @@ use crate::{
     fs::cgroupfs::CgroupNode,
     prelude::*,
     process::{
-        UserNamespace, WaitOptions,
+        UsageCounts, UserNamespace, WaitOptions,
         signal::{Pollee, sig_queues::SigQueues},
         status::StopWaitStatus,
     },
@@ -84,7 +84,7 @@ pub struct Process {
     // Immutable Part
     pid: Pid,
 
-    vmar: Mutex<Option<Arc<Vmar>>>,
+    vmar: Mutex<ProcessVmarState>,
     /// Wait for child status changed
     children_wait_queue: WaitQueue,
     pub(super) pidfile_pollee: Pollee,
@@ -237,7 +237,7 @@ impl Process {
 
             Self {
                 pid,
-                vmar: Mutex::new(Some(vmar)),
+                vmar: Mutex::new(ProcessVmarState::new(vmar)),
                 children_wait_queue,
                 pidfile_pollee: Pollee::new(),
                 tasks: Mutex::new(TaskSet::new()),
@@ -841,12 +841,22 @@ pub(crate) fn broadcast_signal_async(process_group: Weak<ProcessGroup>, signum: 
 /// their own terminated children.
 #[derive(Default)]
 pub(crate) struct ReapedChildrenStats {
+    pub(crate) usage: UsageCounts,
+    pub(crate) max_rss_pages: usize,
     user_time: Duration,
     kernel_time: Duration,
 }
 
 impl ReapedChildrenStats {
-    pub(crate) fn add(&mut self, utime: Duration, stime: Duration) {
+    pub(crate) fn add(
+        &mut self,
+        utime: Duration,
+        stime: Duration,
+        usage: UsageCounts,
+        max_rss_pages: usize,
+    ) {
+        self.usage += usage;
+        self.max_rss_pages = self.max_rss_pages.max(max_rss_pages);
         self.user_time += utime;
         self.kernel_time += stime;
     }

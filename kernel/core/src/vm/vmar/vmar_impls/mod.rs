@@ -13,7 +13,7 @@ mod unmap;
 use core::{
     array,
     ops::Range,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering},
 };
 
 use align_ext::AlignExt;
@@ -48,6 +48,8 @@ pub(crate) struct Vmar {
     vm_space: Arc<VmSpace>,
     /// The RSS counters
     rss_counters: [PerCpuCounter; NUM_RSS_COUNTERS],
+    resident_pages: AtomicIsize,
+    peak_resident_pages: AtomicUsize,
     /// The process VM
     process_vm: ProcessVm,
     /// The number of handles that this `Vmar` has (see [`super::VmarHandle`])
@@ -70,6 +72,8 @@ impl Vmar {
             inner: RwMutex::new(inner),
             vm_space: Arc::new(vm_space),
             rss_counters,
+            resident_pages: AtomicIsize::new(0),
+            peak_resident_pages: AtomicUsize::new(0),
             process_vm,
             num_handles: AtomicUsize::new(1),
             membarrier_registrations: AtomicU32::new(0),
@@ -89,6 +93,11 @@ impl Vmar {
     /// Returns the current RSS count for the given RSS type.
     pub(crate) fn get_rss_counter(&self, rss_type: RssType) -> usize {
         self.rss_counters[rss_type as usize].sum_all_cpus()
+    }
+
+    /// Peak resident pages for the lifetime of this address space.
+    pub(crate) fn peak_rss_pages(&self) -> usize {
+        self.peak_resident_pages.load(Ordering::Relaxed)
     }
 
     /// Returns the total size of the mappings in bytes.
@@ -138,10 +147,21 @@ impl Vmar {
         }
     }
 
-    fn add_rss_counter(&self, rss_type: RssType, val: isize) {
-        // There are races but updating a remote counter won't cause any problems.
+    fn apply_rss_delta(&self, delta: &[isize; NUM_RSS_COUNTERS]) {
         let cpu_id = CpuId::current_racy();
-        self.rss_counters[rss_type as usize].add_on_cpu(cpu_id, val);
+        for (counter, &change) in self.rss_counters.iter().zip(delta) {
+            if change != 0 {
+                counter.add_on_cpu(cpu_id, change);
+            }
+        }
+        let change = delta.iter().sum::<isize>();
+        if change != 0 {
+            let pages = self.resident_pages.fetch_add(change, Ordering::Relaxed) + change;
+            if change > 0 && pages > 0 && pages as usize > self.peak_rss_pages() {
+                self.peak_resident_pages
+                    .fetch_max(pages as usize, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -173,19 +193,11 @@ impl<'a> RssDelta<'a> {
     pub(super) fn add(&mut self, rss_type: RssType, increment: isize) {
         self.delta[rss_type as usize] += increment;
     }
-
-    fn get(&self, rss_type: RssType) -> isize {
-        self.delta[rss_type as usize]
-    }
 }
 
 impl Drop for RssDelta<'_> {
     fn drop(&mut self) {
-        for i in 0..NUM_RSS_COUNTERS {
-            let rss_type = RssType::try_from(i as u32).unwrap();
-            let delta = self.get(rss_type);
-            self.operated_vmar.add_rss_counter(rss_type, delta);
-        }
+        self.operated_vmar.apply_rss_delta(&self.delta);
     }
 }
 

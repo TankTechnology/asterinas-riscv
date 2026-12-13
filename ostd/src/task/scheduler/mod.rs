@@ -422,13 +422,38 @@ pub enum UpdateFlags {
     Exit,
 }
 
+/// Whether the outgoing task blocked or remained runnable at a context switch.
+#[derive(Clone, Copy, Debug)]
+pub enum SwitchCause {
+    /// The task parked to wait for a wakeup.
+    Blocked,
+    /// The task was runnable when it left the CPU, including an explicit yield.
+    Runnable,
+}
+
+static ACCOUNT_SWITCH: spin::Once<fn(&Task, SwitchCause)> = spin::Once::new();
+
+/// Registers an observer of actual switch-outs for per-task resource accounting.
+/// The observer must not block. An exiting task has already finalized its usage.
+pub fn inject_switch_accounting(observer: fn(&Task, SwitchCause)) {
+    ACCOUNT_SWITCH.call_once(|| observer);
+}
+
+fn account_switch(cause: SwitchCause) {
+    if let Some(observer) = ACCOUNT_SWITCH.get()
+        && let Some(current) = Task::current()
+    {
+        observer(&current, cause);
+    }
+}
+
 /// Preempts the current task.
 #[track_caller]
 pub(crate) fn might_preempt() {
     if !cpu_local::should_preempt() {
         return;
     }
-    reschedule(|local_rq| {
+    reschedule(Some(SwitchCause::Runnable), |local_rq| {
         let next_task_opt = local_rq.try_pick_next();
         if let Some(next_task) = next_task_opt {
             ReschedAction::SwitchTo(next_task.clone())
@@ -450,39 +475,42 @@ where
     let mut current = None;
     let mut is_first_try = true;
 
-    reschedule(|local_rq: &mut dyn LocalRunQueue| {
-        let next_task_opt = if is_first_try {
-            if has_unparked() {
-                return ReschedAction::DoNothing;
+    reschedule(
+        Some(SwitchCause::Blocked),
+        |local_rq: &mut dyn LocalRunQueue| {
+            let next_task_opt = if is_first_try {
+                if has_unparked() {
+                    return ReschedAction::DoNothing;
+                }
+                is_first_try = false;
+
+                // Note the race conditions: the current task may be woken after the above `has_unparked`
+                // check, but before the below `dequeue_current` action, we need to make sure that the
+                // wakeup event isn't lost.
+                //
+                // Currently, for the FIFO and CFS scheduler, `Scheduler::enqueue` will try to lock `local_rq`
+                // when the above race condition occurs, so it will wait until we finish calling the
+                // `dequeue_current` method and nothing bad will happen. This may need to be revisited
+                // after more complex schedulers are introduced.
+
+                let should_pick_next = local_rq.update_current(UpdateFlags::Wait);
+                current = local_rq.dequeue_current();
+                should_pick_next.then(|| local_rq.pick_next())
+            } else {
+                local_rq.try_pick_next()
+            };
+
+            if let Some(next_task) = next_task_opt {
+                if Arc::ptr_eq(current.as_ref().unwrap(), next_task) {
+                    // The current task has been woken and picked as the next runnable task.
+                    return ReschedAction::DoNothing;
+                }
+                return ReschedAction::SwitchTo(next_task.clone());
             }
-            is_first_try = false;
 
-            // Note the race conditions: the current task may be woken after the above `has_unparked`
-            // check, but before the below `dequeue_current` action, we need to make sure that the
-            // wakeup event isn't lost.
-            //
-            // Currently, for the FIFO and CFS scheduler, `Scheduler::enqueue` will try to lock `local_rq`
-            // when the above race condition occurs, so it will wait until we finish calling the
-            // `dequeue_current` method and nothing bad will happen. This may need to be revisited
-            // after more complex schedulers are introduced.
-
-            let should_pick_next = local_rq.update_current(UpdateFlags::Wait);
-            current = local_rq.dequeue_current();
-            should_pick_next.then(|| local_rq.pick_next())
-        } else {
-            local_rq.try_pick_next()
-        };
-
-        if let Some(next_task) = next_task_opt {
-            if Arc::ptr_eq(current.as_ref().unwrap(), next_task) {
-                // The current task has been woken and picked as the next runnable task.
-                return ReschedAction::DoNothing;
-            }
-            return ReschedAction::SwitchTo(next_task.clone());
-        }
-
-        ReschedAction::Retry
-    });
+            ReschedAction::Retry
+        },
+    );
 }
 
 /// Unblocks a target task.
@@ -525,7 +553,7 @@ fn set_need_preempt(cpu_id: CpuId) {
 pub(super) fn exit_current() -> ! {
     let mut is_first_try = true;
 
-    reschedule(|local_rq: &mut dyn LocalRunQueue| {
+    reschedule(None, |local_rq: &mut dyn LocalRunQueue| {
         let next_task_opt = if is_first_try {
             is_first_try = false;
             let should_pick_next = local_rq.update_current(UpdateFlags::Exit);
@@ -548,7 +576,7 @@ pub(super) fn exit_current() -> ! {
 /// Yields execution.
 #[track_caller]
 pub(super) fn yield_now() {
-    reschedule(|local_rq| {
+    reschedule(Some(SwitchCause::Runnable), |local_rq| {
         let should_pick_next = local_rq.update_current(UpdateFlags::Yield);
         let next_task_opt = should_pick_next.then(|| local_rq.pick_next());
         if let Some(next_task) = next_task_opt {
@@ -590,6 +618,7 @@ pub(super) fn migrate_current() {
         set_need_preempt(preempt_cpu_id);
     }
 
+    account_switch(SwitchCause::Runnable);
     processor::switch_to_task_with_local_irqs_disabled(next_task, irq_guard);
 }
 
@@ -598,7 +627,7 @@ pub(super) fn migrate_current() {
 ///
 /// The closure makes the scheduling decision by taking the local runqueue has its input.
 #[track_caller]
-fn reschedule<F>(mut f: F)
+fn reschedule<F>(cause: Option<SwitchCause>, mut f: F)
 where
     F: FnMut(&mut dyn LocalRunQueue) -> ReschedAction,
 {
@@ -631,6 +660,9 @@ where
     // FIXME: The scheduler decision and context switching are not atomic, which can lead to some
     // strange behavior even if the scheduler is implemented correctly. See "Problem 2" at
     // <https://github.com/asterinas/asterinas/issues/1633> for details.
+    if let Some(cause) = cause {
+        account_switch(cause);
+    }
     processor::switch_to_task(next_task);
 }
 
