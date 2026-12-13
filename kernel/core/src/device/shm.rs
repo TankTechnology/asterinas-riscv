@@ -3,7 +3,7 @@
 use crate::{
     fs::{
         file::{InodeMode, InodeType, chmod},
-        ramfs::RamFs,
+        tmpfs::TmpFs,
         vfs::{
             path::{FsPath, PathResolver, PerMountFlags},
             registry::FsAndRoot,
@@ -24,7 +24,7 @@ pub(crate) fn init_in_first_process(path_resolver: &PathResolver, ctx: &Context)
         Err(_) => dev_path.new_child("shm", InodeType::Dir, chmod!(InodeMode::S_ISVTX, a+rwx))?,
     };
     shm_path.mount(
-        FsAndRoot::new(RamFs::new()),
+        FsAndRoot::new(TmpFs::new_shm()),
         PerMountFlags::default(),
         Some("tmpfs".to_string()),
         ctx,

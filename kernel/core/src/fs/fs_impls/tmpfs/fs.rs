@@ -27,6 +27,18 @@ const TMPFS_MAGIC: u64 = 0x0102_1994;
 pub(crate) type TmpFs = RamFs;
 
 impl TmpFs {
+    /// Creates the initial POSIX shared memory mount with the same page
+    /// accounting and sticky directory permissions as a user tmpfs mount.
+    pub(crate) fn new_shm() -> Arc<Self> {
+        Self::new_tmpfs_with_root(
+            "tmpfs",
+            RevalidationPolicy::empty(),
+            mkmod!(a+rwx) | InodeMode::S_ISVTX,
+            (Uid::new_root(), Gid::new_root()),
+            Some(default_max_blocks()),
+        )
+    }
+
     /// Creates an internal tmpfs instance for memfd.
     pub(in crate::fs) fn new_tmpfs() -> Arc<Self> {
         Self::new_tmpfs_backing("tmpfs", RevalidationPolicy::empty())
