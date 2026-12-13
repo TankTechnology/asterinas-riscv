@@ -21,7 +21,7 @@ pub(super) fn sys_getsockname(
 
     let socket_addr = socket.addr()?;
     // FIXME: trunscate write len if addrlen is not big enough
-    write_socket_addr_to_user(&socket_addr, addr, addrlen_ptr)?;
+    write_socket_addr_to_user(Some(&socket_addr), addr, addrlen_ptr)?;
 
     Ok(SyscallReturn::Return(0))
 }

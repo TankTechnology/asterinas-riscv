@@ -208,15 +208,20 @@ impl EpollFile {
     ) -> Result<Vec<EpollEvent>> {
         let mut ep_events = Vec::new();
 
-        self.wait_events(IoEvents::IN, timeout, || {
-            self.pop_multi_ready(max_events, &mut ep_events);
+        self.wait_events_with_poller(
+            IoEvents::IN,
+            timeout,
+            crate::process::signal::Poller::new_monotonic,
+            || {
+                self.pop_multi_ready(max_events, &mut ep_events);
 
-            if ep_events.is_empty() {
-                return Err(errno!(EAGAIN, "there are no available events"));
-            }
+                if ep_events.is_empty() {
+                    return Err(errno!(EAGAIN, "there are no available events"));
+                }
 
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
 
         Ok(ep_events)
     }

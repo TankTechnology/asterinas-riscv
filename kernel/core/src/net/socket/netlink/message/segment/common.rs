@@ -39,10 +39,6 @@ impl<Body, Attr> SegmentCommon<Body, Attr> {
         &self.body
     }
 
-    pub(in netlink) fn body_mut(&mut self) -> &mut Body {
-        &mut self.body
-    }
-
     pub(in netlink) fn attrs(&self) -> &Vec<Attr> {
         &self.attrs
     }

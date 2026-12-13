@@ -3,12 +3,13 @@
 use crate::{
     events::IoEvents,
     fs::{
-        file::{PerOpenFileOps, StatusFlags},
+        file::{MappableObject, PerOpenFileOps, StatusFlags},
         vfs::inode::FileOps,
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
     util::random,
+    vm::vmar::FileMmapRequest,
 };
 
 pub(crate) fn geturandom(writer: &mut VmWriter) -> Result<usize> {
@@ -139,6 +140,13 @@ impl FileOps for MemFile {
 }
 
 impl PerOpenFileOps for MemFile {
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        match self {
+            MemFile::Zero => Ok(MappableObject::Anonymous),
+            _ => Err(errno!(ENODEV, "the device does not support mapping")),
+        }
+    }
+
     fn check_seekable(&self) -> Result<()> {
         Ok(())
     }

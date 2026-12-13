@@ -31,10 +31,8 @@ pub(super) fn sys_recvfrom(
 
     let (output, message_header) = socket.recvmsg(&mut writers, flags)?;
 
-    if let Some(socket_addr) = message_header.addr()
-        && src_addr != 0
-    {
-        write_socket_addr_to_user(socket_addr, src_addr, addrlen_ptr)?;
+    if src_addr != 0 {
+        write_socket_addr_to_user(message_header.addr(), src_addr, addrlen_ptr)?;
     }
 
     Ok(SyscallReturn::Return(output.len() as _))

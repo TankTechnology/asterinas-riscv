@@ -368,6 +368,8 @@ impl StatusFlagsUpdate {
 
 /// An object that may be memory mapped into the user address space.
 pub enum MappableObject<'a> {
+    /// Allocate anonymous memory for this mapping (e.g., /dev/zero).
+    Anonymous,
     /// A VMO (i.e., page cache).
     Vmo(Arc<Vmo>),
     /// A device mapping.

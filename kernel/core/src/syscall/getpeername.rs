@@ -21,7 +21,7 @@ pub(super) fn sys_getpeername(
 
     let peer_addr = socket.peer_addr()?;
     // FIXME: trunscate write len if addrlen is not big enough
-    write_socket_addr_to_user(&peer_addr, addr, addrlen_ptr)?;
+    write_socket_addr_to_user(Some(&peer_addr), addr, addrlen_ptr)?;
 
     Ok(SyscallReturn::Return(0))
 }

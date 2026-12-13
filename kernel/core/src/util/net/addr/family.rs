@@ -131,72 +131,96 @@ struct Storage {
     _align: [u64; 0],
 }
 
-/// Reads a socket address from userspace.
-///
-/// This method returns `Err(EINVAL)` for invalid socket address lengths and `Err(EAFNOSUPPORT)`
-/// for unsupported address families.
-///
-/// These error codes may be different from the Linux ones, but the difference is tricky and hard
-/// to fix. The main reason for this is that in Linux it's up to each protocol to decide how to
-/// intercept the bytes that represent socket addresses, but here this method is designed to parse
-/// socket addresses before diving deep into protocol-specific code.
-pub(crate) fn read_socket_addr_from_user(addr: Vaddr, addr_len: usize) -> Result<SocketAddr> {
-    if addr_len > ADDR_MAX_LEN {
-        return Err(errno!(EINVAL, "the socket address length is too large"));
-    }
-
-    if addr_len < 2 {
-        return Err(errno!(EINVAL, "the socket address length is too small"));
-    }
-
-    let mut storage = Storage::new_zeroed();
-    current_userspace!().read_bytes(addr, &mut storage.as_mut_bytes()[..addr_len])?;
-
-    let result = match CSocketAddrFamily::try_from(storage.sa_family as i32) {
-        Ok(CSocketAddrFamily::AF_INET) => {
-            if addr_len < size_of::<CSocketAddrInet>() {
-                return Err(errno!(EINVAL, "the socket address length is too small"));
-            }
-            let (addr, port) = CSocketAddrInet::from_first_bytes(storage.as_bytes()).into();
-            SocketAddr::IPv4(addr, port)
-        }
-        Ok(CSocketAddrFamily::AF_INET6) => {
-            if addr_len < size_of::<CSocketAddrInet6>() {
-                return Err(errno!(EINVAL, "the socket address length is too small"));
-            }
-            let (addr, port) = CSocketAddrInet6::from_first_bytes(storage.as_bytes()).into();
-            SocketAddr::IPv6(addr, port)
-        }
-        Ok(CSocketAddrFamily::AF_UNIX) => {
-            let addr = unix::from_c_bytes(&storage.as_bytes()[..addr_len])?;
-            SocketAddr::Unix(addr)
-        }
-        Ok(CSocketAddrFamily::AF_NETLINK) => {
-            if addr_len < size_of::<CSocketAddrNetlink>() {
-                return Err(errno!(EINVAL, "the socket address length is too small"));
-            }
-            let addr = CSocketAddrNetlink::from_first_bytes(storage.as_bytes());
-            SocketAddr::Netlink(addr.into())
-        }
-        Ok(CSocketAddrFamily::AF_VSOCK) => {
-            if addr_len < size_of::<CSocketAddrVm>() {
-                return Err(errno!(EINVAL, "the socket address length is too small"));
-            }
-            let addr = CSocketAddrVm::from_first_bytes(storage.as_bytes());
-            SocketAddr::Vsock(addr.into())
-        }
-        _ => {
-            return Err(errno!(
-                EAFNOSUPPORT,
-                "the specified address family is not supported"
-            ));
-        }
-    };
-
-    Ok(result)
+/// A socket address copied from userspace, without interpreting its address family.
+pub(crate) struct RawSocketAddr {
+    storage: Storage,
+    len: usize,
 }
 
-/// Writes a socket address and its length to userspace.
+impl RawSocketAddr {
+    pub(crate) const MAX_LEN: usize = ADDR_MAX_LEN;
+
+    /// Copies an address after validating its length and userspace accessibility.
+    ///
+    /// Zero-length addresses do not access the userspace pointer. Protocols decide
+    /// whether to interpret or ignore the copied address.
+    pub(crate) fn read_from_user(addr: Vaddr, addr_len: usize) -> Result<Self> {
+        if addr_len > Self::MAX_LEN {
+            return Err(errno!(EINVAL, "the socket address length is too large"));
+        }
+        let mut storage = Storage::new_zeroed();
+        if addr_len != 0 {
+            current_userspace!().read_bytes(addr, &mut storage.as_mut_bytes()[..addr_len])?;
+        }
+        Ok(Self {
+            storage,
+            len: addr_len,
+        })
+    }
+
+    /// Parses the copied address using the supported address-family layouts.
+    pub(crate) fn parse(&self) -> Result<SocketAddr> {
+        let storage = &self.storage;
+        let addr_len = self.len;
+        if addr_len < 2 {
+            return Err(errno!(EINVAL, "the socket address length is too small"));
+        }
+        let result = match CSocketAddrFamily::try_from(storage.sa_family as i32) {
+            Ok(CSocketAddrFamily::AF_INET) => {
+                if addr_len < size_of::<CSocketAddrInet>() {
+                    return Err(errno!(EINVAL, "the socket address length is too small"));
+                }
+                let (addr, port) = CSocketAddrInet::from_first_bytes(storage.as_bytes()).into();
+                SocketAddr::IPv4(addr, port)
+            }
+            Ok(CSocketAddrFamily::AF_INET6) => {
+                if addr_len < size_of::<CSocketAddrInet6>() {
+                    return Err(errno!(EINVAL, "the socket address length is too small"));
+                }
+                let (addr, port) = CSocketAddrInet6::from_first_bytes(storage.as_bytes()).into();
+                SocketAddr::IPv6(addr, port)
+            }
+            Ok(CSocketAddrFamily::AF_UNIX) => {
+                let addr = unix::from_c_bytes(&storage.as_bytes()[..addr_len])?;
+                SocketAddr::Unix(addr)
+            }
+            Ok(CSocketAddrFamily::AF_NETLINK) => {
+                if addr_len < size_of::<CSocketAddrNetlink>() {
+                    return Err(errno!(EINVAL, "the socket address length is too small"));
+                }
+                let addr = CSocketAddrNetlink::from_first_bytes(storage.as_bytes());
+                SocketAddr::Netlink(addr.into())
+            }
+            Ok(CSocketAddrFamily::AF_VSOCK) => {
+                if addr_len < size_of::<CSocketAddrVm>() {
+                    return Err(errno!(EINVAL, "the socket address length is too small"));
+                }
+                let addr = CSocketAddrVm::from_first_bytes(storage.as_bytes());
+                SocketAddr::Vsock(addr.into())
+            }
+            _ => {
+                return Err(errno!(
+                    EAFNOSUPPORT,
+                    "the specified address family is not supported"
+                ));
+            }
+        };
+
+        Ok(result)
+    }
+}
+
+/// Reads and parses a socket address from userspace.
+///
+/// Returns `EINVAL` for invalid lengths and `EAFNOSUPPORT` for unsupported families.
+/// Protocols that can ignore send destinations should use [`RawSocketAddr`] instead.
+pub(crate) fn read_socket_addr_from_user(addr: Vaddr, addr_len: usize) -> Result<SocketAddr> {
+    RawSocketAddr::read_from_user(addr, addr_len)?.parse()
+}
+
+/// Writes an optional socket address and its length to userspace.
+///
+/// An absent address writes a zero length, after validating the user's length field.
 ///
 /// Similar to [`write_socket_addr_with_max_len`], the socket address may be truncated if the
 /// buffer is not long enough. Even if truncation occurs, the actual length of the socket address
@@ -213,7 +237,7 @@ pub(crate) fn read_socket_addr_from_user(addr: Vaddr, addr_len: usize) -> Result
 /// valid representations for the corresponding C structures, so passing them to this method will
 /// not cause panic.
 pub(crate) fn write_socket_addr_to_user(
-    socket_addr: &SocketAddr,
+    socket_addr: Option<&SocketAddr>,
     dest: Vaddr,
     max_len_ptr: Vaddr,
 ) -> Result<()> {
@@ -243,7 +267,7 @@ pub(crate) fn write_socket_addr_to_user(
 /// valid representations for the corresponding C structures, so passing them to this method will
 /// not cause panic.
 pub(crate) fn write_socket_addr_with_max_len(
-    socket_addr: &SocketAddr,
+    socket_addr: Option<&SocketAddr>,
     dest: Vaddr,
     max_len: i32,
 ) -> Result<i32> {
@@ -253,6 +277,10 @@ pub(crate) fn write_socket_addr_with_max_len(
             "the socket address length cannot be negative"
         ));
     }
+
+    let Some(socket_addr) = socket_addr else {
+        return Ok(0);
+    };
 
     let actual_len = match socket_addr {
         SocketAddr::IPv4(addr, port) => write_c_socket_address_util::<CSocketAddrInet, _>(

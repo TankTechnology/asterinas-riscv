@@ -9,7 +9,11 @@ use crate::{
         ramfs::memfd::MemfdInode,
     },
     prelude::*,
-    vm::{page_cache::Vmo, perms::VmPerms, vmar::MapHandle},
+    vm::{
+        page_cache::{Vmo, VmoOptions},
+        perms::VmPerms,
+        vmar::MapHandle,
+    },
 };
 
 impl Vmar {
@@ -251,8 +255,14 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             self.size,
             self.vmo_offset,
         ))?;
+        if matches!(mappable, MappableObject::Anonymous) {
+            if !self.map_mode.is_shared() {
+                self.vmo_offset = 0;
+            }
+        } else {
+            self.file = Some(file.clone());
+        }
         self.mappable = Some(mappable);
-        self.file = Some(file.clone());
 
         Ok(self)
     }
@@ -279,6 +289,16 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             explicit_lock_limit,
         } = self;
 
+        // Each shared /dev/zero mmap has a distinct object inherited by fork.
+        // Allocate it before replacing any existing MAP_FIXED mapping.
+        let handle_page_faults_around =
+            handle_page_faults_around && !matches!(mappable, Some(MappableObject::Anonymous));
+        let mappable = match mappable {
+            Some(MappableObject::Anonymous) if map_mode.is_shared() => {
+                Some(MappableObject::Vmo(VmoOptions::new(map_size).alloc()?))
+            }
+            other => other,
+        };
         let mut inner = parent.inner.write();
 
         let new_mapping_lock_limit = inner.new_mapping_lock_limit(explicit_lock_limit);
@@ -394,7 +414,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
                 // be corrected in `VmMapping::populate_device` below.
                 (MappedMemory::Anonymous, Some(mappable))
             }
-            None => (MappedMemory::Anonymous, None),
+            Some(MappableObject::Anonymous) | None => (MappedMemory::Anonymous, None),
         };
 
         // Build the mapping.

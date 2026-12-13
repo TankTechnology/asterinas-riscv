@@ -48,12 +48,14 @@ pub(super) fn send_one_message(
     user_space: &CurrentUserSpace,
     flags: SendFlags,
 ) -> Result<usize> {
-    let message_header = {
-        let addr = c_user_msghdr.read_socket_addr_from_user()?;
-        let control_messages = c_user_msghdr.read_control_messages_from_user(user_space)?;
-        MessageHeader::new(addr, control_messages)
-    };
+    let raw_addr = c_user_msghdr.read_raw_socket_addr_from_user()?;
     let mut io_vec_reader = c_user_msghdr.copy_reader_array_from_user(user_space)?;
+    let control_messages = c_user_msghdr.read_control_messages_from_user(user_space)?;
+    let addr = match raw_addr {
+        Some(addr) => socket.parse_send_addr(&addr)?,
+        None => None,
+    };
+    let message_header = MessageHeader::new(addr, control_messages);
 
     socket.sendmsg(&mut io_vec_reader, message_header, flags)
 }

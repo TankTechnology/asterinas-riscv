@@ -216,6 +216,12 @@ impl Socket for DatagramSocket {
         message_header: MessageHeader,
         flags: SendFlags,
     ) -> Result<usize> {
+        if reader.sum_lens() > u16::MAX as usize {
+            return Err(errno!(EMSGSIZE, "the message is too large"));
+        }
+        if flags.contains(SendFlags::MSG_OOB) {
+            return Err(errno!(EOPNOTSUPP, "UDP does not support urgent data"));
+        }
         // TODO: Deal with flags
         if !flags.is_all_supported() {
             warn!("unsupported flags: {:?}", flags);
@@ -256,6 +262,10 @@ impl Socket for DatagramSocket {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, MessageHeader)> {
+        // Never consume ordinary data when a separate queue is requested.
+        if flags.contains(RecvFlags::MSG_ERRQUEUE) {
+            return Err(errno!(EAGAIN, "the socket error queue is empty"));
+        }
         // TODO: Deal with flags
         if !flags.is_all_supported() {
             warn!("unsupported flags: {:?}", flags);

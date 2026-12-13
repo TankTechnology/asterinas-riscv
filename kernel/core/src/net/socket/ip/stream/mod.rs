@@ -591,6 +591,14 @@ impl Socket for StreamSocket {
         Ok(remote_endpoint.into())
     }
 
+    fn parse_send_addr(
+        &self,
+        _addr: &crate::util::net::RawSocketAddr,
+    ) -> Result<Option<SocketAddr>> {
+        // TCP ignores the destination after the generic userspace copy.
+        Ok(None)
+    }
+
     fn sendmsg(
         &self,
         reader: &mut dyn MultiRead,
@@ -631,6 +639,13 @@ impl Socket for StreamSocket {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, MessageHeader)> {
+        // Never consume ordinary data when a separate queue is requested.
+        if flags.contains(RecvFlags::MSG_ERRQUEUE) {
+            return Err(errno!(EAGAIN, "the socket error queue is empty"));
+        }
+        if flags.contains(RecvFlags::MSG_OOB) {
+            return Err(errno!(EINVAL, "no urgent data is available"));
+        }
         // TODO: Deal with flags
         if !flags.is_all_supported() {
             warn!("unsupported flags: {:?}", flags);

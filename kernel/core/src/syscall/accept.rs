@@ -60,7 +60,7 @@ fn do_accept(
     };
 
     if sockaddr_ptr != 0 {
-        write_socket_addr_to_user(&socket_addr, sockaddr_ptr, addrlen_ptr)?;
+        write_socket_addr_to_user(Some(&socket_addr), sockaddr_ptr, addrlen_ptr)?;
     }
 
     let fd = file_table.lock_and_insert(connected_socket, fd_flags)?;

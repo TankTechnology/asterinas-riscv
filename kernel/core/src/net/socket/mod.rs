@@ -127,6 +127,14 @@ pub(crate) trait Socket: private::SocketPrivate + Send + Sync {
         Err(errno!(EOPNOTSUPP, "setsockopt() is not supported"))
     }
 
+    /// Interprets the copied destination according to the socket protocol.
+    fn parse_send_addr(
+        &self,
+        addr: &crate::util::net::RawSocketAddr,
+    ) -> Result<Option<SocketAddr>> {
+        addr.parse().map(Some)
+    }
+
     /// Sends a message on the socket.
     fn sendmsg(
         &self,

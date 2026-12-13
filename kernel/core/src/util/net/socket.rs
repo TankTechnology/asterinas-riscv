@@ -4,7 +4,7 @@ use core::mem::offset_of;
 
 use ostd::mm::VmIo;
 
-use super::read_socket_addr_from_user;
+use super::RawSocketAddr;
 use crate::{
     net::socket::util::{ControlMessage, RecvFlags, SocketAddr},
     prelude::*,
@@ -130,13 +130,19 @@ impl CUserMmsgHdr {
 }
 
 impl CUserMsgHdr {
-    pub(crate) fn read_socket_addr_from_user(&self) -> Result<Option<SocketAddr>> {
-        if self.msg_name == 0 {
+    pub(crate) fn read_raw_socket_addr_from_user(&self) -> Result<Option<RawSocketAddr>> {
+        if self.msg_name == 0 || self.msg_namelen == 0 {
             return Ok(None);
         }
-
-        let socket_addr = read_socket_addr_from_user(self.msg_name, self.msg_namelen as usize)?;
-        Ok(Some(socket_addr))
+        if self.msg_namelen < 0 {
+            return Err(errno!(
+                EINVAL,
+                "the socket address length cannot be negative"
+            ));
+        }
+        // Linux's msghdr import clamps lengths; sendto instead rejects oversized lengths.
+        let addr_len = (self.msg_namelen as usize).min(RawSocketAddr::MAX_LEN);
+        RawSocketAddr::read_from_user(self.msg_name, addr_len).map(Some)
     }
 
     pub(crate) fn write_socket_addr_to_user(&self, addr: Option<&SocketAddr>) -> Result<i32> {
@@ -146,12 +152,7 @@ impl CUserMsgHdr {
             return Ok(self.msg_namelen);
         }
 
-        let actual_len = if let Some(addr) = addr {
-            write_socket_addr_with_max_len(addr, self.msg_name, self.msg_namelen)?
-        } else {
-            0
-        };
-        Ok(actual_len)
+        write_socket_addr_with_max_len(addr, self.msg_name, self.msg_namelen)
     }
 
     pub(crate) fn read_control_messages_from_user(

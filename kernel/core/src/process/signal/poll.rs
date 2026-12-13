@@ -383,10 +383,21 @@ pub trait Pollable {
     /// interesting events occur. However, it is allowed to have spurious `EAGAIN` failures due to
     /// race options where the events are consumed by another thread.
     #[track_caller]
-    fn wait_events<F, R>(
+    fn wait_events<F, R>(&self, mask: IoEvents, timeout: Option<&Duration>, try_op: F) -> Result<R>
+    where
+        Self: Sized,
+        F: FnMut() -> Result<R>,
+    {
+        self.wait_events_with_poller(mask, timeout, Poller::new, try_op)
+    }
+
+    /// As above, with the timeout clock chosen by the caller.
+    #[track_caller]
+    fn wait_events_with_poller<F, R>(
         &self,
         mask: IoEvents,
         timeout: Option<&Duration>,
+        new_poller: fn(Option<&Duration>) -> Poller,
         mut try_op: F,
     ) -> Result<R>
     where
@@ -405,7 +416,7 @@ pub trait Pollable {
         }
 
         // Create the poller and register to wait for the events.
-        let mut poller = Poller::new(timeout);
+        let mut poller = new_poller(timeout);
         if self.poll(mask, Some(poller.as_handle_mut())).is_empty() {
             poller.wait()?;
         }

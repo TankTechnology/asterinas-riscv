@@ -526,7 +526,10 @@ impl VmMapping {
             }
         }
 
-        if !perms.contains(page_fault_info.required_perms) {
+        if !perms
+            .effective_access_perms()
+            .contains(page_fault_info.required_perms)
+        {
             return Err(errno!(
                 EACCES,
                 "the mapping does not have the required permissions"
@@ -629,7 +632,7 @@ impl VmMapping {
                     };
 
                     let vm_perms = {
-                        let mut perms = self.perms;
+                        let mut perms = self.perms.effective_access_perms();
                         if is_readonly {
                             // COW pages are forced to be read-only.
                             perms -= VmPerms::WRITE;
@@ -807,7 +810,7 @@ impl VmMapping {
             );
         }
 
-        let vm_perms = self.perms - VmPerms::WRITE;
+        let vm_perms = self.perms.effective_access_perms() - VmPerms::WRITE;
         let mode = if !self.map_mode.is_shared() {
             VmoMapMode::Private
         } else {
