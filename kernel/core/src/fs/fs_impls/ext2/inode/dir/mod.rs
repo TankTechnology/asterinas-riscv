@@ -115,7 +115,7 @@ impl Inode {
     ///
     /// To create a symbolic link, use [`Inode::create_symlink`] instead.
     pub(in ext2) fn create(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         type_: InodeType,
         perm: FilePerm,
@@ -125,10 +125,14 @@ impl Inode {
         }
 
         self.create_initialized_child(name, type_, perm, |fs, child| {
-            if type_ == InodeType::Dir {
-                let child_ino = child.ino();
+            if matches!(type_, InodeType::File | InodeType::Dir) {
                 let mut child_inner = child.inner.write();
-                child_inner.make_empty(fs, child_ino, self.ino)?;
+                if type_ == InodeType::Dir {
+                    child_inner.make_empty(fs, child.ino(), self.ino)?;
+                }
+                if !fs.has_journal() {
+                    child_inner.creation_parent = Arc::downgrade(self);
+                }
             }
             Ok(())
         })

@@ -46,6 +46,43 @@ impl Inode {
         self.sync_all()
     }
 
+    /// Publishes a new inode's directory entry after the inode itself is durable.
+    ///
+    /// Each edge points to an older inode and is never retargeted, so even a
+    /// concurrent rename cannot introduce a cycle. A rename or link still
+    /// needs an explicit directory fsync. Keep every edge on failure so a
+    /// retry can complete the whole path, without holding two inode locks.
+    pub(in ext2) fn sync_creation_path(&self, fs: &Ext2) -> Result<()> {
+        debug_assert!(!fs.has_journal());
+        let Some(mut parent) = self.inner.read().creation_parent.upgrade() else {
+            return Ok(());
+        };
+
+        let mut ancestors = Vec::new();
+        loop {
+            let next = {
+                let mut inner = parent.inner.write();
+                if inner.link_count() == 0 {
+                    break;
+                }
+                parent.sync_locked_inode(fs, &mut inner)?;
+                inner.creation_parent.upgrade()
+            };
+            fs.sync_ordered_inode_table(fs.block_group(parent.block_group_idx()))?;
+            let Some(next) = next else {
+                break;
+            };
+            ancestors.push(parent);
+            parent = next;
+        }
+
+        for ancestor in ancestors.into_iter().rev() {
+            ancestor.inner.write().creation_parent = Weak::new();
+        }
+        self.inner.write().creation_parent = Weak::new();
+        Ok(())
+    }
+
     /// Attempts final reclaim for a deleted inode.
     pub(super) fn try_reclaim_deleted_inode(&self) -> Result<bool> {
         if self.link_count() != 0 {

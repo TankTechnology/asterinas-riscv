@@ -202,12 +202,13 @@ impl Inode for Ext2Inode {
 
     fn create(
         &self,
-        _self_dentry: &Dentry,
+        self_dentry: &Dentry,
         name: &str,
         type_: InodeType,
         mode: InodeMode,
     ) -> Result<Arc<dyn Inode>> {
-        Ok(self.retry_allocation(|| self.create(name, type_, mode.into()))?)
+        let parent = Arc::downcast::<Ext2Inode>(self_dentry.inode().clone()).unwrap();
+        Ok(self.retry_allocation(|| parent.create(name, type_, mode.into()))?)
     }
 
     fn create_symlink(
@@ -222,18 +223,19 @@ impl Inode for Ext2Inode {
 
     fn mknod(
         &self,
-        _self_dentry: &Dentry,
+        self_dentry: &Dentry,
         name: &str,
         mode: InodeMode,
         type_: MknodType,
     ) -> Result<Arc<dyn Inode>> {
+        let parent = Arc::downcast::<Ext2Inode>(self_dentry.inode().clone()).unwrap();
         let (inode_type, device_id) = match type_ {
             MknodType::CharDevice(dev_id) => (InodeType::CharDevice, Some(dev_id)),
             MknodType::BlockDevice(dev_id) => (InodeType::BlockDevice, Some(dev_id)),
             MknodType::NamedPipe => (InodeType::NamedPipe, None),
         };
 
-        let new_inode = self.create(name, inode_type, mode.into())?;
+        let new_inode = parent.create(name, inode_type, mode.into())?;
         if let Some(device_id) = device_id {
             // Store the ext2 special-file device encoding in `i_block`.
             new_inode.set_device_id(device_id)?;
@@ -307,7 +309,11 @@ impl Inode for Ext2Inode {
             if self.inode_type().is_directory() && fs.reclaim_deferred_space()? {
                 return Ok(());
             }
-            return fs.sync_ordered_inode_table(block_group);
+            fs.sync_ordered_inode_table(block_group)?;
+            if mode == SyncMode::Full {
+                self.sync_creation_path(&fs)?;
+            }
+            return Ok(());
         }
         fs.sync_allocation_metadata()?;
         if fs.block_device().sync()? != BioStatus::Complete {

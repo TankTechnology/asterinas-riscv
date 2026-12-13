@@ -425,6 +425,9 @@ const_assert!(size_of::<RawInode>() == 128);
 /// Interior of `Inode` guarded by a single `RwMutex`.
 #[derive(Debug)]
 struct InodeInner {
+    /// The original directory of a newly created non-journaled file or
+    /// directory. Only set before publication. Never follows a rename.
+    creation_parent: Weak<Inode>,
     /// Full persistence mirror of the on-disk inode.
     desc: Dirty<InodeDesc>,
     /// Type-specific payload stored in ext2's overloaded `i_block` area.
@@ -452,6 +455,7 @@ impl InodeInner {
         let payload = InodePayload::new(&inode_desc, fs);
 
         Self {
+            creation_parent: Weak::new(),
             desc: inode_desc,
             payload,
         }
