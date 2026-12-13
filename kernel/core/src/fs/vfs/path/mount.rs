@@ -470,6 +470,7 @@ impl Mount {
             }
             (Some(peer_group_id), None) => alloc::format!(" shared:{}", peer_group_id),
             (None, Some(master_id)) => alloc::format!(" master:{}", master_id),
+            (None, None) if propagation.is_unbindable() => " unbindable".to_string(),
             (None, None) => String::new(),
         }
     }
