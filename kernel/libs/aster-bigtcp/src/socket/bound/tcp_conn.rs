@@ -418,10 +418,8 @@ impl<E: Ext> TcpConnection<E> {
                         sent_bytes = current_sent_bytes;
                         (current_sent_bytes, Ok(()))
                     }
-                    Err((err, current_sent_bytes)) => {
-                        sent_bytes = current_sent_bytes;
-                        (current_sent_bytes, Err(err))
-                    }
+                    // A fault does not commit the partially copied buffer.
+                    Err((err, _)) => (0, Err(err)),
                 }
             });
 
@@ -473,69 +471,38 @@ impl<E: Ext> TcpConnection<E> {
             return Err(IoError::Socket(RecvError::Finished));
         }
 
-        let mut total_recv_bytes = 0;
-        let mut need_wrap_continuation = behavior.will_consume_data();
-
-        let result = loop {
-            let mut recv_bytes = 0;
-            let mut socket_buffer_len = 0;
-
-            // `socket.recv` exposes the largest contiguous readable range. If the receive ring
-            // buffer wraps, one logical stream read may span two such ranges, so continue at most
-            // once while holding the same socket lock to avoid an avoidable short read.
-            let mut copy_socket_buffer = |socket_buffer: &[u8]| {
-                socket_buffer_len = socket_buffer.len();
-                match copy_fn(socket_buffer) {
-                    Ok(current_recv_bytes) => {
-                        recv_bytes = current_recv_bytes;
-                        (current_recv_bytes, Ok(()))
+        // Defer consumption until the entire copy succeeds. In particular a
+        // fault after the ring wraps must leave the first slice available.
+        let result = socket.recv_slices(|first, second| {
+            let mut copied = 0;
+            for part in [first, second] {
+                if part.is_empty() {
+                    break;
+                }
+                match copy_fn(part) {
+                    Ok(count) => {
+                        debug_assert!(count <= part.len());
+                        copied += count;
+                        if count < part.len() {
+                            break;
+                        }
                     }
-                    Err((err, current_recv_bytes)) => {
-                        recv_bytes = current_recv_bytes;
-                        (current_recv_bytes, Err(err))
-                    }
+                    Err((err, _)) => return (0, Err(err)),
                 }
-            };
-
-            let recv_result = match behavior {
-                ReceiveBehavior::Recv => {
-                    socket.recv(|socket_buffer| copy_socket_buffer(socket_buffer))
-                }
-                ReceiveBehavior::Peek => {
-                    // FIXME: This implementation relies on `socket.peek()`, which only returns the
-                    // first contiguous readable range. We need more powerful smoltcp APIs to peek the
-                    // wrapped receive buffer without extra caching and copying.
-                    let recv_queue = socket.recv_queue();
-                    socket.peek(recv_queue).map(|socket_buffer| {
-                        let (_, copy_result) = copy_socket_buffer(socket_buffer);
-                        copy_result
-                    })
-                }
-            };
-
-            let copy_result = match recv_result {
-                Err(_) if socket.is_rst_closed && total_recv_bytes == 0 => {
-                    socket.is_rst_closed = false;
-                    return Err(IoError::Socket(RecvError::ConnReset));
-                }
-                Err(_) if total_recv_bytes > 0 => break total_recv_bytes,
-                res => res?,
-            };
-
-            total_recv_bytes += recv_bytes;
-
-            if let Err(err) = copy_result {
-                if total_recv_bytes == 0 {
-                    return Err(IoError::Copy(err));
-                }
-                break total_recv_bytes;
             }
-
-            if recv_bytes < socket_buffer_len || !need_wrap_continuation {
-                break total_recv_bytes;
+            let consumed = if behavior.will_consume_data() {
+                copied
+            } else {
+                0
+            };
+            (consumed, Ok(copied))
+        });
+        let result = match result {
+            Err(_) if socket.is_rst_closed => {
+                socket.is_rst_closed = false;
+                return Err(IoError::Socket(RecvError::ConnReset));
             }
-
-            need_wrap_continuation = false;
+            res => res?.map_err(IoError::Copy)?,
         };
 
         let result = NonZeroUsize::new(result).ok_or(IoError::NoProgress)?;

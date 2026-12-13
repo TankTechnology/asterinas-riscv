@@ -1250,6 +1250,29 @@ impl<'a> Socket<'a> {
         Ok(result)
     }
 
+    /// Expose both readable parts of the receive ring in wire order.
+    ///
+    /// The callback chooses how many bytes to consume after inspecting both
+    /// slices. Returning zero leaves the queue intact for a peek or a failed copy.
+    ///
+    /// # Panics
+    /// Panics if the callback consumes more than the two slices contain.
+    pub fn recv_slices<R>(
+        &mut self,
+        f: impl FnOnce(&[u8], &[u8]) -> (usize, R),
+    ) -> Result<R, RecvError> {
+        self.recv_impl(|buffer| {
+            let first = buffer.get_allocated(0, buffer.len());
+            let second = buffer.get_allocated(first.len(), buffer.len() - first.len());
+            let (count, result) = f(first, second);
+            assert!(count <= buffer.len());
+            if count != 0 {
+                buffer.dequeue_allocated(count);
+            }
+            (count, result)
+        })
+    }
+
     /// Call `f` with the largest contiguous slice of octets in the receive buffer,
     /// and dequeue the amount of elements returned by `f`.
     ///
