@@ -260,7 +260,14 @@ impl Path {
             }
         }
 
-        InodeHandle::new(self.clone(), open_args.access_mode, *status_flags)
+        let handle = InodeHandle::new(self.clone(), open_args.access_mode, *status_flags)?;
+        if inode_type.is_device()
+            && open_args.access_mode.is_readable()
+            && !creation_flags.contains(CreationFlags::O_NOCTTY)
+        {
+            handle.try_acquire_terminal();
+        }
+        Ok(handle)
     }
 
     /// Changes the mode after checking mount writability and the caller's permissions.

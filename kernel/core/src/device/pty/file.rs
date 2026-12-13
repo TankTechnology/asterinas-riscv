@@ -81,6 +81,11 @@ impl FileOps for PtySlaveFile {
 }
 
 impl PerOpenFileOps for PtySlaveFile {
+    fn try_acquire_terminal(&self) {
+        let terminal: Arc<dyn crate::process::Terminal> = self.0.clone();
+        let _ = terminal.set_control(&current!());
+    }
+
     fn check_seekable(&self) -> Result<()> {
         Err(errno!(ESPIPE, "the inode is a TTY"))
     }

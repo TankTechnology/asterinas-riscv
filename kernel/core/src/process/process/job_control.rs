@@ -20,6 +20,7 @@ pub(crate) struct JobControl {
 struct Inner {
     session: Weak<Session>,
     foreground: Weak<ProcessGroup>,
+    hung_up: bool,
 }
 
 impl JobControl {
@@ -56,6 +57,10 @@ impl JobControl {
     ) -> Result<()> {
         let mut inner = self.inner.lock();
 
+        if inner.hung_up {
+            return Err(errno!(EIO, "the terminal has hung up"));
+        }
+
         if inner.session.upgrade().is_some() {
             return Err(errno!(
                 EPERM,
@@ -63,10 +68,8 @@ impl JobControl {
             ));
         }
 
-        *inner = Inner {
-            session: Arc::downgrade(session),
-            foreground: Arc::downgrade(foreground),
-        };
+        inner.session = Arc::downgrade(session);
+        inner.foreground = Arc::downgrade(foreground);
 
         Ok(())
     }
@@ -84,10 +87,17 @@ impl JobControl {
 
         debug_assert!(inner.session.upgrade().is_some());
 
-        let foreground = inner.foreground.upgrade();
-        *inner = Inner::default();
+        let foreground = core::mem::take(&mut inner.foreground).upgrade();
+        inner.session = Weak::new();
 
         foreground
+    }
+
+    /// Prevents any new session from taking control during PTY teardown.
+    pub(super) fn begin_hangup(&self) -> Option<Arc<Session>> {
+        let mut inner = self.inner.lock();
+        inner.hung_up = true;
+        inner.session.upgrade()
     }
 
     // *************** Foreground process group ***************

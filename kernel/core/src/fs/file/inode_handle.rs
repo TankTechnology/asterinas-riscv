@@ -51,6 +51,13 @@ pub(crate) struct InodeHandle {
 }
 
 impl InodeHandle {
+    /// Only called for a readable open without O_NOCTTY.
+    pub(crate) fn try_acquire_terminal(&self) {
+        if let Some(file) = &self.open_file {
+            file.try_acquire_terminal();
+        }
+    }
+
     pub(crate) fn new(
         path: Path,
         access_mode: AccessMode,
@@ -699,6 +706,10 @@ pub(crate) enum SeekFrom {
 /// operations that are not purely inode-backed, such as state and operations for
 /// devices, pipes, namespace files, and procfs files.
 pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
+    /// Offers this open terminal to the calling session leader.
+    /// Failure to take control does not fail the open.
+    fn try_acquire_terminal(&self) {}
+
     /// Checks whether the `seek()` operation should fail.
     fn check_seekable(&self) -> Result<()>;
 

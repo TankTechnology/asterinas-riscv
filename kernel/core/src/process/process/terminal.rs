@@ -32,6 +32,33 @@ mod ioctl_defs {
 }
 
 impl dyn Terminal {
+    /// Detaches a closed PTY and notifies its former session leader.
+    pub(crate) fn hang_up(self: Arc<Self>) {
+        use crate::process::signal::{
+            constants::{SIGCONT, SIGHUP},
+            signals::kernel::KernelSignal,
+        };
+
+        let Some(session) = self.job_control().begin_hangup() else {
+            return;
+        };
+        {
+            let mut session_inner = session.lock();
+            if !session_inner
+                .terminal()
+                .is_some_and(|terminal| Arc::ptr_eq(terminal, &self))
+            {
+                return;
+            }
+            self.job_control().unset_session();
+            session_inner.set_terminal(None);
+        }
+        if let Some(leader) = session.leader() {
+            leader.enqueue_signal(Box::new(KernelSignal::new(SIGHUP)));
+            leader.enqueue_signal(Box::new(KernelSignal::new(SIGCONT)));
+        }
+    }
+
     /// Handles job-control ioctls.
     ///
     /// The return value depends on whether the ioctl is recognized:
@@ -120,7 +147,7 @@ impl dyn Terminal {
     }
 
     /// Sets the terminal to be the controlling terminal of the process.
-    pub(super) fn set_control(self: Arc<Self>, process: &Process) -> Result<()> {
+    pub(crate) fn set_control(self: Arc<Self>, process: &Process) -> Result<()> {
         // Lock order: group of process -> session inner -> job control
         let process_group_mut = process.process_group.lock();
 
