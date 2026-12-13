@@ -2,7 +2,7 @@
 
 use core::{
     ops::Deref,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use hashbrown::HashMap;
@@ -1162,13 +1162,38 @@ impl CachedDentry {
     }
 }
 
-// TODO: Address the issue of negative dentry bloating. See the reference
-// https://lwn.net/Articles/894098/ for more details.
-#[cfg(debug_assertions)]
-const NEGATIVE_ENTRY_LIMIT: usize = 10000;
-#[cfg(debug_assertions)]
-static NEGATIVE_ENTRY_COUNTER: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+// Negative dentries are only an optimization.  Package managers can probe tens
+// of thousands of unique paths while unpacking a development toolchain, so an
+// unbounded cache both wastes memory and makes debug kernels flood the serial
+// console.  Keep a global budget until the VFS has a proper shrinker.
+//
+// See https://lwn.net/Articles/894098/ for background.
+const NEGATIVE_ENTRY_LIMIT: u64 = 10000;
+static NEGATIVE_ENTRY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn try_reserve_negative_entry() -> bool {
+    let mut count = NEGATIVE_ENTRY_COUNTER.load(Ordering::Relaxed);
+    loop {
+        if count >= NEGATIVE_ENTRY_LIMIT {
+            return false;
+        }
+
+        match NEGATIVE_ENTRY_COUNTER.compare_exchange_weak(
+            count,
+            count + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => count = actual,
+        }
+    }
+}
+
+fn release_negative_entry() {
+    let previous = NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
+    debug_assert!(previous > 0, "negative dentry counter underflow");
+}
 
 impl DentryChildren {
     /// Creates an empty dentry cache.
@@ -1190,9 +1215,8 @@ impl DentryChildren {
             .entries
             .insert(name, CachedDentry::new_positive(dentry));
 
-        #[cfg(debug_assertions)]
         if matches!(_prev, Some(CachedDentry::Negative)) {
-            NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
+            release_negative_entry();
         }
     }
 
@@ -1200,44 +1224,41 @@ impl DentryChildren {
     ///
     /// This operation should not overwrite an existing entry.
     fn insert_negative(&mut self, name: String) {
-        let prev = self.entries.insert(name, CachedDentry::new_negative());
-        debug_assert!(
-            prev.is_none(),
-            "insert_negative overwrote an existing entry",
-        );
-
-        #[cfg(debug_assertions)]
-        {
-            let new_count = NEGATIVE_ENTRY_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-            if new_count > NEGATIVE_ENTRY_LIMIT as u64 {
-                warn!("number of negative dentries has reached {}", new_count);
+        match self.entries.entry(name) {
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                if try_reserve_negative_entry() {
+                    entry.insert(CachedDentry::new_negative());
+                }
+            }
+            hashbrown::hash_map::Entry::Occupied(_) => {
+                debug_assert!(false, "insert_negative overwrote an existing entry");
             }
         }
     }
 
     /// Deletes a positive dentry by name, turning it into a negative entry if exists.
     fn delete(&mut self, name: &str) {
-        let Some((_, exist_entry)) = self.entries.get_key_value_mut(name) else {
+        let Some(exist_entry) = self.entries.get_mut(name) else {
             return;
         };
-        if exist_entry.is_positive() {
-            #[cfg(debug_assertions)]
-            {
-                let new_count = NEGATIVE_ENTRY_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-                if new_count > NEGATIVE_ENTRY_LIMIT as u64 {
-                    warn!("number of negative dentries has reached {}", new_count);
-                }
-            }
-            *exist_entry = CachedDentry::new_negative()
+        if !exist_entry.is_positive() {
+            return;
+        }
+
+        if try_reserve_negative_entry() {
+            *exist_entry = CachedDentry::new_negative();
+        } else {
+            // A negative dentry is optional.  Dropping the positive cache entry
+            // preserves lookup semantics while respecting the global budget.
+            self.entries.remove(name);
         }
     }
 
     /// Removes a dentry by name without installing a negative cache entry.
     fn remove(&mut self, name: &str) -> Option<Arc<Dentry>> {
         let removed_entry = self.entries.remove(name);
-        #[cfg(debug_assertions)]
         if matches!(removed_entry, Some(CachedDentry::Negative)) {
-            NEGATIVE_ENTRY_COUNTER.fetch_sub(1, Ordering::Relaxed);
+            release_negative_entry();
         }
 
         removed_entry.and_then(CachedDentry::into_dentry)
@@ -1254,7 +1275,6 @@ impl DentryChildren {
     }
 }
 
-#[cfg(debug_assertions)]
 impl Drop for DentryChildren {
     fn drop(&mut self) {
         let negative_count = self
@@ -1263,7 +1283,44 @@ impl Drop for DentryChildren {
             .filter(|entry| matches!(entry, CachedDentry::Negative))
             .count();
 
-        NEGATIVE_ENTRY_COUNTER.fetch_sub(negative_count as u64, Ordering::Relaxed);
+        if negative_count != 0 {
+            let previous =
+                NEGATIVE_ENTRY_COUNTER.fetch_sub(negative_count as u64, Ordering::Relaxed);
+            debug_assert!(
+                previous >= negative_count as u64,
+                "negative dentry counter underflow"
+            );
+        }
+    }
+}
+
+#[cfg(ktest)]
+mod negative_dentry_tests {
+    use alloc::format;
+
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn negative_dentry_cache_respects_global_budget_and_releases_it() {
+        let baseline = NEGATIVE_ENTRY_COUNTER.load(Ordering::Relaxed);
+        assert!(baseline <= NEGATIVE_ENTRY_LIMIT);
+
+        let available = (NEGATIVE_ENTRY_LIMIT - baseline) as usize;
+        let mut children = DentryChildren::new();
+        for index in 0..available + 8 {
+            children.insert_negative(format!("missing-{index}"));
+        }
+
+        assert_eq!(children.entries.len(), available);
+        assert_eq!(
+            NEGATIVE_ENTRY_COUNTER.load(Ordering::Relaxed),
+            baseline + available as u64
+        );
+
+        drop(children);
+        assert_eq!(NEGATIVE_ENTRY_COUNTER.load(Ordering::Relaxed), baseline);
     }
 }
 
