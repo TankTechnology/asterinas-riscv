@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Service Workbench
+Name[zh_CN]=本机服务工作台
+Exec=/usr/bin/python3 /usr/lib/asterinas/workstation/workbench.py launch
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Terminal=false

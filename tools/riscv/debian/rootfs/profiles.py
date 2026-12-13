@@ -457,6 +457,8 @@ BROWSER_WEB_DESKTOP_PACKAGES = BROWSER_WEB_SCHEMA_SEVEN_PACKAGES + (
     "python3-venv",
     # The desktop motion dialog uses GLib to edit the user's GTK key file.
     "python3-gi",
+    # Socket activation for the desktop user manager and the service workbench.
+    "dbus-user-session",
 )
 
 

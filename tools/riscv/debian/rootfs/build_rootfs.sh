@@ -1717,6 +1717,38 @@ EOF
     chmod 0644 -- "$output"
 }
 
+configure_online_logind() {
+    local stage="$1"
+    local logind="$stage/etc/systemd/system/systemd-logind.service"
+    if [[ -L "$logind" && "$(readlink "$logind")" == /dev/null ]]; then
+        rm -- "$logind"
+    fi
+    # The isolated console bypasses multi-user.target. PAM still needs
+    # logind to own the desktop user's runtime directory and user manager.
+    install -d -m 0755 -- "$stage/etc/systemd/system/asterinas-debug-console.target.wants"
+    ln -sfn -- /usr/lib/systemd/system/systemd-logind.service \
+        "$stage/etc/systemd/system/asterinas-debug-console.target.wants/systemd-logind.service"
+}
+
+install_service_workbench() {
+    local stage="$1" script_directory
+    script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    install -d -m 0755 -- "$stage/usr/lib/asterinas/workstation"
+    install -m 0644 -- \
+        "$script_directory/workstation/workbench.py" \
+        "$script_directory/workstation/index.html" \
+        "$stage/usr/lib/asterinas/workstation/"
+    install -D -m 0644 -- \
+        "$script_directory/workstation/asterinas-workbench.service" \
+        "$stage/usr/lib/systemd/user/asterinas-workbench.service"
+    install -D -m 0644 -- \
+        "$script_directory/workstation/asterinas-workbench.desktop" \
+        "$stage/usr/share/applications/asterinas-workbench.desktop"
+    install -m 0755 -o 1000 -g 1000 -- \
+        "$script_directory/workstation/asterinas-workbench.desktop" \
+        "$stage/home/asterinas/Desktop/asterinas-workbench.desktop"
+}
+
 install_online_desktop_shell() {
     local stage="$1"
     local script_directory
@@ -1886,11 +1918,11 @@ configure_desktop() {
         # no udev-created device is needed.  Starting udevd on this kernel
         # costs nearly a minute while probing unsupported device events.
         desktop_after="local-fs.target dbus.service"
-        desktop_wants="dbus.service"
+        desktop_wants="dbus.service systemd-logind.service"
         # Xorg's fbdev backend must own a controlling virtual terminal.  The
         # earlier null-stdin variant left the unprivileged provider unable to
         # open /dev/tty1 even when it belonged to the tty supplementary group.
-        # Keep logind/udev disabled, but give this service the fixed tty.
+        # PAM opens the user session separately from the privileged Xorg VT.
         desktop_session_options=$'TTYPath=/dev/tty1\nStandardInput=tty\nStandardOutput=journal+console\nStandardError=journal+console\nTTYReset=yes\nTTYVHangup=yes\nTTYVTDisallocate=yes'
         # Opening and controlling a virtual terminal requires the privileged
         # display provider.  The browser service and openbox remain UID 1000;
@@ -2187,6 +2219,7 @@ EOF
     elif [[ "$generation" == m5 ]]; then
         if [[ "$browser_mode" == online ]]; then
             install_online_desktop_shell "$stage"
+            install_service_workbench "$stage"
             install -D -m 0755 -- "$script_directory/browser_web_marionette_gate.py" \
                 "$stage/usr/lib/asterinas/browser-web-marionette-gate"
             configure_dns_shim "$stage" "$script_directory"
@@ -2557,8 +2590,7 @@ EOF
             "$stage/etc/systemd/system/systemd-tmpfiles-setup-dev.service"
         ln -s -- /dev/null \
             "$stage/etc/systemd/system/systemd-udevd.service"
-        ln -s -- /dev/null \
-            "$stage/etc/systemd/system/systemd-logind.service"
+        configure_online_logind "$stage"
         mkdir -p -- "$stage/etc/systemd/system/sysinit.target.wants"
         ln -s -- ../asterinas-browser-web-timeline-begin.service \
             "$stage/etc/systemd/system/sysinit.target.wants/asterinas-browser-web-timeline-begin.service"
@@ -2823,6 +2855,10 @@ browser_web_runtime_digest() {
     local input
     local -a inputs=(
         desktop_m5_session.sh
+        workstation/workbench.py
+        workstation/index.html
+        workstation/asterinas-workbench.service
+        workstation/asterinas-workbench.desktop
         desktop_wallpaper.svg
         desktop_anime_wallpaper.png
         desktop_files_icon.svg

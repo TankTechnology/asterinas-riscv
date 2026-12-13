@@ -1,0 +1,8 @@
+[Unit]
+Description=Asterinas local service workbench
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/asterinas/workstation/workbench.py serve
+ExecStopPost=/usr/bin/rm -f %t/asterinas-workbench/browser-token %t/asterinas-workbench/start.html
+TimeoutStopSec=5s

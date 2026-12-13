@@ -1,0 +1,116 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Megrez 服务工作台</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; color: #ebf3f6; background: #10191d; }
+  * { box-sizing: border-box; }
+  body { max-width: 920px; margin: auto; padding: 48px 20px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 18px; margin: 0 0 28px; }
+  h1 { margin: 0; font-size: clamp(1.65rem, 5vw, 2.65rem); letter-spacing: -.04em; }
+  h2 { margin: 0; font-size: 1.2rem; }
+  section { background: #172428; border: 1px solid #33474c; border-radius: 16px; padding: 24px; margin-bottom: 16px; }
+  .top { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+  #state { color: #90e5c3; font-weight: 600; }
+  code { color: #9bb6ba; overflow-wrap: anywhere; }
+  button { font: inherit; border-radius: 8px; padding: 8px 14px; border: 1px solid #50716d; color: #dff8f0; background: #254f46; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 2px solid #b3efd7; outline-offset: 3px; }
+  #stop { background: #28383c; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 12px; }
+  .metrics div { padding: 12px; background: #101a1e; border-radius: 8px; }
+  dt { color: #9bb6ba; font-size: .85rem; }
+  dd { font-size: 1.45rem; margin: 5px 0 0; font-variant-numeric: tabular-nums; }
+  progress { width: 100%; height: 10px; accent-color: #82e2bb; }
+  pre { margin-bottom: 0; color: #bed1d2; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 68px; }
+  #message { color: #ffd0a4; }
+</style>
+<header>
+  <h1>Megrez 服务工作台</h1>
+  <div>
+    <button id="start" type="button" disabled>建立索引</button>
+    <button id="stop" type="button" disabled>停止任务</button>
+  </div>
+</header>
+<main>
+  <section aria-labelledby="project">
+    <div class="top"><h2 id="project">样例项目索引</h2><output id="state" aria-live="polite">连接中</output></div>
+    <p><code>asterinas-project-index.service</code></p>
+    <progress id="progress" max="1" value="0" aria-label="索引进度"></progress>
+    <dl class="metrics">
+      <div><dt>处理文件</dt><dd id="files">—</dd></div>
+      <div><dt>CPU</dt><dd id="cpu">—</dd></div>
+      <div><dt>常驻内存</dt><dd id="memory">—</dd></div>
+      <div><dt>进程 ID</dt><dd id="pid">—</dd></div>
+    </dl>
+    <output id="message" aria-live="polite"></output>
+  </section>
+  <section aria-labelledby="log-title">
+    <h2 id="log-title">最近的服务日志</h2>
+    <pre id="logs">等待日志</pre>
+  </section>
+</main>
+<script>
+  const headers = { 'X-Workbench-Token': window.location.hash.slice(1) }
+  history.replaceState(null, '', '/')
+  const element = id => document.getElementById(id)
+  let busy = false
+  let lastState = ''
+  const states = { active: '运行中', activating: '启动中', deactivating: '停止中', failed: '失败' }
+
+  async function updateLogs() {
+    const reply = await fetch('/logs', { headers })
+    const data = await reply.json()
+    element('logs').textContent = reply.ok ? data.text.trim() || '暂无日志' : data.error
+  }
+
+  async function refresh() {
+    try {
+      const reply = await fetch('/status', { headers })
+      const data = await reply.json()
+      if (!reply.ok) throw new Error(data.error)
+      const running = ['active', 'activating', 'deactivating'].includes(data.state)
+      const progress = data.progress
+      element('state').textContent = states[data.state] || (progress?.finished ? '已完成' : '空闲')
+      element('files').textContent = progress ? `${progress.processed} / ${progress.total}` : '—'
+      element('progress').max = progress?.total ?? 1
+      element('progress').value = progress?.processed ?? 0
+      element('cpu').textContent = data.cpu === null ? '—' : `${data.cpu}%`
+      element('memory').textContent = data.memory === null ? '—' : `${(data.memory / 1048576).toFixed(1)} MiB`
+      element('pid').textContent = data.pid || '—'
+      element('start').disabled = busy || running
+      element('stop').disabled = busy || !running
+      if (running || lastState !== data.state) await updateLogs()
+      lastState = data.state
+    } catch (error) {
+      element('state').textContent = '连接异常'
+      element('message').textContent = error.message
+      element('start').disabled = true
+      element('stop').disabled = true
+    }
+    window.setTimeout(refresh, 1000)
+  }
+
+  async function control(action) {
+    busy = true
+    element('message').textContent = ''
+    element('start').disabled = true
+    element('stop').disabled = true
+    try {
+      const reply = await fetch(`/${action}`, { method: 'POST', headers })
+      if (!reply.ok) throw new Error((await reply.json()).error)
+      await updateLogs()
+    } catch (error) {
+      element('message').textContent = error.message
+    } finally {
+      busy = false
+    }
+  }
+
+  element('start').addEventListener('click', () => control('start'))
+  element('stop').addEventListener('click', () => control('stop'))
+  refresh()
+</script>
+</html>

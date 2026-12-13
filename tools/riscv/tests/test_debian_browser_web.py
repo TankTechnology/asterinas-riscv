@@ -1124,6 +1124,8 @@ class BrowserWebContractTests(unittest.TestCase):
             "zip",
             "unzip",
             "dbus-x11",
+            "dbus-user-session",
+            "python3-gi",
             "lxterminal",
             "git",
             "python3-pip",
@@ -1160,6 +1162,10 @@ class BrowserWebContractTests(unittest.TestCase):
     def test_browser_web_runtime_digest_changes_with_every_gate_input(self) -> None:
         inputs = (
             "desktop_m5_session.sh",
+            "workstation/workbench.py",
+            "workstation/index.html",
+            "workstation/asterinas-workbench.service",
+            "workstation/asterinas-workbench.desktop",
             "desktop_wallpaper.svg",
             "desktop_anime_wallpaper.png",
             "desktop_files_icon.svg",
@@ -1216,6 +1222,7 @@ class BrowserWebContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             source_directory = Path(directory)
+            (source_directory / "workstation").mkdir()
             for name in inputs:
                 (source_directory / name).write_bytes((ROOTFS / name).read_bytes())
             baseline = digest(source_directory)
@@ -1622,6 +1629,18 @@ class BrowserWebContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
             payload = self._schema7_payload()
+            payload["gate_packages"].pop("dbus-user-session")
+            path.write_text(json.dumps(payload))
+            manifest = load_manifest(path)
+            self.assertEqual(set(dict(manifest.gate_packages)), set(payload["gate_packages"]))
+
+            # The signed pre-motion image also predates the user manager.
+            previous = dict(payload["gate_packages"])
+            payload["gate_packages"].pop("python3-gi")
+            path.write_text(json.dumps(payload))
+            self.assertEqual(set(dict(load_manifest(path).gate_packages)),
+                             set(payload["gate_packages"]))
+            payload["gate_packages"] = previous
             previous_identity = (
                 "mousepad",
                 "ristretto",
@@ -1927,10 +1946,12 @@ class BrowserWebContractTests(unittest.TestCase):
             desktop_session,
         )
         self.assertIn("-novtswitch -keeptty", desktop_session)
-        self.assertIn(
-            "/usr/sbin/runuser --user asterinas --preserve-environment",
-            desktop_session,
-        )
+        self.assertIn("--property=User=asterinas --property=PAMName=login", desktop_session)
+        self.assertIn('--online-user-session', desktop_session)
+        self.assertIn('systemctl --user import-environment DISPLAY XAUTHORITY', desktop_session)
+        self.assertIn('desktop-bus.XXXXXXXX', desktop_session)
+        self.assertNotIn("rm -f /run/user/1000/bus", desktop_session)
+        self.assertIn("asterinas-debug-console.target.wants/systemd-logind.service", builder)
         self.assertNotIn("/usr/bin/runuser", desktop_session)
         self.assertIn('/usr/bin/tail -n 0 -f "$xorg_log" >&2', desktop_session)
         self.assertIn("/usr/bin/rm -f -- /tmp/.X11-unix/X0", desktop_session)

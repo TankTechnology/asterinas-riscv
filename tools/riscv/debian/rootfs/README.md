@@ -1187,3 +1187,18 @@ The resulting unit checks the UUID of `/dev/mmcblk0p3` and requires the
 kernel flag `asterinas.mmc_write_partition3` before mounting it on `/data`
 with `nosuid,nodev`. Omitting the UUID leaves data mounting unconfigured.
 The builder does not format the partition or install boot files on the board.
+
+## Desktop user services
+
+The browser-web image includes Debian's dbus-user-session package. Xorg
+keeps the VT while a PAM login runs Openbox, the panel, PCManFM and fcitx5
+as the desktop user. If the user manager is unavailable, a private D-Bus
+socket keeps input working without replacing the systemd user bus.
+
+Open **Service Workbench** from the desktop to start the local user service.
+Its Firefox profile and the 1,024 sample documents live in the user runtime
+directory. The service binds only to loopback. The sample indexer runs as
+a transient user unit with a 45-second limit. Closing the desktop session
+stops the workbench and its indexing job. To inspect them, run
+`systemctl --user status asterinas-workbench.service` and
+`journalctl --user -u asterinas-project-index.service` from a desktop terminal.

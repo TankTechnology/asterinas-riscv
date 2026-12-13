@@ -756,25 +756,25 @@ def _profile_for_manifest(
         raise ContractError(str(error)) from error
     _require_exact(profile.schema_version, schema_version, "profile schema version")
     if schema_version == 7 and name == "browser-web" and gate_packages is not None:
-        # Earlier signed browser-web roots use the same manifest schema and
-        # filesystem identity, but predate the desktop application additions.
-        # Admit only their complete historical gate set, never a partial set.
-        desktop_packages = set(BROWSER_WEB_SCHEMA_SEVEN_PACKAGES)
-        previous_identity = tuple(
-            package
-            for package in profile.identity_packages
-            if package not in desktop_packages
-        )
-        if set(gate_packages) == set(previous_identity):
-            profile = replace(
-                profile,
-                requested_packages=tuple(
-                    package
-                    for package in profile.requested_packages
-                    if package not in desktop_packages
-                ),
-                identity_packages=previous_identity,
+        # The same schema covers earlier signed images with these
+        # complete package sets.
+        session_packages = {"dbus-user-session"}
+        for excluded in (
+            session_packages,
+            session_packages.union({"python3-gi"}),
+            session_packages.union(BROWSER_WEB_SCHEMA_SEVEN_PACKAGES),
+        ):
+            previous_identity = tuple(
+                package for package in profile.identity_packages if package not in excluded
             )
+            if set(gate_packages) == set(previous_identity):
+                return replace(
+                    profile,
+                    requested_packages=tuple(
+                        package for package in profile.requested_packages if package not in excluded
+                    ),
+                    identity_packages=previous_identity,
+                )
     return profile
 
 
