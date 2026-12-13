@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     constants::*,
+    pending_charge::PendingCharge,
     sig_mask::{SigMask, SigSet},
     sig_num::SigNum,
     signals::Signal,
@@ -11,7 +12,10 @@ use super::{
 use crate::{
     events::IoEvents,
     prelude::*,
-    process::signal::{PollHandle, Pollee, sig_disposition::SigDispositions},
+    process::{
+        Uid, UserNamespace,
+        signal::{PollHandle, Pollee, sig_disposition::SigDispositions},
+    },
 };
 
 pub(crate) struct SigQueues {
@@ -35,9 +39,13 @@ impl SigQueues {
         self.count.load(Ordering::Relaxed) == 0
     }
 
+    /// Mutates the queue without calling observers under an outer signal lock.
     pub(in crate::process) fn enqueue_without_notify(&self, signal: Box<dyn Signal>) -> bool {
         let mut queues = self.queues.lock();
-        if queues.enqueue(signal) {
+        if queues.enqueue(QueuedSignal {
+            signal,
+            _charge: None,
+        }) {
             self.count.fetch_add(1, Ordering::Relaxed);
             true
         } else {
@@ -45,8 +53,63 @@ impl SigQueues {
         }
     }
 
+    /// Enqueues a user signal, charging the target real UID across all queues.
+    pub(in crate::process) fn enqueue_user_without_notify(
+        &self,
+        signal: Box<dyn Signal>,
+        namespace: Arc<UserNamespace>,
+        uid: Uid,
+        limit: u64,
+    ) -> Result<bool> {
+        let signum = signal.num();
+        let code = signal.to_info().si_code;
+        // Standard kill signals bypass the limit, but still consume accounting
+        // space when possible. RT kill must not fail: overflow coalesces rather
+        // than creating an unbounded queue of uncharged signals.
+        let charge = PendingCharge::acquire(namespace, uid, limit);
+        let mut queues = self.queues.lock();
+        if queues.closed {
+            return Ok(false);
+        }
+        if signum.is_std() && queues.has_pending_signal(signum) {
+            return Ok(false);
+        }
+        let charge = match charge {
+            Ok(charge) => Some(charge),
+            Err(error) if signum.is_real_time() && code != SI_USER => return Err(error),
+            Err(_) => {
+                if signum.is_real_time() && queues.has_pending_signal(signum) {
+                    return Ok(false);
+                }
+                None
+            }
+        };
+        if queues.enqueue(QueuedSignal {
+            signal,
+            _charge: charge,
+        }) {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub(in crate::process) fn notify_enqueue(&self) {
         self.signalfd_pollee.notify(IoEvents::IN);
+    }
+
+    /// Closes an exiting thread/process queue and releases all pending charges.
+    pub(in crate::process) fn close(&self) {
+        let mut queues = self.queues.lock();
+        queues.closed = true;
+        for slot in &mut queues.std_queues {
+            *slot = None;
+        }
+        for queue in &mut queues.rt_queues {
+            queue.clear();
+        }
+        self.count.store(0, Ordering::Relaxed);
     }
 
     /// Discards every matching pending signal, preserving unrelated queues.
@@ -127,9 +190,57 @@ impl Default for SigQueues {
     }
 }
 
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::*;
+
+    use super::*;
+    use crate::process::signal::signals::kernel::KernelSignal;
+
+    #[ktest]
+    fn discard_preserves_unrelated_signals_and_count() {
+        let queues = SigQueues::new();
+        let realtime = SigNum::from_u8(MIN_RT_SIG_NUM);
+        for signum in [SIGTSTP, SIGTSTP, SIGUSR1, realtime, realtime] {
+            queues.enqueue_without_notify(Box::new(KernelSignal::new(signum)));
+        }
+        assert_eq!(queues.count.load(Ordering::Relaxed), 4);
+        queues.discard(SigSet::from(SIGTSTP) | realtime);
+        assert_eq!(queues.count.load(Ordering::Relaxed), 1);
+        assert_eq!(queues.sig_pending(), SigSet::from(SIGUSR1));
+        queues.discard(SigSet::from(SIGTSTP) | realtime);
+        assert_eq!(queues.count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            queues.dequeue(&SigMask::new_empty()).unwrap().num(),
+            SIGUSR1
+        );
+        assert!(queues.is_empty());
+        assert!(queues.dequeue(&SigMask::new_empty()).is_none());
+    }
+}
+
+struct QueuedSignal {
+    signal: Box<dyn Signal>,
+    _charge: Option<PendingCharge>,
+}
+
+impl core::ops::Deref for QueuedSignal {
+    type Target = dyn Signal;
+    fn deref(&self) -> &Self::Target {
+        self.signal.as_ref()
+    }
+}
+
+impl AsRef<dyn Signal> for QueuedSignal {
+    fn as_ref(&self) -> &(dyn Signal + 'static) {
+        self.signal.as_ref()
+    }
+}
+
 struct Queues {
-    std_queues: Vec<Option<Box<dyn Signal>>>,
-    rt_queues: Vec<VecDeque<Box<dyn Signal>>>,
+    closed: bool,
+    std_queues: Vec<Option<QueuedSignal>>,
+    rt_queues: Vec<VecDeque<QueuedSignal>>,
 }
 
 impl Queues {
@@ -137,12 +248,16 @@ impl Queues {
         let std_queues = (0..COUNT_STD_SIGS).map(|_| None).collect();
         let rt_queues = (0..COUNT_RT_SIGS).map(|_| Default::default()).collect();
         Self {
+            closed: false,
             std_queues,
             rt_queues,
         }
     }
 
-    fn enqueue(&mut self, signal: Box<dyn Signal>) -> bool {
+    fn enqueue(&mut self, signal: QueuedSignal) -> bool {
+        if self.closed {
+            return false;
+        }
         let signum = signal.num();
         if signum.is_std() {
             // Standard signals
@@ -202,7 +317,7 @@ impl Queues {
             let queue = self.get_std_queue_mut(signum);
             let signal = queue.take();
             if signal.is_some() {
-                return signal;
+                return signal.map(|entry| entry.signal);
             }
         }
 
@@ -223,7 +338,7 @@ impl Queues {
             let queue = self.get_rt_queue_mut(signum);
             let signal = queue.pop_front();
             if signal.is_some() {
-                return signal;
+                return signal.map(|entry| entry.signal);
             }
         }
 
@@ -290,25 +405,25 @@ impl Queues {
         }
     }
 
-    fn get_std_queue(&self, signum: SigNum) -> &Option<Box<dyn Signal>> {
+    fn get_std_queue(&self, signum: SigNum) -> &Option<QueuedSignal> {
         debug_assert!(signum.is_std());
         let idx = (signum.as_u8() - MIN_STD_SIG_NUM) as usize;
         &self.std_queues[idx]
     }
 
-    fn get_std_queue_mut(&mut self, signum: SigNum) -> &mut Option<Box<dyn Signal>> {
+    fn get_std_queue_mut(&mut self, signum: SigNum) -> &mut Option<QueuedSignal> {
         debug_assert!(signum.is_std());
         let idx = (signum.as_u8() - MIN_STD_SIG_NUM) as usize;
         &mut self.std_queues[idx]
     }
 
-    fn get_rt_queue(&self, signum: SigNum) -> &VecDeque<Box<dyn Signal>> {
+    fn get_rt_queue(&self, signum: SigNum) -> &VecDeque<QueuedSignal> {
         debug_assert!(signum.is_real_time());
         let idx = (signum.as_u8() - MIN_RT_SIG_NUM) as usize;
         &self.rt_queues[idx]
     }
 
-    fn get_rt_queue_mut(&mut self, signum: SigNum) -> &mut VecDeque<Box<dyn Signal>> {
+    fn get_rt_queue_mut(&mut self, signum: SigNum) -> &mut VecDeque<QueuedSignal> {
         debug_assert!(signum.is_real_time());
         let idx = (signum.as_u8() - MIN_RT_SIG_NUM) as usize;
         &mut self.rt_queues[idx]

@@ -5,6 +5,7 @@ pub(crate) mod constants;
 pub(in crate::process) mod job_control;
 mod pause;
 mod pending;
+mod pending_charge;
 mod poll;
 pub(crate) mod sig_action;
 pub(crate) mod sig_disposition;

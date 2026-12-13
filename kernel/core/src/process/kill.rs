@@ -31,8 +31,9 @@ pub(crate) fn kill(pid: Pid, signal: Option<Box<dyn Signal>>, ctx: &Context) -> 
                 return Ok(());
             }
             // Killing the current thread does not raise any permission issues.
-            ctx.posix_thread.enqueue_signal(signal);
-            return Ok(());
+            return ctx
+                .process
+                .enqueue_user_signal(signal, Some(ctx.posix_thread));
         }
 
         return kill_process(ctx.process.as_ref(), Some(signal), ctx);
@@ -54,7 +55,7 @@ pub(crate) fn kill(pid: Pid, signal: Option<Box<dyn Signal>>, ctx: &Context) -> 
     if let Some(mut signal) = signal
         && prepare_user_signal(&receiver, signal.as_mut(), ctx)
     {
-        receiver.enqueue_signal(signal);
+        receiver.enqueue_user_signal(signal, None)?;
     }
     Ok(())
 }
@@ -145,7 +146,9 @@ pub(crate) fn tgkill(
     {
         // We've checked the permission issues above.
         // FIXME: We should take some lock while checking the permission to avoid race conditions.
-        target_posix_thread.enqueue_signal(signal);
+        target_posix_thread
+            .process()
+            .enqueue_user_signal(signal, Some(target_posix_thread))?;
     }
 
     Ok(())
@@ -194,7 +197,7 @@ pub(crate) fn kill_process(
     if let Some(mut signal) = signal
         && prepare_user_signal(process, signal.as_mut(), ctx)
     {
-        process.enqueue_signal(signal);
+        process.enqueue_user_signal(signal, None)?;
     }
 
     Ok(())

@@ -102,7 +102,11 @@ fn exit_internal(
         );
         last
     };
-    if !is_last_thread {
+    // Release charges now, even if wait or a descriptor retains the zombie.
+    posix_thread.sig_queues().close();
+    if is_last_thread {
+        posix_process.sig_queues().close();
+    } else {
         posix_process.notify_group_stop();
     }
 

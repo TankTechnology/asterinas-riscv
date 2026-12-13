@@ -728,13 +728,58 @@ impl Process {
         signal: Box<dyn Signal>,
         target: Option<&PosixThread>,
     ) {
+        self.generate_signal(signal.num(), target, |queue| {
+            Ok(queue.enqueue_without_notify(signal))
+        })
+        .expect("kernel signals do not require a user quota");
+    }
+
+    /// Enqueues a permission-checked signal against the recipient's real UID.
+    pub(in crate::process) fn enqueue_user_signal(
+        &self,
+        signal: Box<dyn Signal>,
+        target: Option<&PosixThread>,
+    ) -> Result<()> {
+        let main;
+        let recipient = match target {
+            Some(thread) => thread,
+            None => {
+                main = self.main_thread();
+                main.as_posix_thread().unwrap()
+            }
+        };
+        let num = signal.num();
+        let dispositions = self.sig_dispositions().lock().clone();
+        let ignored = !recipient.is_traced()
+            && !recipient.has_signal_blocked(num)
+            && dispositions.lock().will_ignore(signal.as_ref());
+        let namespace = self.user_ns().lock().clone();
+        let uid = recipient.credentials().ruid();
+        let limit = self
+            .resource_limits()
+            .get_rlimit(super::ResourceType::RLIMIT_SIGPENDING)
+            .get_cur();
+        self.generate_signal(num, target, |queue| {
+            if ignored {
+                return Ok(false);
+            }
+            queue.enqueue_user_without_notify(signal, namespace, uid, limit)
+        })
+    }
+
+    fn generate_signal(
+        &self,
+        num: SigNum,
+        target: Option<&PosixThread>,
+        enqueue: impl FnOnce(&SigQueues) -> Result<bool>,
+    ) -> Result<()> {
         if self.status.is_zombie() {
-            return;
+            return Ok(());
         }
 
-        let is_sigcont = signal.num() == SIGCONT;
+        let is_sigcont = num == SIGCONT;
         let queue = target.map_or(&self.sig_queues, PosixThread::sig_queues);
-        let (enqueued, resumed) = if is_sigcont || is_stop_signal(signal.num()) {
+        let (enqueued, resumed) = if is_sigcont || is_stop_signal(num) {
             // Stabilize membership before taking the coordinator: newly created
             // threads cannot miss a process-wide cancellation.
             let tasks = self.tasks.lock();
@@ -755,12 +800,12 @@ impl Process {
             }
             // Generation effects apply even when blocked, ignored, or coalesced.
             let resumed = is_sigcont && control.resume(&self.status);
-            (queue.enqueue_without_notify(signal), resumed)
+            (enqueue(queue)?, resumed)
         } else {
             // In particular SIGKILL must not reacquire task membership: exit and
             // exec already hold it when terminating sibling threads.
             let _control = self.signal_job_control.lock();
-            (queue.enqueue_without_notify(signal), false)
+            (enqueue(queue)?, false)
         };
 
         // Release the coordinator and the task-set guard acquired here before
@@ -783,6 +828,7 @@ impl Process {
                 task.as_posix_thread().unwrap().wake_signalled_waker();
             }
         }
+        Ok(())
     }
 
     /// Clears the parent death signal.
