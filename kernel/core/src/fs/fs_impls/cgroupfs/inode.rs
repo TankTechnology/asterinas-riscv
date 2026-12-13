@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use aster_systree::{SysAttr, SysStr};
 
 use super::{
@@ -28,7 +30,7 @@ use crate::{
         Gid, Uid, UserNamespace,
         credentials::{Credentials, capabilities::CapSet},
         posix_thread::AsPosixThread,
-        signal::{PollHandle, Pollable},
+        signal::{PollHandle, Pollable, Pollee},
     },
     security::lsm::hooks as lsm_hooks,
 };
@@ -160,11 +162,64 @@ impl PerOpenFileOps for ProcsFile {
     }
 }
 
+/// Each open file description tracks changes independently. Duplicated
+/// descriptors share the cursor and acknowledge changes on a fresh read.
+struct EventsFile {
+    inode: Arc<CgroupInode>,
+    node: Arc<CgroupNode>,
+    observed: AtomicU64,
+}
+
+impl FileOps for EventsFile {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, flags: StatusFlags) -> Result<usize> {
+        // A change during the read must still be visible to the next poll.
+        let generation = self.node.events_inode.generation.load(Ordering::Acquire);
+        let count = self.inode.read_at(offset, writer, flags)?;
+        if offset == 0 && count != 0 {
+            self.observed.fetch_max(generation, Ordering::Release);
+        }
+        Ok(count)
+    }
+
+    fn write_at(&self, offset: usize, reader: &mut VmReader, flags: StatusFlags) -> Result<usize> {
+        self.inode.write_at(offset, reader, flags)
+    }
+}
+
+impl Pollable for EventsFile {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
+        let cache = &self.node.events_inode;
+        let mask = mask | IoEvents::ALWAYS_POLL;
+        if let Some(poller) = poller {
+            cache.pollee.register_poller(poller, mask);
+        }
+        let mut events = IoEvents::IN | IoEvents::OUT;
+        if self.observed.load(Ordering::Acquire) != cache.generation.load(Ordering::Acquire) {
+            events |= IoEvents::PRI | IoEvents::ERR;
+        }
+        mask & events
+    }
+}
+
+impl PerOpenFileOps for EventsFile {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+}
+
 /// The canonical events attribute, including its removal state.
 ///
 /// The weak reference avoids a cycle through the inode's owning cgroup node.
 /// Its mutex must be released before publishing filesystem events.
-pub(super) struct EventsInodeCache(Mutex<EventsInodeState>);
+pub(super) struct EventsInodeCache {
+    state: Mutex<EventsInodeState>,
+    generation: AtomicU64,
+    pollee: Pollee,
+}
 
 struct EventsInodeState {
     inode: Weak<CgroupInode>,
@@ -173,15 +228,19 @@ struct EventsInodeState {
 
 impl EventsInodeCache {
     pub(super) fn new() -> Self {
-        Self(Mutex::new(EventsInodeState {
-            inode: Weak::new(),
-            removed: false,
-        }))
+        Self {
+            state: Mutex::new(EventsInodeState {
+                inode: Weak::new(),
+                removed: false,
+            }),
+            generation: AtomicU64::new(0),
+            pollee: Pollee::new(),
+        }
     }
 
     fn get_or_init(&self, create: impl FnOnce() -> Arc<CgroupInode>) -> Arc<CgroupInode> {
         let (inode, removed) = {
-            let mut state = self.0.lock();
+            let mut state = self.state.lock();
             if let Some(inode) = state.inode.upgrade() {
                 return inode;
             }
@@ -197,8 +256,14 @@ impl EventsInodeCache {
         inode
     }
 
+    fn notify_pollers(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.pollee.notify(IoEvents::PRI | IoEvents::ERR);
+    }
+
     pub(super) fn notify_modified(&self) {
-        let inode = self.0.lock().inode.upgrade();
+        self.notify_pollers();
+        let inode = self.state.lock().inode.upgrade();
         if let Some(inode) = inode {
             let inode: &dyn Inode = inode.as_ref();
             if let Some(publisher) = inode.fs_event_publisher() {
@@ -209,13 +274,14 @@ impl EventsInodeCache {
 
     pub(super) fn remove(&self) {
         let inode = {
-            let mut state = self.0.lock();
+            let mut state = self.state.lock();
             if state.removed {
                 return;
             }
             state.removed = true;
             state.inode.upgrade()
         };
+        self.notify_pollers();
         if let Some(inode) = inode {
             Self::retire(&inode);
         }
@@ -397,6 +463,15 @@ impl Inode for CgroupInode {
         let SysTreeNodeKind::Attr(attr, node) = self.node_kind() else {
             return None;
         };
+        if attr.name().as_ref() == "cgroup.events" {
+            let node = Arc::downcast::<CgroupNode>(node.clone()).unwrap();
+            let generation = node.events_inode.generation.load(Ordering::Acquire);
+            return Some(Ok(Box::new(EventsFile {
+                inode: self.this(),
+                node,
+                observed: AtomicU64::new(generation),
+            })));
+        }
         if !access_mode.is_writable() || attr.name().as_ref() != "cgroup.procs" {
             return None;
         }
