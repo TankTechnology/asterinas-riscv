@@ -499,9 +499,10 @@ impl PosixThread {
         self.virtual_timer_manager.create_timer(func)
     }
 
-    /// Checks the `TimerCallback`s that are managed by the `prof_timer_manager`.
+    /// Checks both user and profiling CPU timers.
     /// If any have timed out, call the corresponding callback functions.
     pub(crate) fn process_expired_timers(&self) {
+        self.virtual_timer_manager.process_expired_timers();
         self.prof_timer_manager.process_expired_timers();
     }
 

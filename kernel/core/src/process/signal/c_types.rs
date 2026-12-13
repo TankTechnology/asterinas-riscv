@@ -89,6 +89,16 @@ impl siginfo_t {
         self.siginfo_fields.common_mut().first = timer
     }
 
+    pub(crate) fn timer_fields(&self) -> (i32, i32, Vaddr) {
+        let common = self.siginfo_fields.common();
+        let timer = common.first.timer();
+        (
+            timer.timerid,
+            timer.overrun,
+            common.second.value().read_ptr(),
+        )
+    }
+
     pub(crate) fn set_ptr(&mut self, ptr: Vaddr) {
         let sigval = sigval_t::new_sigval_ptr(ptr);
 

@@ -58,19 +58,20 @@ impl<F: TimerFn> Timer<F> {
             registered_callback,
         })
     }
+}
 
+impl<F: ?Sized + TimerFn> Timer<F> {
     /// Returns a reference to the function that will be called when the timer expires.
     pub(crate) fn func(&self) -> &F {
         &self.registered_callback
     }
-}
 
-impl<F: ?Sized + TimerFn> Timer<F> {
     /// Locks the timer and returns a [`TimerGuard`] for exclusive access.
     pub(crate) fn lock(self: &Arc<Self>) -> TimerGuard<'_, F> {
         TimerGuard {
             inner: self.inner.disable_irq().lock(),
             timer: self,
+            missed: 0,
         }
     }
 
@@ -85,6 +86,7 @@ impl<F: ?Sized + TimerFn> Timer<F> {
 pub(crate) struct TimerGuard<'a, F: ?Sized = dyn TimerFn> {
     inner: SpinLockGuard<'a, TimerInner, LocalIrqDisabled>,
     timer: &'a Arc<Timer<F>>,
+    missed: u64,
 }
 
 impl<F: TimerFn> TimerGuard<'_, F> {
@@ -130,6 +132,11 @@ impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
 }
 
 impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
+    /// Additional intervals elapsed before the callback ran.
+    pub(crate) fn missed(&self) -> u64 {
+        self.missed
+    }
+
     /// Sets the interval time for this timer.
     ///
     /// The timer will be reset with the interval time upon expiration.
@@ -177,6 +184,11 @@ impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
 pub(crate) trait TimerFn: Send + Sync + Any {
     /// Calls the function.
     fn call(&self, guard: TimerGuard);
+
+    /// Overruns of the last delivered POSIX timer notification.
+    fn last_overrun(&self) -> i32 {
+        0
+    }
 }
 
 impl<T> TimerFn for T
@@ -322,7 +334,18 @@ impl TimerCallback {
 
         let interval = timer_guard.interval();
         if interval != Duration::ZERO {
-            timer_guard.set_timeout(Timeout::After(interval));
+            // Preserve the clock domain of the original deadline. In particular,
+            // a relative realtime timer is managed by the monotonic clock.
+            let manager = timer.timer_manager.deadline_manager(self.relative);
+            let (missed, next) =
+                periodic_expiration(manager.clock.read_time(), self.expired_time, interval);
+            timer_guard.missed = missed;
+            timer_guard.inner.expired_time = Some(next);
+            manager.insert(TimerCallback {
+                relative: self.relative,
+                expired_time: next,
+                timer: self.timer.clone(),
+            });
         } else {
             timer_guard.cancel();
         }
@@ -353,5 +376,52 @@ impl Ord for TimerCallback {
         // and the in-order management of `TimerCallback`s currently relies on a maximum heap,
         // so we need the reverse instruction here.
         self.expired_time.cmp(&other.expired_time).reverse()
+    }
+}
+
+/// Advance by whole periods so delayed callbacks neither drift nor replay
+/// an unbounded number of missed ticks while holding the timer lock.
+fn periodic_expiration(now: Duration, deadline: Duration, interval: Duration) -> (u64, Duration) {
+    let late = now.saturating_sub(deadline).as_nanos();
+    let missed = late / interval.as_nanos();
+    let remainder = late % interval.as_nanos();
+    let remainder = Duration::new(
+        (remainder / 1_000_000_000) as u64,
+        (remainder % 1_000_000_000) as u32,
+    );
+    (
+        u64::try_from(missed).unwrap_or(u64::MAX),
+        now.max(deadline).saturating_add(interval - remainder),
+    )
+}
+
+#[cfg(ktest)]
+mod tests {
+    use core::time::Duration;
+
+    use ostd::prelude::ktest;
+
+    use super::periodic_expiration;
+
+    #[ktest]
+    fn posix_timer_periodic_phase_and_overrun_count() {
+        let (overrun, next) = periodic_expiration(
+            Duration::from_millis(37),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        );
+        assert_eq!(overrun, 5);
+        assert_eq!(next, Duration::from_millis(40));
+    }
+
+    #[ktest]
+    fn posix_timer_on_time_has_no_overrun() {
+        let (overrun, next) = periodic_expiration(
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        );
+        assert_eq!(overrun, 0);
+        assert_eq!(next, Duration::from_millis(15));
     }
 }

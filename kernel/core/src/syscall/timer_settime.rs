@@ -30,6 +30,7 @@ pub(super) fn sys_timer_settime(
         return Err(errno!(EINVAL, "invalid timer ID"));
     };
 
+    super::clock_gettime::flush_cpu_time(ctx);
     let mut timer_guard = timer.lock();
 
     let (old_interval, remain) = (timer_guard.interval(), timer_guard.remain());
@@ -70,6 +71,7 @@ pub(super) fn sys_timer_gettime(
         return Err(errno!(EINVAL, "invalid timer ID"));
     };
 
+    super::clock_gettime::flush_cpu_time(ctx);
     let (interval, remain) = {
         let timer_guard = timer.lock();
         (
@@ -88,8 +90,8 @@ pub(super) fn sys_timer_gettime(
 }
 
 pub(super) fn sys_timer_getoverrun(timer_id: timer_t, ctx: &Context) -> Result<SyscallReturn> {
-    let Some(_timer) = ctx.process.timer_manager().find_posix_timer(timer_id) else {
+    let Some(timer) = ctx.process.timer_manager().find_posix_timer(timer_id) else {
         return Err(errno!(EINVAL, "invalid timer ID"));
     };
-    Ok(SyscallReturn::Return(0))
+    Ok(SyscallReturn::Return(timer.func().last_overrun() as _))
 }

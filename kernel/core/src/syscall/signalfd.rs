@@ -309,6 +309,12 @@ trait ToSignalfdSiginfo {
 impl ToSignalfdSiginfo for Box<dyn Signal> {
     fn to_signalfd_siginfo(&self) -> SignalfdSiginfo {
         let siginfo = self.to_info();
+        let (timer_id, overrun, value) =
+            if siginfo.si_code == crate::process::signal::constants::SI_TIMER {
+                siginfo.timer_fields()
+            } else {
+                (0, 0, 0)
+            };
         SignalfdSiginfo {
             ssi_signo: siginfo.si_signo as _,
             ssi_errno: siginfo.si_errno,
@@ -316,13 +322,13 @@ impl ToSignalfdSiginfo for Box<dyn Signal> {
             ssi_pid: 0,
             ssi_uid: 0,
             ssi_fd: 0,
-            ssi_tid: 0,
+            ssi_tid: timer_id as u32,
             ssi_band: 0,
-            ssi_overrun: 0,
+            ssi_overrun: overrun as u32,
             ssi_trapno: 0,
             ssi_status: 0,
-            ssi_int: 0,
-            ssi_ptr: 0,
+            ssi_int: value as i32,
+            ssi_ptr: value as u64,
             ssi_utime: 0,
             ssi_stime: 0,
             ssi_addr: 0,

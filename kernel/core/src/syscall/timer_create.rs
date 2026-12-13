@@ -5,18 +5,18 @@ use spin::Once;
 
 use super::{
     SyscallReturn,
-    clock_gettime::{DynamicClockIdInfo, DynamicClockType},
+    clock_gettime::{CpuClockTarget, DynamicClockType},
 };
 use crate::{
     prelude::*,
     process::{
-        Process, pid_table,
+        Process,
         posix_thread::AsPosixThread,
         signal::{
             c_types::{SigNotify, sigevent_t},
             constants::SIGALRM,
             sig_num::SigNum,
-            signals::timer::TimerSignal,
+            signals::timer::{TimerSignal, TimerSignalState},
         },
     },
     syscall::ClockId,
@@ -72,10 +72,14 @@ pub(super) fn sys_timer_create(
             // Send a signal to the specified thread when the timer is expired.
             SigNotify::SIGEV_THREAD_ID => {
                 let tid = sig_event.sigev_un.read_tid() as u32;
-                let thread = pid_table::pid_table_mut()
-                    .get_thread(tid)
+                let thread = ctx
+                    .process
+                    .pid_ns()
+                    .thread_of_vtid(tid)
                     .ok_or_else(|| errno!(EINVAL, "the target thread does not exist"))?;
-                let posix_thread = thread.as_posix_thread().unwrap();
+                let posix_thread = thread
+                    .as_posix_thread()
+                    .ok_or_else(|| errno!(EINVAL, "invalid target thread"))?;
                 if posix_thread.weak_process().as_ptr() != ctx.process.as_ref() {
                     return Err(errno!(
                         EINVAL,
@@ -97,6 +101,7 @@ pub(super) fn sys_timer_create(
 
     let signal_fn = SignalFn {
         work_item: Once::new(),
+        state: Arc::new(TimerSignalState::new()),
     };
     let timer = create_timer(clockid, signal_fn, ctx)?;
 
@@ -111,7 +116,7 @@ pub(super) fn sys_timer_create(
     // The partially initialized timer is visible to the user for a brief moment. However, user
     // programs should not use this timer until the syscall has returned.
     if let Some(meta) = signal_meta {
-        let work_item = meta.into_work_item(timer_id);
+        let work_item = meta.into_work_item(timer_id, timer.func().state.clone());
         timer.func().work_item.call_once(|| work_item);
     }
 
@@ -135,26 +140,24 @@ fn create_timer<F: TimerFn>(clockid: clockid_t, func: F, ctx: &Context) -> Resul
         return create_timer_for_clock(ClockId::try_from(clockid)?, func, ctx);
     };
 
-    let dynamic_clockid_info = DynamicClockIdInfo::try_from(clockid)?;
-    let timer = match dynamic_clockid_info {
-        DynamicClockIdInfo::Pid(pid, clock_type) => {
-            let process = pid_table::pid_table_mut()
-                .get_process(pid)
-                .ok_or_else(|| errno!(EINVAL, "invalid clock ID"))?;
-            let process_timer_manager = process.timer_manager();
-            match clock_type {
-                DynamicClockType::Profiling => process_timer_manager.create_prof_timer(func),
-                DynamicClockType::Virtual => process_timer_manager.create_virtual_timer(func),
+    if clockid & 7 == 3 {
+        return Err(errno!(EOPNOTSUPP, "device clocks do not support timers"));
+    }
+    let (target, kind) = CpuClockTarget::resolve(clockid, ctx)?;
+    let timer = match target {
+        CpuClockTarget::Process(process) => match kind {
+            DynamicClockType::Virtual => process.timer_manager().create_virtual_timer(func),
+            DynamicClockType::Profiling | DynamicClockType::Scheduling => {
+                process.timer_manager().create_prof_timer(func)
             }
-        }
-        DynamicClockIdInfo::Tid(tid, clock_type) => {
-            let thread = pid_table::pid_table_mut()
-                .get_thread(tid)
-                .ok_or_else(|| errno!(EINVAL, "invalid clock ID"))?;
-            let posix_thread = thread.as_posix_thread().unwrap();
-            match clock_type {
-                DynamicClockType::Profiling => posix_thread.create_prof_timer(func),
-                DynamicClockType::Virtual => posix_thread.create_virtual_timer(func),
+        },
+        CpuClockTarget::Thread(thread) => {
+            let thread = thread.as_posix_thread().unwrap();
+            match kind {
+                DynamicClockType::Virtual => thread.create_virtual_timer(func),
+                DynamicClockType::Profiling | DynamicClockType::Scheduling => {
+                    thread.create_prof_timer(func)
+                }
             }
         }
     };
@@ -185,17 +188,23 @@ pub(crate) fn create_timer_for_clock<F: TimerFn>(
 /// A function that delivers a signal via a [`WorkItem`].
 struct SignalFn {
     work_item: Once<Arc<WorkItem>>,
+    state: Arc<TimerSignalState>,
 }
 
 impl TimerFn for SignalFn {
     fn call(&self, guard: TimerGuard) {
-        drop(guard);
-
         let Some(work_item) = self.work_item.get() else {
             // The timer has not been initialized, or there is no action to perform (SIGEV_NONE).
             return;
         };
-        submit_work_item(work_item.clone(), WorkPriority::High);
+        if self.state.record_expirations(guard.missed()) {
+            drop(guard);
+            submit_work_item(work_item.clone(), WorkPriority::High);
+        }
+    }
+
+    fn last_overrun(&self) -> i32 {
+        self.state.last_overrun()
     }
 }
 
@@ -212,24 +221,22 @@ enum SignalTarget {
 }
 
 impl SignalMeta {
-    fn into_work_item(self, timer_id: i32) -> Arc<WorkItem> {
-        // Use the timer ID as the default `sigev_value` value when the `sigevent` struct is absent.
-        let signal = TimerSignal::new(self.num, timer_id, self.ptr.unwrap_or(timer_id as Vaddr));
-
-        match self.target {
-            SignalTarget::Thread(thread) => WorkItem::new(Box::new(move || {
-                if let Some(thread) = thread.upgrade() {
-                    thread
-                        .as_posix_thread()
-                        .unwrap()
-                        .enqueue_signal(Box::new(signal));
+    fn into_work_item(self, timer_id: i32, state: Arc<TimerSignalState>) -> Arc<WorkItem> {
+        let ptr = self.ptr.unwrap_or(timer_id as Vaddr);
+        WorkItem::new(Box::new(move || {
+            let signal = Box::new(TimerSignal::new(self.num, timer_id, ptr, state.clone()));
+            match &self.target {
+                SignalTarget::Thread(thread) => {
+                    if let Some(thread) = thread.upgrade() {
+                        thread.as_posix_thread().unwrap().enqueue_signal(signal);
+                    }
                 }
-            })),
-            SignalTarget::Process(process) => WorkItem::new(Box::new(move || {
-                if let Some(process) = process.upgrade() {
-                    process.enqueue_signal(Box::new(signal));
+                SignalTarget::Process(process) => {
+                    if let Some(process) = process.upgrade() {
+                        process.enqueue_signal(signal);
+                    }
                 }
-            })),
-        }
+            }
+        }))
     }
 }

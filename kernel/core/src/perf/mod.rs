@@ -273,12 +273,12 @@ impl PerfEventFile {
 
 fn clock_value(clock: &ProfClock, count_user: bool, count_kernel: bool) -> u64 {
     let user = if count_user {
-        clock.user_clock().read_jiffies().as_duration().as_nanos() as u64
+        clock.user_clock().read_time().as_nanos() as u64
     } else {
         0
     };
     let kernel = if count_kernel {
-        clock.kernel_clock().read_jiffies().as_duration().as_nanos() as u64
+        clock.kernel_clock().read_time().as_nanos() as u64
     } else {
         0
     };

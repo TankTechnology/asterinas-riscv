@@ -192,5 +192,10 @@ impl UserModeHooks for Context<'_> {
         self.thread_local
             .supp_user_context()
             .before_user_exec(guard);
+        self.thread_local.cpu_time.enter_user(guard);
+    }
+
+    fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
+        self.thread_local.cpu_time.leave_user(guard);
     }
 }

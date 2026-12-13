@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::cell::{Cell, Ref, RefCell, RefMut};
+use core::{
+    cell::{Cell, Ref, RefCell, RefMut},
+    time::Duration,
+};
 
 #[cfg(target_arch = "x86_64")]
 use ostd::arch::cpu::context::{FsBase, GsBase};
@@ -8,7 +11,7 @@ use ostd::{
     arch::cpu::context::FpuContext, irq::DisabledLocalIrqGuard, sync::RwArc, task::CurrentTask,
 };
 
-use super::cpu_sync::CpuSync;
+use super::{PosixThread, cpu_sync::CpuSync};
 use crate::{
     fs::{file::file_table::FileTable, thread_info::ThreadFsInfo},
     prelude::*,
@@ -18,6 +21,53 @@ use crate::{
     },
     vm::vmar::VmarHandle,
 };
+
+/// Accumulate user intervals locally so a syscall does not need to modify
+/// a shared process cache line. Flush the counters on ticks, clock reads
+/// and switch-out. A new slice starts after each migration or wakeup.
+#[derive(Default)]
+pub(crate) struct CpuTime {
+    start: Cell<Option<u64>>,
+    user_start: Cell<u64>,
+    user_ticks: Cell<u64>,
+}
+
+impl CpuTime {
+    pub(crate) fn resume(&self, _guard: &DisabledLocalIrqGuard) {
+        self.start.set(Some(ostd::arch::read_tsc()));
+    }
+
+    pub(crate) fn enter_user(&self, _guard: &DisabledLocalIrqGuard) {
+        self.user_start.set(ostd::arch::read_tsc());
+    }
+
+    pub(crate) fn leave_user(&self, _guard: &DisabledLocalIrqGuard) {
+        let elapsed = ostd::arch::read_tsc().saturating_sub(self.user_start.get());
+        self.user_ticks
+            .set(self.user_ticks.get().saturating_add(elapsed));
+    }
+
+    fn split(&self, now: u64) -> (u64, u64) {
+        let start = self.start.replace(Some(now)).unwrap_or(now);
+        let total = now.saturating_sub(start);
+        let user = self.user_ticks.take().min(total);
+        (user, total - user)
+    }
+
+    pub(crate) fn flush(&self, _guard: &DisabledLocalIrqGuard, thread: &PosixThread) {
+        let (user, kernel) = self.split(ostd::arch::read_tsc());
+        let freq = ostd::arch::tsc_freq();
+        let duration = |ticks: u64| {
+            let ns = u128::from(ticks) * 1_000_000_000 / u128::from(freq);
+            Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+        };
+        let (user, kernel) = (duration(user), duration(kernel));
+        thread.prof_clock().charge(user, kernel);
+        if let Some(process) = thread.weak_process().upgrade() {
+            process.prof_clock().charge(user, kernel);
+        }
+    }
+}
 
 /// Local data for a POSIX thread.
 pub(crate) struct ThreadLocal {
@@ -35,6 +85,9 @@ pub(crate) struct ThreadLocal {
     file_table: RefCell<Option<RwArc<FileTable>>>,
     /// File system.
     fs: RefCell<Option<Arc<ThreadFsInfo>>>,
+
+    // Only the current task accesses these counters, with IRQs disabled.
+    pub(crate) cpu_time: CpuTime,
 
     // Supplementary userspace CPU context.
     supp_user_context: SuppUserContext,
@@ -74,6 +127,7 @@ impl ThreadLocal {
             page_fault_disabled: Cell::new(false),
             file_table: RefCell::new(Some(file_table)),
             fs: RefCell::new(Some(fs)),
+            cpu_time: CpuTime::default(),
             supp_user_context,
             sig_stack: RefCell::new(SigStack::default()),
             sig_mask_saved: Cell::new(None),
@@ -342,5 +396,24 @@ pub(crate) trait AsThreadLocal {
 impl AsThreadLocal for CurrentTask {
     fn as_thread_local(&self) -> Option<&ThreadLocal> {
         self.local_data().downcast_ref()
+    }
+}
+
+#[cfg(ktest)]
+mod cpu_time_tests {
+    use ostd::prelude::ktest;
+
+    use super::CpuTime;
+
+    #[ktest]
+    fn split_cpu_intervals_at_ticks_and_switches() {
+        let time = CpuTime::default();
+        assert_eq!(time.split(100), (0, 0));
+        time.user_ticks.set(17);
+        assert_eq!(time.split(120), (17, 3));
+        assert_eq!(time.split(125), (0, 5));
+        time.start.set(Some(500));
+        time.user_ticks.set(10);
+        assert_eq!(time.split(510), (10, 0));
     }
 }

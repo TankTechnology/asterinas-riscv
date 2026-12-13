@@ -12,7 +12,7 @@ use ostd::{
 };
 
 use self::{kernel_thread::AsKernelThread, stats::CONTEXT_SWITCH_COUNTER};
-use crate::{prelude::*, sched::SchedAttr};
+use crate::{prelude::*, process::posix_thread::AsPosixThread, sched::SchedAttr};
 
 pub(crate) mod exception;
 pub(crate) mod kernel_thread;
@@ -34,6 +34,9 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
         return;
     };
 
+    if let Some(thread) = task.as_posix_thread() {
+        thread_local.cpu_time.flush(irq_guard, thread);
+    }
     thread_local.supp_user_context().before_schedule(irq_guard);
 }
 
@@ -46,6 +49,7 @@ fn post_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
 
     let task = Task::current().unwrap();
     if let Some(thread_local) = task.as_thread_local() {
+        thread_local.cpu_time.resume(irq_guard);
         let vmar = thread_local.vmar().borrow();
         if let Some(vmar) = vmar.as_ref() {
             vmar.vm_space().activate(irq_guard)

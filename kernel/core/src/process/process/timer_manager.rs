@@ -64,22 +64,25 @@ fn update_cpu_time() {
     };
 
     let timer_manager = process.timer_manager();
-    // Based on whether the timer interrupt occurs in kernel mode or user mode,
-    // the function will add the duration of one timer interrupt interval to the
-    // corresponding CPU clocks.
+    if let Some(task) = ostd::task::Task::current()
+        && let Some(local) = crate::process::posix_thread::AsThreadLocal::as_thread_local(&task)
+    {
+        local
+            .cpu_time
+            .flush(&ostd::irq::disable_local(), posix_thread);
+    }
+
+    // Cgroup statistics still count periodic samples. Both user and kernel
+    // intervals may have accumulated since the last tick.
     if is_kernel_interrupted {
-        posix_thread.prof_clock().kernel_clock().add_jiffies(1);
-        process.prof_clock().kernel_clock().add_jiffies(1);
         charge_cpu_time(&process, CpuStatKind::System);
     } else {
-        posix_thread.prof_clock().user_clock().add_jiffies(1);
-        process.prof_clock().user_clock().add_jiffies(1);
         charge_cpu_time(&process, CpuStatKind::User);
-        timer_manager
-            .virtual_timer()
-            .timer_manager()
-            .process_expired_timers();
     }
+    timer_manager
+        .virtual_timer()
+        .timer_manager()
+        .process_expired_timers();
     timer_manager
         .prof_timer()
         .timer_manager()
