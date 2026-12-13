@@ -1,0 +1,12 @@
+# First bounded compatibility batch after software perf qualification.
+# LTP 20260529 runtest/syscalls; no pressure, reboot or block-device tests.
+getpid01
+getuid01
+clock_gettime01
+fork01
+mmap01
+munmap01
+pipe01
+poll01
+epoll_create1_01
+futex_wait01
