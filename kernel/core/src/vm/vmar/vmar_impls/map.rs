@@ -61,6 +61,7 @@ pub(crate) struct VmarMapOptions<'a, 'b> {
     parent: &'a Vmar,
     mappable: Option<MappableObject<'b>>,
     file: Option<Arc<dyn FileLike>>,
+    shm_attachment: Option<crate::ipc::shared_memory::shm_set::ShmAttachment>,
     perms: VmPerms,
     may_perms: VmPerms,
     vmo_offset: usize,
@@ -115,6 +116,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             parent,
             mappable: None,
             file: None,
+            shm_attachment: None,
             perms,
             may_perms: VmPerms::ALL_MAY_PERMS,
             vmo_offset: 0,
@@ -125,6 +127,13 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             handle_page_faults_around: false,
             explicit_lock_limit: None,
         }
+    }
+    pub(crate) fn shm_attachment(
+        mut self,
+        attachment: crate::ipc::shared_memory::shm_set::ShmAttachment,
+    ) -> Self {
+        self.shm_attachment = Some(attachment);
+        self
     }
 
     /// Sets the `VmPerms::MAY*` memory access permissions of the mapping.
@@ -282,6 +291,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
         let Self {
             parent,
             mappable,
+            shm_attachment,
             file,
             perms,
             mut may_perms,
@@ -438,6 +448,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             perms | may_perms,
         );
 
+        vm_mapping.set_shm_attachment(shm_attachment);
         let vmo_for_rmap = vm_mapping.vmo_for_rmap().cloned();
         let mut rmap = vmo_for_rmap.as_ref().map(|vmo| vmo.rmap().lock());
 

@@ -15,7 +15,7 @@ use crate::{prelude::*, process::ProcessVm, vm::vmar::VmarHandle};
 impl Vmar {
     /// Creates a new VMAR whose content is inherited from another
     /// using copy-on-write (COW) technique.
-    pub(crate) fn fork_from(vmar: &Self) -> VmarHandle {
+    pub(crate) fn fork_from(vmar: &Self, child_pid: crate::process::Pid) -> VmarHandle {
         // Obtain the heap lock and hold it for the entire method to avoid race conditions.
         let heap_guard = vmar.process_vm.heap().lock();
 
@@ -38,7 +38,8 @@ impl Vmar {
                 let mut rmap = vm_mapping.lock_rmap();
 
                 // Clone the `VmMapping` to the new VMAR.
-                let new_mapping = vm_mapping.new_fork();
+                let mut new_mapping = vm_mapping.new_fork();
+                new_mapping.set_shm_owner(child_pid);
                 new_inner.insert_without_try_merge(&new_vmar, new_mapping, rmap.as_deref_mut());
 
                 let preempt_guard = disable_preempt();

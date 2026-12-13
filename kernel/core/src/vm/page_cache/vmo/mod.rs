@@ -465,6 +465,36 @@ impl Vmo {
         Ok(())
     }
 
+    /// Counts initialized cache pages without allocating or faulting pages.
+    /// Work in bounded batches so large segments do not keep preemption off.
+    pub(crate) fn resident_pages(&self) -> usize {
+        let mut index = 0;
+        let mut count = 0;
+        loop {
+            let mut done = false;
+            {
+                let guard = disable_preempt();
+                let mut cursor = self.pages.cursor(&guard, index);
+                for _ in 0..128 {
+                    if let Some(page) = cursor.load()
+                        && (page.state().is_up_to_date() || page.state().is_dirty())
+                    {
+                        count += 1;
+                    }
+                    if let Some(next) = cursor.next_present() {
+                        index = next;
+                    } else {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                return count;
+            }
+        }
+    }
+
     /// Returns the current page-aligned size of the VMO in bytes.
     ///
     /// Higher layers may keep a smaller logical EOF alongside this capacity.

@@ -3,11 +3,7 @@
 use super::SyscallReturn;
 use crate::{ipc::shared_memory::shm::shm_detach, prelude::*};
 
-pub(super) fn sys_shmdt(shmaddr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
-    let ns_proxy = ctx.thread_local.borrow_ns_proxy();
-    let ipc_ns = ns_proxy.ipc_ns();
-
-    shm_detach(shmaddr, ipc_ns, ctx)?;
-
+pub(super) fn sys_shmdt(addr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
+    shm_detach(addr, ctx)?;
     Ok(SyscallReturn::Return(0))
 }

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use aster_rights::ReadOp;
-
 use crate::{
     prelude::*,
-    process::{Credentials, Gid, Uid},
+    process::{Gid, Uid},
 };
 
 mod ipc_ids;
@@ -126,37 +124,7 @@ impl IpcPermission {
         self.mode
     }
 
-    pub(crate) fn allows(&self, required_mode: u16, credentials: &Credentials<ReadOp>) -> bool {
-        let granted_mode = if credentials.euid() == self.cuid || credentials.euid() == self.uid {
-            self.mode >> 6
-        } else {
-            let groups = credentials.groups();
-            if credentials.egid() == self.cguid
-                || credentials.egid() == self.gid
-                || groups.contains(&self.cguid)
-                || groups.contains(&self.gid)
-            {
-                self.mode >> 3
-            } else {
-                self.mode
-            }
-        };
-
-        required_mode & !granted_mode & 0o7 == 0
-    }
-
     pub(self) fn new_sem_perm(key: IpcKey, uid: Uid, gid: Gid, mode: u16) -> Self {
-        Self {
-            key,
-            uid,
-            gid,
-            cuid: uid,
-            cguid: gid,
-            mode,
-        }
-    }
-
-    pub(self) fn new_shm_perm(key: IpcKey, uid: Uid, gid: Gid, mode: u16) -> Self {
         Self {
             key,
             uid,

@@ -2,28 +2,23 @@
 
 use super::SyscallReturn;
 use crate::{
-    ipc::{
-        IpcId,
-        shared_memory::shm::{ShmFlags, shm_attach},
-    },
+    ipc::shared_memory::shm::{ShmFlags, shm_attach},
     prelude::*,
 };
 
 pub(super) fn sys_shmat(
     shmid: i32,
-    shmaddr: Vaddr,
-    shmflg: i32,
+    addr: Vaddr,
+    flags: i32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let Ok(shmid) = IpcId::try_from(shmid.cast_unsigned()) else {
-        return Err(errno!(EINVAL, "non-positive shared memory IDs are invalid"));
-    };
-    let flags = ShmFlags::from_bits_truncate(shmflg.cast_unsigned());
-
-    let ns_proxy = ctx.thread_local.borrow_ns_proxy();
-    let ipc_ns = ns_proxy.ipc_ns();
-
-    let addr = shm_attach(shmid, shmaddr, flags, ipc_ns, ctx)?;
-
+    let namespace = ctx.thread_local.borrow_ns_proxy().ipc_ns().clone();
+    let addr = shm_attach(
+        shmid,
+        addr,
+        ShmFlags::from_bits_truncate(flags as u32),
+        &namespace,
+        ctx,
+    )?;
     Ok(SyscallReturn::Return(addr as isize))
 }

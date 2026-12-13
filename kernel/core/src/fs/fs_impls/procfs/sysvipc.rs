@@ -24,9 +24,14 @@ impl SysvipcDirOps {
         ProcDir::new(Self, parent, mkmod!(a+rx))
     }
 
-    const ENTRIES: &'static [StaticEntry] = &[("msg", InodeType::File, |parent| {
-        ProcFile::new(MessageFileOps, parent, mkmod!(a+r))
-    })];
+    const ENTRIES: &'static [StaticEntry] = &[
+        ("shm", InodeType::File, |parent| {
+            ProcFile::new(ShmFileOps, parent, mkmod!(a+r))
+        }),
+        ("msg", InodeType::File, |parent| {
+            ProcFile::new(MessageFileOps, parent, mkmod!(a+r))
+        }),
+    ];
 }
 
 impl ProcDirOps for SysvipcDirOps {
@@ -40,6 +45,21 @@ impl ProcDirOps for SysvipcDirOps {
         F: FnMut(ReaddirEntry<'a>) -> Result<()>,
     {
         visit_listed_entries(offset, listed_entries_from_table(Self::ENTRIES), visit)
+    }
+}
+
+struct ShmFileOps;
+
+impl ProcFileOps for ShmFileOps {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let task = ostd::task::Task::current().unwrap();
+        let thread_local = task.as_thread_local().unwrap();
+        let registry = thread_local
+            .borrow_ns_proxy()
+            .ipc_ns()
+            .shared_memory()
+            .clone();
+        read_snapshot(&registry.proc_snapshot(), offset, writer)
     }
 }
 

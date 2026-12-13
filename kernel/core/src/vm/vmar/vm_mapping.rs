@@ -84,6 +84,7 @@ pub(crate) struct VmMapping {
     handle_page_faults_around: bool,
     /// Whether the mapping is locked in memory.
     memory_lock: MemoryLock,
+    shm_attachment: Option<crate::ipc::shared_memory::shm_set::ShmAttachment>,
     /// The permissions of pages in the mapping.
     ///
     /// All pages within the same `VmMapping` have the same permissions.
@@ -126,6 +127,25 @@ impl MemoryLock {
 /***************************** Basic methods *********************************/
 
 impl VmMapping {
+    pub(super) fn set_shm_attachment(
+        &mut self,
+        attachment: Option<crate::ipc::shared_memory::shm_set::ShmAttachment>,
+    ) {
+        self.shm_attachment = attachment;
+    }
+
+    pub(super) fn set_shm_owner(&mut self, pid: crate::process::Pid) {
+        if let Some(attachment) = &mut self.shm_attachment {
+            attachment.set_owner(pid);
+        }
+    }
+
+    /// Identifies the original attachment address even after VMA splits.
+    pub(super) fn shm_base(&self) -> Option<Vaddr> {
+        self.shm_attachment.as_ref()?;
+        self.map_to_addr.checked_sub(self.vmo()?.offset())
+    }
+
     pub(super) fn new(
         map_size: NonZeroUsize,
         map_to_addr: Vaddr,
@@ -144,6 +164,7 @@ impl VmMapping {
             map_mode,
             handle_page_faults_around,
             memory_lock,
+            shm_attachment: None,
             perms,
         }
     }
@@ -152,6 +173,7 @@ impl VmMapping {
         VmMapping {
             mapped_mem: self.mapped_mem.dup(),
             file: self.file.clone(),
+            shm_attachment: self.shm_attachment.clone(),
             memory_lock: MemoryLock::None,
             ..*self
         }
@@ -171,6 +193,7 @@ impl VmMapping {
             map_to_addr: va,
             mapped_mem: self.mapped_mem.dup_at_offset(offset_in_mapping),
             file: self.file.clone(),
+            shm_attachment: self.shm_attachment.clone(),
             ..*self
         }
     }
@@ -358,6 +381,13 @@ impl VmMapping {
         );
 
         let name = || {
+            if let Some(attachment) = &self.shm_attachment {
+                return Some(Cow::Owned(format!(
+                    "/SYSV{:08x} (deleted)",
+                    attachment.key() as u32
+                )));
+            }
+
             let process_vm = parent_vmar.process_vm();
             let user_stack_top = process_vm.init_stack().user_stack_top();
             if self.map_to_addr <= user_stack_top && self.map_end() > user_stack_top {
@@ -1031,6 +1061,7 @@ impl VmMapping {
             map_to_addr: self.map_to_addr,
             mapped_mem: l_mapped_mem,
             file: self.file.clone(),
+            shm_attachment: self.shm_attachment.clone(),
             ..self
         };
         let right = Self {
@@ -1348,6 +1379,10 @@ impl Drop for MappedVmo {
 ///
 /// [`Vmar`]: crate::vm::vmar::Vmar
 fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
+    // A separate attachment reference is counted for each SysV VMA.
+    if left.shm_attachment.is_some() || right.shm_attachment.is_some() {
+        return None;
+    }
     let is_adjacent = left.map_end() == right.map_to_addr();
     let is_type_equal = left.map_mode == right.map_mode
         && left.handle_page_faults_around == right.handle_page_faults_around
@@ -1393,6 +1428,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
         map_size,
         mapped_mem,
         file: left.file.clone(),
+        shm_attachment: None,
         ..*left
     })
 }

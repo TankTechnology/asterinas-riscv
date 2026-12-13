@@ -38,6 +38,7 @@ mod overflow_uid;
 mod perf_policy;
 mod pid_max;
 mod random;
+mod shm;
 mod tainted;
 mod uts;
 mod yama;
@@ -64,6 +65,10 @@ impl KernelDirOps {
             InodeType::File,
             perf_policy::PerfPolicy::new_inode,
         ),
+        ("shm_next_id", InodeType::File, shm::NextIdFile::new_inode),
+        ("shmmax", InodeType::File, shm::ShmLimitFileOps::max_inode),
+        ("shmall", InodeType::File, shm::ShmLimitFileOps::all_inode),
+        ("shmmni", InodeType::File, shm::ShmLimitFileOps::mni_inode),
         (
             "msgmax",
             InodeType::File,

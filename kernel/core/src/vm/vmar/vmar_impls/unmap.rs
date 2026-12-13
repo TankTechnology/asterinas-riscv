@@ -52,6 +52,29 @@ impl Vmar {
         inner.alloc_free_region_exact_truncate(self, range.start, range.len(), &mut rss_delta);
     }
 
+    /// Detaches every remaining VMA fragment of the attachment at addr.
+    /// Unrelated mappings in holes left by partial munmap remain intact.
+    pub(crate) fn detach_shm(&self, addr: Vaddr) -> Result<()> {
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(errno!(EINVAL, "unaligned shared memory address"));
+        }
+        let mut inner = self.inner.write();
+        let ranges: Vec<_> = inner
+            .vm_mappings
+            .iter()
+            .filter(|mapping| mapping.shm_base() == Some(addr))
+            .map(|mapping| mapping.range())
+            .collect();
+        if ranges.is_empty() {
+            return Err(errno!(EINVAL, "no attachment at this address"));
+        }
+        let mut rss_delta = RssDelta::new(self);
+        for range in ranges {
+            inner.alloc_free_region_exact_truncate(self, range.start, range.len(), &mut rss_delta);
+        }
+        Ok(())
+    }
+
     /// Discards all pages in the mappings that fall within the specified
     /// range in bytes.
     ///

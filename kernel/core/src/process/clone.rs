@@ -557,8 +557,13 @@ fn clone_child_process(
 
     let clone_flags = clone_args.flags;
 
-    // Clone the virtual memory space
-    let child_vmar = clone_vmar(thread_local.vmar().borrow().as_ref().unwrap(), clone_flags);
+    // Inherited SysV attachments retain the child PID.
+    let child_tid = allocate_posix_tid();
+    let child_vmar = clone_vmar(
+        thread_local.vmar().borrow().as_ref().unwrap(),
+        clone_flags,
+        child_tid,
+    );
 
     // Clone the user context
     #[cfg_attr(target_arch = "x86_64", expect(unused_mut))]
@@ -621,8 +626,6 @@ fn clone_child_process(
 
     // Inherit the parent's OOM score adjustment
     let child_oom_score_adj = process.oom_score_adj().load(Ordering::Relaxed);
-
-    let child_tid = allocate_posix_tid();
 
     let child = {
         let child_vmar_arc = child_vmar.clone_arc();
@@ -742,13 +745,13 @@ fn clone_parent_settid(
     Ok(())
 }
 
-fn clone_vmar(parent_vmar: &VmarHandle, clone_flags: CloneFlags) -> VmarHandle {
+fn clone_vmar(parent_vmar: &VmarHandle, clone_flags: CloneFlags, child_pid: Pid) -> VmarHandle {
     // If CLONE_VM is set, the child and parent share the same VMAR.
     // Otherwise, the child has a copy of the parent's VMAR.
     if clone_flags.contains(CloneFlags::CLONE_VM) {
         parent_vmar.clone_handle()
     } else {
-        Vmar::fork_from(parent_vmar)
+        Vmar::fork_from(parent_vmar, child_pid)
     }
 }
 
