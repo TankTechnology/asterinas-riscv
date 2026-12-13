@@ -20,7 +20,7 @@ pub(in crate::net) fn init_in_first_kthread() {
 
 pub(super) fn poll_ifaces() {
     for iface in iter_all_ifaces() {
-        iface.poll();
+        poll_iface(iface.as_ref());
     }
 }
 
@@ -57,7 +57,7 @@ fn spawn_background_poll_thread(iface: Arc<Iface>) {
             // For a more in-depth discussion, please refer to the following link:
             // <https://github.com/asterinas/asterinas/pull/630#discussion_r1496817030>.
             if now_as_ms >= next_poll_at_ms {
-                iface.poll();
+                poll_iface(iface.as_ref());
                 continue;
             }
 
@@ -85,4 +85,16 @@ fn spawn_background_poll_thread(iface: Arc<Iface>) {
 /// Spawns the background polling thread for a newly created interface.
 pub(in crate::net) fn spawn_poll_thread(iface: Arc<Iface>) {
     spawn_background_poll_thread(iface);
+}
+
+pub(super) fn poll_iface(iface: &Iface) {
+    crate::trace::function_entry("poll_iface");
+    let event = &crate::trace::events::net::NET_POLL;
+    if event.enabled() {
+        let (pid, tid) = crate::trace::current_ids();
+        if crate::trace::records_pid(pid) {
+            event.trace(pid, tid, [0; 3], format_args!("iface={:?}", iface.name()));
+        }
+    }
+    iface.poll();
 }

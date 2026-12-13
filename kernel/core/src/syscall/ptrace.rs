@@ -208,7 +208,27 @@ fn do_ptrace_attach(tracer_thread: &Arc<Thread>, tracee_thread: Arc<Thread>) -> 
 
     tracee.check_alien_access_from(tracer, AlienAccessMode::ATTACH_WITH_REAL_CREDS)?;
 
-    tracer.attach_to(tracer_thread, tracee_thread)
+    let event = &crate::trace::events::security::PTRACE_ATTACH;
+    let ids = if event.enabled() && crate::trace::records_pid(tracer.process().pid()) {
+        Some((
+            tracer.process().pid(),
+            tracer.tid(),
+            tracee.process().pid(),
+            tracee.tid(),
+        ))
+    } else {
+        None
+    };
+    tracer.attach_to(tracer_thread, tracee_thread)?;
+    if let Some((pid, tid, target_pid, target_tid)) = ids {
+        event.trace(
+            pid,
+            tid,
+            [target_pid as u64, target_tid as u64, 0],
+            format_args!("pid={pid} tid={tid} target_pid={target_pid} target_tid={target_tid}"),
+        );
+    }
+    Ok(())
 }
 
 fn parse_ptrace_injected_signal(data: usize) -> Result<Option<SigNum>> {

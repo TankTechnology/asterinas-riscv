@@ -128,6 +128,12 @@ impl Bio {
         );
         assert!(result.is_ok());
 
+        call_bio_hook(&BioHookEvent {
+            submitted: true,
+            sid_range: metadata.sid_range(),
+            type_: metadata.type_(),
+            status: BioStatus::Submit,
+        });
         let waiter_metadata = metadata.clone();
         let submitted_bio = SubmittedBio {
             // Allocate before handing the BIO to the driver so that completion
@@ -296,6 +302,12 @@ impl SubmittedBioInner {
             ..
         } = self;
 
+        call_bio_hook(&BioHookEvent {
+            submitted: false,
+            sid_range: metadata.sid_range(),
+            type_: metadata.type_(),
+            status: status,
+        });
         drop(segments);
 
         // Complete the `complete_fn` before publishing the status change,
@@ -347,6 +359,33 @@ impl BioMetadata {
 
     fn status(&self) -> BioStatus {
         BioStatus::try_from(self.status.load(Ordering::Acquire)).unwrap()
+    }
+}
+
+/// What a BIO hook is told when a request is submitted or completed.
+///
+/// Tracing lives in the kernel, which this crate cannot see, so the kernel
+/// injects a hook the same way it does with `ostd`.
+pub struct BioHookEvent<'a> {
+    /// `true` for submission, `false` for completion.
+    pub submitted: bool,
+    /// The sector range the request covers.
+    pub sid_range: &'a Range<Sid>,
+    /// Read, write or flush.
+    pub type_: BioType,
+    /// The completion status; `Submit` for a submission.
+    pub status: BioStatus,
+}
+
+static BIO_HOOK: Once<fn(&BioHookEvent<'_>)> = Once::new();
+/// Injects the hook run when a BIO is submitted and when it completes.
+pub fn inject_bio_hook(hook: fn(&BioHookEvent<'_>)) {
+    BIO_HOOK.call_once(|| hook);
+}
+
+fn call_bio_hook(event: &BioHookEvent<'_>) {
+    if let Some(hook) = BIO_HOOK.get() {
+        hook(event);
     }
 }
 

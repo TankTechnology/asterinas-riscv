@@ -9,7 +9,24 @@ use crate::{
 /// Runs capability hooks in module order.
 pub fn on_capable(context: CapableContext) -> Result<()> {
     for module in modules::active_modules() {
-        module.on_capable(&context)?;
+        if let Err(error) = module.on_capable(&context) {
+            let event = &crate::trace::events::security::CAPABILITY_DENIED;
+            if event.enabled() {
+                let thread = context.posix_thread();
+                let pid = thread.weak_process().upgrade().map_or(0, |p| p.pid());
+                if crate::trace::records_pid(pid) {
+                    let cap = context.required_cap().bits();
+                    let tid = thread.tid();
+                    event.trace(
+                        pid,
+                        tid,
+                        [cap, pid as u64, tid as u64],
+                        format_args!("cap={cap:#x} pid={pid} tid={tid}"),
+                    );
+                }
+            }
+            return Err(error);
+        }
     }
 
     Ok(())

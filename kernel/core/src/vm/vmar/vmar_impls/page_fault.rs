@@ -94,6 +94,19 @@ pub(crate) struct PageFaultInfo {
 }
 
 impl PageFaultInfo {
+    pub(crate) fn trace_user_fault(&self, pid: u32, tid: u32) {
+        let event = &crate::trace::events::mm::PAGE_FAULT_USER;
+        if event.enabled() && crate::trace::records_pid(pid) {
+            let write = self.required_perms.contains(VmPerms::WRITE) as u64;
+            event.trace(
+                pid,
+                tid,
+                [self.address as u64, write, 0],
+                format_args!("address={:#x} write={write}", self.address),
+            );
+        }
+    }
+
     /// Creates a new `PageFaultInfo`.
     pub(crate) fn new(address: Vaddr, required_perms: VmPerms) -> Self {
         Self {

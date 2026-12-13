@@ -96,7 +96,13 @@ pub(crate) fn call_irq_callback_functions(
 ) {
     level::enter(
         move || {
-            top_half::process(trap_frame, hw_irq_line);
+            if let Some(hook) = IRQ_HOOK.get() {
+                hook(hw_irq_line.irq_num(), true);
+                top_half::process(trap_frame, hw_irq_line);
+                hook(hw_irq_line.irq_num(), false);
+            } else {
+                top_half::process(trap_frame, hw_irq_line);
+            }
             bottom_half::process(hw_irq_line.irq_num());
         },
         cpu_priv_at_irq,
@@ -121,4 +127,12 @@ pub fn call_timer_sample_hook(pc: usize, user: bool) {
     if let Some(hook) = TIMER_SAMPLE_HOOK.get() {
         hook(pc, user);
     }
+}
+
+static IRQ_HOOK: spin::Once<fn(u8, bool)> = spin::Once::new();
+
+/// Registers an interrupt-safe callback around the top half of an IRQ.
+/// The second argument is true on entry and false on exit.
+pub fn inject_irq_hook(hook: fn(u8, bool)) {
+    IRQ_HOOK.call_once(|| hook);
 }

@@ -19,9 +19,11 @@ use crate::{
 };
 
 pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception: CpuException) {
+    crate::trace::function_entry("handle_exception");
     debug!("handle exception: {:#x?}", exception);
 
     if let Ok(page_fault_info) = PageFaultInfo::try_from(&exception) {
+        page_fault_info.trace_user_fault(ctx.process.pid(), ctx.posix_thread.tid());
         let user_space = ctx.user_space();
         let vmar = user_space.vmar();
         match handle_page_fault_from_vmar(vmar, &page_fault_info, Some(ctx.posix_thread)) {

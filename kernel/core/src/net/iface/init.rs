@@ -283,9 +283,13 @@ pub(crate) fn init() {
                 &static_neighbors,
             );
             let recv_iface = iface.clone();
-            aster_network::register_recv_callback(&key, move || recv_iface.poll());
+            aster_network::register_recv_callback(&key, move || {
+                super::poll::poll_iface(recv_iface.as_ref())
+            });
             let send_iface = iface.clone();
-            aster_network::register_send_callback(&key, move || send_iface.poll());
+            aster_network::register_send_callback(&key, move || {
+                super::poll::poll_iface(send_iface.as_ref())
+            });
             ifaces.push(iface);
         }
 

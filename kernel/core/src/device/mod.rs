@@ -72,7 +72,7 @@ pub(crate) fn init_in_first_kthread() {
     model::init_in_first_kthread();
     cpu_sysfs::init_in_first_kthread();
     crate::perf::init_in_first_kthread();
-    crate::trace::profile::init();
+    crate::trace::init();
     registry::init_in_first_kthread();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();

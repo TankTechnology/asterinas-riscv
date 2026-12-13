@@ -15,7 +15,34 @@ use crate::{
 /// Runs alien access hooks in module order.
 pub(crate) fn on_alien_access(context: AlienAccessContext) -> Result<()> {
     for module in modules::active_modules() {
-        module.on_alien_access(&context)?;
+        if let Err(error) = module.on_alien_access(&context) {
+            let event = &crate::trace::events::security::ALIEN_ACCESS_DENIED;
+            if event.enabled() {
+                let pid = context
+                    .accessor()
+                    .weak_process()
+                    .upgrade()
+                    .map_or(0, |p| p.pid());
+                if crate::trace::records_pid(pid) {
+                    let target = context
+                        .target()
+                        .weak_process()
+                        .upgrade()
+                        .map_or(0, |p| p.pid());
+                    let kind = matches!(
+                        context.mode().kind(),
+                        crate::process::posix_thread::alien_access::AlienAccessKind::Attach
+                    ) as u64;
+                    event.trace(
+                        pid,
+                        context.accessor().tid(),
+                        [target as u64, context.target().tid() as u64, kind],
+                        format_args!("accessor_pid={pid} target_pid={target} kind={kind}"),
+                    );
+                }
+            }
+            return Err(error);
+        }
     }
 
     Ok(())
