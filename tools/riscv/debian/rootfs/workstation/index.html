@@ -57,19 +57,24 @@
   history.replaceState(null, '', '/')
   const element = id => document.getElementById(id)
   let busy = false
+  let generation = 0
   let lastState = ''
   const states = { active: '运行中', activating: '启动中', deactivating: '停止中', failed: '失败' }
 
-  async function updateLogs() {
+  async function updateLogs(current) {
     const reply = await fetch('/logs', { headers })
     const data = await reply.json()
+    if (current !== generation) return
     element('logs').textContent = reply.ok ? data.text.trim() || '暂无日志' : data.error
   }
 
   async function refresh() {
+    const current = generation
     try {
+      if (busy) return
       const reply = await fetch('/status', { headers })
       const data = await reply.json()
+      if (current !== generation) return
       if (!reply.ok) throw new Error(data.error)
       const running = ['active', 'activating', 'deactivating'].includes(data.state)
       const progress = data.progress
@@ -84,19 +89,29 @@
       element('stop').disabled = busy || !running
       // A short job may start and finish between two polls of the user unit.
       const state = progress?.finished && !running ? 'finished' : data.state
-      if (running || lastState !== state) await updateLogs()
-      lastState = state
+      if (running || lastState !== state) await updateLogs(current)
+      if (current === generation) lastState = state
     } catch (error) {
+      if (current !== generation) return
       element('state').textContent = '连接异常'
       element('message').textContent = error.message
       element('start').disabled = true
       element('stop').disabled = true
+    } finally {
+      window.setTimeout(refresh, 1000)
     }
-    window.setTimeout(refresh, 1000)
   }
 
   async function control(action) {
+    if (busy) return
     busy = true
+    generation++
+    if (action === 'start') {
+      element('state').textContent = '启动中'
+      element('files').textContent = '—'
+      element('progress').value = 0
+      element('logs').textContent = '等待日志'
+    }
     element('message').textContent = ''
     element('start').disabled = true
     element('stop').disabled = true
@@ -105,7 +120,7 @@
       if (!reply.ok) throw new Error((await reply.json()).error)
       // Invalidate the previous run even if both runs finish in one poll.
       lastState = ''
-      await updateLogs()
+      await updateLogs(generation)
     } catch (error) {
       element('message').textContent = error.message
     } finally {
