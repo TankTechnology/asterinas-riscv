@@ -40,6 +40,7 @@
 mod addr;
 mod common;
 mod ctrl_msg;
+mod diag;
 mod generic;
 mod kobject_uevent;
 mod message;
@@ -49,6 +50,7 @@ mod route;
 mod table;
 pub(crate) use addr::{GroupIdSet, NetlinkSocketAddr};
 pub(crate) use ctrl_msg::NetlinkControlMessage;
+pub(crate) use diag::NetlinkDiagSocket;
 pub(crate) use generic::NetlinkGenericSocket;
 pub(crate) use kobject_uevent::{NetlinkUeventSocket, broadcast_uevent};
 pub(crate) use options::{

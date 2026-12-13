@@ -9,8 +9,8 @@ use crate::{
     net::socket::{
         ip::{DatagramSocket, IpAddressFamily, StreamSocket},
         netlink::{
-            NetlinkGenericSocket, NetlinkRouteSocket, NetlinkUeventSocket, StandardNetlinkProtocol,
-            is_valid_protocol,
+            NetlinkDiagSocket, NetlinkGenericSocket, NetlinkRouteSocket, NetlinkUeventSocket,
+            StandardNetlinkProtocol, is_valid_protocol,
         },
         unix::{UnixDatagramSocket, UnixStreamSocket},
         vsock::VsockStreamSocket,
@@ -87,6 +87,9 @@ pub(super) fn sys_socket(
             let netlink_family = StandardNetlinkProtocol::try_from(protocol as u32);
             debug!("netlink family = {:?}", netlink_family);
             match netlink_family {
+                Ok(StandardNetlinkProtocol::SOCK_DIAG) => {
+                    NetlinkDiagSocket::new(is_nonblocking, sock_type) as Arc<dyn FileLike>
+                }
                 Ok(StandardNetlinkProtocol::ROUTE) => {
                     NetlinkRouteSocket::new(is_nonblocking, sock_type) as Arc<dyn FileLike>
                 }

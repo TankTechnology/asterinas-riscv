@@ -9,8 +9,8 @@ use super::{
 };
 use crate::{
     net::socket::netlink::{
-        addr::UNSPECIFIED_PORT, generic::GenericMessage, kobject_uevent::UeventMessage,
-        receiver::MessageReceiver, route::RtnlMessage,
+        addr::UNSPECIFIED_PORT, diag::DiagMessage, generic::GenericMessage,
+        kobject_uevent::UeventMessage, receiver::MessageReceiver, route::RtnlMessage,
     },
     prelude::*,
     util::random::getrandom,
@@ -20,6 +20,7 @@ mod multicast;
 
 /// All bound netlink sockets.
 pub(crate) struct NetlinkSocketTable {
+    diag: Arc<RwMutex<ProtocolSocketTable<DiagMessage>>>,
     route: Arc<RwMutex<ProtocolSocketTable<RtnlMessage>>>,
     uevent: Arc<RwMutex<ProtocolSocketTable<UeventMessage>>>,
     generic: Arc<RwMutex<ProtocolSocketTable<GenericMessage>>>,
@@ -28,6 +29,7 @@ pub(crate) struct NetlinkSocketTable {
 impl NetlinkSocketTable {
     pub(in crate::net) fn new() -> Self {
         Self {
+            diag: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
             route: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
             uevent: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
             generic: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
@@ -75,6 +77,22 @@ pub(crate) trait SupportedNetlinkProtocol {
     {
         let socket_table = Self::socket_table(net_ns).read();
         socket_table.multicast(dst_groups, message)
+    }
+}
+
+pub(crate) enum NetlinkDiagProtocol {}
+
+impl SupportedNetlinkProtocol for NetlinkDiagProtocol {
+    type Message = DiagMessage;
+
+    fn protocol_id() -> NetlinkProtocolId {
+        StandardNetlinkProtocol::SOCK_DIAG as u32
+    }
+
+    fn socket_table(
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> &Arc<RwMutex<ProtocolSocketTable<Self::Message>>> {
+        &net_ns.netlink_sockets.diag
     }
 }
 

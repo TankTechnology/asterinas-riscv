@@ -13,6 +13,8 @@
 //! socket's namespace, captured at creation. Netlink port tables and multicast
 //! groups are also per namespace. Packet polling of real devices stays global.
 
+use core::sync::atomic::{AtomicI32, Ordering};
+
 use spin::Once;
 
 use super::iface::{self, Iface};
@@ -28,6 +30,8 @@ static INIT: Once<Arc<NetNamespace>> = Once::new();
 pub(crate) struct NetNamespace {
     /// The network interfaces visible in this namespace.
     ifaces: Vec<Arc<Iface>>,
+    default_ipv4_tag: AtomicI32,
+    loopback_ipv4_tag: AtomicI32,
     routes: Once<super::route::RoutingTables>,
     pub(in crate::net) unix_abstract_names: Arc<super::socket::unix::AbstractNameTable>,
     pub(in crate::net) netlink_sockets: super::socket::netlink::NetlinkSocketTable,
@@ -37,6 +41,26 @@ pub(crate) struct NetNamespace {
 }
 
 impl NetNamespace {
+    /// Returns the IPv4 interface-tag default for newly created interfaces.
+    pub(crate) fn default_ipv4_tag(&self) -> i32 {
+        self.default_ipv4_tag.load(Ordering::Relaxed)
+    }
+
+    /// Updates the IPv4 interface-tag default in this network namespace.
+    pub(crate) fn set_default_ipv4_tag(&self, value: i32) {
+        self.default_ipv4_tag.store(value, Ordering::Relaxed);
+    }
+
+    /// Returns the loopback IPv4 tag in this network namespace.
+    pub(crate) fn loopback_ipv4_tag(&self) -> i32 {
+        self.loopback_ipv4_tag.load(Ordering::Relaxed)
+    }
+
+    /// Updates the loopback IPv4 tag in this network namespace.
+    pub(crate) fn set_loopback_ipv4_tag(&self, value: i32) {
+        self.loopback_ipv4_tag.store(value, Ordering::Relaxed);
+    }
+
     /// Returns a reference to the singleton initial network namespace.
     pub(crate) fn get_init_singleton() -> &'static Arc<NetNamespace> {
         INIT.call_once(|| {
@@ -45,6 +69,8 @@ impl NetNamespace {
                 owner: UserNamespace::get_init_singleton().clone(),
                 stashed_dentry: StashedDentry::new(),
                 routes: Once::new(),
+                default_ipv4_tag: AtomicI32::new(0),
+                loopback_ipv4_tag: AtomicI32::new(0),
                 unix_abstract_names: Arc::new(super::socket::unix::AbstractNameTable::new()),
                 netlink_sockets: super::socket::netlink::NetlinkSocketTable::new(),
             })
@@ -65,6 +91,8 @@ impl NetNamespace {
             owner,
             stashed_dentry: StashedDentry::new(),
             routes: Once::new(),
+            default_ipv4_tag: AtomicI32::new(0),
+            loopback_ipv4_tag: AtomicI32::new(0),
             unix_abstract_names: Arc::new(super::socket::unix::AbstractNameTable::new()),
             netlink_sockets: super::socket::netlink::NetlinkSocketTable::new(),
         })

@@ -162,6 +162,7 @@ TEST_TMPDIR=/ext2 ./name_max/name_max
 ./overlayfs/xino_dino_identity
 
 ./procfs/clock_ticks
+./procfs/ip_local_reserved_ports
 ./procfs/dentry_cache
 ./procfs/fd
 ./procfs/getdents
