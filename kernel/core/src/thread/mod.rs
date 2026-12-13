@@ -188,7 +188,6 @@ impl AsThread for Task {
 }
 
 pub(crate) fn task_ids(task: &Task) -> (u32, u32) {
-    use crate::process::posix_thread::AsPosixThread;
     match task.as_thread().and_then(|thread| thread.as_posix_thread()) {
         Some(posix_thread) => (
             posix_thread
