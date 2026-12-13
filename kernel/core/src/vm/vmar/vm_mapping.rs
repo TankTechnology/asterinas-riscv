@@ -199,6 +199,10 @@ impl VmMapping {
         self.memory_lock.is_locked()
     }
 
+    pub(super) fn is_eagerly_locked(&self) -> bool {
+        self.memory_lock == MemoryLock::Eager
+    }
+
     pub(super) fn is_device(&self) -> bool {
         matches!(self.mapped_mem, MappedMemory::Device(_))
     }

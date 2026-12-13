@@ -135,6 +135,12 @@ impl Vmar {
             {
                 return Err(errno!(EINVAL, "remap: the file offset overflows"));
             }
+            if old_mapping.is_locked() {
+                inner.check_locked_growth(
+                    new_size - old_size,
+                    super::VmarInner::current_lock_limit(),
+                )?;
+            }
             inner.check_extra_size_fits_rlimit(new_size - old_size)?;
         }
 

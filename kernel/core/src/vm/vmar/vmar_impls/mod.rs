@@ -235,9 +235,6 @@ struct VmarInner {
     peak_vm: usize,
     /// Whether future mappings should be locked, as requested by `mlockall`.
     lock_future: MemoryLock,
-    /// The locked-memory limit captured by the latest `MCL_FUTURE` request.
-    /// `None` means that the caller may bypass the limit.
-    lock_future_limit: Option<usize>,
 }
 
 impl VmarInner {
@@ -247,7 +244,6 @@ impl VmarInner {
             total_vm: 0,
             peak_vm: 0,
             lock_future: MemoryLock::None,
-            lock_future_limit: None,
         }
     }
 
@@ -588,6 +584,9 @@ impl VmarInner {
             return Err(errno!(EFAULT, "device mappings cannot be expanded"));
         }
 
+        if last_mapping.is_locked() {
+            self.check_locked_growth(new_size - old_size, Self::current_lock_limit())?;
+        }
         self.check_extra_size_fits_rlimit(new_size - old_size)?;
         let (last_mapping, mut rmap_to_remove) = self.remove(&last_mapping_addr).unwrap();
         let mut rmap = rmap_to_remove.remove(vmar, last_mapping_addr);

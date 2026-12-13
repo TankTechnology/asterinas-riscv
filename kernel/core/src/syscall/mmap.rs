@@ -76,7 +76,7 @@ fn do_sys_mmap(
     let user_space = ctx.user_space();
     let vmar = user_space.vmar();
 
-    let map_addr = {
+    let (map_addr, eager) = {
         let mut options = vmar.new_map(len, vm_perms);
         if option.flags().contains(MMapFlags::MAP_LOCKED) {
             options = options.lock(super::mlock::locked_memory_limit(ctx)?);
@@ -123,7 +123,7 @@ fn do_sys_mmap(
                 options = options.vmo(shared_vmo);
             }
 
-            options.build()?
+            options.build_with_lock_policy()?
         } else {
             let mut file_table = ctx.thread_local.borrow_file_table_mut();
             let file = get_file_fast!(&mut file_table, raw_fd.try_into()?).into_owned();
@@ -162,14 +162,12 @@ fn do_sys_mmap(
                 .mappable(&file)?
                 .handle_page_faults_around();
 
-            options.build()?
+            options.build_with_lock_policy()?
         }
     };
 
-    if option.flags().contains(MMapFlags::MAP_LOCKED)
-        && !option.flags().contains(MMapFlags::MAP_NONBLOCK)
-    {
-        // MAP_LOCKED requests best-effort prefaulting.
+    if eager && !option.flags().contains(MMapFlags::MAP_NONBLOCK) {
+        // Both MAP_LOCKED and eager MCL_FUTURE request best-effort prefaulting.
         let _ = vmar.populate_locked_range(map_addr..map_addr + len);
     }
     Ok(map_addr)

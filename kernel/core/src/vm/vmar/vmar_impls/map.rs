@@ -273,6 +273,11 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
     ///
     /// On success, the virtual address of the new mapping is returned.
     pub(crate) fn build(self) -> Result<Vaddr> {
+        self.build_with_lock_policy().map(|(address, _)| address)
+    }
+
+    /// Returns the address and whether mmap should prefault the new range.
+    pub(crate) fn build_with_lock_policy(self) -> Result<(Vaddr, bool)> {
         self.check_options()?;
         let Self {
             parent,
@@ -457,9 +462,10 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
         }
 
         // Add the mapping to the VMAR.
+        let eager = vm_mapping.is_eagerly_locked();
         inner.insert_try_merge(parent, vm_mapping, rmap.as_deref_mut());
 
-        Ok(map_to_addr)
+        Ok((map_to_addr, eager))
     }
 
     /// Checks whether all options are valid.

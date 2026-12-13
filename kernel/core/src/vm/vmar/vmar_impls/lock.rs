@@ -3,7 +3,12 @@
 use core::ops::Range;
 
 use super::{Interval, MemoryLock, Vmar, VmarInner, util::get_intersected_range};
-use crate::prelude::*;
+use crate::{
+    prelude::*,
+    process::{ResourceType, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
+    security::lsm::hooks::check_global_capability,
+    thread::Thread,
+};
 
 impl Vmar {
     /// Returns the amount of virtual memory that is locked, in bytes.
@@ -55,7 +60,7 @@ impl Vmar {
             let perms = {
                 let query = self.query(address..address + PAGE_SIZE);
                 let mapping = query.iter().next().ok_or_else(|| errno!(ENOMEM))?;
-                if !mapping.is_locked() || mapping.is_device() {
+                if !mapping.is_eagerly_locked() || mapping.is_device() {
                     continue;
                 }
                 mapping.perms()
@@ -64,11 +69,29 @@ impl Vmar {
                 .into_iter()
                 .find(|mode| perms.contains(*mode))
             else {
-                continue;
+                // Linux keeps the new lock policy even if population fails.
+                return Err(errno!(
+                    ENOMEM,
+                    "the locked mapping has no access permissions"
+                ));
             };
             self.handle_page_fault(&PageFaultInfo::new(address, required))?;
         }
         Ok(())
+    }
+
+    /// Populate only the new tail of a growing eager mapping. An unlocked
+    /// mapping can be large, so check its policy before walking any pages.
+    pub(crate) fn populate_locked_growth(&self, range: Range<Vaddr>) {
+        let eager = self
+            .inner
+            .read()
+            .vm_mappings
+            .find_one(&range.start)
+            .is_some_and(|mapping| mapping.is_eagerly_locked());
+        if eager {
+            let _ = self.populate_locked_range(range);
+        }
     }
 
     /// Unlocks every mapped page in `range`.
@@ -112,7 +135,6 @@ impl Vmar {
         }
 
         inner.lock_future = if lock_future { mode } else { MemoryLock::None };
-        inner.lock_future_limit = max_locked_size;
         Ok(())
     }
 
@@ -122,20 +144,40 @@ impl Vmar {
         let full_range = 0..super::VMAR_CAP_ADDR;
         inner.set_mapping_lock(self, &full_range, MemoryLock::None);
         inner.lock_future = MemoryLock::None;
-        inner.lock_future_limit = None;
     }
 }
 
 impl VmarInner {
+    // MCL_FUTURE stores the lock policy only. The creating thread may have
+    // changed its resource limit or dropped CAP_IPC_LOCK since mlockall.
+    pub(super) fn current_lock_limit() -> Option<usize> {
+        let thread = Thread::current()?;
+        let posix_thread = thread.as_posix_thread()?;
+        if check_global_capability(posix_thread, CapSet::IPC_LOCK).is_ok() {
+            return None;
+        }
+        let process = posix_thread.process();
+        let limit = process
+            .resource_limits()
+            .get_rlimit(ResourceType::RLIMIT_MEMLOCK)
+            .get_cur();
+        Some(limit.min(usize::MAX as u64) as usize)
+    }
+
+    pub(super) fn check_locked_growth(
+        &self,
+        additional_size: usize,
+        limit: Option<usize>,
+    ) -> Result<()> {
+        self.check_locked_size_limit(additional_size, limit)
+            .map_err(|_| errno!(EAGAIN, "the mapping would exceed the locked memory limit"))
+    }
+
     pub(super) fn new_mapping_lock_limit(
         &self,
         explicit_limit: Option<Option<usize>>,
     ) -> Option<Option<usize>> {
-        explicit_limit.or_else(|| {
-            self.lock_future
-                .is_locked()
-                .then_some(self.lock_future_limit)
-        })
+        explicit_limit.or_else(|| self.lock_future.is_locked().then(Self::current_lock_limit))
     }
 
     pub(super) fn check_new_locked_mapping(
@@ -145,7 +187,7 @@ impl VmarInner {
     ) -> Result<()> {
         let replaced_locked_size = self.locked_size_in_range(range);
         let additional_size = range.len().saturating_sub(replaced_locked_size);
-        self.check_locked_size_limit(additional_size, max_locked_size)
+        self.check_locked_growth(additional_size, max_locked_size)
     }
 
     fn locked_size(&self) -> usize {

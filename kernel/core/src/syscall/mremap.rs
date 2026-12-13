@@ -89,7 +89,7 @@ fn do_sys_mremap(
         return Ok(old_addr);
     }
 
-    if flags.contains(MremapFlags::MREMAP_MAYMOVE) {
+    let address = if flags.contains(MremapFlags::MREMAP_MAYMOVE) {
         if flags.contains(MremapFlags::MREMAP_FIXED) {
             vmar.remap(old_addr, old_size, Some(new_addr), new_size, action)
         } else {
@@ -107,7 +107,11 @@ fn do_sys_mremap(
         // in a single mapping.
         vmar.resize_mapping(old_addr, old_size, new_size, true)?;
         Ok(old_addr)
+    }?;
+    if new_size > old_size {
+        vmar.populate_locked_growth(address + old_size..address + new_size);
     }
+    Ok(address)
 }
 
 bitflags! {
