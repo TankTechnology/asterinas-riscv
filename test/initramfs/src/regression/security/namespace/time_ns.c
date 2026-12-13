@@ -38,6 +38,23 @@ static int64_t raw_time(clockid_t clock)
 #ifdef __riscv
 // Call the actual vDSO symbol even when a static libc uses the syscall.
 typedef int (*clock_fn)(clockid_t, struct timespec *);
+// Linux vDSOs may omit DT_HASH and carry only the GNU hash table.
+// Symbols in the last nonempty bucket occupy the end of the symbol table.
+static uint32_t gnu_symbol_count(const uint32_t *table)
+{
+	const uint32_t *buckets = table + 4 + table[2] * 2;
+	const uint32_t *chains = buckets + table[0];
+	uint32_t index = 0;
+	for (uint32_t i = 0; i < table[0]; ++i)
+		if (buckets[i] > index)
+			index = buckets[i];
+	if (index < table[1])
+		return table[1];
+	while (!(chains[index - table[1]] & 1))
+		++index;
+	return index + 1;
+}
+
 static clock_fn vdso_clock(void)
 {
 	uintptr_t base = getauxval(AT_SYSINFO_EHDR);
@@ -57,6 +74,8 @@ static clock_fn vdso_clock(void)
 				count = ((const uint32_t *)p)[1];
 			if (d->d_tag == DT_SYMTAB)
 				symbols = p;
+			if (d->d_tag == DT_GNU_HASH && !count)
+				count = gnu_symbol_count(p);
 			if (d->d_tag == DT_STRTAB)
 				names = p;
 		}

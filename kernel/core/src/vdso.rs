@@ -462,7 +462,7 @@ pub(crate) fn install_time_namespace(
     }
     let map = |addr, vmo| {
         vmar.new_map(PAGE_SIZE, VmPerms::READ)
-            .may_perms(VmPerms::READ)
+            .may_perms(VmPerms::MAY_READ)
             .offset(VmarMapOffset::FixedReplace(addr))
             .vmo(vmo)
             .build()
