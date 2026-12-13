@@ -113,7 +113,7 @@ pub(super) fn sys_open_by_handle_at(
 
     use crate::{process::credentials::capabilities::CapSet, security::lsm::hooks};
     hooks::on_capable(hooks::CapableContext::new(
-        ctx.thread_local.borrow_user_ns().as_ref(),
+        crate::process::UserNamespace::get_init_singleton().as_ref(),
         ctx.posix_thread,
         CapSet::DAC_READ_SEARCH,
     ))?;

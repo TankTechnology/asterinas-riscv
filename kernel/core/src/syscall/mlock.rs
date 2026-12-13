@@ -120,11 +120,8 @@ fn checked_lock_range(addr: Vaddr, len: usize) -> Result<Option<core::ops::Range
 }
 
 pub(super) fn locked_memory_limit(ctx: &Context) -> Result<Option<usize>> {
-    if ctx
-        .posix_thread
-        .credentials()
-        .effective_capset()
-        .contains(CapSet::IPC_LOCK)
+    if crate::security::lsm::hooks::check_global_capability(ctx.posix_thread, CapSet::IPC_LOCK)
+        .is_ok()
     {
         return Ok(None);
     }

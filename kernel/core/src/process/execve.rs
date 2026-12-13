@@ -157,10 +157,13 @@ fn read_cstring_vec(
 /// Prepares credential changes.
 fn prepare_exec_cred(elf_path: &Path, ctx: &Context) -> Result<ExecCred> {
     let credentials = ctx.posix_thread.credentials();
-    if elf_path
-        .mount_node()
-        .flags()
-        .contains(PerMountFlags::NOSUID)
+    // Only the initial namespace currently supports file capabilities and set-ID
+    // exec transitions. Never install an unmapped global identity in a child.
+    if ctx.thread_local.borrow_user_ns().parent_ns().is_some()
+        || elf_path
+            .mount_node()
+            .flags()
+            .contains(PerMountFlags::NOSUID)
     {
         return credentials.prepare_exec_cred(None, None, None);
     }

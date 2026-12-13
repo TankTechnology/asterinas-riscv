@@ -8,7 +8,6 @@ use crate::{
         vfs::path::{AT_FDCWD, EmptyPathStr, FsPath},
     },
     prelude::*,
-    process::{Gid, Uid},
 };
 
 pub(super) fn sys_fchown(
@@ -19,8 +18,8 @@ pub(super) fn sys_fchown(
 ) -> Result<SyscallReturn> {
     debug!("raw_fd = {}, uid = {}, gid = {}", raw_fd, uid, gid);
 
-    let uid = to_optional_id(uid, Uid::new)?;
-    let gid = to_optional_id(gid, Gid::new)?;
+    let uid = to_optional_id(uid, |v| ctx.thread_local.borrow_user_ns().make_kuid(v))?;
+    let gid = to_optional_id(gid, |v| ctx.thread_local.borrow_user_ns().make_kgid(v))?;
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
@@ -68,8 +67,8 @@ pub(super) fn sys_fchownat(
         dirfd, path_name, uid, gid, flags
     );
 
-    let uid = to_optional_id(uid, Uid::new)?;
-    let gid = to_optional_id(gid, Gid::new)?;
+    let uid = to_optional_id(uid, |v| ctx.thread_local.borrow_user_ns().make_kuid(v))?;
+    let gid = to_optional_id(gid, |v| ctx.thread_local.borrow_user_ns().make_kgid(v))?;
 
     let path = {
         let path_name = path_name.to_string_lossy();
@@ -89,9 +88,9 @@ pub(super) fn sys_fchownat(
     Ok(SyscallReturn::Return(0))
 }
 
-fn to_optional_id<T>(id: i32, f: impl Fn(u32) -> T) -> Result<Option<T>> {
+fn to_optional_id<T>(id: i32, f: impl Fn(u32) -> Result<T>) -> Result<Option<T>> {
     let id = if id >= 0 {
-        Some(f(id as u32))
+        Some(f(id as u32)?)
     } else if id == -1 {
         // If the owner or group is specified as -1, then that ID is not changed.
         None

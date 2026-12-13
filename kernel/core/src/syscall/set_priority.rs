@@ -56,8 +56,9 @@ fn set_priority_one(new_nice: Nice, thread: &Thread, ctx: &Context) -> Result<()
     let caller_uid = ctx.posix_thread.credentials().euid();
     let target_credentials = target.credentials();
     if caller_uid != target_credentials.ruid() && caller_uid != target_credentials.euid() {
+        let target_user_ns = process.user_ns().lock().clone();
         lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-            process.user_ns().lock().as_ref(),
+            target_user_ns.as_ref(),
             ctx.posix_thread,
             CapSet::SYS_NICE,
         ))?;

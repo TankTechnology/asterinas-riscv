@@ -176,7 +176,7 @@ impl PathResolver {
         path.check_dir_search_permission()?;
 
         lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-            ctx.thread_local.borrow_user_ns().as_ref(),
+            crate::process::UserNamespace::get_init_singleton().as_ref(),
             ctx.posix_thread,
             CapSet::SYS_CHROOT,
         ))?;
@@ -428,7 +428,6 @@ impl PathResolver {
         pid_table: &PidTable,
         ctx: &Context,
     ) -> Result<()> {
-
         if new_root_path.type_() != InodeType::Dir || put_old_path.type_() != InodeType::Dir {
             return Err(errno!(
                 ENOTDIR,

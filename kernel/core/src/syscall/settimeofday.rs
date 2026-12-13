@@ -16,10 +16,7 @@ pub(super) fn sys_settimeofday(
     tz_addr: Vaddr,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let creds = ctx.posix_thread.credentials();
-    if !creds.effective_capset().contains(CapSet::SYS_TIME) {
-        return Err(errno!(EPERM, "settimeofday requires CAP_SYS_TIME"));
-    }
+    crate::security::lsm::hooks::check_global_capability(ctx.posix_thread, CapSet::SYS_TIME)?;
 
     let user_space = ctx.user_space();
     if tz_addr != 0 {

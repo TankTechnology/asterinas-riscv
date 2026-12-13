@@ -126,21 +126,22 @@ impl ProcFileOps for StatusFileOps {
                 .unwrap_or(0)
         )?;
 
+        let reader_ns = current!().user_ns().lock().clone();
         writeln!(
             printer,
             "Uid:\t{}\t{}\t{}\t{}",
-            u32::from(credentials.ruid()),
-            u32::from(credentials.euid()),
-            u32::from(credentials.suid()),
-            u32::from(credentials.fsuid()),
+            u32::from(reader_ns.map_kuid(credentials.ruid())),
+            u32::from(reader_ns.map_kuid(credentials.euid())),
+            u32::from(reader_ns.map_kuid(credentials.suid())),
+            u32::from(reader_ns.map_kuid(credentials.fsuid())),
         )?;
         writeln!(
             printer,
             "Gid:\t{}\t{}\t{}\t{}",
-            u32::from(credentials.rgid()),
-            u32::from(credentials.egid()),
-            u32::from(credentials.sgid()),
-            u32::from(credentials.fsgid()),
+            u32::from(reader_ns.map_kgid(credentials.rgid())),
+            u32::from(reader_ns.map_kgid(credentials.egid())),
+            u32::from(reader_ns.map_kgid(credentials.sgid())),
+            u32::from(reader_ns.map_kgid(credentials.fsgid())),
         )?;
 
         writeln!(

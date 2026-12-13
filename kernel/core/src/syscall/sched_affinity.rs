@@ -64,8 +64,9 @@ pub(super) fn sys_sched_setaffinity(
             if caller_uid != target_credentials.ruid() && caller_uid != target_credentials.euid() {
                 let target_process = posix_thread.process();
 
+                let target_user_ns = target_process.user_ns().lock().clone();
                 lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                    target_process.user_ns().lock().as_ref(),
+                    target_user_ns.as_ref(),
                     ctx.posix_thread,
                     CapSet::SYS_NICE,
                 ))?;

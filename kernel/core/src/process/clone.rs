@@ -28,7 +28,7 @@ use crate::{
     process::{
         NsProxy, UserNamespace,
         pid_file::PidFile,
-        posix_thread::{PosixThread, ThreadLocal, allocate_posix_tid},
+        posix_thread::{PosixThread, allocate_posix_tid},
         stats::PROCESS_CREATION_COUNTER,
     },
     thread::{AsThread, Tid},
@@ -283,6 +283,8 @@ impl CloneFlags {
             | CloneFlags::CLONE_CHILD_CLEARTID
             | CloneFlags::CLONE_VFORK
             | CloneFlags::CLONE_NEWCGROUP
+            | CloneFlags::CLONE_NEWUSER
+            | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWNS
             | CloneFlags::CLONE_NEWUTS
             | CloneFlags::CLONE_PARENT;
@@ -588,7 +590,11 @@ fn clone_child_process(
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
 
     // Clone the namespaces
-    let child_user_ns = clone_user_ns(clone_flags, thread_local)?;
+    let child_user_ns = if clone_flags.contains(CloneFlags::CLONE_NEWUSER) {
+        UserNamespace::create_for(ctx)?
+    } else {
+        thread_local.borrow_user_ns().clone()
+    };
     let child_ns_proxy = clone_ns_proxy(
         &thread_local.borrow_ns_proxy(),
         &child_user_ns,
@@ -627,7 +633,11 @@ fn clone_child_process(
 
             let credentials = {
                 let credentials = ctx.posix_thread.credentials();
-                Credentials::new_from(&credentials)
+                let child = Credentials::new_from(&credentials);
+                if clone_flags.contains(CloneFlags::CLONE_NEWUSER) {
+                    child.reset_user_namespace_caps();
+                }
+                child
             };
 
             PosixThreadBuilder::new(
@@ -862,20 +872,6 @@ fn clone_pidfd(
             drop(closed_file);
             Err(err.into())
         }
-    }
-}
-
-fn clone_user_ns(
-    clone_flags: CloneFlags,
-    thread_local: &ThreadLocal,
-) -> Result<Arc<UserNamespace>> {
-    if clone_flags.contains(CloneFlags::CLONE_NEWUSER) {
-        Err(errno!(
-            EINVAL,
-            "cloning a new user namespace is not supported"
-        ))
-    } else {
-        Ok(thread_local.borrow_user_ns().clone())
     }
 }
 

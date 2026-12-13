@@ -11,11 +11,11 @@ use crate::{
             pid::task::{
                 auxv::AuxvFileOps, cgroup::CgroupFileOps, cmdline::CmdlineFileOps,
                 comm::CommFileOps, environ::EnvironFileOps, exe::ExeSymOps, fd::FdDirOps,
-                fs_path::FsPathSymOps, gid_map::GidMapFileOps, maps::MapsFileOps, mem::MemFileOps,
+                fs_path::FsPathSymOps, id_map::IdMapFileOps, maps::MapsFileOps, mem::MemFileOps,
                 mountinfo::MountInfoFileOps, mounts::MountsFileOps, mountstats::MountStatsFileOps,
                 net::NetDirOps, ns::NsDirOps, oom_score_adj::OomScoreAdjFileOps,
-                schedstat::SchedstatFileOps, smaps::SmapsFileOps, stat::StatFileOps,
-                status::StatusFileOps, uid_map::UidMapFileOps,
+                schedstat::SchedstatFileOps, setgroups::SetgroupsFileOps, smaps::SmapsFileOps,
+                stat::StatFileOps, status::StatusFileOps,
             },
             template::{
                 ListedEntry, ProcDir, ProcDirOps, ReaddirEntry, keyed_readdir_entries,
@@ -38,7 +38,7 @@ mod environ;
 mod exe;
 mod fd;
 mod fs_path;
-mod gid_map;
+mod id_map;
 mod maps;
 mod mem;
 mod mountinfo;
@@ -48,10 +48,10 @@ mod net;
 mod ns;
 mod oom_score_adj;
 mod schedstat;
+mod setgroups;
 mod smaps;
 pub(super) mod stat;
 mod status;
-mod uid_map;
 
 /// Represents the inode at `/proc/[pid]/task`.
 pub(super) struct TaskDirOps(Arc<PidEntry>);
@@ -123,7 +123,7 @@ impl TidDirOps {
             InodeType::Dir,
             FdDirOps::<fd::FileInfoOps>::new_inode,
         ),
-        ("gid_map", InodeType::File, GidMapFileOps::new_inode),
+        ("gid_map", InodeType::File, IdMapFileOps::new_gid_inode),
         ("mem", InodeType::File, MemFileOps::new_inode),
         ("mountinfo", InodeType::File, MountInfoFileOps::new_inode),
         ("mountstats", InodeType::File, MountStatsFileOps::new_inode),
@@ -137,9 +137,10 @@ impl TidDirOps {
         ("schedstat", InodeType::File, SchedstatFileOps::new_inode),
         ("root", InodeType::SymLink, FsPathSymOps::new_root_inode),
         ("smaps", InodeType::File, SmapsFileOps::new_inode),
+        ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
-        ("uid_map", InodeType::File, UidMapFileOps::new_inode),
+        ("uid_map", InodeType::File, IdMapFileOps::new_uid_inode),
         ("maps", InodeType::File, MapsFileOps::new_inode),
         ("mounts", InodeType::File, MountsFileOps::new_inode),
     ];

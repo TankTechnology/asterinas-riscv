@@ -207,6 +207,10 @@ impl ThreadLocal {
         self.user_ns.borrow()
     }
 
+    pub(crate) fn borrow_user_ns_mut(&self) -> RefMut<'_, Arc<UserNamespace>> {
+        self.user_ns.borrow_mut()
+    }
+
     /// Returns a reference to the namespace proxy.
     pub(crate) fn borrow_ns_proxy(&self) -> Ref<'_, Arc<NsProxy>> {
         Ref::map(self.ns_proxy.borrow(), |ns_proxy| {

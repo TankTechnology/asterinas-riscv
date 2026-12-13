@@ -16,11 +16,16 @@ pub(super) fn sys_setgroups(
 ) -> Result<SyscallReturn> {
     debug!("size = {}, group_list_addr = 0x{:x}", size, group_list_addr);
 
+    let user_ns = ctx.thread_local.borrow_user_ns().clone();
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        ctx.thread_local.borrow_user_ns().as_ref(),
+        user_ns.as_ref(),
         ctx.posix_thread,
         CapSet::SETGID,
     ))?;
+
+    if !user_ns.may_setgroups() {
+        return Err(errno!(EPERM));
+    }
 
     if size > NGROUPS_MAX {
         return Err(errno!(EINVAL, "size cannot be greater than NGROUPS_MAX"));
@@ -28,9 +33,11 @@ pub(super) fn sys_setgroups(
 
     let mut new_groups = BTreeSet::new();
     for idx in 0..size {
-        let addr = group_list_addr + idx * size_of::<Gid>();
-        let gid = ctx.user_space().read_val(addr)?;
-        new_groups.insert(gid);
+        let addr = group_list_addr
+            .checked_add(idx * size_of::<Gid>())
+            .ok_or(Errno::EFAULT)?;
+        let gid = ctx.user_space().read_val::<u32>(addr)?;
+        new_groups.insert(user_ns.make_kgid(gid)?);
     }
 
     let credentials = ctx.credentials_mut();

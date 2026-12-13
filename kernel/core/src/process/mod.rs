@@ -31,6 +31,7 @@ pub use namespace::user_ns::UserNamespace;
 pub(crate) use namespace::{
     nsproxy::{ContextSetNsAdminApi, NsProxy, NsProxyBuilder, check_unsupported_ns_flags},
     unshare::ContextUnshareAdminApi,
+    user_ns::{IdMap, IdMapExtent},
 };
 pub(crate) use pid_file::PidFile;
 pub use process::Process;

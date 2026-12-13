@@ -21,10 +21,7 @@ pub(super) fn sys_clock_settime(
         return Err(errno!(EINVAL, "only CLOCK_REALTIME can be set"));
     }
 
-    let creds = ctx.posix_thread.credentials();
-    if !creds.effective_capset().contains(CapSet::SYS_TIME) {
-        return Err(errno!(EPERM, "clock_settime requires CAP_SYS_TIME"));
-    }
+    crate::security::lsm::hooks::check_global_capability(ctx.posix_thread, CapSet::SYS_TIME)?;
 
     let timespec = ctx.user_space().read_val::<timespec_t>(timespec_addr)?;
     let target = Duration::try_from(timespec)?;

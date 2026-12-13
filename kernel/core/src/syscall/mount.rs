@@ -82,7 +82,7 @@ pub(super) fn check_mount_api_capability(ctx: &Context) -> Result<()> {
     use crate::{process::credentials::capabilities::CapSet, security::lsm::hooks as lsm_hooks};
 
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        ctx.thread_local.borrow_user_ns().as_ref(),
+        crate::process::UserNamespace::get_init_singleton().as_ref(),
         ctx.posix_thread,
         CapSet::SYS_ADMIN,
     ))

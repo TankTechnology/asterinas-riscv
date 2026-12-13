@@ -6,6 +6,7 @@ mod alien_access;
 mod capability;
 
 pub(crate) use alien_access::{AlienAccessContext, on_alien_access};
+pub(crate) use capability::check_global_capability;
 pub use capability::{CapableContext, on_capable};
 
 use crate::prelude::*;

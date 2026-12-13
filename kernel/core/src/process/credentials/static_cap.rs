@@ -268,6 +268,15 @@ impl<R: TRights> Credentials<R> {
         self.0.bounding_capset()
     }
 
+    /// Resets capability sets on entry into a newly created user namespace.
+    #[require(R > Write)]
+    pub(crate) fn reset_user_namespace_caps(&self) {
+        self.0.clear_ambient_capset();
+        self.0.set_inheritable_capset(CapSet::empty());
+        self.0.set_permitted_capset(CapSet::all());
+        self.0.set_effective_capset(CapSet::all());
+    }
+
     /// Sets the capabilities that child processes can inherit.
     ///
     /// This method requires the `Write` right.

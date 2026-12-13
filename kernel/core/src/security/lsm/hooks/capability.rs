@@ -15,6 +15,15 @@ pub fn on_capable(context: CapableContext) -> Result<()> {
     Ok(())
 }
 
+/// Checks a capability over a resource shared by the entire system.
+pub(crate) fn check_global_capability(thread: &PosixThread, cap: CapSet) -> Result<()> {
+    on_capable(CapableContext::new(
+        UserNamespace::get_init_singleton(),
+        thread,
+        cap,
+    ))
+}
+
 /// The inputs for checking whether a thread has a capability.
 pub struct CapableContext<'a> {
     target_user_ns: &'a UserNamespace,
@@ -37,10 +46,6 @@ impl<'a> CapableContext<'a> {
     }
 
     /// Returns the user namespace against which the capability is checked.
-    #[expect(
-        dead_code,
-        reason = "Asterinas currently has only the initial user namespace"
-    )]
     pub(crate) const fn target_user_ns(&self) -> &UserNamespace {
         self.target_user_ns
     }

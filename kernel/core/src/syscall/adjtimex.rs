@@ -78,10 +78,7 @@ fn adjust_timex(user_timex_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
         return Ok(SyscallReturn::Return(0));
     }
 
-    let creds = ctx.posix_thread.credentials();
-    if !creds.effective_capset().contains(CapSet::SYS_TIME) {
-        return Err(errno!(EPERM, "adjtimex requires CAP_SYS_TIME"));
-    }
+    crate::security::lsm::hooks::check_global_capability(ctx.posix_thread, CapSet::SYS_TIME)?;
 
     if timex.modes & ADJ_TAI != 0 && (0..=MAX_TAI_OFFSET).contains(&timex.constant) {
         set_tai_offset_seconds(timex.constant as u32);

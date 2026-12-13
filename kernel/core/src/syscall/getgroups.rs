@@ -16,8 +16,6 @@ pub(super) fn sys_getgroups(
         return Err(errno!(EINVAL, "size cannot be negative"));
     }
 
-    // Copy the supplementary groups out of the read guard before writing to user space, since the
-    // write may take a page fault and sleep.
     let groups = {
         let credentials = ctx.posix_thread.credentials();
         let groups = credentials.groups();
@@ -25,21 +23,27 @@ pub(super) fn sys_getgroups(
         if size == 0 {
             return Ok(SyscallReturn::Return(groups.len() as _));
         }
-
         if groups.len() > size as usize {
             return Err(errno!(
                 EINVAL,
                 "size is less than the number of supplementary group IDs"
             ));
         }
-
-        groups.clone()
+        let mut snapshot = Vec::new();
+        snapshot
+            .try_reserve_exact(groups.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        snapshot.extend(groups.iter().copied());
+        snapshot
     };
 
+    let user_ns = ctx.thread_local.borrow_user_ns().clone();
     let user_space = ctx.user_space();
     for (idx, gid) in groups.iter().enumerate() {
-        let addr = group_list_addr + idx * size_of_val(gid);
-        user_space.write_val(addr, gid)?;
+        let addr = group_list_addr
+            .checked_add(idx * size_of_val(gid))
+            .ok_or(Errno::EFAULT)?;
+        user_space.write_val(addr, &user_ns.map_kgid(*gid))?;
     }
 
     Ok(SyscallReturn::Return(groups.len() as _))

@@ -16,14 +16,17 @@ pub(super) fn sys_getresgid(
     let credentials = ctx.posix_thread.credentials();
     let user_space = ctx.user_space();
 
-    let rgid = credentials.rgid();
-    user_space.write_val(rgid_ptr, &rgid)?;
-
-    let egid = credentials.egid();
-    user_space.write_val(egid_ptr, &egid)?;
-
-    let sgid = credentials.sgid();
-    user_space.write_val(sgid_ptr, &sgid)?;
+    let (real, effective, saved) = {
+        let user_ns = ctx.thread_local.borrow_user_ns();
+        (
+            user_ns.map_kgid(credentials.rgid()),
+            user_ns.map_kgid(credentials.egid()),
+            user_ns.map_kgid(credentials.sgid()),
+        )
+    };
+    user_space.write_val(rgid_ptr, &real)?;
+    user_space.write_val(egid_ptr, &effective)?;
+    user_space.write_val(sgid_ptr, &saved)?;
 
     Ok(SyscallReturn::Return(0))
 }

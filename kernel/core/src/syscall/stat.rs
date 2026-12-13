@@ -26,7 +26,7 @@ pub(super) fn sys_fstat(
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
 
-    let stat = Stat::from(file.path().metadata()?);
+    let stat = Stat::new(file.path().metadata()?, ctx);
     ctx.user_space().write_val(stat_buf_ptr, &stat)?;
 
     Ok(SyscallReturn::Return(0))
@@ -83,7 +83,7 @@ pub(super) fn sys_fstatat(
         }
     };
 
-    let stat = Stat::from(path.metadata()?);
+    let stat = Stat::new(path.metadata()?, ctx);
     user_space.write_val(stat_buf_ptr, &stat)?;
     Ok(SyscallReturn::Return(0))
 }
@@ -183,19 +183,20 @@ struct Stat {
     __unused5: u32,
 }
 
-impl From<Metadata> for Stat {
+impl Stat {
     #[cfg_attr(
         not(target_arch = "x86_64"),
         expect(clippy::inconsistent_struct_constructor)
     )]
-    fn from(info: Metadata) -> Self {
+    fn new(info: Metadata, ctx: &Context) -> Self {
+        let user_ns = ctx.thread_local.borrow_user_ns();
         Self {
             st_dev: info.container_dev_id.as_encoded_u64(),
             st_ino: info.ino,
             st_nlink: info.nr_hard_links as _,
             st_mode: info.type_ as u32 | info.mode.bits() as u32,
-            st_uid: info.uid.into(),
-            st_gid: info.gid.into(),
+            st_uid: user_ns.map_kuid(info.uid).into(),
+            st_gid: user_ns.map_kgid(info.gid).into(),
             st_rdev: info.self_dev_id.map_or(0, |id| id.as_encoded_u64()),
             st_size: info.size as i64,
             st_blksize: info.optimal_block_size as _,

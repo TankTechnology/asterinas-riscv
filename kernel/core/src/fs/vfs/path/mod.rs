@@ -279,7 +279,7 @@ impl Path {
         // change the owner or group before `set_mode()` runs.
         let metadata = self.metadata()?;
         let credentials = ctx.posix_thread.credentials();
-        let user_ns = ctx.thread_local.borrow_user_ns();
+        let user_ns = UserNamespace::get_init_singleton();
 
         if credentials.fsuid() != metadata.uid {
             lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
@@ -326,7 +326,7 @@ impl Path {
         // attribute changes can invalidate the checks before the updates run.
         let metadata = self.metadata()?;
         let credentials = ctx.posix_thread.credentials();
-        let user_ns = ctx.thread_local.borrow_user_ns();
+        let user_ns = UserNamespace::get_init_singleton();
         let is_owner = credentials.fsuid() == metadata.uid;
 
         // The owner may keep either ID or move the file into one of its groups.
@@ -409,7 +409,7 @@ impl Path {
 
         if !is_owner {
             let has_fowner = lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                ctx.thread_local.borrow_user_ns().as_ref(),
+                UserNamespace::get_init_singleton().as_ref(),
                 ctx.posix_thread,
                 CapSet::FOWNER,
             ))
@@ -1279,7 +1279,7 @@ fn check_xattr_modify_permission(
                 return Ok(());
             }
             lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-                ctx.thread_local.borrow_user_ns().as_ref(),
+                UserNamespace::get_init_singleton().as_ref(),
                 ctx.posix_thread,
                 CapSet::FOWNER,
             ))
@@ -1289,7 +1289,7 @@ fn check_xattr_modify_permission(
 
 fn capable_modify_file_cap(inode: &dyn Inode, ctx: &Context) -> Result<()> {
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        ctx.thread_local.borrow_user_ns().as_ref(),
+        UserNamespace::get_init_singleton().as_ref(),
         ctx.posix_thread,
         CapSet::SETFCAP,
     ))?;

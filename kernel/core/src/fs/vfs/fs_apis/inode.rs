@@ -6,7 +6,7 @@ use alloc::boxed::ThinBox;
 use core::time::Duration;
 
 use device_id::DeviceId;
-use ostd::task::{CurrentTask, Task};
+use ostd::task::Task;
 use spin::Once;
 
 use super::{
@@ -23,11 +23,7 @@ use crate::{
         vfs::path::{Dentry, Path},
     },
     prelude::*,
-    process::{
-        Gid, Uid,
-        credentials::capabilities::CapSet,
-        posix_thread::{AsPosixThread, PosixThread},
-    },
+    process::{Gid, Uid, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
     vm::page_cache::{ErrorRecord, Readahead, Vmo},
@@ -680,7 +676,7 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         let mode = metadata.mode;
 
         // With DAC_OVERRIDE capability, the user can bypass some permission checks.
-        if has_dac_override_capability(&task, posix_thread) {
+        if lsm_hooks::check_global_capability(posix_thread, CapSet::DAC_OVERRIDE).is_ok() {
             if metadata.type_ == InodeType::Dir {
                 // DACs are overridable for directories, including the search permission
                 // even when the directory has no execute bits set.
@@ -749,17 +745,6 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
 
         Ok(())
     }
-}
-
-fn has_dac_override_capability(task: &CurrentTask, posix_thread: &PosixThread) -> bool {
-    let thread_local = task.as_thread_local().unwrap();
-    let user_ns = thread_local.borrow_user_ns();
-    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        user_ns.as_ref(),
-        posix_thread,
-        CapSet::DAC_OVERRIDE,
-    ))
-    .is_ok()
 }
 
 impl dyn Inode {

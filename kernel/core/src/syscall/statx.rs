@@ -62,7 +62,7 @@ pub(super) fn sys_statx(
         }
     };
 
-    let statx = Statx::new(&path, mask)?;
+    let statx = Statx::new(&path, mask, ctx)?;
 
     user_space.write_val(statx_buf_ptr, &statx)?;
     Ok(SyscallReturn::Return(0))
@@ -122,7 +122,8 @@ struct Statx {
 }
 
 impl Statx {
-    fn new(path: &Path, requested_mask: StatxMask) -> Result<Self> {
+    fn new(path: &Path, requested_mask: StatxMask, ctx: &Context) -> Result<Self> {
+        let user_ns = ctx.thread_local.borrow_user_ns();
         let info = path.metadata()?;
 
         let (stx_dev_major, stx_dev_minor) =
@@ -172,8 +173,8 @@ impl Statx {
             stx_blksize: info.optimal_block_size as u32,
             stx_attributes,
             stx_nlink: info.nr_hard_links as u32,
-            stx_uid: info.uid.into(),
-            stx_gid: info.gid.into(),
+            stx_uid: user_ns.map_kuid(info.uid).into(),
+            stx_gid: user_ns.map_kgid(info.gid).into(),
             stx_mode: info.type_ as u16 | info.mode.bits(),
             __spare0: [0; 1],
             stx_ino: info.ino,

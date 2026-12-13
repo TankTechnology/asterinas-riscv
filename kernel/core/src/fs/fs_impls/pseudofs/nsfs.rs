@@ -200,7 +200,7 @@ impl<T: NsCommonOps> PerOpenFileOps for NsFile<T> {
                 })?;
 
                 let current = current!();
-                let current_user_ns = current.user_ns().lock();
+                let current_user_ns = current.user_ns().lock().clone();
                 if !current_user_ns.is_same_or_ancestor_of(user_ns) {
                     return Err(errno!(
                         EPERM,
@@ -238,7 +238,7 @@ impl<T: NsCommonOps> PerOpenFileOps for NsFile<T> {
                         "the ns file does not correspond to a user namespace",
                     )
                 })?;
-                let uid = user_ns.owner_uid()?;
+                let uid = current!().user_ns().lock().map_kuid(user_ns.owner_uid()?);
                 cmd.write(&uid.into())?;
                 Ok(0)
             }
