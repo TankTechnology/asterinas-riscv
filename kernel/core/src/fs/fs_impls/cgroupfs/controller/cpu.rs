@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use aster_systree::{Error, MAX_ATTR_SIZE, Result, SysAttrSetBuilder, SysPerms, SysStr};
 use aster_util::{per_cpu_counter::PerCpuCounter, printer::VmPrinter};
 use ostd::{
     cpu::CpuId,
-    debug,
     mm::{VmReader, VmWriter},
-    sync::SpinLock,
+    sync::{LocalIrqDisabled, SpinLock},
     task::atomic_mode::AsAtomicModeGuard,
     timer::Jiffies,
 };
@@ -49,7 +48,8 @@ struct CpuControl {
     /// A value stores the configured relative CPU share for scheduler integration.
     weight: AtomicU32,
     /// A value stores the configured CPU bandwidth limit for scheduler integration.
-    max: SpinLock<CpuMax>,
+    limited: AtomicBool,
+    max: SpinLock<CpuBandwidth, LocalIrqDisabled>,
 }
 
 /// A CPU bandwidth limit.
@@ -59,6 +59,163 @@ struct CpuMax {
     quota_usec: u64,
     /// The window over which the CPU runtime budget is intended to apply.
     period_usec: u64,
+}
+
+/// All CPUs charge the same window. Times in the scheduler are TSC clocks.
+struct CpuBandwidth {
+    config: CpuMax,
+    quota: u64,
+    period: u64,
+    remaining: u64,
+    overrun: u64,
+    deadline: u64,
+    throttle_start: Option<u64>,
+    nr_periods: u64,
+    nr_throttled: u64,
+    throttled: u64,
+}
+
+static BANDWIDTH_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn usec_to_clocks(usec: u64) -> u64 {
+    u64::try_from(u128::from(usec) * u128::from(ostd::arch::tsc_freq()) / 1_000_000)
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+fn clocks_to_usec(clocks: u64) -> u64 {
+    u64::try_from(u128::from(clocks) * 1_000_000 / u128::from(ostd::arch::tsc_freq()))
+        .unwrap_or(u64::MAX)
+}
+
+impl CpuBandwidth {
+    fn finish_throttle(&mut self, now: u64) {
+        if let Some(start) = self.throttle_start.take() {
+            self.throttled = self.throttled.saturating_add(now.saturating_sub(start));
+        }
+    }
+
+    fn refresh(&mut self, now: u64) {
+        if now < self.deadline {
+            return;
+        }
+        self.finish_throttle(self.deadline);
+        let start = if self.deadline == 0 {
+            now
+        } else {
+            // Keep consecutive windows aligned even when the first
+            // scheduler tick after a boundary arrives a little late.
+            let elapsed = now - self.deadline;
+            let skipped = elapsed / self.period;
+            self.overrun = self
+                .overrun
+                .saturating_sub(self.quota.saturating_mul(skipped));
+            now - elapsed % self.period
+        };
+        self.deadline = start.saturating_add(self.period);
+        self.remaining = self.quota.saturating_sub(self.overrun);
+        self.overrun = self.overrun.saturating_sub(self.quota);
+        self.nr_periods = self.nr_periods.saturating_add(1);
+    }
+
+    fn consume(&mut self, runtime: u64) {
+        // A CPU already running at exhaustion may finish its accounting
+        // interval. Carry that overrun into the next window so it does
+        // not grant extra CPU time on every period.
+        self.overrun = self
+            .overrun
+            .saturating_add(runtime.saturating_sub(self.remaining));
+        self.remaining = self.remaining.saturating_sub(runtime);
+    }
+
+    fn eligibility(&mut self, now: u64) -> Option<u64> {
+        self.refresh(now);
+        if self.remaining != 0 {
+            return None;
+        }
+        if self.throttle_start.is_none() {
+            self.throttle_start = Some(now);
+            self.nr_throttled = self.nr_throttled.saturating_add(1);
+        }
+        Some(self.deadline)
+    }
+}
+
+/// A reference to the active CPU policy of a non-root cgroup.
+#[derive(Clone)]
+pub(crate) struct CpuGroup(Arc<super::SubController<CpuController>>);
+
+impl CpuGroup {
+    pub(crate) fn of(process: &Process) -> Option<Self> {
+        let membership = process.cgroup();
+        let group = membership.get()?;
+        let sub = group.controller().cpu.read_with(&membership);
+        Self::first_active(&sub)
+    }
+
+    fn first_active(mut node: &Arc<super::SubController<CpuController>>) -> Option<Self> {
+        // The root queue is represented directly by the scheduler.
+        while let Some(parent) = &node.parent {
+            if node.inner.as_ref().unwrap().control.is_some() {
+                return Some(Self(node.clone()));
+            }
+            node = parent;
+        }
+        None
+    }
+
+    pub(crate) fn parent(&self) -> Option<Self> {
+        Self::first_active(self.0.parent.as_ref()?)
+    }
+
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    fn control(&self) -> &CpuControl {
+        self.0.inner.as_ref().unwrap().control.as_ref().unwrap()
+    }
+
+    pub(crate) fn weight(&self) -> u64 {
+        u64::from(self.control().weight.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn bandwidth_generation() -> u64 {
+        BANDWIDTH_GENERATION.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn charge(&self, start: u64, end: u64) -> Option<u64> {
+        let control = self.control();
+        if !control.limited.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut bandwidth = control.max.lock();
+        if bandwidth.config.quota_usec == u64::MAX {
+            return None;
+        }
+        // Attribute runtime on both sides of a period boundary to the
+        // corresponding windows. Other CPUs may already have advanced it.
+        bandwidth.refresh(start);
+        let previous = bandwidth.deadline.min(end).saturating_sub(start);
+        bandwidth.consume(previous);
+        if end >= bandwidth.deadline {
+            let remainder = end.saturating_sub(start.max(bandwidth.deadline));
+            bandwidth.refresh(end);
+            bandwidth.consume(remainder);
+        }
+        bandwidth.eligibility(end)
+    }
+
+    pub(crate) fn throttled_until(&self, now: u64) -> Option<u64> {
+        let control = self.control();
+        if !control.limited.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut bandwidth = control.max.lock();
+        (bandwidth.config.quota_usec != u64::MAX)
+            .then(|| bandwidth.eligibility(now))
+            .flatten()
+    }
 }
 
 /// Specifies the cgroup CPU sub-controller receives one [`Jiffies`] of charge.
@@ -125,13 +282,24 @@ impl CpuController {
         writeln!(printer, "user_usec {}", user_usec)?;
         writeln!(printer, "system_usec {}", system_usec)?;
 
-        if self.control.is_some() {
-            // TODO: Support CPU bandwidth control statistics. These fields are reported as `0`
-            // for now because the cgroup CPU sub-controller does not yet implement throttling or
-            // burst accounting.
-            writeln!(printer, "nr_periods 0")?;
-            writeln!(printer, "nr_throttled 0")?;
-            writeln!(printer, "throttled_usec 0")?;
+        if let Some(control) = &self.control {
+            let (periods, throttled_count, throttled) = {
+                let bandwidth = control.max.lock();
+                let in_progress = bandwidth.throttle_start.map_or(0, |start| {
+                    bandwidth
+                        .deadline
+                        .min(ostd::arch::read_tsc())
+                        .saturating_sub(start)
+                });
+                (
+                    bandwidth.nr_periods,
+                    bandwidth.nr_throttled,
+                    bandwidth.throttled.saturating_add(in_progress),
+                )
+            };
+            writeln!(printer, "nr_periods {}", periods)?;
+            writeln!(printer, "nr_throttled {}", throttled_count)?;
+            writeln!(printer, "throttled_usec {}", clocks_to_usec(throttled))?;
             writeln!(printer, "nr_bursts 0")?;
             writeln!(printer, "burst_usec 0")?;
         }
@@ -160,9 +328,21 @@ impl CpuControl {
 
         Self {
             weight: AtomicU32::new(DEFAULT_WEIGHT),
-            max: SpinLock::new(CpuMax {
-                quota_usec: DEFAULT_QUOTA_USEC,
-                period_usec: DEFAULT_PERIOD_USEC,
+            limited: AtomicBool::new(false),
+            max: SpinLock::new(CpuBandwidth {
+                config: CpuMax {
+                    quota_usec: DEFAULT_QUOTA_USEC,
+                    period_usec: DEFAULT_PERIOD_USEC,
+                },
+                quota: 0,
+                period: 0,
+                remaining: 0,
+                overrun: 0,
+                deadline: 0,
+                throttle_start: None,
+                nr_periods: 0,
+                nr_throttled: 0,
+                throttled: 0,
             }),
         }
     }
@@ -192,7 +372,7 @@ impl super::SubControl for CpuController {
                 writeln!(printer, "{}", weight)?;
             }
             "cpu.max" => {
-                let max = *self.control()?.max.lock();
+                let max = self.control()?.max.lock().config;
                 if max.quota_usec == u64::MAX {
                     writeln!(printer, "max {}", max.period_usec)?;
                 } else {
@@ -229,11 +409,6 @@ impl super::SubControl for CpuController {
                     return Err(Error::InvalidOperation);
                 }
 
-                // TODO: Enforce cgroup CPU weight for scheduling and remove this log.
-                debug!(
-                    "`cpu.weight` is accepted but not enforced yet; weight = {}",
-                    weight
-                );
                 control.weight.store(weight, Ordering::Relaxed);
 
                 Ok(len)
@@ -262,12 +437,15 @@ impl super::SubControl for CpuController {
                     return Err(Error::InvalidOperation);
                 };
                 let period_token = tokens.next();
+                if tokens.next().is_some() {
+                    return Err(Error::InvalidOperation);
+                }
 
                 // Check whether `quota_usec` is valid.
                 let quota_usec = if quota_token == "max" {
                     u64::MAX
                 } else if let Ok(quota_usec) = quota_token.parse::<u64>() {
-                    if quota_usec < MIN_QUOTA_USEC {
+                    if !(MIN_QUOTA_USEC..u64::MAX).contains(&quota_usec) {
                         return Err(Error::InvalidOperation);
                     }
                     quota_usec
@@ -276,9 +454,10 @@ impl super::SubControl for CpuController {
                 };
 
                 // Check whether `period_usec` is valid.
-                let period_usec = if let Some(period_usec) =
-                    period_token.and_then(|period_token| period_token.parse::<u64>().ok())
-                {
+                let period_usec = if let Some(period_token) = period_token {
+                    let period_usec = period_token
+                        .parse::<u64>()
+                        .map_err(|_| Error::InvalidOperation)?;
                     if !(MIN_PERIOD_USEC..=MAX_PERIOD_USEC).contains(&period_usec) {
                         return Err(Error::InvalidOperation);
                     }
@@ -287,15 +466,24 @@ impl super::SubControl for CpuController {
                     None
                 };
 
-                // TODO: Enforce CPU bandwidth throttling and remove this log.
-                debug!(
-                    "`cpu.max` is accepted but not enforced yet; quota = {}, period = {:?}",
-                    quota_usec, period_usec
-                );
                 let mut max = control.max.lock();
-                max.quota_usec = quota_usec;
-                if let Some(period_usec) = period_usec {
-                    max.period_usec = period_usec;
+                let period_usec = period_usec.unwrap_or(max.config.period_usec);
+                if max.config.quota_usec != quota_usec || max.config.period_usec != period_usec {
+                    let now = ostd::arch::read_tsc();
+                    let throttle_end = now.min(max.deadline);
+                    max.finish_throttle(throttle_end);
+                    max.config = CpuMax {
+                        quota_usec,
+                        period_usec,
+                    };
+                    max.quota = usec_to_clocks(quota_usec);
+                    max.period = usec_to_clocks(period_usec);
+                    max.deadline = 0;
+                    max.overrun = 0;
+                    control
+                        .limited
+                        .store(quota_usec != u64::MAX, Ordering::Release);
+                    BANDWIDTH_GENERATION.fetch_add(1, Ordering::Release);
                 }
 
                 Ok(len)

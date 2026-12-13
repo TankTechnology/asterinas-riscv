@@ -52,6 +52,7 @@ mod meminfo;
 mod mounts;
 mod net;
 mod pid;
+mod pressure;
 mod self_;
 mod stat;
 mod sys;
@@ -208,6 +209,11 @@ impl RootDirOps {
         ),
         ("loadavg", InodeType::File, LoadAvgFileOps::new_inode),
         ("meminfo", InodeType::File, MemInfoFileOps::new_inode),
+        (
+            "pressure",
+            InodeType::Dir,
+            pressure::PressureDirOps::new_inode,
+        ),
         ("mounts", InodeType::SymLink, MountsSymOps::new_inode),
         ("net", InodeType::SymLink, NetSymOps::new_inode),
         ("self", InodeType::SymLink, SelfSymOps::new_inode),

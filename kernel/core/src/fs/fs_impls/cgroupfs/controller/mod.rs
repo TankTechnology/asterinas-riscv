@@ -18,7 +18,9 @@ use ostd::{
 use crate::fs::cgroupfs::{
     CgroupMembership, CgroupNode,
     controller::{
-        cpu::CpuController, cpuset::CpuSetController, memory::MemoryController,
+        cpu::CpuController,
+        cpuset::CpuSetController,
+        memory::{MemoryAccount, MemoryController},
         pids::PidsController,
     },
     systree_node::CgroupSysNode,
@@ -26,7 +28,7 @@ use crate::fs::cgroupfs::{
 
 pub(super) mod cpu;
 mod cpuset;
-mod memory;
+pub(super) mod memory;
 mod pids;
 
 /// A trait to abstract all individual cgroup sub-controllers.
@@ -233,6 +235,7 @@ pub(crate) struct Controller {
     cpuset: Rcu<Arc<SubController<CpuSetController>>>,
     cpu: Rcu<Arc<SubController<CpuController>>>,
     memory: Rcu<Arc<SubController<MemoryController>>>,
+    pub(super) memory_account: Arc<MemoryAccount>,
     pids: Rcu<Arc<SubController<PidsController>>>,
 }
 
@@ -241,7 +244,14 @@ impl Controller {
     pub(super) fn new(parent_controller: Option<&Controller>) -> Self {
         let cpuset_controller = Arc::new(SubController::new(parent_controller));
         let cpu_controller = Arc::new(SubController::new(parent_controller));
-        let memory_controller = Arc::new(SubController::new(parent_controller));
+        let memory_account =
+            MemoryAccount::new(parent_controller.map(|p| p.memory_account.clone()));
+        let mut memory_controller: SubController<MemoryController> =
+            SubController::new(parent_controller);
+        if let Some(inner) = memory_controller.inner.as_mut() {
+            inner.account = memory_account.clone();
+        }
+        let memory_controller = Arc::new(memory_controller);
         let pids_controller = Arc::new(SubController::new(parent_controller));
 
         Self {
@@ -249,6 +259,7 @@ impl Controller {
             cpuset: Rcu::new(cpuset_controller),
             cpu: Rcu::new(cpu_controller),
             memory: Rcu::new(memory_controller),
+            memory_account,
             pids: Rcu::new(pids_controller),
         }
     }
@@ -415,8 +426,15 @@ impl Controller {
                     child_node.controller().cpu.update(Arc::new(new_controller));
                 }
                 SubCtrlType::Memory => {
-                    let new_controller = Arc::new(SubController::new(Some(parent_controller)));
-                    child_node.controller().memory.update(new_controller);
+                    let controller = child_node.controller();
+                    let mut memory: SubController<MemoryController> =
+                        SubController::new(Some(parent_controller));
+                    if let Some(inner) = memory.inner.as_mut() {
+                        inner.account = controller.memory_account.clone();
+                    } else {
+                        controller.memory_account.clear_limits();
+                    }
+                    controller.memory.update(Arc::new(memory));
                 }
                 SubCtrlType::Pids => {
                     let mut new_controller: SubController<PidsController> =

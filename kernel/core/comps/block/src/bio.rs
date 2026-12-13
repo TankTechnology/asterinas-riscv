@@ -350,13 +350,31 @@ impl BioMetadata {
     }
 }
 
+static BIO_WAIT_HOOK: Once<fn(bool)> = Once::new();
+
+/// Registers a callback for the start and end of a synchronous BIO wait.
+pub fn inject_bio_wait_hook(hook: fn(bool)) {
+    BIO_WAIT_HOOK.call_once(|| hook);
+}
+
 impl IoCompletion for BioMetadata {
     fn wait(&self) -> Result<(), IoError> {
+        let hook = if self.status() == BioStatus::Submit {
+            BIO_WAIT_HOOK.get().copied()
+        } else {
+            None
+        };
+        if let Some(hook) = hook {
+            hook(true);
+        }
         let status = self.wait_queue.wait_until(|| {
             let status = self.status();
             (status != BioStatus::Submit).then_some(status)
         });
 
+        if let Some(hook) = hook {
+            hook(false);
+        }
         match status {
             BioStatus::Complete => Ok(()),
             BioStatus::NotSupported => Err(IoError::Unsupported),

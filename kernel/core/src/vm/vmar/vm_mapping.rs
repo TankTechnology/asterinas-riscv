@@ -12,7 +12,7 @@ use align_ext::AlignExt;
 use ostd::{
     io::IoMem,
     mm::{
-        CachePolicy, Frame, FrameAllocOptions, HasSize, PageFlags, PageProperty, UFrame, VmSpace,
+        CachePolicy, FrameAllocOptions, HasSize, PageFlags, PageProperty, UFrame, VmSpace,
         io::util::HasVmReaderWriter, tlb::TlbFlushOp, vm_space::VmQueriedItem,
     },
     task::disable_preempt,
@@ -724,7 +724,7 @@ impl VmMapping {
                         prop.flags |= new_flags;
                         cursor.unmap(PAGE_SIZE);
                         cursor.jump(va.start).unwrap();
-                        cursor.map(new_frame.into(), prop);
+                        cursor.map(new_frame, prop);
                         // FIXME: Linux re-classifies the page from `File` to `Anon` in RSS,
                         // when a COW on a file-backed mapping happens.
                         // We currently do not support this re-classification,
@@ -793,7 +793,10 @@ impl VmMapping {
             MappedMemory::Vmo(vmo) => vmo,
             MappedMemory::Anonymous => {
                 // Anonymous mapping. Allocate a new frame.
-                return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
+                return Ok((
+                    allocate_private_frame(&FrameAllocOptions::new())?,
+                    is_readonly,
+                ));
             }
             MappedMemory::Device(_) => {
                 // Device memory is populated when the memory mapping is created.
@@ -807,14 +810,17 @@ impl VmMapping {
         let page_offset = page_aligned_addr - self.map_to_addr;
         if !self.map_mode.is_shared() && page_offset >= vmo.valid_size() {
             // The page index is outside the VMO. This is only allowed in private mapping.
-            return Ok((FrameAllocOptions::new().alloc_frame()?.into(), is_readonly));
+            return Ok((
+                allocate_private_frame(&FrameAllocOptions::new())?,
+                is_readonly,
+            ));
         }
 
         let (page, mode) =
             vmo.get_committed_frame(page_offset, self.vmo_map_mode_from_is_write(is_write))?;
         if !self.map_mode.is_shared() && is_write {
             // Write access to private VMO-backed mapping. Performs COW directly.
-            Ok((duplicate_frame(&page.into())?.into(), is_readonly))
+            Ok((duplicate_frame(&page.into())?, is_readonly))
         } else {
             // Operations to shared mapping or read access to private VMO-backed mapping.
             // If read access to private VMO-backed mapping triggers a page fault,
@@ -883,7 +889,15 @@ impl VmMapping {
             return false;
         }
 
-        let Ok(segment) = FrameAllocOptions::new().alloc_segment(empty_pages) else {
+        let Some(account) = crate::fs::cgroupfs::current_memory_account() else {
+            return false;
+        };
+        if !account.is_root() {
+            return false;
+        }
+        let Ok(segment) = FrameAllocOptions::new()
+            .alloc_segment_with(empty_pages, |_| account.charge_root_page())
+        else {
             return false;
         };
         if cursor.jump(page_aligned_addr).is_err() {
@@ -1425,8 +1439,25 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
     })
 }
 
-fn duplicate_frame(src: &UFrame) -> Result<Frame<()>> {
-    let new_frame = FrameAllocOptions::new().zeroed(false).alloc_frame()?;
+fn allocate_private_frame(options: &FrameAllocOptions) -> Result<UFrame> {
+    let Some(account) = crate::fs::cgroupfs::current_memory_account() else {
+        return Ok(options.alloc_frame()?.into());
+    };
+    let (charge, high) = account
+        .charge_page()
+        .ok_or_else(|| errno!(ENOMEM, "private page exceeds the cgroup memory.max"))?;
+    let frame = options.alloc_frame_with(charge)?;
+    if high
+        && let Some(task) = ostd::task::Task::current()
+        && let Some(thread) = crate::process::posix_thread::AsPosixThread::as_posix_thread(&*task)
+    {
+        thread.request_memory_throttle();
+    }
+    Ok(frame.into())
+}
+
+fn duplicate_frame(src: &UFrame) -> Result<UFrame> {
+    let new_frame = allocate_private_frame(FrameAllocOptions::new().zeroed(false))?;
     new_frame.writer().write(&mut src.reader());
     Ok(new_frame)
 }

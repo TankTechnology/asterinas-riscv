@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use aster_rights::{ReadDupOp, ReadOp, ReadWriteOp};
 use aster_util::fixed_str::FixedCStr;
@@ -146,6 +146,7 @@ pub struct PosixThread {
 
     /// Process credentials. At the kernel level, credentials are a per-thread attribute.
     credentials: Credentials,
+    memory_throttle_pending: AtomicBool,
     seccomp_mode: AtomicU32,
     seccomp_filter: Mutex<Option<Arc<SeccompFilter>>>,
 
@@ -201,6 +202,13 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    pub(crate) fn request_memory_throttle(&self) {
+        self.memory_throttle_pending.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn take_memory_throttle(&self) -> bool {
+        self.memory_throttle_pending.swap(false, Ordering::Relaxed)
+    }
+
     pub(crate) fn seccomp_mode(&self) -> u32 {
         self.seccomp_mode.load(Ordering::Acquire)
     }

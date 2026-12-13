@@ -80,7 +80,8 @@ pub(crate) struct ClassScheduler {
 struct PerCpuClassRqSet {
     stop: stop::StopClassRq,
     real_time: real_time::RealTimeClassRq,
-    fair: fair::FairClassRq,
+    fair: fair::FairGroupRq,
+    current_fair_group: Option<usize>,
     idle: idle::IdleClassRq,
     current: Option<(SchedEntity, CurrentRuntime)>,
 }
@@ -99,16 +100,15 @@ struct CurrentRuntime {
 }
 
 impl CurrentRuntime {
-    fn new() -> Self {
+    fn new_at(now: u64) -> Self {
         CurrentRuntime {
-            start: sched_clock(),
+            start: now,
             delta: 0,
             period_delta: 0,
         }
     }
 
-    fn update(&mut self) {
-        let now = sched_clock();
+    fn update_at(&mut self, now: u64) {
         self.delta = now - core::mem::replace(&mut self.start, now);
         self.period_delta += self.delta;
     }
@@ -307,7 +307,12 @@ impl Scheduler for ClassScheduler {
         use crate::trace::events::sched::{SCHED_WAKEUP, trace_wakeup};
         let target = (flags == EnqueueFlags::Wake && SCHED_WAKEUP.enabled())
             .then(|| crate::thread::task_ids(&task));
+        let waiting = rq.load_stats().queue_len != 0;
         let wake_preempt = rq.enqueue_entity((task, thread), Some(flags), sched_clock());
+        let now_waiting = rq.load_stats().queue_len != 0;
+        if waiting != now_waiting {
+            crate::pressure::cpu_queue_changed(cpu.as_usize(), now_waiting);
+        }
         if let Some(target) = target {
             // Capture enqueue before the receiver can run, but emit outside the lock.
             let timestamp = aster_time::read_monotonic_time();
@@ -320,8 +325,14 @@ impl Scheduler for ClassScheduler {
 
     fn mut_local_rq_with(&self, f: &mut dyn FnMut(&mut dyn LocalRunQueue)) {
         let guard = disable_local();
-        let mut lock = self.rqs[guard.current_cpu().as_usize()].lock();
-        f(&mut *lock)
+        let cpu = guard.current_cpu().as_usize();
+        let mut lock = self.rqs[cpu].lock();
+        let waiting = lock.load_stats().queue_len != 0;
+        f(&mut *lock);
+        let now_waiting = lock.load_stats().queue_len != 0;
+        if waiting != now_waiting {
+            crate::pressure::cpu_queue_changed(cpu, now_waiting);
+        }
     }
 
     fn local_rq_with(&self, f: &mut dyn FnMut(&dyn LocalRunQueue)) {
@@ -336,7 +347,8 @@ impl ClassScheduler {
             SpinLock::new(PerCpuClassRqSet {
                 stop: stop::StopClassRq::new(),
                 real_time: real_time::RealTimeClassRq::new(cpu),
-                fair: fair::FairClassRq::new(cpu),
+                fair: fair::FairGroupRq::new(cpu),
+                current_fair_group: None,
                 idle: idle::IdleClassRq::new(),
                 current: None,
             })
@@ -438,14 +450,19 @@ impl ClassScheduler {
 }
 
 impl PerCpuClassRqSet {
-    fn pick_next_entity(&mut self) -> Option<SchedEntity> {
+    fn pick_next_entity(&mut self) -> Option<(SchedEntity, Option<usize>)> {
         (self.stop.pick_next())
             .or_else(|| self.real_time.pick_next())
-            .or_else(|| self.fair.pick_next())
-            .or_else(|| self.idle.pick_next())
-            .and_then(|task| {
+            .map(|task| (task, None))
+            .or_else(|| {
+                self.fair
+                    .pick_next(self.current_fair_group)
+                    .map(|(task, group)| (task, Some(group)))
+            })
+            .or_else(|| self.idle.pick_next().map(|task| (task, None)))
+            .and_then(|(task, group)| {
                 let thread = task.as_thread()?.clone();
-                Some((task, thread))
+                Some(((task, thread), group))
             })
     }
 
@@ -471,7 +488,10 @@ impl PerCpuClassRqSet {
         }
 
         new_is_fair
-            && current_fair_vruntime.is_some_and(|current| self.fair.has_entity_below(current))
+            && current_fair_vruntime.is_some_and(|current| {
+                self.current_fair_group
+                    .is_some_and(|id| self.fair.has_entity_below(id, current))
+            })
     }
 
     fn load_stats(&self) -> PerCpuLoadStats {
@@ -490,33 +510,48 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
-        self.pick_next_entity().and_then(|next| {
+        // An enqueue can request preemption between timer ticks. Charge
+        // that final interval before the task leaves its bandwidth window.
+        if self.current_fair_group.is_some() {
+            let _ = self.update_current(UpdateFlags::Tick);
+        }
+        self.pick_next_entity().and_then(|(next, group)| {
             // We guarantee that a task can appear at once in a `PerCpuClassRqSet`. So, the `next` cannot be the same
             // as the current task here.
-            let runtime = CurrentRuntime::new();
-            let now = runtime.start;
+            let now = sched_clock();
             next.1.sched_attr().sched_info().dispatch_at(now);
-            if let Some((old, previous)) = self.current.replace((next, runtime)) {
-                old.1
-                    .sched_attr()
-                    .sched_info()
-                    .charge_runtime(now.saturating_sub(previous.start));
+            if let Some((old, mut rt)) = self.current.replace((next, CurrentRuntime::new_at(now))) {
+                rt.update_at(now);
+                old.1.sched_attr().sched_info().charge_runtime(rt.delta);
+                if let Some(group) = self.current_fair_group {
+                    self.fair.leave_queue(&old.1, group);
+                }
                 let _ = self.enqueue_entity(old, None, now);
+            }
+            let previous_group = core::mem::replace(&mut self.current_fair_group, group);
+            if let Some(previous) = previous_group {
+                self.fair.prune(previous, group);
             }
             self.current.as_ref().map(|((task, _), _)| task)
         })
     }
 
     fn update_current(&mut self, flags: UpdateFlags) -> bool {
+        self.fair.replenish(sched_clock());
         let (should_preempt, mut lookahead) = if let Some(((_, cur), rt)) = &mut self.current {
-            rt.update();
+            rt.update_at(sched_clock());
             let attr = &cur.sched_attr();
             attr.sched_info().charge_runtime(rt.delta);
 
             match attr.policy_kind() {
                 SchedPolicyKind::Stop => (self.stop.update_current(rt, attr, flags), 0),
                 SchedPolicyKind::RealTime => (self.real_time.update_current(rt, attr, flags), 1),
-                SchedPolicyKind::Fair => (self.fair.update_current(rt, attr, flags), 2),
+                SchedPolicyKind::Fair => {
+                    let preempt = self
+                        .current_fair_group
+                        .is_none_or(|group| self.fair.update_current(cur, group, rt, flags));
+                    (preempt, 2)
+                }
                 SchedPolicyKind::Idle => (self.idle.update_current(rt, attr, flags), 3),
             }
         } else {
@@ -535,7 +570,15 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn dequeue_current(&mut self) -> Option<Arc<Task>> {
-        self.current.take().map(|((cur_task, _), _)| {
+        if let Some(group) = self.current_fair_group.take() {
+            if let Some(((_, thread), _)) = &self.current {
+                self.fair.leave_queue(thread, group);
+            }
+            self.fair.prune(group, None);
+        }
+        self.current.take().map(|((cur_task, thread), mut rt)| {
+            rt.update_at(sched_clock());
+            thread.sched_attr().sched_info().charge_runtime(rt.delta);
             cur_task.schedule_info().cpu.set_to_none();
             cur_task
         })

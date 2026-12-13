@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 pub(crate) use cgroup_ns::CgroupNamespace;
-pub(crate) use controller::cpu::{CpuStatKind, charge_cpu_time};
+pub(crate) use controller::cpu::{CpuGroup, CpuStatKind, charge_cpu_time};
+use controller::memory::MemoryAccount;
 use fs::CgroupFsType;
 use inode::CgroupInode;
 pub(in crate::fs) use systree_node::CgroupSystem;
@@ -14,6 +15,19 @@ use crate::{
     },
     prelude::*,
 };
+pub(crate) fn current_memory_account() -> Option<Arc<MemoryAccount>> {
+    let process = crate::process::Process::current()?;
+    let group = process.cgroup();
+    let account = if let Some(node) = group.get().as_deref() {
+        node.controller().memory_account.clone()
+    } else {
+        CgroupSystem::singleton()
+            .controller()
+            .memory_account
+            .clone()
+    };
+    Some(account)
+}
 
 /// Resolves a cgroup-v2 directory file descriptor (as passed to `clone3`'s
 /// `CLONE_INTO_CGROUP` via its `cgroup` field) to the corresponding

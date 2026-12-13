@@ -137,6 +137,10 @@ pub(crate) fn create_new_user_task(
                 break;
             }
 
+            if ctx.posix_thread.take_memory_throttle() {
+                crate::pressure::throttle_memory_high();
+            }
+
             // Handle signals
             handle_pending_signal(user_ctx, &ctx);
 

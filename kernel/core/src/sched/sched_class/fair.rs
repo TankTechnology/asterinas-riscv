@@ -6,6 +6,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(super) use group::FairGroupRq;
 use ostd::{
     cpu::{CpuId, num_cpus},
     sync::SpinLock,
@@ -19,6 +20,8 @@ use super::{
     CurrentRuntime, SchedAttr, SchedClassRq,
     time::{base_slice_clocks, min_period_clocks},
 };
+
+mod group;
 use crate::{
     sched::nice::{Nice, NiceValue},
     thread::AsThread,
@@ -127,7 +130,16 @@ pub(crate) struct FairAttr {
     // Updates to the `weight` field must be serialized with the `pending_weight` lock.
     weight: AtomicU64,
     pending_weight: SpinLock<u64>,
-    vruntime: AtomicU64,
+    // Lock order: runqueue -> runtime. Policy updates only take pending_weight.
+    runtime: SpinLock<FairRuntime>,
+}
+
+#[derive(Debug, Default)]
+struct FairRuntime {
+    value: u64,
+    // The source clock is sampled before its queue can be pruned. Sleeping
+    // tasks keep absolute time on the same queue, but migrations must rebase.
+    origin: Option<(CpuId, usize, u64)>,
 }
 
 impl FairAttr {
@@ -136,7 +148,7 @@ impl FairAttr {
         FairAttr {
             weight: weight.into(),
             pending_weight: SpinLock::new(weight),
-            vruntime: Default::default(),
+            runtime: SpinLock::new(FairRuntime::default()),
         }
     }
 
@@ -151,11 +163,29 @@ impl FairAttr {
 
     fn update_vruntime(&self, delta: u64, weight: u64) -> u64 {
         let delta = delta * WEIGHT_0 / weight;
-        self.vruntime.fetch_add(delta, Ordering::Relaxed) + delta
+        let mut runtime = self.runtime.lock();
+        runtime.value = runtime.value.saturating_add(delta);
+        runtime.value
     }
 
+    /// Returns the accumulated virtual runtime of this entity.
     pub(super) fn vruntime(&self) -> u64 {
-        self.vruntime.load(Ordering::Relaxed)
+        self.runtime.lock().value
+    }
+
+    pub(super) fn leave_queue(&self, cpu: CpuId, group: usize, minimum: u64) {
+        self.runtime.lock().origin = Some((cpu, group, minimum));
+    }
+
+    pub(super) fn enter_queue(&self, cpu: CpuId, group: usize, minimum: u64) {
+        let mut runtime = self.runtime.lock();
+        if let Some((source_cpu, source_group, source_minimum)) = runtime.origin.take()
+            && (source_cpu != cpu || source_group != group || minimum < source_minimum)
+        {
+            // A lower minimum on the same CPU/group means the old queue was
+            // pruned and recreated. Its clock has a new origin as well.
+            runtime.value = minimum.saturating_add(runtime.value.saturating_sub(source_minimum));
+        }
     }
 
     fn fetch_weight(&self) -> (u64, u64) {
@@ -247,7 +277,11 @@ impl FairClassRq {
         }
     }
 
-    /// Returns whether a queued entity has a smaller `vruntime` than `vruntime`.
+    /// Returns whether a queued entity has a smaller vruntime than `vruntime`.
+    ///
+    /// Used for wakeup preemption: the queued entity would run before the
+    /// current task in the fair order, so the current task should not be
+    /// allowed to finish its whole time slice first.
     pub(super) fn has_entity_below(&self, vruntime: u64) -> bool {
         self.entities
             .peek()
@@ -297,10 +331,11 @@ impl SchedClassRq for FairClassRq {
         };
         let (_old_weight, weight) = fair_attr.fetch_weight();
 
-        let vruntime = fair_attr
-            .vruntime
-            .fetch_max(vruntime, Ordering::Relaxed)
-            .max(vruntime);
+        let vruntime = {
+            let mut runtime = fair_attr.runtime.lock();
+            runtime.value = runtime.value.max(vruntime);
+            runtime.value
+        };
 
         self.total_weight += weight;
         self.entities.push(Reverse(FairQueueItem(entity, vruntime)));
@@ -347,11 +382,73 @@ impl SchedClassRq for FairClassRq {
                     return false;
                 }
 
+                // An explicit yield gives a queued peer a turn even when the
+                // current task has not exhausted its slice. Keep the runtime
+                // accounting above: yielding does not erase CPU time used.
                 matches!(flags, UpdateFlags::Yield | UpdateFlags::Wait)
                     || rt.period_delta > self.time_slice(weight)
                     || vruntime > self.min_vruntime + self.vtime_slice()
             }
             UpdateFlags::Exit => !self.is_empty(),
+        }
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::{sched::SchedPolicy, thread::kernel_thread::ThreadOptions};
+
+    // Regression for the measured ~12 ms same-CPU voluntary-yield round trip.
+    // Use supplied runtime values: correctness must not depend on host speed.
+    #[ktest]
+    fn fair_yield_handoff() {
+        let mut rq = FairClassRq::new(CpuId::bsp());
+        let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()));
+        let runtime = CurrentRuntime {
+            start: 0,
+            delta: 17,
+            period_delta: 17,
+        };
+
+        // A lone task accounts its execution without requesting a replacement.
+        assert!(!rq.update_current(&runtime, &attr, UpdateFlags::Yield));
+        assert_eq!(attr.fair.vruntime(), 17);
+        assert_eq!(rq.min_vruntime, 17);
+
+        let peer = ThreadOptions::new(|| {}).build();
+        rq.enqueue(peer.clone(), None);
+        // An unexpired tick must retain its previous scheduling behavior.
+        assert!(!rq.update_current(&runtime, &attr, UpdateFlags::Tick));
+        assert_eq!(attr.fair.vruntime(), 34);
+
+        // Voluntary yield must not wait for either slice-expiration condition.
+        assert!(rq.update_current(&runtime, &attr, UpdateFlags::Yield));
+        assert_eq!(attr.fair.vruntime(), 51);
+        assert!(Arc::ptr_eq(&rq.pick_next().unwrap(), &peer));
+        assert!(rq.is_empty());
+        assert_eq!(rq.total_weight, 0);
+
+        rq.enqueue(peer, None);
+        let expired = CurrentRuntime {
+            start: 0,
+            delta: 1,
+            period_delta: rq.time_slice(WEIGHT_0) + 1,
+        };
+        assert!(rq.update_current(&expired, &attr, UpdateFlags::Tick));
+        assert!(rq.update_current(&runtime, &attr, UpdateFlags::Wait));
+
+        // Yield must still apply pending nice changes before charging runtime.
+        for nice in [Nice::MIN, Nice::MAX] {
+            let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()));
+            attr.fair.update(nice);
+            assert!(rq.update_current(&runtime, &attr, UpdateFlags::Yield));
+            assert_eq!(
+                attr.fair.vruntime(),
+                runtime.delta * WEIGHT_0 / nice_to_weight(nice)
+            );
         }
     }
 }
