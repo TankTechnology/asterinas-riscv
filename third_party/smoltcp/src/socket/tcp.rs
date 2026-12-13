@@ -695,7 +695,14 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        // Window scaling rounds the advertised size down. Once the receive
+        // position reaches or passes that edge, no advertised space remains.
+        // Compare TCP sequence numbers before computing the unsigned distance.
+        let right_edge = last_ack + last_win;
+        if right_edge <= next_ack {
+            return Some(0);
+        }
+        let last_win_adjusted = right_edge - next_ack;
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -2757,7 +2764,10 @@ mod test {
 
         assert!(socket.socket.accepts(&mut socket.cx, &ip_repr, repr));
 
-        match socket.socket.process(&mut socket.cx, &ip_repr, repr) {
+        match socket
+            .socket
+            .process(&mut socket.cx, &ip_repr, repr, repr.payload)
+        {
             Some((_ip_repr, repr)) => {
                 net_trace!("recv: {}", repr);
                 Some(repr)
@@ -6659,6 +6669,27 @@ mod test {
             window_len: 6,
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_exhausted_scaled_window() {
+        let mut s = socket_established();
+        // The low two bits of the advertised window were rounded down.
+        s.remote_last_ts = Some(Instant::from_millis(1));
+        s.remote_win_shift = 2;
+        s.remote_last_win = 1;
+        s.remote_last_ack = Some(TcpSeqNumber(-3));
+        s.remote_seq_no = TcpSeqNumber(2);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        assert_eq!(s.last_scaled_window(), Some(0));
+
+        // At the right edge no space remains. Before it, preserve wraparound.
+        s.remote_seq_no = TcpSeqNumber(1);
+        assert_eq!(s.last_scaled_window(), Some(0));
+        s.remote_seq_no = TcpSeqNumber(-3);
+        assert_eq!(s.last_scaled_window(), Some(1));
+        s.remote_last_ack = None;
+        assert_eq!(s.last_scaled_window(), None);
     }
 
     #[test]
