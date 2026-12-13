@@ -298,7 +298,7 @@ impl Dentry {
         &self.inode
     }
 
-    pub(super) fn is_unlinked(&self) -> bool {
+    pub(in crate::fs::vfs) fn is_unlinked(&self) -> bool {
         self.flags().contains(DentryFlags::UNLINKED)
             || matches!(self.name_and_parent, NameAndParent::Anonymous(_))
     }
