@@ -195,6 +195,7 @@ TEST_TMPDIR=/ext2 ./rename/replaced_link_count
 ./statx/btime
 
 ./symlink/symlink
+./symlink/openat2_links
 
 ./sync/sync
 ./tmpfs/waiter_exit

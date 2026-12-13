@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{SyscallReturn, open::sys_openat};
+use super::{SyscallReturn, open::openat_with_policy};
 use crate::{
-    fs::file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
+    fs::{
+        file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
+        vfs::path::SymlinkPolicy,
+    },
     prelude::*,
     util::CopyCompat,
 };
 
+/// Linux's `struct open_how`.
+///
+/// Reference: <https://man7.org/linux/man-pages/man2/openat2.2.html>
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]
 struct OpenHow {
@@ -71,9 +77,17 @@ pub(super) fn sys_openat2(
         ));
     }
 
-    let mut effective_flags = flags;
-    if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
-        effective_flags |= CreationFlags::O_NOFOLLOW.bits();
+    // Never silently drop a requested path traversal restriction.
+    if how.resolve & (RESOLVE_NO_XDEV | RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0 {
+        return Err(errno!(EINVAL, "unsupported path resolution restriction"));
     }
-    sys_openat(dirfd, path_addr, effective_flags, how.mode as u16, ctx)
+
+    let policy = if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
+        SymlinkPolicy::NoSymlinks
+    } else if how.resolve & RESOLVE_NO_MAGICLINKS != 0 {
+        SymlinkPolicy::NoMagicLinks
+    } else {
+        SymlinkPolicy::Follow
+    };
+    openat_with_policy(dirfd, path_addr, flags, how.mode as u16, policy, ctx)
 }
