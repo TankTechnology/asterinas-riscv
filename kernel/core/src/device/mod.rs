@@ -10,6 +10,7 @@ mod mem;
 pub(crate) mod misc;
 mod model;
 pub(crate) mod pty;
+mod ramdisk;
 pub mod registry;
 pub(crate) mod shm;
 pub(crate) mod tty;
@@ -73,6 +74,7 @@ pub(crate) fn init_in_first_kthread() {
     cpu_sysfs::init_in_first_kthread();
     crate::perf::init_in_first_kthread();
     crate::trace::init();
+    ramdisk::init_in_first_kthread();
     registry::init_in_first_kthread();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();
