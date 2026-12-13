@@ -60,3 +60,68 @@ def verify_summary(serial: str, expected: list[str]) -> list[str]:
     if replay != expected:
         raise ValueError("missing, duplicate or unordered results")
     return [name for name in expected if name not in recorded]
+
+
+def add_matrix_summary(init: str) -> str:
+    """Keep the LTP rows in RAM before the next batch overwrites /run/rows."""
+    start = '    echo "MATRIX_BEGIN $batch"'
+    end = '    echo "MATRIX_COMPLETE $n"'
+    final = "snapshot final; test $probe_failed"
+    if "MATRIX_REPLAY" in init or any(init.count(x) != 1 for x in (start, end, final)):
+        raise ValueError("unexpected or already instrumented matrix")
+    if not init.index(start) < init.index(end) < init.index(final):
+        raise ValueError("unordered matrix markers")
+    init = init.replace(
+        end,
+        '    while read -r row; do echo "MATRIX_REPLAY $batch $row"; done '
+        '</run/rows >>/run/matrix-results\n' + end,
+    )
+    return init.replace(
+        final,
+        'while read -r row; do echo "$row"; sleep 0.05; done </run/matrix-results\n' + final,
+    )
+
+
+def verify_matrix_summary(serial: str, expected: dict[str, dict[str, int]]) -> list[str]:
+    """Check original rows against a full ordered replay and frozen TPASS counts."""
+    if not expected or any(not batch for batch in expected.values()):
+        raise ValueError("empty matrix")
+    batches = iter(expected)
+    active = None
+    seen = set()
+    replay = []
+    rows = []
+    previous = 0
+    for batch, cases in expected.items():
+        for index, (name, count) in enumerate(cases.items(), 1):
+            if count < 1:
+                raise ValueError("invalid TPASS count")
+            rows.append(f"{batch} ROW {index} {name} {count} 0 0")
+
+    for line in serial.splitlines():
+        if line.startswith("MATRIX_BEGIN"):
+            batch = next(batches, None)
+            if active or not batch or line != f"MATRIX_BEGIN {batch}":
+                raise ValueError(line)
+            active = batch
+            previous = 0
+        elif line.startswith("ROW "):
+            row = f"{active} {line}"
+            if not active or row not in rows:
+                raise ValueError(line)
+            index = int(line.split()[1])
+            if index <= previous:
+                raise ValueError(line)
+            previous = index
+            seen.add(row)
+        elif line.startswith("MATRIX_COMPLETE"):
+            if not active or line != f"MATRIX_COMPLETE {len(expected[active])}":
+                raise ValueError(line)
+            active = None
+        elif line.startswith("MATRIX_REPLAY"):
+            if active or next(batches, None) is not None:
+                raise ValueError(line)
+            replay.append(line.removeprefix("MATRIX_REPLAY "))
+    if replay != rows:
+        raise ValueError("missing, duplicate or unordered matrix replay")
+    return [row for row in rows if row not in seen]
