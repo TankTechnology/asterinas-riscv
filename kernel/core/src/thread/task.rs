@@ -18,7 +18,9 @@ use crate::{
     prelude::*,
     process::{
         posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
-        signal::{HandlePendingSignal, PauseReason, handle_pending_signal},
+        signal::{
+            HandlePendingSignal, PauseReason, handle_pending_signal, restart_syscall_if_needed,
+        },
     },
     syscall::handle_syscall,
     thread::{AsThread, exception::handle_exception},
@@ -105,6 +107,7 @@ pub(crate) fn create_new_user_task(
             if current_thread.is_exited() {
                 break;
             }
+            restart_syscall_if_needed(user_ctx, &ctx);
             // Execute the user code
             #[cfg(target_arch = "riscv64")]
             if let Some(diagnostics) = first_process_diagnostics.as_mut() {

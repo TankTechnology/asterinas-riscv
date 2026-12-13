@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use ostd::{arch::cpu::context::UserContext, sync::Waiter};
 
-use super::{AsPosixThread, PosixThread};
+use super::{AsPosixThread, GroupStopParticipant, PosixThread, SleepingState};
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 use crate::arch::ptrace as arch_ptrace;
 use crate::{
@@ -346,6 +346,25 @@ impl PosixThread {
         self.tracees()
             .and_then(|tracees| tracees.lock().get(&tid).cloned())
             .ok_or_else(|| errno!(ESRCH, "no such tracee"))
+    }
+
+    pub(super) fn stopped_state(&self) -> Option<SleepingState> {
+        let tracee = self.tracee_status.get();
+        // Use the same order as traced acknowledgment and detach. A ptrace
+        // hold takes precedence over group parking, but merely being traced
+        // (or having an unacknowledged group request) does not mean stopped.
+        let _state = tracee.map(|tracee| tracee.state.lock());
+        if tracee.is_some_and(|tracee| tracee.is_stopped.load(Ordering::Relaxed)) {
+            return Some(SleepingState::StopByPtrace);
+        }
+        let process = self.process.upgrade()?;
+        let _control = process.signal_job_control().lock();
+        (process.is_stopped()
+            && matches!(
+                *self.group_stop_participant().lock(),
+                GroupStopParticipant::Acknowledged
+            ))
+        .then_some(SleepingState::StopBySignal)
     }
 
     /// Reject a running tracee before touching any user-supplied regset arguments.

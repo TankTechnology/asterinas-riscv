@@ -35,12 +35,6 @@ impl SigQueues {
         self.count.load(Ordering::Relaxed) == 0
     }
 
-    pub(crate) fn enqueue(&self, signal: Box<dyn Signal>) {
-        if self.enqueue_without_notify(signal) {
-            self.notify_enqueue();
-        }
-    }
-
     pub(in crate::process) fn enqueue_without_notify(&self, signal: Box<dyn Signal>) -> bool {
         let mut queues = self.queues.lock();
         if queues.enqueue(signal) {

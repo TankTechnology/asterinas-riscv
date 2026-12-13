@@ -47,261 +47,196 @@ pub(crate) trait SignalContext {
     fn set_arguments(&mut self, sig_num: SigNum, siginfo_addr: usize, ucontext_addr: usize);
 }
 
-/// Handles a pending signal for the current process.
+/// Scan eligible signals until a handler is prepared or a group stop intervenes.
+/// Keep the temporary mask and restart reason across ignored signals and stops.
 pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
-    loop {
-        ctx.process.notify_group_stop();
-        handle_one_pending_signal(user_ctx, ctx);
-        // A default SIGCONT may precede a signal unblocked only by the
-        // temporary mask. Deliver it before restoring the original mask.
-        if ctx.thread_local.sig_mask_saved().get().is_none() || ctx.process.is_stopped() {
-            break;
-        }
-    }
-}
+    ctx.process.notify_group_stop();
+    while let Some((dequeued, sig_action)) = dequeue_pending_signal(ctx) {
+        let (signal, sig_action) = if dequeued.num() != SIGKILL {
+            match ctx.posix_thread.ptrace_stop(dequeued, ctx, user_ctx) {
+                PtraceStopResult::Continued(Some(dequeued)) => {
+                    // Note that this `dequeued` object outputted by `ptrace_stop`
+                    // might be different from the input `dequeued` object
+                    // because of tracer manipulation.
+                    // But we name both `dequeued` anyway.
 
-fn handle_one_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
-    // FIXME: This function may handle or suppress only one signal per trap, delaying
-    // other pending unmasked signals until the next trap. Consider a looped scan.
-    //
-    // For details, see <https://github.com/asterinas/asterinas/pull/2984/#discussion_r3137275994>.
-    // A caught handler always interrupts a saved wait, even with SA_RESTART.
-    // For ignored and stop signals, re-enter through restart_syscall so time
-    // spent stopped counts against the original deadline.
-    let restart_wait = ctx.thread_local.orig_syscall_ret().is_some()
-        && user_ctx.syscall_ret() == -(Errno::ERESTART_RESTARTBLOCK as i32) as usize;
-    // Raw select/ppoll already copied the remaining interval to user space.
-    // Re-execute the original syscall only when no user handler is invoked.
-    let restart_no_handler = ctx
-        .thread_local
-        .orig_syscall_ret()
-        .filter(|_| user_ctx.syscall_ret() == -(Errno::ERESTARTNOHAND as i32) as usize);
-    if restart_wait || restart_no_handler.is_some() {
-        user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
-    }
-    let syscall_restart = if let Some(orig_syscall_ret) = ctx.thread_local.orig_syscall_ret()
-        && user_ctx.syscall_ret() == -(Errno::ERESTARTSYS as i32) as usize
-    {
-        // We should never return `ERESTARTSYS` to the userspace.
-        user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
-        Some(orig_syscall_ret)
-    } else {
-        None
-    };
-
-    let resume_wait = |user_ctx: &mut UserContext| {
-        if !restart_wait && restart_no_handler.is_none() {
-            return;
-        }
-        let instruction_len = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
-        if let Some(pc) = user_ctx.instruction_pointer().checked_sub(instruction_len) {
-            if let Some(original) = restart_no_handler {
-                user_ctx.set_syscall_ret(original);
-            } else {
-                user_ctx.set_syscall_num(crate::syscall::SYS_RESTART_SYSCALL as usize);
-            }
-            user_ctx.set_instruction_pointer(pc);
-        }
-    };
-
-    let mut restore_sig_mask = ctx
-        .thread_local
-        .sig_mask_saved()
-        .take()
-        .map(|mask| RestoreSigMaskGuard { ctx, mask });
-
-    let (dequeued, sig_action) = if let Some(dequeued_signal) = dequeue_pending_signal(ctx) {
-        dequeued_signal
-    } else {
-        // Fast path: There is no signal mask to restore.
-        if restore_sig_mask.is_none() {
-            return resume_wait(user_ctx);
-        }
-        // Restore the signal mask first.
-        let _ = restore_sig_mask.take();
-
-        // Try again with the new signal mask.
-        if let Some(dequeued_signal) = dequeue_pending_signal(ctx) {
-            dequeued_signal
-        } else {
-            return resume_wait(user_ctx);
-        }
-    };
-
-    let (signal, sig_action) = if dequeued.num() != SIGKILL {
-        match ctx.posix_thread.ptrace_stop(dequeued, ctx, user_ctx) {
-            PtraceStopResult::Continued(Some(dequeued)) => {
-                // Note that this `dequeued` object outputted by `ptrace_stop`
-                // might be different from the input `dequeued` object
-                // because of tracer manipulation.
-                // But we name both `dequeued` anyway.
-
-                let sig_num = dequeued.num();
-                if ctx.posix_thread.sig_mask().contains(sig_num) {
-                    // Requeue the injected signal to the same signal queue as the
-                    // dequeued stop signal (thread queue or process queue).
-                    //
-                    // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/kernel/signal.c#L2770>
-                    requeue_signal(ctx, dequeued);
-                    return resume_wait(user_ctx);
-                }
-
-                (dequeued.unwrap(), get_sig_action(ctx, sig_num))
-            }
-            PtraceStopResult::Continued(None) => return resume_wait(user_ctx),
-            PtraceStopResult::Interrupted => {
-                match dequeue_pending_signal(ctx) {
-                    Some((dequeued, action)) if dequeued.num() == SIGKILL => {
-                        (dequeued.unwrap(), action)
+                    let sig_num = dequeued.num();
+                    if ctx.posix_thread.sig_mask().contains(sig_num) {
+                        // Requeue the injected signal to the same signal queue as the
+                        // dequeued stop signal (thread queue or process queue).
+                        //
+                        // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/kernel/signal.c#L2770>
+                        requeue_signal(ctx, dequeued);
+                        continue;
                     }
-                    // SIGKILL was consumed by a sibling thread; this thread will be
-                    // terminated as part of the process-wide exit.
-                    _ => return resume_wait(user_ctx),
+
+                    (dequeued.unwrap(), get_sig_action(ctx, sig_num))
                 }
+                PtraceStopResult::Continued(None) => continue,
+                PtraceStopResult::Interrupted => {
+                    match dequeue_pending_signal(ctx) {
+                        Some((dequeued, action)) if dequeued.num() == SIGKILL => {
+                            (dequeued.unwrap(), action)
+                        }
+                        // SIGKILL was consumed by a sibling thread; this thread will be
+                        // terminated as part of the process-wide exit.
+                        _ => return,
+                    }
+                }
+                PtraceStopResult::NotTraced(dequeued) => (dequeued.unwrap().unwrap(), sig_action),
             }
-            PtraceStopResult::NotTraced(dequeued) => (dequeued.unwrap().unwrap(), sig_action),
-        }
-    } else {
-        (dequeued.unwrap(), sig_action)
-    };
+        } else {
+            (dequeued.unwrap(), sig_action)
+        };
 
-    let sig_num = signal.num();
-    if matches!(sig_action, SigAction::User { .. }) {
-        ctx.thread_local.restart_block().take();
-    } else {
-        resume_wait(user_ctx);
-    }
-    match sig_action {
-        SigAction::Ign { .. } => {
-            debug!("Ignore signal {:?}", sig_num);
-        }
-        SigAction::User {
-            handler_addr,
-            flags,
-            restorer_addr,
-            mask,
-        } => {
-            if flags.contains(SigActionFlags::SA_RESETHAND) {
-                // In Linux, SA_RESETHAND corresponds to SA_ONESHOT,
-                // which means the user handler will be executed only once and then reset to the default.
-                // Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/kernel/signal.c#L2761>.
-                let sig_dispositions = ctx.process.sig_dispositions().lock();
-                let mut sig_dispositions = sig_dispositions.lock();
-                sig_dispositions.set_default(sig_num);
+        let sig_num = signal.num();
+        match sig_action {
+            SigAction::Ign { .. } => {
+                debug!("Ignore signal {:?}", sig_num);
             }
-
-            if let Some(orig_syscall_ret) = syscall_restart
-                && flags.contains(SigActionFlags::SA_RESTART)
-            {
-                #[cfg(target_arch = "x86_64")]
-                const SYSCALL_INSTR_LEN: usize = 2; // syscall
-                #[cfg(target_arch = "riscv64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // ecall
-                #[cfg(target_arch = "loongarch64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // syscall
-                #[cfg(target_arch = "aarch64")]
-                const SYSCALL_INSTR_LEN: usize = 4; // svc
-
-                user_ctx.set_syscall_ret(orig_syscall_ret);
-                user_ctx
-                    .set_instruction_pointer(user_ctx.instruction_pointer() - SYSCALL_INSTR_LEN);
-            }
-
-            if let Err(e) = handle_user_signal(
-                ctx,
-                sig_num,
+            SigAction::User {
                 handler_addr,
                 flags,
                 restorer_addr,
                 mask,
-                restore_sig_mask.map(RestoreSigMaskGuard::into_mask),
-                user_ctx,
-                signal.to_info(),
-            ) {
-                debug!("Failed to handle user signal: {:?}", e);
-                // If signal handling fails, the process should be terminated with SIGSEGV.
-                // Reference: <https://elixir.bootlin.com/linux/v6.13/source/kernel/signal.c#L3082>
-                //
-                // FIXME: Linux converts a signal-frame setup failure into a SIGSEGV delivery,
-                // instead of killing the process directly.
-                // This can be observed in LTP test `signal06`.
-                do_exit_group(TermStatus::Killed(SIGSEGV), ctx, user_ctx);
-            }
-        }
-        SigAction::Dfl { .. }
-            if ctx.process.is_init_process()
-                || (ctx.process.local_pid() == 1 && !signal.forces_namespace_init()) =>
-        {
-            // From Linux man pages "kill(2)":
-            // "The only signals that can be sent to process ID 1, the init process, are those for
-            // which init has explicitly installed signal handlers."
-        }
-        SigAction::Dfl { .. } => {
-            let sig_default_action = SigDefaultAction::from_signum(sig_num);
-            debug!("sig_default_action = {:?}", sig_default_action);
-
-            match sig_default_action {
-                SigDefaultAction::Core | SigDefaultAction::Term => {
-                    warn!(
-                        "PID {}: terminating on signal {}",
-                        ctx.process.pid(),
-                        sig_num.sig_name()
-                    );
-                    // The signal terminates the current process. Therefore, we should exit here.
-                    do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+            } => {
+                if flags.contains(SigActionFlags::SA_RESETHAND) {
+                    // In Linux, SA_RESETHAND corresponds to SA_ONESHOT,
+                    // which means the user handler will be executed only once and then reset to the default.
+                    // Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/kernel/signal.c#L2761>.
+                    let sig_dispositions = ctx.process.sig_dispositions().lock();
+                    let mut sig_dispositions = sig_dispositions.lock();
+                    sig_dispositions.set_default(sig_num);
                 }
-                SigDefaultAction::Ign => {}
-                SigDefaultAction::Stop => {
-                    ctx.process.stop_if_selected(ctx.posix_thread, sig_num);
-                    // An interrupted wait with a read-only or sticky timeout
-                    // will not reinstall its temporary mask by replaying.
-                    if syscall_restart.is_none()
-                        && !restart_wait
-                        && restart_no_handler.is_none()
-                        && user_ctx.syscall_ret() == -(Errno::EINTR as i32) as usize
-                        && let Some(saved) = restore_sig_mask.take()
+
+                let restore_sig_mask = ctx.thread_local.sig_mask_saved().take();
+                let restart_code = user_ctx.syscall_ret();
+                if is_restart_code(restart_code) && ctx.thread_local.orig_syscall_ret().is_some() {
+                    if restart_code == -(Errno::ERESTARTSYS as i32) as usize
+                        && flags.contains(SigActionFlags::SA_RESTART)
                     {
-                        ctx.thread_local
-                            .sig_mask_saved()
-                            .set(Some(saved.into_mask()));
+                        restart_syscall_if_needed(user_ctx, ctx);
+                    } else {
+                        user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
                     }
                 }
-                SigDefaultAction::Cont => {
-                    // SIGCONT resumes all members when generated, even when blocked.
-                    if let Some(saved) = restore_sig_mask.take() {
-                        ctx.thread_local
-                            .sig_mask_saved()
-                            .set(Some(saved.into_mask()));
+
+                ctx.thread_local.restart_block().take();
+                ctx.thread_local.set_orig_syscall_ret(None);
+                if let Err(e) = handle_user_signal(
+                    ctx,
+                    sig_num,
+                    handler_addr,
+                    flags,
+                    restorer_addr,
+                    mask,
+                    restore_sig_mask,
+                    user_ctx,
+                    signal.to_info(),
+                ) {
+                    debug!("Failed to handle user signal: {:?}", e);
+                    // If signal handling fails, the process should be terminated with SIGSEGV.
+                    // Reference: <https://elixir.bootlin.com/linux/v6.13/source/kernel/signal.c#L3082>
+                    //
+                    // FIXME: Linux converts a signal-frame setup failure into a SIGSEGV delivery,
+                    // instead of killing the process directly.
+                    // This can be observed in LTP test `signal06`.
+                    do_exit_group(TermStatus::Killed(SIGSEGV), ctx, user_ctx);
+                }
+                return;
+            }
+            SigAction::Dfl { .. }
+                if ctx.process.is_init_process()
+                    || (ctx.process.local_pid() == 1 && !signal.forces_namespace_init()) =>
+            {
+                // From Linux man pages "kill(2)":
+                // "The only signals that can be sent to process ID 1, the init process, are those for
+                // which init has explicitly installed signal handlers."
+            }
+            SigAction::Dfl { .. } => {
+                let sig_default_action = SigDefaultAction::from_signum(sig_num);
+                debug!("sig_default_action = {:?}", sig_default_action);
+
+                match sig_default_action {
+                    SigDefaultAction::Core | SigDefaultAction::Term => {
+                        warn!(
+                            "PID {}: terminating on signal {}",
+                            ctx.process.pid(),
+                            sig_num.sig_name()
+                        );
+                        // The signal terminates the current process. Therefore, we should exit here.
+                        do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+                        return;
                     }
+                    SigDefaultAction::Ign => {}
+                    SigDefaultAction::Stop => {
+                        ctx.process.stop_if_selected(ctx.posix_thread, sig_num);
+                        if ctx.process.is_stopped() {
+                            return;
+                        }
+                    }
+                    // Continuing is exclusively a generation-time effect. Delivering
+                    // an older CONT must not undo a newer STOP.
+                    SigDefaultAction::Cont => {}
                 }
             }
         }
     }
 }
 
-/// A guard that restores the signal mask on drop.
-struct RestoreSigMaskGuard<'a> {
-    ctx: &'a Context<'a>,
-    mask: SigMask,
+/// Restarts an interrupted syscall when no non-restarting handler was delivered.
+///
+/// Stop checkpoints and ignored/suppressed signals must retain ERESTARTSYS until
+/// the final return-to-user decision. Otherwise a stopped sibling's blocked read
+/// spuriously returns EINTR even though it received no caught signal.
+pub(crate) fn restart_syscall_if_needed(user_ctx: &mut UserContext, ctx: &Context) {
+    // No handler consumed this temporary mask. Restore it at the final return
+    // boundary even if a tracer cancelled restart or replaced the return value.
+    if let Some(mask) = ctx.thread_local.sig_mask_saved().take() {
+        ctx.set_sig_mask(mask);
+    }
+
+    let restart_code = user_ctx.syscall_ret();
+    if !is_restart_code(restart_code) {
+        return;
+    }
+    let Some(original) = ctx.thread_local.orig_syscall_ret() else {
+        return;
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    const SYSCALL_INSTR_LEN: usize = 2;
+    #[cfg(any(
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "aarch64"
+    ))]
+    const SYSCALL_INSTR_LEN: usize = 4;
+
+    let Some(restart_pc) = user_ctx
+        .instruction_pointer()
+        .checked_sub(SYSCALL_INSTR_LEN)
+    else {
+        // A tracer may have replaced the instruction pointer. Do not let an
+        // invalid userspace PC underflow a kernel arithmetic operation.
+        user_ctx.set_syscall_ret(-(Errno::EINTR as i32) as usize);
+        return;
+    };
+    user_ctx.set_syscall_ret(original);
+    if restart_code == -(Errno::ERESTART_RESTARTBLOCK as i32) as usize {
+        user_ctx.set_syscall_num(crate::syscall::SYS_RESTART_SYSCALL as usize);
+    }
+    user_ctx.set_instruction_pointer(restart_pc);
 }
 
-impl RestoreSigMaskGuard<'_> {
-    /// Forgets the guard and returns the signal mask to restore.
-    fn into_mask(self) -> SigMask {
-        let mask = self.mask;
-        // Assert that it's a `Copy` type. So we won't leak resources.
-        let _ = self.mask;
-
-        core::mem::forget(self);
-
-        mask
-    }
-}
-
-impl Drop for RestoreSigMaskGuard<'_> {
-    fn drop(&mut self) {
-        self.ctx.set_sig_mask(self.mask);
-    }
+fn is_restart_code(value: usize) -> bool {
+    [
+        Errno::ERESTARTSYS,
+        Errno::ERESTARTNOHAND,
+        Errno::ERESTART_RESTARTBLOCK,
+    ]
+    .iter()
+    .any(|errno| value == -(*errno as i32) as usize)
 }
 
 fn dequeue_pending_signal(ctx: &Context) -> Option<(DequeuedSignal, SigAction)> {
@@ -379,6 +314,7 @@ pub(crate) fn deliver_seccomp_trap(ctx: &Context, user_ctx: &mut UserContext, in
     if ctx.posix_thread.sig_mask().contains(sig_num) {
         do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
         return;
+        return;
     }
     let SigAction::User {
         handler_addr,
@@ -388,6 +324,7 @@ pub(crate) fn deliver_seccomp_trap(ctx: &Context, user_ctx: &mut UserContext, in
     } = get_sig_action(ctx, sig_num)
     else {
         do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+        return;
         return;
     };
     if flags.contains(SigActionFlags::SA_RESETHAND) {

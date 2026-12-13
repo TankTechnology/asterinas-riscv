@@ -35,14 +35,14 @@ pub(super) fn sys_futex(
         futex_op, futex_flags, futex_addr, futex_val
     );
 
+    if futex_op == FutexOp::FUTEX_WAIT && futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME) {
+        return Err(errno!(ENOSYS, "FUTEX_WAIT does not accept a clock flag"));
+    }
     let visibility = FutexVisibility::from(futex_flags);
     if utime_addr != 0 && matches!(futex_op, FutexOp::FUTEX_WAIT | FutexOp::FUTEX_WAIT_BITSET) {
         let duration = Duration::try_from(ctx.user_space().read_val::<timespec_t>(utime_addr)?)?;
         let is_real_time = futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME);
         let (deadline, bitset) = if futex_op == FutexOp::FUTEX_WAIT {
-            if is_real_time {
-                return Err(errno!(ENOSYS));
-            }
             let now = MonotonicClock::timer_manager().clock().read_time();
             (
                 now.checked_add(duration).ok_or_else(|| errno!(EINVAL))?,

@@ -32,7 +32,7 @@ pub(super) fn sys_rt_sigsuspend(
         .pause_until(|| None::<!>)
         .map_err(|err| match err.error() {
             Errno::ERESTARTSYS => {
-                errno!(EINTR, "rt_sigsuspend was interrupted")
+                errno!(ERESTARTNOHAND, "rt_sigsuspend was interrupted")
             }
             _ => err,
         })?;

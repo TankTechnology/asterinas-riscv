@@ -53,7 +53,7 @@ pub(in crate::process) enum GroupStopParticipant {
 }
 
 impl GroupStopParticipant {
-    pub fn must_stop(&self) -> bool {
+    pub(in crate::process) fn must_stop(&self) -> bool {
         matches!(self, Self::Pending { .. } | Self::Acknowledged)
     }
 }
@@ -65,15 +65,15 @@ pub(in crate::process) struct SelectedStop {
 }
 
 impl SignalJobControl {
-    pub fn select(&mut self, selected: &mut SelectedStop, may_stop: bool) {
+    pub(in crate::process) fn select(&mut self, selected: &mut SelectedStop, may_stop: bool) {
         selected.valid = may_stop && !matches!(self.phase, GroupStopPhase::Exiting);
     }
 
-    pub fn cancel(&mut self, selected: &mut SelectedStop) {
+    pub(in crate::process) fn cancel(&mut self, selected: &mut SelectedStop) {
         selected.valid = false;
     }
 
-    pub fn commit_exit(&mut self, status: &ProcessStatus) {
+    pub(in crate::process) fn commit_exit(&mut self, status: &ProcessStatus) {
         self.phase = GroupStopPhase::Exiting;
         status.stop_status().cancel();
         self.notification = None;
@@ -81,7 +81,7 @@ impl SignalJobControl {
     }
 
     /// Checks eligibility and commits the actual stop state in one critical section.
-    pub fn begin_stop(
+    pub(in crate::process) fn begin_stop(
         &mut self,
         selected: &mut SelectedStop,
         status: &ProcessStatus,
@@ -113,7 +113,7 @@ impl SignalJobControl {
     }
 
     /// Enrolls a live member before publication, while task membership is locked.
-    pub fn enroll(&mut self, participant: &mut GroupStopParticipant) {
+    pub(in crate::process) fn enroll(&mut self, participant: &mut GroupStopParticipant) {
         // Already parked members do not participate again in a tracer-started
         // round. SIGCONT clears this marker before an ordinary fresh stop.
         if matches!(participant, GroupStopParticipant::Acknowledged) {
@@ -143,7 +143,7 @@ impl SignalJobControl {
 
     /// Acknowledges the current obligation at the thread's stop checkpoint.
     /// Returns whether this checkpoint completed the group stop.
-    pub fn acknowledge(
+    pub(in crate::process) fn acknowledge(
         &mut self,
         participant: &mut GroupStopParticipant,
         status: &ProcessStatus,
@@ -181,7 +181,7 @@ impl SignalJobControl {
 
     /// Transfers the current obligation to a published ptrace stop. The caller
     /// holds tracee state and the coordinator until that stop is visible.
-    pub fn acknowledge_traced(
+    pub(in crate::process) fn acknowledge_traced(
         &mut self,
         participant: &mut GroupStopParticipant,
         status: &ProcessStatus,
@@ -201,7 +201,7 @@ impl SignalJobControl {
     }
 
     /// Returns the original signal reported for the active group stop.
-    pub fn group_stop_signal(&self) -> Option<SigNum> {
+    pub(in crate::process) fn group_stop_signal(&self) -> Option<SigNum> {
         match self.phase {
             GroupStopPhase::Stopping {
                 completed_signum: Some(signum),
@@ -218,7 +218,7 @@ impl SignalJobControl {
     }
 
     /// Schedules a ptrace checkpoint when attaching to an already parked task.
-    pub fn attach(&mut self, participant: &mut GroupStopParticipant) {
+    pub(in crate::process) fn attach(&mut self, participant: &mut GroupStopParticipant) {
         if matches!(participant, GroupStopParticipant::Acknowledged) {
             self.restore_checkpoint(participant);
         }
@@ -226,7 +226,7 @@ impl SignalJobControl {
 
     /// Restores group parking when tracing ends, without consuming or replacing
     /// an existing counted obligation.
-    pub fn detach(&mut self, participant: &mut GroupStopParticipant) {
+    pub(in crate::process) fn detach(&mut self, participant: &mut GroupStopParticipant) {
         if matches!(participant, GroupStopParticipant::PtraceControlled) {
             self.restore_checkpoint(participant);
         }
@@ -244,7 +244,7 @@ impl SignalJobControl {
     }
 
     /// Removes an exiting member exactly once, including an unacknowledged one.
-    pub fn leave(
+    pub(in crate::process) fn leave(
         &mut self,
         participant: &mut GroupStopParticipant,
         status: &ProcessStatus,
@@ -256,7 +256,7 @@ impl SignalJobControl {
 
     /// Continues a group. The caller clears every member's participation and
     /// selected-stop permission in the same critical section.
-    pub fn resume(&mut self, status: &ProcessStatus) -> bool {
+    pub(in crate::process) fn resume(&mut self, status: &ProcessStatus) -> bool {
         if matches!(self.phase, GroupStopPhase::Exiting) {
             return false;
         }
@@ -282,7 +282,10 @@ impl SignalJobControl {
     }
 
     /// Claims the coalesced notification before executing cross-process callbacks.
-    pub fn take_notification(&mut self, status: &ProcessStatus) -> Option<StopWaitStatus> {
+    pub(in crate::process) fn take_notification(
+        &mut self,
+        status: &ProcessStatus,
+    ) -> Option<StopWaitStatus> {
         status.stop_status().set_notification_pending(false);
         self.notification.take()
     }

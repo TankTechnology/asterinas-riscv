@@ -14,7 +14,7 @@ use super::{
     Credentials, Process,
     signal::{
         job_control::{GroupStopParticipant, SelectedStop},
-        sig_mask::AtomicSigMask,
+        sig_mask::{AtomicSigMask, SigSet},
         sig_num::SigNum,
         sig_queues::SigQueues,
         signals::Signal,
@@ -353,6 +353,15 @@ impl PosixThread {
         &self.group_stop_participant
     }
 
+    pub(crate) fn pending_signal_sets(&self) -> (SigSet, SigSet) {
+        let process = self.process();
+        let _control = process.signal_job_control().lock();
+        (
+            self.sig_queues.sig_pending(),
+            process.sig_queues().sig_pending(),
+        )
+    }
+
     pub(super) fn sig_queues(&self) -> &SigQueues {
         &self.sig_queues
     }
@@ -386,6 +395,11 @@ impl PosixThread {
 
     /// Returns the sleeping state of this thread.
     pub(crate) fn sleeping_state(&self) -> SleepingState {
+        // A temporary kernel wake does not release a committed stop.
+        if let Some(state) = self.stopped_state() {
+            return state;
+        }
+
         // This implementation prevents a thread (let's call it `threadA`) that is
         // sleeping in an interruptible wait from being mistakenly reported as
         // sleeping in an uninterruptible wait due to a race condition, where another
