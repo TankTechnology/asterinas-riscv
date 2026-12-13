@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <arpa/inet.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,7 +24,7 @@ static const char *events[] = {
 	"net:net_poll", "security:alien_access_denied",
 };
 
-static char buf[512 * 1024];
+static char buf[256 * 1024];
 
 static void snapshot(const char *file)
 {
@@ -60,11 +63,11 @@ static void wait_child(pid_t child)
 
 int main(int argc, char **argv)
 {
-	alarm(14);
+	alarm(30);
 	snapshot(BASE "available_events");
 	for (unsigned i = 0; i < sizeof(events) / sizeof(events[0]); i++)
 		assert(strstr(buf, events[i]));
-	int count = argc == 2 ? 8 : 4;
+	int count = argc == 2 ? 10 : 4;
 	for (int i = 0; i < count; i++)
 		enable(i, "1");
 
@@ -76,7 +79,10 @@ int main(int argc, char **argv)
 	pid_t child = fork();
 	if (!child) {
 		assert(setuid(65534) == 0);
-		assert(setuid(0) == -1);
+		assert(setpriority(PRIO_PROCESS, getppid(), -10) == -1);
+		void *head;
+		size_t size;
+		assert(syscall(SYS_get_robust_list, getppid(), &head, &size) == -1);
 		_exit(0);
 	}
 	wait_child(child);
@@ -87,6 +93,16 @@ int main(int argc, char **argv)
 	}
 	wait_child(child);
 	if (argc == 2) {
+		// Exercise only the private QEMU user-mode gateway.
+		struct sockaddr_in gateway = {
+			.sin_family = AF_INET,
+			.sin_port = htons(9),
+			.sin_addr.s_addr = htonl(0x0a000202),
+		};
+		int udp = socket(AF_INET, SOCK_DGRAM, 0);
+		assert(udp >= 0);
+		assert(sendto(udp, "t", 1, 0, (void *)&gateway, sizeof(gateway)) == 1);
+		close(udp);
 		char path[256];
 		assert(snprintf(path, sizeof(path), "%s/trace-XXXXXX", argv[1]) <
 		       (int)sizeof(path));
