@@ -612,6 +612,7 @@ test_riscv_debian_rootfs_unit:
 		tools.riscv.tests.test_megrez_board_services \
 		tools.riscv.tests.test_megrez_clock_bootstrap \
 		tools.riscv.tests.test_megrez_clock_http \
+		tools.riscv.tests.test_megrez_safe_reboot \
 		tools.riscv.tests.test_debian_rootfs \
 		tools.riscv.tests.test_debian_m5_network \
 		tools.riscv.tests.test_debian_m6_browser \
