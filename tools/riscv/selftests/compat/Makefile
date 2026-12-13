@@ -33,3 +33,18 @@ $(call bins,$(1)): $(1) | $(OUT)
 endef
 $(foreach source,$(ALL),$(eval $(call build_probe,$(source))))
 -include $(addsuffix .d,$(call bins,$(ALL)))
+
+.PHONY: fault-initrd
+fault-initrd: $(OUT)/faults.cpio.gz
+
+$(OUT)/fault-init: fault_init.c | $(OUT)
+	$(CC) -Wall -Werror -O2 -static $< -o $@
+
+$(OUT)/faults.cpio.gz: $(OUT)/fault-init $(call bins,$(FAULT))
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	mkdir "$$dir/root" "$$dir/root/proc" "$$dir/root/ext2" "$$dir/root/exfat"; \
+	cp "$<" "$$dir/root/init"; \
+	cp $(call bins,$(FAULT)) "$$dir/root/"; \
+	(cd "$$dir/root" && find . -print0 > ../files && LC_ALL=C sort -z ../files > ../sorted && \
+	    cpio --null -o -H newc --owner=0:0 --quiet < ../sorted > ../initrd); \
+	gzip -n -5 -c "$$dir/initrd" > "$$dir/archive"; mv "$$dir/archive" "$@"

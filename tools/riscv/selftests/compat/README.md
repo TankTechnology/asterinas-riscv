@@ -37,8 +37,8 @@ process, or mount state. Do not run these groups on the host or board.
 
 Additional build targets are explicit.
 
-* `faults` builds the four EIO and durability fixtures. They need a separate
-  fault-injection harness and disposable filesystems.
+* `faults` builds the four EIO and durability fixtures. Use the separate
+  `fault-initrd` target to package them for QEMU.
 * `pressure` builds the bounded pressure experiment. Run only in a separate
   guest using `pressure_io --qemu-only`. Exit 2 means the data check passed
   without an observed increase in I/O pressure.
@@ -47,3 +47,23 @@ Additional build targets are explicit.
 
 The optional Python rename test in `tests/` needs Python 3, Git and a private
 temporary directory. It runs independently of the cross-compiled probes.
+
+### Storage fault tests
+
+Build with `make -C tools/riscv/selftests/compat fault-initrd` in the development
+container. Run in an isolated container with QEMU for RV64, OpenSBI,
+e2fsprogs, exfatprogs and Python 3. Use a release kernel, a new output
+directory and no host device mounts.
+
+```sh
+python3 tools/riscv/selftests/compat/fault_gate.py --kernel /path/to/kernel.Image \
+    --initrd target/rv64-compat/faults.cpio.gz --out /tmp/storage-results
+```
+
+The runner creates temporary image files and attaches only one as vda.
+Never boot this initrd on hardware or with a real disk. The runner stops
+only its own VM at each cut marker. It saves the input hashes, console logs,
+offline checks and payload comparisons. It exits nonzero on any failure.
+The file-only cut checks a stronger condition than file fsync guarantees.
+Report it separately from the rename followed by directory fsync.
+The exFAT verification boot reuses the clean boot's image.
