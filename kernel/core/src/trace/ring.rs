@@ -108,9 +108,9 @@ impl Slot {
 
 struct CpuRing {
     slots: [Slot; RING_SLOTS],
-    /// Records ever written to this CPU's ring; the live window is
-    /// `head.saturating_sub(RING_SLOTS)..head`.
+    /// Records ever written, including records drained through trace_pipe.
     head: u64,
+    consumed: u64,
 }
 
 impl CpuRing {
@@ -118,6 +118,7 @@ impl CpuRing {
         Self {
             slots: [Slot::EMPTY; RING_SLOTS],
             head: 0,
+            consumed: 0,
         }
     }
 
@@ -141,11 +142,17 @@ static IN_RING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_
 
 const RING_ALREADY_ACTIVE: bool = true;
 
-/// The current CPU, if this machine has a ring for it.
-fn current_cpu() -> Option<usize> {
+/// Keep the recursion guard on the CPU that owns it. Release it before
+/// formatting records or allocating memory, both of which can reschedule.
+fn with_ring_guard<T>(f: impl FnOnce(usize) -> T) -> Option<T> {
     let guard = ostd::task::disable_preempt();
     let cpu = guard.current_cpu().as_usize();
-    (cpu < MAX_CPUS).then_some(cpu)
+    if cpu >= MAX_CPUS || IN_RING[cpu].swap(RING_ALREADY_ACTIVE, Ordering::Relaxed) {
+        return None;
+    }
+    let result = f(cpu);
+    IN_RING[cpu].store(false, Ordering::Relaxed);
+    Some(result)
 }
 
 /// One record, as handed to a reader.
@@ -175,28 +182,23 @@ pub fn push(event: u16, pid: u32, tid: u32, data: &[u8]) {
 /// on a lock its own CPU holds, with interrupts off. Such emitters pass a
 /// lock-free timestamp instead (`Jiffies`).
 pub fn push_at(event: u16, pid: u32, tid: u32, data: &[u8], timestamp: Duration) {
-    let Some(cpu) = current_cpu() else { return };
-    if !records_cpu(cpu) {
-        return;
-    }
-    if IN_RING[cpu].swap(RING_ALREADY_ACTIVE, Ordering::Relaxed) {
-        return;
-    }
-
-    let mut ring = RINGS[cpu].lock();
-    let len = data.len().min(RECORD_DATA_LEN);
-    let index = (ring.head % RING_SLOTS as u64) as usize;
-    let slot = &mut ring.slots[index];
-    slot.timestamp = timestamp;
-    slot.pid = pid;
-    slot.tid = tid;
-    slot.event = event;
-    slot.len = len as u16;
-    slot.cpu = cpu as u8;
-    slot.data[..len].copy_from_slice(&data[..len]);
-    ring.head += 1;
-    drop(ring);
-    IN_RING[cpu].store(false, Ordering::Relaxed);
+    with_ring_guard(|cpu| {
+        if !records_cpu(cpu) {
+            return;
+        }
+        let mut ring = RINGS[cpu].lock();
+        let len = data.len().min(RECORD_DATA_LEN);
+        let index = (ring.head % RING_SLOTS as u64) as usize;
+        let slot = &mut ring.slots[index];
+        slot.timestamp = timestamp;
+        slot.pid = pid;
+        slot.tid = tid;
+        slot.event = event;
+        slot.len = len as u16;
+        slot.cpu = cpu as u8;
+        slot.data[..len].copy_from_slice(&data[..len]);
+        ring.head += 1;
+    });
 }
 
 /// The current `head` of every CPU's ring.
@@ -206,7 +208,7 @@ pub fn push_at(event: u16, pid: u32, tid: u32, data: &[u8], timestamp: Duration)
 pub fn heads() -> [u64; MAX_CPUS] {
     let mut heads = [0u64; MAX_CPUS];
     for (cpu, ring) in RINGS.iter().enumerate() {
-        heads[cpu] = ring.lock().head;
+        heads[cpu] = with_ring_guard(|_| ring.lock().head).unwrap_or(0);
     }
     heads
 }
@@ -234,25 +236,19 @@ const BATCH: usize = 32;
 pub fn for_each_record_bounded(mut visit: impl FnMut(Record<'_>) -> bool, bounds: [u64; MAX_CPUS]) {
     let mut batch = [Slot::EMPTY; BATCH];
 
-    // Reading locks this CPU's ring too, and the reader's own function calls
-    // are instrumented; see `IN_RING`.
-    let Some(self_cpu) = current_cpu() else {
-        return;
-    };
-    if IN_RING[self_cpu].swap(RING_ALREADY_ACTIVE, Ordering::Relaxed) {
-        return;
-    }
-
+    let window = live_slots() as u64;
     for (cpu, ring) in RINGS.iter().enumerate() {
-        let (bound, mut cursor) = {
-            let ring = ring.lock();
-            let bound = bounds[cpu].min(ring.head);
-            (bound, bound.saturating_sub(live_slots() as u64))
-        };
-
+        let bound = bounds[cpu];
+        let mut cursor = bound.saturating_sub(window);
         while cursor < bound {
-            let taken = {
+            let taken = with_ring_guard(|_| {
                 let ring = ring.lock();
+                // A writer may have wrapped since we copied the previous
+                // batch. Never substitute a newer slot for an expired one.
+                cursor = cursor
+                    .max(ring.consumed)
+                    .max(ring.head.saturating_sub(RING_SLOTS as u64));
+                let bound = bound.min(ring.head);
                 let mut taken = 0;
                 while taken < BATCH && cursor < bound {
                     batch[taken] = *ring.slot_at(cursor);
@@ -260,7 +256,8 @@ pub fn for_each_record_bounded(mut visit: impl FnMut(Record<'_>) -> bool, bounds
                     cursor += 1;
                 }
                 taken
-            };
+            })
+            .unwrap_or(0);
             if taken == 0 {
                 break;
             }
@@ -275,20 +272,27 @@ pub fn for_each_record_bounded(mut visit: impl FnMut(Record<'_>) -> bool, bounds
                     data: &slot.data[..slot.len as usize],
                 });
                 if !keep_going {
-                    IN_RING[self_cpu].store(false, Ordering::Relaxed);
                     return;
                 }
             }
         }
     }
-    IN_RING[self_cpu].store(false, Ordering::Relaxed);
 }
 
-/// Empties every ring.
-pub fn clear() {
-    for ring in RINGS.iter() {
-        ring.lock().head = 0;
+/// Drains only the prefix seen by this reader. A delayed reader can neither
+/// erase newer records nor make an already consumed prefix visible again.
+pub fn consume_through(bounds: [u64; MAX_CPUS]) {
+    for (ring, bound) in RINGS.iter().zip(bounds) {
+        with_ring_guard(|_| {
+            let mut ring = ring.lock();
+            ring.consumed = ring.consumed.max(bound.min(ring.head));
+        });
     }
+}
+
+#[cfg(ktest)]
+fn clear() {
+    consume_through(heads());
 }
 
 #[cfg(ktest)]
@@ -391,6 +395,23 @@ mod test {
             assert!(records_cpu(cpu));
         }
         set_cpu_filter(original);
+    }
+
+    #[ktest]
+    fn stale_bounds_cannot_read_or_consume_new_records() {
+        clear();
+        push_for_test(1, 1, 1, b"old");
+        let old = heads();
+        for _ in 0..RING_SLOTS {
+            push_for_test(1, 1, 1, b"new");
+        }
+        for_each_record_bounded(|_| panic!("returned an overwritten record"), old);
+        let newer = heads();
+        push_for_test(1, 1, 1, b"last");
+        consume_through(newer);
+        consume_through(old);
+        assert_eq!(payloads(), ["last"]);
+        clear();
     }
 
     #[ktest]

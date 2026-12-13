@@ -21,25 +21,28 @@
 use aster_util::printer::VmPrinter;
 
 use crate::{
+    events::IoEvents,
     fs::{
-        file::{InodeType, mkmod},
+        file::{AccessMode, InodeType, PerOpenFileOps, StatusFlags, mkmod},
         procfs::template::{
-            ListedEntry, ProcDir, ProcDirOps, ProcFile, ProcFileOps, ReaddirEntry,
-            listed_entries_from_table, lookup_child_from_table, visit_listed_entries,
+            ListedEntry, ProcDir, ProcDirOps, ProcFile, ProcFileOps, ProcFileOpsByHandle,
+            ReaddirEntry, listed_entries_from_table, lookup_child_from_table, visit_listed_entries,
         },
-        vfs::inode::Inode,
+        vfs::inode::{FileOps, Inode},
     },
     prelude::*,
-    process::posix_thread::AsPosixThread,
+    process::{
+        credentials::capabilities::CapSet,
+        posix_thread::AsPosixThread,
+        signal::{PollHandle, Pollable},
+    },
+    security::lsm::hooks as lsm_hooks,
     trace::{
         event::{self, TRACING_ON, TraceEvent},
         events::tracing::TRACE_MARKER,
         ring::{self, Record},
     },
 };
-
-/// The ring bounds of the read in progress; see `render_records`.
-static SNAPSHOT: SpinLock<Option<[u64; ring::MAX_CPUS]>> = SpinLock::new(None);
 
 /// The inode at `/proc/trace`.
 pub(super) struct TraceDirOps;
@@ -121,10 +124,21 @@ struct TraceFileOps {
     pipe: bool,
 }
 
-impl ProcFileOps for TraceFileOps {
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
-        render_records(offset, writer, self.pipe)
+impl ProcFileOpsByHandle for TraceFileOps {
+    fn open(&self, mode: AccessMode, _flags: StatusFlags) -> Result<Box<dyn PerOpenFileOps>> {
+        if mode.is_writable() {
+            return Err(errno!(EACCES, "trace snapshots are read-only"));
+        }
+        check_trace_access()?;
+        Ok(Box::new(TraceSnapshot::capture(self.pipe)?))
     }
+}
+
+fn check_trace_access() -> Result<()> {
+    lsm_hooks::check_global_capability(
+        current_thread!().as_posix_thread().unwrap(),
+        CapSet::SYS_ADMIN,
+    )
 }
 
 /// `/proc/trace/set_event_pid`: record only one process's events.
@@ -534,83 +548,126 @@ fn current_ids() -> (u32, u32) {
     (process.pid(), tid)
 }
 
-/// Renders the ring as ftrace-style lines, honouring `offset` and the writer's
-/// room. Returns the number of bytes written.
-///
-/// A read that starts at offset 0 pins the ring bounds first: the records that
-/// existed when reading began are the ones the file will hand out, so a busy
-/// system cannot keep appending and turn `cat` into an endless stream.
-fn render_records(offset: usize, writer: &mut VmWriter, clear_when_done: bool) -> Result<usize> {
-    const HEADER: &[u8] = b"# tracer: nop\n";
+/// Each open pins its formatted bytes, even if a producer wraps the ring.
+/// Use page-sized allocations so that a full ring needs no contiguous multi-MiB buffer.
+struct TraceSnapshot {
+    pages: Vec<Vec<u8>>,
+    len: usize,
+    pipe: Option<PipeCursor>,
+}
 
-    let bounds = if offset == 0 {
+struct PipeCursor {
+    bounds: [u64; ring::MAX_CPUS],
+    prefix: Mutex<usize>,
+}
+
+impl TraceSnapshot {
+    fn capture(pipe: bool) -> Result<Self> {
         let bounds = ring::heads();
-        *SNAPSHOT.lock() = Some(bounds);
-        bounds
-    } else {
-        SNAPSHOT.lock().unwrap_or_else(ring::heads)
-    };
-
-    let room = writer.avail();
-    let mut sink = Sink {
-        printer: VmPrinter::new_skip(writer, offset),
-        skip: offset,
-        room,
-        stopped: false,
-    };
-
-    sink.push(HEADER)?;
-    let mut complete = true;
-    ring::for_each_record_bounded(
-        |record| {
-            if sink.stopped {
-                complete = false;
-                return false;
-            }
-            let mut line = LineBuf::new();
-            if format_record(&mut line, &record).is_err() || sink.push(line.as_bytes()).is_err() {
-                complete = false;
-                return false;
-            }
-            true
-        },
-        bounds,
-    );
-    if complete && !sink.stopped {
-        // The snapshot has been handed out in full.
-        *SNAPSHOT.lock() = None;
-        // A read that reached the end of the buffer consumes it, which is what
-        // `trace_pipe` means; a read cut short by the writer's size leaves it.
-        if clear_when_done {
-            ring::clear();
-        }
+        let mut snapshot = Self {
+            pages: Vec::new(),
+            len: 0,
+            pipe: pipe.then(|| PipeCursor {
+                bounds,
+                prefix: Mutex::new(0),
+            }),
+        };
+        snapshot.append(b"# tracer: nop\n")?;
+        let mut result = Ok(());
+        ring::for_each_record_bounded(
+            |record| {
+                let mut line = LineBuf::new();
+                result = format_record(&mut line, &record)
+                    .map_err(|_| errno!(EIO, "cannot format trace record"))
+                    .and_then(|_| snapshot.append(line.as_bytes()));
+                result.is_ok()
+            },
+            bounds,
+        );
+        result?;
+        Ok(snapshot)
     }
 
-    Ok(sink.printer.bytes_written())
-}
-
-/// Writes lines through a `VmPrinter` that skips the bytes before `offset`.
-struct Sink<'a, 'b> {
-    printer: VmPrinter<'a, 'b>,
-    skip: usize,
-    room: usize,
-    stopped: bool,
-}
-
-impl Sink<'_, '_> {
-    fn push(&mut self, line: &[u8]) -> Result<()> {
-        let emitted = line.len().saturating_sub(self.skip);
-        if emitted > self.room {
-            self.stopped = true;
-            return Ok(());
+    fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.len % PAGE_SIZE == 0 {
+                self.pages.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                let mut page = Vec::new();
+                page.try_reserve_exact(PAGE_SIZE)
+                    .map_err(|_| Errno::ENOMEM)?;
+                self.pages.push(page);
+            }
+            let page = self.pages.last_mut().unwrap();
+            let take = bytes.len().min(PAGE_SIZE - page.len());
+            page.extend_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
         }
-        if self.printer.write_bytes(line).is_err() {
-            self.stopped = true;
-            return Ok(());
-        }
-        self.room -= emitted;
-        self.skip = self.skip.saturating_sub(line.len());
         Ok(())
+    }
+}
+
+impl Pollable for TraceSnapshot {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::RDNORM)
+    }
+}
+
+impl PerOpenFileOps for TraceSnapshot {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+
+    fn seek_end(&self) -> Result<Option<usize>> {
+        Ok(Some(self.len))
+    }
+}
+
+impl FileOps for TraceSnapshot {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, _flags: StatusFlags) -> Result<usize> {
+        // A descriptor can be inherited by a task that dropped privileges.
+        check_trace_access()?;
+        let mut pos = offset;
+        while pos < self.len && writer.avail() > 0 {
+            let page = &self.pages[pos / PAGE_SIZE];
+            let mut reader = VmReader::from(&page[pos % PAGE_SIZE..]);
+            match writer.write_fallible(&mut reader) {
+                Ok(n) => pos += n,
+                Err((err, n)) => {
+                    pos += n;
+                    if pos == offset {
+                        return Err(err.into());
+                    }
+                    break;
+                }
+            }
+        }
+
+        // A short read, a seek to EOF or a read of just the tail cannot
+        // discard data. Copies into user memory take place outside the lock.
+        if let Some(pipe) = &self.pipe {
+            let mut prefix = pipe.prefix.lock();
+            if offset <= *prefix && pos > *prefix {
+                *prefix = pos;
+                if pos == self.len {
+                    ring::consume_through(pipe.bounds);
+                }
+            }
+        }
+        Ok(pos - offset)
+    }
+
+    fn write_at(
+        &self,
+        _offset: usize,
+        _reader: &mut VmReader,
+        _flags: StatusFlags,
+    ) -> Result<usize> {
+        Err(errno!(EBADF, "trace snapshots are read-only"))
     }
 }
 

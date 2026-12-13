@@ -28,5 +28,5 @@ pub(crate) use inode_attr::{
     mode::{InodeMode, chmod, mkmod, perms_to_mask, who_and_perms_to_mask, who_to_mask},
     permission::Permission,
 };
-pub use inode_handle::PerOpenFileOps;
-pub(crate) use inode_handle::{InodeHandle, SeekFrom};
+pub(crate) use inode_handle::InodeHandle;
+pub use inode_handle::{PerOpenFileOps, SeekFrom};

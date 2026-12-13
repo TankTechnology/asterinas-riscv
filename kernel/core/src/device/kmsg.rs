@@ -10,7 +10,7 @@ use spin::Once;
 use crate::{
     events::IoEvents,
     fs::{
-        file::{PerOpenFileOps, StatusFlags},
+        file::{AccessMode, PerOpenFileOps, SeekFrom, StatusFlags},
         vfs::inode::FileOps,
     },
     prelude::*,
@@ -173,6 +173,27 @@ impl FileOps for KmsgFile {
 }
 
 impl PerOpenFileOps for KmsgFile {
+    fn check_access_mode(&self, mode: AccessMode) -> Result<()> {
+        if mode.is_readable() && klog::klog().dmesg_restrict() {
+            check_privileged()?;
+        }
+        Ok(())
+    }
+
+    fn seek_without_offset(&self, pos: SeekFrom) -> Result<usize> {
+        let _operation = self.operation.lock();
+        let (first, next, cleared) = klog::klog().bounds();
+        let sequence = match pos {
+            SeekFrom::Start(0) => first,
+            SeekFrom::End(0) => next,
+            SeekFrom::Data(0) => cleared.max(first),
+            SeekFrom::Current(0) | SeekFrom::Hole(0) => return Err(errno!(EINVAL)),
+            _ => return Err(errno!(ESPIPE, "log seeks require a zero offset")),
+        };
+        self.sequence.store(sequence, Ordering::Relaxed);
+        Ok(0)
+    }
+
     fn check_seekable(&self) -> Result<()> {
         Ok(())
     }

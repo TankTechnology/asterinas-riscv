@@ -142,6 +142,10 @@ impl InodeHandle {
                 .transpose()?
         };
 
+        if let Some(file) = &open_file {
+            file.check_access_mode(access_mode)?;
+        }
+
         let (inode_wb_error_observer, fs_wb_error_observer) =
             if !status_flags.contains(StatusFlags::O_PATH) {
                 let inode_observer = inode
@@ -610,7 +614,7 @@ impl FileLike for InodeHandle {
             if open_file.is_offset_aware() {
                 return do_seek_util(&self.offset, pos, open_file.seek_end()?);
             } else {
-                return Ok(0);
+                return open_file.seek_without_offset(pos);
             }
         }
 
@@ -735,10 +739,12 @@ impl Debug for InodeHandle {
 
 /// Describes the position to seek from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SeekFrom {
+pub enum SeekFrom {
     Start(usize),
     End(isize),
     Current(isize),
+    Data(isize),
+    Hole(isize),
 }
 
 /// File operations for one opened file description.
@@ -747,6 +753,11 @@ pub(crate) enum SeekFrom {
 /// operations that are not purely inode-backed, such as state and operations for
 /// devices, pipes, namespace files, and procfs files.
 pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
+    /// Checks mode-dependent permissions when opening a device.
+    fn check_access_mode(&self, _mode: AccessMode) -> Result<()> {
+        Ok(())
+    }
+
     /// Offers this open terminal to the calling session leader.
     /// Failure to take control does not fail the open.
     fn try_acquire_terminal(&self) {}
@@ -756,10 +767,16 @@ pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
 
     /// Returns whether the `read()`/`write()` operation should use and advance the offset.
     ///
-    /// If [`PerOpenFileOps::check_seekable`] succeeds but this method returns `false`,
-    /// the offset in the `seek()` operation will be ignored.
-    /// In that case, the `seek()` operation will do nothing but succeed.
+    /// Seekable files without a byte offset use [`Self::seek_without_offset`].
     fn is_offset_aware(&self) -> bool;
+
+    /// Seeks a device-specific cursor. Byte seeks normally have no effect.
+    fn seek_without_offset(&self, pos: SeekFrom) -> Result<usize> {
+        match pos {
+            SeekFrom::Data(_) | SeekFrom::Hole(_) => Err(errno!(EINVAL)),
+            _ => Ok(0),
+        }
+    }
 
     /// Checks whether positional I/O (`pread`/`pwrite`) is supported.
     ///
@@ -816,6 +833,9 @@ fn do_seek_util(offset: &Mutex<usize>, pos: SeekFrom, end: Option<usize>) -> Res
     let mut offset = offset.lock();
 
     let new_offset = match pos {
+        SeekFrom::Data(_) | SeekFrom::Hole(_) => {
+            return Err(errno!(EINVAL, "extent seeks are not supported"));
+        }
         SeekFrom::Start(off) => off,
         SeekFrom::End(diff) => {
             if let Some(end) = end {
