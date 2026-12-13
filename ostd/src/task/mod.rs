@@ -3,6 +3,7 @@
 //! Tasks are the unit of code execution.
 
 pub mod atomic_mode;
+mod handoff;
 mod kernel_stack;
 mod preempt;
 mod processor;
@@ -24,6 +25,7 @@ use spin::Once;
 use utils::ForceSync;
 
 pub use self::{
+    handoff::{HandoffStats, handoff_stats},
     preempt::{DisabledPreemptGuard, disable_preempt, halt_cpu},
     scheduler::info::{AtomicCpuId, TaskScheduleInfo},
 };

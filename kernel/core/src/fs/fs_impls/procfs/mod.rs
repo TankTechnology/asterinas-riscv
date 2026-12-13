@@ -53,6 +53,7 @@ mod mounts;
 mod net;
 mod pid;
 mod pressure;
+mod sched_handoff;
 mod self_;
 mod stat;
 mod sys;
@@ -210,6 +211,11 @@ impl RootDirOps {
             "asterinas_drm_scanout",
             InodeType::File,
             DrmScanoutFileOps::new_inode,
+        ),
+        (
+            "asterinas_sched_handoff",
+            InodeType::File,
+            sched_handoff::HandoffFileOps::new_inode,
         ),
         ("cmdline", InodeType::File, CmdLineFileOps::new_inode),
         ("cpuinfo", InodeType::File, CpuInfoFileOps::new_inode),

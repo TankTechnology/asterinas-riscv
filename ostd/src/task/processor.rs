@@ -114,14 +114,14 @@ fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {
     // Ensure that the mapping to the kernel stack is valid.
     next_task.kstack.flush_tlb(irq_guard);
 
-    // Ensure that we are not switching to a task that is already running.
-    while next_task
+    // A migrating task may already be runnable while its previous CPU
+    // is still saving the context. Pair with the release in after_switching_to.
+    if next_task
         .switched_to_cpu
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
-        crate::warn!("Switching to a task already running in the foreground");
-        core::hint::spin_loop();
+        super::handoff::wait_for_context(&next_task.switched_to_cpu, irq_guard);
     }
 }
 

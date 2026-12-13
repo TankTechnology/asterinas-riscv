@@ -65,6 +65,7 @@ fi
 
 ./sched/ioprio_permission
 ./sched/affinity_inherit
+./sched/handoff
 ./sched/nice_weight
 ./sched/sched_attr_getset
 ./sched/sched_param_getset
