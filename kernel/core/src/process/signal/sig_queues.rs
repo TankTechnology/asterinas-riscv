@@ -36,13 +36,48 @@ impl SigQueues {
     }
 
     pub(crate) fn enqueue(&self, signal: Box<dyn Signal>) {
+        if self.enqueue_without_notify(signal) {
+            self.notify_enqueue();
+        }
+    }
+
+    pub(in crate::process) fn enqueue_without_notify(&self, signal: Box<dyn Signal>) -> bool {
         let mut queues = self.queues.lock();
         if queues.enqueue(signal) {
             self.count.fetch_add(1, Ordering::Relaxed);
-            // Avoid holding lock when notifying observers
-            drop(queues);
-            self.signalfd_pollee.notify(IoEvents::IN);
+            true
+        } else {
+            false
         }
+    }
+
+    pub(in crate::process) fn notify_enqueue(&self) {
+        self.signalfd_pollee.notify(IoEvents::IN);
+    }
+
+    /// Discards every matching pending signal, preserving unrelated queues.
+    pub(in crate::process) fn discard(&self, signals: SigSet) {
+        let mut queues = self.queues.lock();
+        let mut removed = 0;
+        for queue in &mut queues.std_queues {
+            if queue
+                .as_ref()
+                .is_some_and(|signal| signals.contains(signal.num()))
+            {
+                *queue = None;
+                removed += 1;
+            }
+        }
+        for queue in &mut queues.rt_queues {
+            if queue
+                .front()
+                .is_some_and(|signal| signals.contains(signal.num()))
+            {
+                removed += queue.len();
+                queue.clear();
+            }
+        }
+        self.count.fetch_sub(removed, Ordering::Relaxed);
     }
 
     pub(crate) fn dequeue(&self, blocked: &SigMask) -> Option<Box<dyn Signal>> {

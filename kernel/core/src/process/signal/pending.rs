@@ -129,6 +129,10 @@ impl HandlePendingSignal for PosixThread {
 }
 
 fn has_pending_signal(posix_thread: &PosixThread, process: &Process) -> bool {
+    // A sibling can consume the stop signal before this waiter checks the queues.
+    if process.is_stopped() && process.has_group_stop_checkpoint(posix_thread) {
+        return true;
+    }
     // Fast path: No signals are pending.
     if posix_thread.sig_queues().is_empty() && process.sig_queues().is_empty() {
         return false;

@@ -2,6 +2,7 @@
 
 pub(crate) mod c_types;
 pub(crate) mod constants;
+pub(in crate::process) mod job_control;
 mod pause;
 mod pending;
 mod poll;
@@ -49,6 +50,7 @@ pub(crate) trait SignalContext {
 /// Handles a pending signal for the current process.
 pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
     loop {
+        ctx.process.notify_group_stop();
         handle_one_pending_signal(user_ctx, ctx);
         // A default SIGCONT may precede a signal unblocked only by the
         // temporary mask. Deliver it before restoring the original mask.
@@ -250,7 +252,7 @@ fn handle_one_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                 }
                 SigDefaultAction::Ign => {}
                 SigDefaultAction::Stop => {
-                    ctx.process.stop(sig_num);
+                    ctx.process.stop_if_selected(ctx.posix_thread, sig_num);
                     // An interrupted wait with a read-only or sticky timeout
                     // will not reinstall its temporary mask by replaying.
                     if syscall_restart.is_none()
@@ -265,7 +267,7 @@ fn handle_one_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                     }
                 }
                 SigDefaultAction::Cont => {
-                    ctx.process.resume();
+                    // SIGCONT resumes all members when generated, even when blocked.
                     if let Some(saved) = restore_sig_mask.take() {
                         ctx.thread_local
                             .sig_mask_saved()
@@ -313,17 +315,34 @@ fn dequeue_pending_signal(ctx: &Context) -> Option<(DequeuedSignal, SigAction)> 
     let sig_dispositions = ctx.process.sig_dispositions().lock();
     let sig_dispositions = sig_dispositions.lock();
 
-    let sig_mask = posix_thread.sig_mask();
+    // Never acquire ptrace state while holding the signal coordinator. A tracer
+    // may replace any selected signal with STOP, so prepare eligibility before
+    // entering its wait and never recreate it after a concurrent CONT.
+    let is_traced = posix_thread.is_traced();
+    let mut control = ctx.process.signal_job_control().lock();
+    control.select(&mut posix_thread.selected_stop().lock(), false);
+    // A stopped task may only consume SIGKILL. In particular, preparing a user
+    // handler here would remove the signal from pending before SIGCONT. Check
+    // the stop state under the same coordinator as signal generation.
+    let sig_mask = if posix_thread.group_stop_participant().lock().must_stop() {
+        !SigMask::from(SIGKILL)
+    } else {
+        posix_thread.sig_mask()
+    };
     let (signal, sig_num, sig_action) = loop {
         let signal = ctx.dequeue_signal(&sig_mask)?;
         let sig_num = signal.num();
         let sig_action = sig_dispositions.get(sig_num);
-        if sig_action.will_ignore(sig_num) && !posix_thread.is_traced() {
+        if sig_action.will_ignore(sig_num) && !is_traced {
             continue;
         }
 
         break (signal, sig_num, sig_action);
     };
+    // Prepare all selections: a tracer can attach after the snapshot above,
+    // and the tracer may then replace this signal with STOP.
+    control.select(&mut posix_thread.selected_stop().lock(), true);
+    drop(control);
 
     debug!(
         "sig_num = {:?}, sig_name = {}, sig_action = {:#x?}",
@@ -412,10 +431,6 @@ pub(crate) fn handle_user_signal(
     debug!("flags = {:?}", flags);
     debug!("restorer_addr = 0x{:x}", restorer_addr);
     debug!("mask = {:?}, mask_to_restore = {:?}", mask, mask_to_restore);
-
-    if flags.contains_unsupported_flag() {
-        warn!("Unsupported signal flags: {:?}", flags);
-    }
 
     if !flags.contains(SigActionFlags::SA_NODEFER) {
         // Add the current signal to `mask`.

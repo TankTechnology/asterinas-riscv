@@ -12,7 +12,13 @@ use spin::Once;
 
 use super::{
     Credentials, Process,
-    signal::{sig_mask::AtomicSigMask, sig_num::SigNum, sig_queues::SigQueues, signals::Signal},
+    signal::{
+        job_control::{GroupStopParticipant, SelectedStop},
+        sig_mask::AtomicSigMask,
+        sig_num::SigNum,
+        sig_queues::SigQueues,
+        signals::Signal,
+    },
 };
 use crate::{
     events::IoEvents,
@@ -162,6 +168,8 @@ pub struct PosixThread {
     sig_mask: AtomicSigMask,
     /// Thread-directed sigqueue
     sig_queues: SigQueues,
+    selected_stop: Mutex<SelectedStop>,
+    group_stop_participant: Mutex<GroupStopParticipant>,
     /// The per-thread signal [`Waker`], which will be used to wake up the thread
     /// when enqueuing a signal, along with the reason why the thread is paused.
     signalled_waker: SpinLock<Option<(Arc<Waker>, PauseReason)>>,
@@ -337,6 +345,14 @@ impl PosixThread {
         self.sig_mask.load(Ordering::Relaxed)
     }
 
+    pub(super) fn selected_stop(&self) -> &Mutex<SelectedStop> {
+        &self.selected_stop
+    }
+
+    pub(super) fn group_stop_participant(&self) -> &Mutex<GroupStopParticipant> {
+        &self.group_stop_participant
+    }
+
     pub(super) fn sig_queues(&self) -> &SigQueues {
         &self.sig_queues
     }
@@ -442,8 +458,9 @@ impl PosixThread {
     /// Therefore, unless the caller can ensure that there are no permission issues,
     /// this method should be used to enqueue kernel signals or fault signals.
     pub(crate) fn enqueue_signal(&self, signal: Box<dyn Signal>) {
-        self.sig_queues.enqueue(signal);
-        self.wake_signalled_waker();
+        if let Some(process) = self.weak_process().upgrade() {
+            process.enqueue_signal_for_thread(signal, Some(self));
+        }
     }
 
     pub(crate) fn register_signalfd_poller(&self, poller: &mut PollHandle, mask: IoEvents) {

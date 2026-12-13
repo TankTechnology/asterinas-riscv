@@ -14,12 +14,13 @@ use crate::{
     process::{
         CloneArgs, CloneFlags, Process, WaitOptions,
         signal::{
-            DequeuedSignal, PauseReason,
+            DequeuedSignal, HandlePendingSignal, PauseReason,
             c_types::siginfo_t,
-            constants::{CLD_TRAPPED, SIGCHLD, SIGKILL, SIGTRAP},
+            constants::{CLD_STOPPED, CLD_TRAPPED, SIGCHLD, SIGKILL, SIGTRAP},
             sig_num::SigNum,
             signals::{kernel::KernelSignal, raw::RawSignal, user::UserSignal},
         },
+        status::StopWaitStatus,
     },
     thread::{Thread, Tid},
 };
@@ -48,7 +49,7 @@ impl PosixThread {
     /// Returns `EPERM` if this thread is already being traced.
     fn set_tracer(&self, tracer: Weak<Thread>) -> Result<()> {
         let status = self.tracee_status.call_once(TraceeStatus::new);
-        status.set_tracer(tracer)
+        status.set_tracer(tracer, self)
     }
 
     /// Detaches the tracer of this thread.
@@ -62,9 +63,19 @@ impl PosixThread {
         F: FnOnce(&TraceeState),
     {
         if let Some(status) = self.tracee_status.get() {
-            status.detach_tracer_with(detach_callback);
+            status.detach_tracer_with(detach_callback, self);
             self.wake_signalled_waker();
         }
+    }
+
+    /// Participates in group stop, transferring control to the tracer if one
+    /// is attached. Tracer attachment is serialized with acknowledgment.
+    pub(crate) fn group_stop(&self, ctx: &Context, user_ctx: &mut UserContext) {
+        // Initializing the state here also serializes the first attach against
+        // an untraced checkpoint; a snapshot of an absent Once is insufficient.
+        self.tracee_status
+            .call_once(TraceeStatus::new)
+            .group_stop(ctx, user_ctx);
     }
 
     /// Stops this thread by ptrace with the given signal if it is currently traced.
@@ -354,7 +365,7 @@ impl PosixThread {
         let mut tracees = self.tracees().ok_or(Errno::ESRCH)?.lock();
         let thread = tracees.get(&tid).ok_or(Errno::ESRCH)?.clone();
         let tracee = thread.as_posix_thread().unwrap();
-        tracee.get_tracee_status()?.detach(sig_num, ctx)?;
+        tracee.get_tracee_status()?.detach(sig_num, ctx, tracee)?;
         tracees.remove(&tid);
         drop(tracees);
         tracee.wake_signalled_waker();
@@ -419,17 +430,22 @@ impl TraceeStatus {
         self.state.lock().tracer()
     }
 
-    fn set_tracer(&self, tracer: Weak<Thread>) -> Result<()> {
+    fn set_tracer(&self, tracer: Weak<Thread>, thread: &PosixThread) -> Result<()> {
         let mut state = self.state.lock();
         if state.tracer().is_some() {
             return Err(errno!(EPERM, "the thread is already being traced"));
         }
+        let process = thread.weak_process().upgrade().ok_or(Errno::ESRCH)?;
         state.tracer = tracer;
+        process
+            .signal_job_control()
+            .lock()
+            .attach(&mut thread.group_stop_participant().lock());
 
         Ok(())
     }
 
-    fn detach_tracer_with<F>(&self, detach_callback: F)
+    fn detach_tracer_with<F>(&self, detach_callback: F, thread: &PosixThread)
     where
         F: FnOnce(&TraceeState),
     {
@@ -437,12 +453,12 @@ impl TraceeStatus {
         let mut state = self.state.lock();
 
         detach_callback(&state);
-        self.finish_detach(&mut state);
+        self.finish_detach(&mut state, thread);
     }
 
     /// Detaches the tracee from its tracer on `PTRACE_DETACH`, injecting the
     /// requested signal (or clearing the stop signal) before resuming.
-    fn detach(&self, sig_num: Option<SigNum>, ctx: &Context) -> Result<()> {
+    fn detach(&self, sig_num: Option<SigNum>, ctx: &Context, thread: &PosixThread) -> Result<()> {
         // Hold the lock first to avoid race conditions.
         let mut state = self.state.lock();
         self.check_ptrace_stopped(&state)?;
@@ -455,12 +471,18 @@ impl TraceeStatus {
             state.signal.clear();
         }
 
-        self.finish_detach(&mut state);
+        self.finish_detach(&mut state, thread);
 
         Ok(())
     }
 
-    fn finish_detach(&self, state: &mut TraceeState) {
+    fn finish_detach(&self, state: &mut TraceeState, thread: &PosixThread) {
+        if let Some(process) = thread.weak_process().upgrade() {
+            process
+                .signal_job_control()
+                .lock()
+                .detach(&mut thread.group_stop_participant().lock());
+        }
         state.tracer = Weak::new();
         #[cfg(target_arch = "x86_64")]
         {
@@ -471,6 +493,53 @@ impl TraceeStatus {
         state.is_tracing_syscall = false;
         state.options = PtraceOptions::empty();
         self.is_stopped.store(false, Ordering::Relaxed);
+    }
+
+    fn group_stop(&self, ctx: &Context, user_ctx: &mut UserContext) {
+        let mut state = self.state.lock();
+        let tracer = state.tracer();
+        let mut control = ctx.process.signal_job_control().lock();
+        let mut participant = ctx.posix_thread.group_stop_participant().lock();
+        if ctx.has_pending_sigkill() {
+            return;
+        }
+        let Some(tracer) = tracer else {
+            control.acknowledge(&mut participant, ctx.process.status());
+            drop(participant);
+            drop(control);
+            drop(state);
+            ctx.process.notify_group_stop();
+            return;
+        };
+        let Some((signum, completed)) =
+            control.acknowledge_traced(&mut participant, ctx.process.status())
+        else {
+            return;
+        };
+        let wait_status = PtraceWaitStatus::from_signal(signum);
+        let report_signum = control.group_stop_signal().unwrap();
+        // Claim this completion before releasing the coordinator: a sibling
+        // must not send it separately while we suppress a duplicate parent.
+        let group_event = if completed {
+            control.take_notification(ctx.process.status())
+        } else {
+            None
+        };
+        // Consume the CURRENT obligation and publish the ptrace stop in the
+        // same critical section. Neither detach nor SIGCONT can split them.
+        self.prepare_ptrace_stop(&mut state, None, wait_status, None, ctx, user_ctx);
+        drop(participant);
+        drop(control);
+        drop(state);
+        self.finish_ptrace_stop(
+            tracer,
+            (CLD_STOPPED, report_signum.as_u8() as i32),
+            group_event,
+            ctx,
+            user_ctx,
+        );
+        // No participation write here: an old stop return may follow CONT
+        // and a new STOP. Only the next checkpoint can consume that new work.
     }
 
     fn ptrace_stop(
@@ -565,12 +634,33 @@ impl TraceeStatus {
         ctx: &Context,
         user_ctx: &mut UserContext,
     ) -> PtraceStopResult {
+        let status = wait_status.to_waitid_si_status();
+        self.prepare_ptrace_stop(&mut state, Some(signal), wait_status, event, ctx, user_ctx);
+        drop(state);
+        self.finish_ptrace_stop(tracer, (CLD_TRAPPED, status), None, ctx, user_ctx)
+    }
+
+    fn prepare_ptrace_stop(
+        &self,
+        state: &mut TraceeState,
+        signal: Option<DequeuedSignal>,
+        wait_status: PtraceWaitStatus,
+        event: Option<PtraceEvent>,
+        ctx: &Context,
+        user_ctx: &mut UserContext,
+    ) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = ctx;
         #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
         let _ = user_ctx;
 
         debug_assert!(!self.is_ptrace_stopped());
 
-        state.signal.stop(signal, wait_status);
+        if let Some(signal) = signal {
+            state.signal.stop(signal, wait_status);
+        } else {
+            state.signal.group_stop(wait_status);
+        }
         state.event = event;
         #[cfg(target_arch = "x86_64")]
         {
@@ -585,15 +675,36 @@ impl TraceeStatus {
             state.arch_state = Some(arch_ptrace::PtraceState::from_user_context(user_ctx));
         }
         self.is_stopped.store(true, Ordering::Relaxed);
-        drop(state);
+    }
 
-        let tracer = tracer.as_posix_thread().unwrap();
-        tracer.enqueue_signal(Box::new(RawSignal::new({
-            let mut siginfo = siginfo_t::new(SIGCHLD, CLD_TRAPPED);
-            siginfo.set_pid_uid_by(ctx);
-            siginfo
-        })));
-        tracer.process().children_wait_queue().wake_all();
+    fn finish_ptrace_stop(
+        &self,
+        tracer: Arc<Thread>,
+        notification: (i32, i32),
+        group_event: Option<StopWaitStatus>,
+        ctx: &Context,
+        user_ctx: &mut UserContext,
+    ) -> PtraceStopResult {
+        if let Some(process) = tracer.as_posix_thread().unwrap().weak_process().upgrade() {
+            let (code, status) = notification;
+            let mut info = siginfo_t::new(SIGCHLD, code);
+            info.set_pid_uid(
+                ctx.posix_thread
+                    .tid_in(&ctx.process, process.pid_ns())
+                    .unwrap_or(0),
+                process
+                    .user_ns()
+                    .lock()
+                    .map_kuid(ctx.posix_thread.credentials().ruid()),
+            );
+            info.set_status(status);
+            process.notify_child_state(info);
+            if let Some(event) = group_event {
+                ctx.process.notify_group_stop_event(event, Some(&process));
+            }
+        } else if let Some(event) = group_event {
+            ctx.process.notify_group_stop_event(event, None);
+        }
 
         let waiter = Waiter::new_pair().0;
         if waiter

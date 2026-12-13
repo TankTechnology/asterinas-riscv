@@ -148,7 +148,9 @@ impl Pause for Waiter {
 
         let cancel_cond = || {
             let has_pending = match reason {
-                PauseReason::StopByPtrace => posix_thread.has_pending_sigkill(),
+                PauseReason::StopByPtrace | PauseReason::StopBySignal => {
+                    posix_thread.has_pending_sigkill()
+                }
                 _ => posix_thread.has_pending(),
             };
 

@@ -68,6 +68,10 @@ fn exit_internal(
         let in_evecve = tasks.in_execve();
 
         if is_exiting_group && !has_exited_group && !in_evecve {
+            posix_process
+                .signal_job_control()
+                .lock()
+                .commit_exit(posix_process.status());
             sigkill_other_threads(&current_task, &tasks);
             tasks.set_exited_group();
         }
@@ -87,8 +91,20 @@ fn exit_internal(
         }
         current_thread.exit();
 
-        tasks.remove_exited(&current_task)
+        let last = tasks.remove_exited(&current_task);
+        let mut control = posix_process.signal_job_control().lock();
+        if last {
+            control.commit_exit(posix_process.status());
+        }
+        control.leave(
+            &mut posix_thread.group_stop_participant().lock(),
+            posix_process.status(),
+        );
+        last
     };
+    if !is_last_thread {
+        posix_process.notify_group_stop();
+    }
 
     // This is put after `current_thread.exit()`,
     // so `attach_tracee` will observe that the tracer has exited while

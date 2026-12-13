@@ -560,6 +560,7 @@ fn clone_child_task(
         )
     })?;
 
+    process.enroll_group_stop(child_task.as_posix_thread().unwrap());
     drop(tasks);
     let child_thread = child_task.as_thread().unwrap();
     let mut table = pid_table::pid_table_mut();
