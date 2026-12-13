@@ -3,7 +3,7 @@
 //! POSIX named queues live in the IPC namespace. Open descriptions retain the queue
 //! independently of its name and each have their own access and status flags.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ostd::sync::{Waiter, Waker};
 
@@ -76,7 +76,7 @@ impl QueueLimits {
     pub(crate) fn set(&mut self, key: QueueLimit, value: i32) -> Result<()> {
         let v = value as usize;
         match key {
-            QueueLimit::Queues => self.queues = value as u32,
+            QueueLimit::Queues if value >= 0 => self.queues = value as u32,
             QueueLimit::MaxMessages if (1..=HARD_MESSAGES).contains(&v) => self.max_messages = v,
             QueueLimit::MaxSize if (128..=HARD_BYTES).contains(&v) => self.max_size = v,
             QueueLimit::DefaultMessages if (1..=HARD_MESSAGES).contains(&v) => {
@@ -164,8 +164,37 @@ impl QueueNames {
     pub(crate) fn unlink(&self, name: &[u8], ctx: &Context) -> Result<()> {
         let mut names = self.names.lock();
         let queue = names.get(name).ok_or(Errno::ENOENT)?;
-        if queue.owner != ctx.posix_thread.credentials().fsuid() && !capable(ctx, CapSet::FOWNER) {
+        if queue.perm().owner != ctx.posix_thread.credentials().fsuid()
+            && !capable(ctx, CapSet::FOWNER)
+        {
             return Err(Errno::EPERM.into());
+        }
+        names.remove(name);
+        Ok(())
+    }
+
+    pub(crate) fn entries(&self) -> Vec<(String, Arc<Queue>)> {
+        self.names
+            .lock()
+            .iter()
+            .filter_map(|(name, queue)| {
+                core::str::from_utf8(name)
+                    .ok()
+                    .map(|s| (s.to_string(), queue.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn lookup(&self, name: &[u8]) -> Option<Arc<Queue>> {
+        self.names.lock().get(name).cloned()
+    }
+
+    /// The VFS checked the sticky bit against the resolved inode. A concurrent
+    /// mq_unlink and mq_open can replace that name without taking VFS locks.
+    pub(crate) fn remove_entry(&self, name: &[u8], ino: u64) -> Result<()> {
+        let mut names = self.names.lock();
+        if names.get(name).is_none_or(|q| q.ino() != ino) {
+            return Err(Errno::ENOENT.into());
         }
         names.remove(name);
         Ok(())
@@ -201,12 +230,20 @@ impl Drop for Charge {
     }
 }
 
-struct Queue {
+static NEXT_QUEUE_INO: AtomicU64 = AtomicU64::new(2);
+
+#[derive(Clone, Copy)]
+pub(crate) struct QueuePerm {
+    pub owner: Uid,
+    pub group: Gid,
+    pub mode: u16,
+}
+
+pub(crate) struct Queue {
+    ino: u64,
     max: usize,
     size: usize,
-    owner: Uid,
-    group: Gid,
-    mode: u16,
+    perm: SpinLock<QueuePerm>,
     _charge: Charge,
     messages: SpinLock<Messages>,
     pollee: Pollee,
@@ -344,11 +381,14 @@ impl Queue {
         live.fetch_add(1, Ordering::Relaxed);
         drop(users);
         Ok(Self {
+            ino: NEXT_QUEUE_INO.fetch_add(1, Ordering::Relaxed),
             max,
             size,
-            owner: credentials.fsuid(),
-            group: credentials.fsgid(),
-            mode: mode & !ctx.thread_local.borrow_fs().umask().get(),
+            perm: SpinLock::new(QueuePerm {
+                owner: credentials.fsuid(),
+                group: credentials.fsgid(),
+                mode: mode & !ctx.thread_local.borrow_fs().umask().get(),
+            }),
             _charge: Charge { uid, bytes, live },
             messages: SpinLock::new(Messages {
                 priorities: BTreeMap::new(),
@@ -360,17 +400,55 @@ impl Queue {
         })
     }
 
+    pub(crate) fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub(crate) fn perm(&self) -> QueuePerm {
+        *self.perm.lock()
+    }
+
+    pub(crate) fn set_owner(&self, uid: Uid) {
+        self.perm.lock().owner = uid;
+    }
+
+    pub(crate) fn set_group(&self, gid: Gid) {
+        self.perm.lock().group = gid;
+    }
+
+    pub(crate) fn set_mode(&self, mode: u16) {
+        self.perm.lock().mode = mode & 0o7777;
+    }
+
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.messages
+            .lock()
+            .priorities
+            .values()
+            .flat_map(|q| q.iter())
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub(crate) fn status_line(&self) -> String {
+        alloc::format!(
+            "QSIZE:{:<10} NOTIFY:0     SIGNO:0     NOTIFY_PID:0\n",
+            self.queued_bytes()
+        )
+    }
+
     fn check_access(&self, access: AccessMode, ctx: &Context) -> Result<()> {
+        let perm = *self.perm.lock();
         let cred = ctx.posix_thread.credentials();
-        let shift = if cred.fsuid() == self.owner {
+        let shift = if cred.fsuid() == perm.owner {
             6
-        } else if cred.fsgid() == self.group || cred.groups().contains(&self.group) {
+        } else if cred.fsgid() == perm.group || cred.groups().contains(&perm.group) {
             3
         } else {
             0
         };
         let needed = u16::from(access.is_readable()) * 4 + u16::from(access.is_writable()) * 2;
-        let allowed = (self.mode >> shift) & needed == needed;
+        let allowed = (perm.mode >> shift) & needed == needed;
         drop(cred);
         if allowed
             || capable(ctx, CapSet::DAC_OVERRIDE)
