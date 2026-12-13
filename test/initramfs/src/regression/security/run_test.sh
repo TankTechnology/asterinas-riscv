@@ -24,4 +24,5 @@ set -e
 ./namespace/mnt_ns
 ./namespace/proc_nsfs
 ./namespace/setns
+./namespace/time_ns
 ./namespace/unshare
