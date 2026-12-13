@@ -161,6 +161,11 @@ int main(int argc, char **argv)
 	siginfo_t info;
 	CHECK(raw_waitid(P_PID, 0, &info, WEXITED | WNOHANG, NULL) == -1);
 	CHECK(errno == EINVAL);
+	/* The bootstrap session can have PGID 0. setpgid(child, 0) would
+	 * create a new child group instead of joining the caller's group. */
+	if (getpgrp() == 0)
+		CHECK(setpgid(0, 0) == 0);
+	CHECK(getpgrp() > 0);
 	test_exec_and_wait(argv[0]);
 	test_stop_continue(0);
 	test_stop_continue(1);

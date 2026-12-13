@@ -233,6 +233,12 @@ fn do_execve_no_return(
     drop(vmar_guard);
     drop(old_vmar);
 
+    // Only a committed image change ends the parent's setpgid window.
+    {
+        let _table = pid_table::pid_table_mut();
+        process.status().mark_exec_committed();
+    }
+
     thread_local.clear_child_tid().set(0);
 
     // Set up the CPU context.

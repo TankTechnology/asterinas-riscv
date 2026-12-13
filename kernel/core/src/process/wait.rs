@@ -247,6 +247,11 @@ fn try_wait_tracees(
             continue;
         }
 
+        let exited = thread.is_exited();
+        if exited && !wait_options.contains(WaitOptions::WEXITED) {
+            continue;
+        }
+
         // We have found at least one tracee matching `child_filter`.
         fallback_result = WaitResult::MatchedButUnready;
 
@@ -257,7 +262,7 @@ fn try_wait_tracees(
         // process, the report is sent only once.
         //
         // Reference: <https://man7.org/linux/man-pages/man2/ptrace.2.html>
-        if thread.is_exited() {
+        if exited {
             // Lock order: tracer.tracees -> tracee_process.tasks
             if Arc::ptr_eq(&process.main_thread(), thread) && !process.status().is_zombie() {
                 // Delay reporting `TraceeExit` for a process's main-thread tracee until the
@@ -358,10 +363,15 @@ fn try_wait_children(
             continue;
         }
 
+        let zombie = child.status().is_zombie();
+        if zombie && !wait_options.contains(WaitOptions::WEXITED) {
+            continue;
+        }
+
         // We have found at least one child matching `child_filter`.
         fallback_result = WaitResult::MatchedButUnready;
 
-        if child.status().is_zombie() {
+        if zombie {
             // Exit remains owned by the tracer until it consumes the result.
             // This does not hide a live child's independent group-stop state
             // from its real parent when a different process is the tracer.

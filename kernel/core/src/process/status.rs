@@ -20,6 +20,7 @@ use crate::process::{WaitOptions, signal::sig_num::SigNum};
 #[derive(Debug)]
 pub(crate) struct ProcessStatus {
     is_zombie: AtomicBool,
+    has_executed: AtomicBool,
     is_vfork_child: AtomicBool,
     exit_code: AtomicU32,
     stop_status: StopStatus,
@@ -29,6 +30,7 @@ impl Default for ProcessStatus {
     fn default() -> Self {
         Self {
             is_zombie: AtomicBool::new(false),
+            has_executed: AtomicBool::new(false),
             is_vfork_child: AtomicBool::new(false),
             exit_code: AtomicU32::new(0),
             stop_status: StopStatus::new(),
@@ -37,6 +39,15 @@ impl Default for ProcessStatus {
 }
 
 impl ProcessStatus {
+    // Both operations are serialized with setpgid by the PID table lock.
+    pub(super) fn has_executed(&self) -> bool {
+        self.has_executed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn mark_exec_committed(&self) {
+        self.has_executed.store(true, Ordering::Relaxed);
+    }
+
     /// Returns whether the process is a zombie process.
     pub(crate) fn is_zombie(&self) -> bool {
         // Use the `Acquire` memory order to make the exit code visible.

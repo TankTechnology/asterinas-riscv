@@ -42,6 +42,12 @@ pub(super) fn sys_waitid(
     let wait_status = do_wait(process_filter, wait_options, ctx)?;
 
     let Some(wait_status) = wait_status else {
+        // WNOHANG found a matching child without a reportable event.
+        // Clear siginfo but leave the optional resource usage buffer alone.
+        if infoq_addr != 0 {
+            ctx.user_space()
+                .write_val(infoq_addr as Vaddr, &siginfo_t::default())?;
+        }
         return Ok(SyscallReturn::Return(0));
     };
 

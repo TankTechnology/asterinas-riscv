@@ -556,7 +556,9 @@ impl Process {
             // There is no need to check if the session is the same in this case.
             None
         } else if self.pid == process.parent().pid() {
-            // FIXME: If the child process has called `execve`, we should fail with `EACCESS`.
+            if process.status().has_executed() {
+                return Err(errno!(EACCES, "the child has already executed a new image"));
+            }
 
             // Immediately release the `self.process_group` lock to avoid deadlocks. Race
             // conditions don't matter because this is used for comparison purposes only.

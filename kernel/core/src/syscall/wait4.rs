@@ -33,7 +33,7 @@ pub(super) fn sys_wait4(
         ));
     }
 
-    let wait_status = do_wait(process_filter, wait_options, ctx)?;
+    let wait_status = do_wait(process_filter, wait_options | WaitOptions::WEXITED, ctx)?;
     let Some(wait_status) = wait_status else {
         return Ok(SyscallReturn::Return(0 as _));
     };
