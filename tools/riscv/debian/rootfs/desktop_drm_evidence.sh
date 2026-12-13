@@ -107,7 +107,25 @@ report_predicate() {
 run_gbm_probe() {
     [[ -x /usr/lib/asterinas/drm-gbm-probe ]] || return 0
     tr ' ' '\n' </proc/cmdline 2>/dev/null | grep -qx 'asterinas.egl_probe=1' || return 0
-    /usr/lib/asterinas/drm-gbm-probe 1280 800 >>"$CONSOLE" 2>&1 || true
+    timeout -k 2 20 /usr/lib/asterinas/drm-gbm-probe 1280 800 >>"$CONSOLE" 2>&1 || true
+
+    # Trace only the probe's dynamic loader. Keep the X server unchanged and
+    # limit serial output even if the driver search visits many directories.
+    tr ' ' '\n' </proc/cmdline 2>/dev/null | grep -qx 'asterinas.loader_trace=1' || return 0
+    {
+        printf '%s\n' 'GBM_LDTRACE begin'
+        timeout -k 2 20 env LD_DEBUG=libs /usr/lib/asterinas/drm-gbm-probe 1280 800 2>&1 |
+            awk '
+                /cannot open|undefined symbol|not found|No such/ {
+                    if (++errors <= 25) print "GBM_LDTRACE error", substr($0, 1, 512)
+                    next
+                }
+                /_dri[.]so|dri_gbm|libgallium|libgbm|libEGL|virgl|virtio/ {
+                    if (++libs <= 100) print "GBM_LDTRACE lib", substr($0, 1, 512)
+                }
+            ' || true
+        printf '%s\n' 'GBM_LDTRACE end'
+    } >>"$CONSOLE" 2>&1 || true
 }
 
 # Whether the GPU drew anything, as distinct from which Gallium driver Mesa
