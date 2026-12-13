@@ -33,8 +33,15 @@ pub(super) fn sys_fadvise64(
     );
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let _file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
 
+    file.check_not_path_only()?;
+    if file.path().inode().type_() == crate::fs::file::InodeType::NamedPipe {
+        return Err(errno!(ESPIPE, "cannot advise a pipe"));
+    }
+    if (len as isize) < 0 {
+        return Err(errno!(EINVAL, "negative advice length"));
+    }
     match behavior {
         FadviseBehavior::Normal => {
             debug!("POSIX_FADV_NORMAL is ignored");
@@ -49,7 +56,7 @@ pub(super) fn sys_fadvise64(
             debug!("POSIX_FADV_WILLNEED is ignored");
         }
         FadviseBehavior::Dontneed => {
-            debug!("POSIX_FADV_DONTNEED is ignored");
+            file.path().inode().advise_dontneed(offset, len)?;
         }
         FadviseBehavior::Noreuse => {
             debug!("POSIX_FADV_NOREUSE is ignored");

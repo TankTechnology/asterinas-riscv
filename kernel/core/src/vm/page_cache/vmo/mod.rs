@@ -255,7 +255,6 @@ impl VmoMapMode {
                 }
             }
             PageState::UpToDate | PageState::Dirty => (),
-            PageState::Evicted if !self.is_shared() => (),
             state @ (PageState::Uninit | PageState::Evicted) => {
                 // We shouldn't reach this point if the page is not initialized. `CommitMode::Read`
                 // should have been specified earlier to either read the page from the backend
@@ -287,7 +286,6 @@ impl VmoMapMode {
             }
             PageState::UpToDate => Ok(Self::SharedRead),
             PageState::Dirty => Ok(Self::SharedWrite),
-            PageState::Evicted if !self.is_shared() => Ok(Self::Private),
             PageState::Uninit | PageState::Evicted => {
                 Err(VmoCommitError::NeedIo { index: page_idx })
             }
@@ -296,10 +294,6 @@ impl VmoMapMode {
 
     fn is_write(self) -> bool {
         matches!(self, Self::SharedWrite)
-    }
-
-    fn is_shared(self) -> bool {
-        matches!(self, Self::SharedRead | Self::SharedWrite)
     }
 }
 
@@ -1201,6 +1195,12 @@ impl<'a> BackedVmo<'a> {
     /// Only pages in the `UpToDate` state are removed. Dirty and uninitialized
     /// pages are left in place.
     pub(super) fn evict_up_to_date_pages(&self, range: &Range<usize>) -> Result<()> {
+        self.remove_clean_pages(range, false)
+    }
+
+    /// Advisory reclaim may skip locked frames. Direct I/O invalidation must
+    /// revoke even locked file pages so a later access sees the new bytes.
+    pub(super) fn remove_clean_pages(&self, range: &Range<usize>, advisory: bool) -> Result<()> {
         if range.start >= self.size() {
             return Ok(());
         }
@@ -1222,7 +1222,10 @@ impl<'a> BackedVmo<'a> {
             .into_iter()
             .filter_map(|(idx, page)| {
                 let locked_page = page.lock();
-                if !locked_page.state().is_up_to_date() {
+                if !locked_page.state().is_up_to_date()
+                    || (advisory
+                        && locked_rmap.is_page_locked(idx * PAGE_SIZE, locked_page.paddr()))
+                {
                     return None;
                 }
                 locked_page.set_evicted();
@@ -1233,7 +1236,11 @@ impl<'a> BackedVmo<'a> {
             return Ok(());
         }
 
-        locked_rmap.unmap(page_idx_range.start * PAGE_SIZE..page_idx_range.end * PAGE_SIZE);
+        let evicted = locked_up_to_date_pages
+            .iter()
+            .map(|(idx, page)| (idx * PAGE_SIZE, page.paddr()))
+            .collect::<Vec<_>>();
+        locked_rmap.unmap_evicted_pages(&evicted);
 
         // As long as the pages are locked and their state is `Evicted`, no one can read from them.
         // Therefore, we can release the reverse-mapping lock now.

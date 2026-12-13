@@ -451,6 +451,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Sets the inode's metadata-change time.
     fn set_ctime(&self, self_dentry: &Dentry, time: Duration);
 
+    /// Hints that cached file data is no longer needed. A length of zero
+    /// extends to EOF. Filesystems can ignore this optional request.
+    fn advise_dontneed(&self, _offset: usize, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns the inode's page cache, if it has one.
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         None

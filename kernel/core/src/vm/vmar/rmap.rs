@@ -5,7 +5,7 @@ use core::ops::Range;
 
 use keyable_arc::KeyableWeak;
 use ostd::{
-    mm::{PAGE_SIZE, PageFlags, Vaddr, tlb::TlbFlushOp},
+    mm::{HasPaddr, PAGE_SIZE, Paddr, PageFlags, Vaddr, tlb::TlbFlushOp, vm_space::VmQueriedItem},
     task::disable_preempt,
 };
 
@@ -27,6 +27,10 @@ pub(crate) struct RmapEntry {
     pub offset: usize,
     /// The mapping size.
     pub size: usize,
+    /// Whether mapped RAM in this range must remain resident.
+    pub locked: bool,
+    /// Private COW pages do not need freezing for file writeback.
+    pub shared: bool,
 }
 
 impl Rmap {
@@ -67,6 +71,80 @@ impl Rmap {
         if entries.is_empty() {
             map_entry.remove();
         }
+    }
+
+    /// Returns whether a locked mapping currently maps this cache frame.
+    ///
+    /// The caller holds both the reverse-mapping mutex and the cache page lock.
+    /// The order is rmap -> cache page -> page table, never rmap -> VMAR.
+    /// Faults use try-lock/pending-I/O retries when holding the page table lock.
+    /// Comparing the frame avoids pinning a file page for a private COW copy.
+    pub(crate) fn is_page_locked(&self, offset: usize, paddr: Paddr) -> bool {
+        for (vmar, entries) in &self.entries {
+            let Some(vmar) = vmar.upgrade() else {
+                continue;
+            };
+            for entry in entries {
+                if !entry.locked || offset < entry.offset || offset - entry.offset >= entry.size {
+                    continue;
+                }
+                let addr = entry.vaddr + (offset - entry.offset);
+                let guard = disable_preempt();
+                let mut cursor = vmar
+                    .vm_space()
+                    .cursor(&guard, &(addr..addr + PAGE_SIZE))
+                    .unwrap();
+                if matches!(cursor.query().unwrap().1,
+                    Some(VmQueriedItem::MappedRam { frame, .. }) if frame.paddr() == paddr)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Unmaps only the selected cache frames, preserving private COW copies.
+    ///
+    /// `pages` contains sorted byte offsets and physical addresses. Each VMAR
+    /// range dispatches one TLB batch; no frame is released before it completes.
+    pub(crate) fn unmap_evicted_pages(&mut self, pages: &[(usize, Paddr)]) {
+        if pages.is_empty() {
+            return;
+        }
+        self.entries.retain(|vmar, entries| {
+            let Some(vmar) = vmar.upgrade() else {
+                return false;
+            };
+            let mut rss_delta = RssDelta::new(&vmar);
+            for entry in entries {
+                let start = pages.partition_point(|(offset, _)| *offset < entry.offset);
+                let end = pages.partition_point(|(offset, _)| *offset < entry.offset + entry.size);
+                let pages = &pages[start..end];
+                let (Some(first), Some(last)) = (pages.first(), pages.last()) else {
+                    continue;
+                };
+                let addr_range = (entry.vaddr + (first.0 - entry.offset))
+                    ..(entry.vaddr + (last.0 - entry.offset) + PAGE_SIZE);
+                let guard = disable_preempt();
+                let mut cursor = vmar.vm_space().cursor_mut(&guard, &addr_range).unwrap();
+                let mut unmapped = 0;
+                for &(offset, paddr) in pages {
+                    cursor.jump(entry.vaddr + (offset - entry.offset)).unwrap();
+                    if matches!(cursor.query().unwrap().1,
+                        Some(VmQueriedItem::MappedRam { frame, .. }) if frame.paddr() == paddr)
+                    {
+                        unmapped += cursor.unmap(PAGE_SIZE);
+                    }
+                }
+                if unmapped != 0 {
+                    rss_delta.add(RssType::File, -(unmapped as isize));
+                    cursor.flusher().dispatch_tlb_flush();
+                    cursor.flusher().sync_tlb_flush();
+                }
+            }
+            true
+        });
     }
 
     /// Iterates over all reverse mappings and unmaps the given offset range.
@@ -128,6 +206,9 @@ impl Rmap {
             };
 
             for entry in entries {
+                if !entry.shared {
+                    continue;
+                }
                 let vmo_range =
                     entry.offset.max(offset.start)..(entry.offset + entry.size).min(offset.end);
                 if vmo_range.is_empty() {

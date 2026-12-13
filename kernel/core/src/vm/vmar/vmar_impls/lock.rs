@@ -57,18 +57,22 @@ impl Vmar {
     pub(crate) fn populate_locked_range(&self, range: Range<Vaddr>) -> Result<()> {
         use crate::vm::{perms::VmPerms, vmar::PageFaultInfo};
         for address in range.step_by(PAGE_SIZE) {
-            let perms = {
+            let (perms, shared) = {
                 let query = self.query(address..address + PAGE_SIZE);
                 let mapping = query.iter().next().ok_or_else(|| errno!(ENOMEM))?;
                 if !mapping.is_eagerly_locked() || mapping.is_device() {
                     continue;
                 }
-                mapping.perms()
+                (mapping.perms(), mapping.is_shared())
             };
-            let Some(required) = [VmPerms::WRITE, VmPerms::READ, VmPerms::EXEC]
-                .into_iter()
-                .find(|mode| perms.contains(*mode))
-            else {
+            // A read fault pins shared file data without marking a clean
+            // page dirty. Private writable mappings still need an early COW.
+            let access_order = if shared {
+                [VmPerms::READ, VmPerms::WRITE, VmPerms::EXEC]
+            } else {
+                [VmPerms::WRITE, VmPerms::READ, VmPerms::EXEC]
+            };
+            let Some(required) = access_order.into_iter().find(|mode| perms.contains(*mode)) else {
                 // Linux keeps the new lock policy even if population fails.
                 return Err(errno!(
                     ENOMEM,

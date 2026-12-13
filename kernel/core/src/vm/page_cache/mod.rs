@@ -355,6 +355,26 @@ impl PageCache {
         vmo.evict_up_to_date_pages(&range)
     }
 
+    /// Reclaims whole clean pages while the inode excludes resize and direct I/O.
+    pub(crate) fn advise_dontneed(&self, offset: usize, len: usize) -> Result<()> {
+        let Some(vmo) = self.0.as_backed_vmo() else {
+            return Ok(());
+        };
+        let Some(start) = offset.checked_next_multiple_of(PAGE_SIZE) else {
+            return Ok(());
+        };
+        let end = if len == 0 {
+            self.size()
+        } else {
+            offset.saturating_add(len).min(self.size())
+        };
+        let end = end - end % PAGE_SIZE;
+        if start >= end {
+            return Ok(());
+        }
+        vmo.remove_clean_pages(&(start..end), true)
+    }
+
     /// Decommits pages in the specified range without writing dirty pages back.
     ///
     /// This is used when the backing store has been replaced by a stronger

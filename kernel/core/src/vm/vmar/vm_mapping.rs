@@ -265,19 +265,11 @@ impl VmMapping {
         }
     }
 
-    /// Returns a reference to the VMO for reverse mappings.
-    ///
-    /// This method will return `Some(_)` if this mapping is shared and
-    /// VMO-backed.
-    //
-    // FIXME: According to Linux behavior, private mappings and COWed pages
-    // are also affected by file operations (e.g., truncation). So reverse
-    // mappings should also include them. We don't do this for now, as the
-    // man pages say that private mappings have unspecified behavior if the
-    // file content changes later on.
+    /// Private mappings also reference cache frames until their first write.
+    /// Track both kinds so an invalidation can remove stale file pages.
     pub(super) fn vmo_for_rmap(&self) -> Option<&Arc<Vmo>> {
         match &self.mapped_mem {
-            MappedMemory::Vmo(vmo) if self.map_mode.is_shared() => Some(vmo.vmo()),
+            MappedMemory::Vmo(vmo) => Some(vmo.vmo()),
             _ => None,
         }
     }

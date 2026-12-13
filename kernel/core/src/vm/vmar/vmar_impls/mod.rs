@@ -310,6 +310,8 @@ impl VmarInner {
                     vaddr: vm_mapping.map_to_addr(),
                     offset: vm_mapping.vmo().unwrap().offset(),
                     size: vm_mapping.map_size(),
+                    locked: vm_mapping.is_locked(),
+                    shared: vm_mapping.is_shared(),
                 },
             );
         }
@@ -362,6 +364,8 @@ impl VmarInner {
                     vaddr: vm_mapping.map_to_addr(),
                     offset: vm_mapping.vmo().unwrap().offset(),
                     size: vm_mapping.map_size(),
+                    locked: vm_mapping.is_locked(),
+                    shared: vm_mapping.is_shared(),
                 },
             );
         }

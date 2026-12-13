@@ -213,6 +213,14 @@ impl Inode {
         self.pipe.as_ref()
     }
 
+    pub(super) fn advise_dontneed(&self, offset: usize, len: usize) -> Result<()> {
+        let inner = self.inner.write();
+        if let Some(cache) = inner.payload.page_cache() {
+            cache.advise_dontneed(offset, len)?;
+        }
+        Ok(())
+    }
+
     /// Returns a clone of the data page cache for this inode if it has one.
     pub(super) fn page_cache(&self) -> Option<Arc<Vmo>> {
         self.inner.read().page_cache_clone()
