@@ -13,11 +13,14 @@ import tempfile
 import time
 
 CUTS = {
+    "nested": ("nested", "/new/sub/payload"),
+    "retry": ("nested", "/new/sub/payload"),
     "file": ("file_fsync", "/asterinas_durability_cut.tmp"),
     "directory": ("directory_fsync", "/asterinas_durability_cut"),
     "after_sync": ("after_sync", "/asterinas_after_sync_cut/payload"),
 }
 ERRORS = {
+    "retry": "EXT2_RETRY",
     "flush": "EXT2_FLUSH",
     "msync": "EXT2_MSYNC",
     "exfat-fsync": "EXFAT_FSYNC",
@@ -104,7 +107,7 @@ def main():
     results = []
     manifest = {k: hashlib.sha256(getattr(args, k).read_bytes()).hexdigest()
                 for k in ("kernel", "initrd")}
-    for case in [*CUTS, *ERRORS, "exfat-alias", "exfat-clean"]:
+    for case in [*(CUTS | ERRORS), "unlinked", "exfat-alias", "exfat-clean"]:
         with tempfile.TemporaryDirectory(dir=args.out) as folder:
             root = Path(folder)
             disk = root / "disk.img"

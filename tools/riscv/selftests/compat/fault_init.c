@@ -46,6 +46,42 @@ static void after_sync_cut(void)
 		pause();
 }
 
+static int create_payload(const char *path)
+{
+	const char data[] = "asterinas-durability-cut-v1\n";
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	require(fd >= 0 && write(fd, data, sizeof(data) - 1) == sizeof(data) - 1,
+		"write new payload");
+	return fd;
+}
+
+static void nested_cut(int retry)
+{
+	require(mkdir("/ext2/new", 0700) == 0, "first directory");
+	require(mkdir("/ext2/new/sub", 0700) == 0, "second directory");
+	int fd = create_payload("/ext2/new/sub/payload");
+	if (retry) {
+		require(fsync(fd) == -1 && errno == EIO, "expected flush failure");
+		puts("ASTERINAS_EXT2_RETRY_EIO_OK errno=5");
+	}
+	require(fsync(fd) == 0 && close(fd) == 0, "sync nested file");
+	puts("ASTERINAS_EXT2_CUT_READY stage=nested");
+	fflush(stdout);
+	for (;;)
+		pause();
+}
+
+static void check_unlinked(void)
+{
+	const char *path = "/ext2/unlinked";
+	int fd = create_payload(path);
+	require(unlink(path) == 0 && fsync(fd) == 0, "sync after unlink");
+	require(close(fd) == 0, "close unlinked file");
+	sync();
+	struct stat st;
+	require(stat(path, &st) == -1 && errno == ENOENT, "file reappeared");
+}
+
 static void check_aliases(void)
 {
 	const char *lower = "/exfat/alias.txt";
@@ -87,10 +123,16 @@ int main(void)
 	fflush(stdout);
 	if (!strcmp(arg, "after_sync"))
 		after_sync_cut();
+	if (!strcmp(arg, "nested") || !strcmp(arg, "retry"))
+		nested_cut(!strcmp(arg, "retry"));
 
 	pid_t child = fork();
 	require(child >= 0, "fork");
 	if (child == 0) {
+		if (!strcmp(arg, "unlinked")) {
+			check_unlinked();
+			_exit(0);
+		}
 		if (!strcmp(arg, "exfat-alias")) {
 			check_aliases();
 			_exit(0);
