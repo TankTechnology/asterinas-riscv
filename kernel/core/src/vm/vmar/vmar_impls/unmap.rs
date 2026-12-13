@@ -76,6 +76,9 @@ impl Vmar {
 
         let mut last_mapping_end = range.start;
         for vm_mapping in inner.vm_mappings.find(&range) {
+            if vm_mapping.is_locked() {
+                return Err(errno!(EINVAL, "locked mappings cannot be discarded"));
+            }
             if !vm_mapping.can_expand() {
                 return Err(errno!(EINVAL, "device mappings cannot be discarded"));
             }

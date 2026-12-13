@@ -80,6 +80,16 @@ pub(super) fn do_new_link(request_segment: &LinkSegment) -> Result<Vec<RtnlSegme
         .find(|iface| iface.index() == body.index)
         .ok_or_else(|| errno!(ENODEV, "no link found"))?;
 
+    const NLM_F_EXCL: u16 = 0x200;
+    if request_segment.header().type_ == CSegmentType::NEWLINK as u16
+        && request_segment.header().flags & NLM_F_EXCL != 0
+    {
+        return Err(errno!(EEXIST, "the interface already exists"));
+    }
+    if body.flags == 0 && body.change == 0 {
+        return Ok(Vec::new());
+    }
+
     let requested_flags = InterfaceFlags::from_bits_truncate(body.flags);
     let change = InterfaceFlags::from_bits_truncate(body.change);
     let new_flags = updated_link_flags(iface.flags(), requested_flags, change);

@@ -44,14 +44,21 @@ pub(super) fn sys_mincore(
         let chunk_pages = min(residency.len(), page_count - processed_pages);
         let chunk_start = addr + processed_pages * PAGE_SIZE;
         let chunk_end = chunk_start + chunk_pages * PAGE_SIZE;
-        {
+        let mapped = {
             let query_guard = vmar.query(chunk_start..chunk_end);
-            query_guard.fill_page_residency(&mut residency[..chunk_pages], fsuid)?;
-        }
+            query_guard.fill_page_residency(&mut residency[..chunk_pages], fsuid)?
+        };
 
-        let mut reader = VmReader::from(&residency[..chunk_pages]);
+        let mut reader = VmReader::from(&residency[..mapped]);
         vec_writer.write_fallible(&mut reader)?;
-        processed_pages += chunk_pages;
+        // Linux copies the mapped prefix before reporting a hole.
+        if mapped < chunk_pages {
+            return Err(errno!(
+                ENOMEM,
+                "the range contains pages that are not mapped"
+            ));
+        }
+        processed_pages += mapped;
     }
 
     Ok(SyscallReturn::Return(0))

@@ -431,7 +431,7 @@ pub enum SwitchCause {
     Runnable,
 }
 
-static ACCOUNT_SWITCH: spin::Once<fn(&Task, SwitchCause)> = spin::Once::new();
+static ACCOUNT_SWITCH: Once<fn(&Task, SwitchCause)> = Once::new();
 
 /// Registers an observer of actual switch-outs for per-task resource accounting.
 /// The observer must not block. An exiting task has already finalized its usage.

@@ -48,11 +48,12 @@ impl VmarQueryGuard<'_> {
 
         last_mapping_end >= self.range.end
     }
+
     /// Writes one `mincore(2)` residency byte for every page in the query range.
     ///
     /// The query range must be page-aligned and match the output slice exactly.
-    /// An unmapped page causes `ENOMEM`. No page is faulted in by this method.
-    pub(crate) fn fill_page_residency(&self, residency: &mut [u8], fsuid: Uid) -> Result<()> {
+    /// Returns the mapped prefix length in pages without faulting in any pages.
+    pub(crate) fn fill_page_residency(&self, residency: &mut [u8], fsuid: Uid) -> Result<usize> {
         debug_assert!(self.range.start.is_multiple_of(PAGE_SIZE));
         debug_assert!(self.range.end.is_multiple_of(PAGE_SIZE));
         debug_assert_eq!(self.range.len() / PAGE_SIZE, residency.len());
@@ -62,10 +63,7 @@ impl VmarQueryGuard<'_> {
 
         for mapping in self.iter() {
             if next_page_addr < mapping.map_to_addr() {
-                return Err(errno!(
-                    ENOMEM,
-                    "the range contains pages that are not mapped"
-                ));
+                break;
             }
 
             let mapping_end = mapping.map_end().min(self.range.end);
@@ -82,14 +80,7 @@ impl VmarQueryGuard<'_> {
             }
         }
 
-        if next_page_addr < self.range.end {
-            return Err(errno!(
-                ENOMEM,
-                "the range contains pages that are not mapped"
-            ));
-        }
-
-        Ok(())
+        Ok(output_idx)
     }
 
     fn vmar_is_page_present(&self, page_addr: Vaddr) -> Result<bool> {

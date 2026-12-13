@@ -36,11 +36,29 @@ impl NetlinkRouteKernelSocket {
         request: &RtnlSegment,
         dst_port: PortNum,
         strict_check: bool,
+        opener_net_admin: bool,
     ) {
         debug!("netlink route request: {:?}", request);
 
         let request_header = request.header();
 
+        // A route mutation needs authority at socket creation and at send time.
+        if matches!(
+            request,
+            RtnlSegment::SetLink(_)
+                | RtnlSegment::NewLink(_)
+                | RtnlSegment::NewAddr(_)
+                | RtnlSegment::NewRoute(_)
+        ) && (!opener_net_admin
+            || crate::net::socket::util::options::check_current_privileged().is_err())
+        {
+            let error = errno!(EPERM, "route changes require CAP_NET_ADMIN");
+            self.report_error(
+                ErrorSegment::new_from_request(request_header, Some(error)),
+                dst_port,
+            );
+            return;
+        }
         let response_segments = match request {
             RtnlSegment::NewLink(request_segment) => link::do_new_link(request_segment),
             RtnlSegment::SetLink(request_segment) => link::do_set_link(request_segment),
@@ -60,16 +78,16 @@ impl NetlinkRouteKernelSocket {
         };
 
         let mut response_segments = match response_segments {
-            Ok(segments) => {
-                // A successful request that produces no response segments
-                // (e.g. RTM_SETLINK or RTM_NEWADDR) is acknowledged with an
-                // empty NLMSG_ERROR when the ACK flag is set, as Linux does.
+            Ok(mut segments) => {
+                // A dump ends with NLMSG_DONE. Single requests can need both data and an ACK.
                 let ack_requested = SegHdrCommonFlags::from_bits_truncate(request_header.flags)
                     .contains(SegHdrCommonFlags::ACK);
-                if segments.is_empty() && ack_requested {
-                    let ack_segment = ErrorSegment::new_from_request(request_header, None);
-                    self.report_error(ack_segment, dst_port);
-                    return;
+                if ack_requested && !matches!(segments.last(), Some(RtnlSegment::Done(_))) {
+                    let ack = ErrorSegment::new_from_request(request_header, None);
+                    segments.push(RtnlSegment::Error(ack));
+                }
+                for segment in &mut segments {
+                    segment.header_mut().pid = dst_port;
                 }
                 segments
             }
@@ -112,7 +130,8 @@ impl NetlinkRouteKernelSocket {
     // but some errors should be reported using `DoneSegment` with a negative errno.
     // For example, Linux reports validation failures in strict dump requests this way.
     // Adjust this API and its callers to support both response types.
-    pub(super) fn report_error(&self, err_segment: ErrorSegment, dst_port: PortNum) {
+    pub(super) fn report_error(&self, mut err_segment: ErrorSegment, dst_port: PortNum) {
+        err_segment.header_mut().pid = dst_port;
         let response = RtnlMessage::new(vec![RtnlSegment::Error(err_segment)]);
 
         debug!("netlink route error: {:?}", response);

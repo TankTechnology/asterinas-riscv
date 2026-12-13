@@ -10,6 +10,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NetlinkOptionSet {
+    // Binding can be deferred until after a change of credentials.
+    pub(super) opener_net_admin: bool,
     pktinfo: bool,
     no_enobufs: bool,
     listen_all_nsid: bool,
@@ -19,8 +21,9 @@ pub(crate) struct NetlinkOptionSet {
 }
 
 impl NetlinkOptionSet {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
+            opener_net_admin: crate::net::socket::util::options::check_current_privileged().is_ok(),
             pktinfo: false,
             no_enobufs: false,
             listen_all_nsid: false,

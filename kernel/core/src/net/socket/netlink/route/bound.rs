@@ -5,11 +5,8 @@ use crate::{
     events::IoEvents,
     net::socket::{
         netlink::{
-            NetlinkSocketAddr,
-            common::BoundNetlink,
-            message::{ContinueRead, ProtocolSegment},
-            options::NetlinkOptionSet,
-            route::kernel::get_netlink_route_kernel,
+            NetlinkSocketAddr, common::BoundNetlink, message::{ContinueRead, ProtocolSegment},
+            options::NetlinkOptionSet, route::kernel::get_netlink_route_kernel,
         },
         util::{RecvFlags, RecvOutput, SendFlags, datagram_common},
     },
@@ -66,12 +63,11 @@ impl datagram_common::Bound for BoundNetlinkRoute {
         let strict_check = options.strict_check();
 
         loop {
-            let mut segment = match RtnlSegment::read_from(reader, strict_check) {
+            let segment = match RtnlSegment::read_from(reader, strict_check) {
                 Ok(ContinueRead::Parsed(seg)) => seg,
                 // There is at least a valid segment header, so we can create an error segment to
                 // report any errors found while parsing the segment body or attributes.
-                Ok(ContinueRead::SkippedInvalid(mut err_segment)) => {
-                    err_segment.set_reply_pid(local_port);
+                Ok(ContinueRead::SkippedInvalid(err_segment)) => {
                     rtnl_kernel.report_error(err_segment, local_port);
                     continue;
                 }
@@ -85,15 +81,13 @@ impl datagram_common::Bound for BoundNetlinkRoute {
                 Err(_) => break,
             };
 
-            // The header's PID should be the sender's port ID.
-            // However, the sender can also leave it unspecified.
-            // In such cases, we will manually set the PID to the sender's port ID.
-            let header = segment.header_mut();
-            if header.pid == 0 {
-                header.pid = local_port;
-            }
-
-            rtnl_kernel.handle_request(&segment, local_port, strict_check);
+            // The original header must be echoed unchanged inside NLMSG_ERROR.
+            rtnl_kernel.handle_request(
+                &segment,
+                local_port,
+                strict_check,
+                options.opener_net_admin,
+            );
         }
 
         Ok(sum_lens)
