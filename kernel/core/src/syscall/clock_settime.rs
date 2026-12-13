@@ -25,7 +25,7 @@ pub(super) fn sys_clock_settime(
 
     let timespec = ctx.user_space().read_val::<timespec_t>(timespec_addr)?;
     let target = Duration::try_from(timespec)?;
-    RealTimeClock::set_time(target);
+    RealTimeClock::set_time(target)?;
 
     Ok(SyscallReturn::Return(0))
 }

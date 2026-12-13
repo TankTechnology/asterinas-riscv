@@ -40,15 +40,21 @@ pub(crate) fn apply_wall_clock_adjust(raw: Duration) -> Duration {
 
 impl RealTimeClock {
     /// Sets the wall clock (`CLOCK_REALTIME`) to `target` duration since the Unix epoch.
-    pub(crate) fn set_time(target: Duration) {
+    pub(crate) fn set_time(target: Duration) -> crate::prelude::Result<()> {
+        use crate::prelude::errno;
+        if target < read_monotonic_time() || target.as_nanos() > i64::MAX as u128 {
+            return Err(errno!(EINVAL, "wall clock outside the supported range"));
+        }
         let raw = read_system_time().since_epoch();
         let adjust = (target.as_nanos() as i128) - (raw.as_nanos() as i128);
-        let adjust_i64 = adjust.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let adjust_i64 =
+            i64::try_from(adjust).map_err(|_| errno!(EINVAL, "wall clock adjustment overflows"))?;
         WALL_CLOCK_ADJUST_NANOS.store(adjust_i64, Ordering::Release);
 
         update_coarse_clock();
         #[cfg(not(target_arch = "loongarch64"))]
         crate::vdso::on_wall_clock_change();
+        Ok(())
     }
     /// Gets the singleton of this clock.
     pub(crate) fn get() -> &'static Arc<RealTimeClock> {
@@ -98,6 +104,7 @@ impl TaiClock {
     }
 }
 
+// A TAI offset change must still expire pending TAI timers.
 impl Clock for TaiClock {
     fn read_time(&self) -> Duration {
         RealTimeClock::get()
@@ -223,6 +230,10 @@ impl Clock for JiffiesClock {
 }
 
 impl Clock for RealTimeClock {
+    fn uses_monotonic_for_relative_timeouts(&self) -> bool {
+        true
+    }
+
     fn read_time(&self) -> Duration {
         apply_wall_clock_adjust(read_system_time().since_epoch())
     }

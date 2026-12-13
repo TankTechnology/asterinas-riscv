@@ -111,7 +111,7 @@ fn adjust_timex(user_timex_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
         } else {
             now.saturating_sub(Duration::from_nanos(nanos.unsigned_abs()))
         };
-        RealTimeClock::set_time(target);
+        RealTimeClock::set_time(target)?;
     }
 
     fill_current_time(&mut timex);

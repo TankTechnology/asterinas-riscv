@@ -25,7 +25,7 @@ pub(super) fn sys_settimeofday(
     if tv_addr != 0 {
         let tv = user_space.read_val::<timeval_t>(tv_addr)?;
         let target = Duration::try_from(tv)?;
-        RealTimeClock::set_time(target);
+        RealTimeClock::set_time(target)?;
     }
 
     Ok(SyscallReturn::Return(0))

@@ -281,7 +281,7 @@ impl FileLike for TimerfdFile {
             clockid: self.clockid,
             ticks: self.ticks.load(Ordering::Relaxed),
             settime_flags: self.settime_flags.load(Ordering::Relaxed).bits(),
-            it_value: timer_guard.expired_time(),
+            it_value: timer_guard.remain(),
             it_interval: timer_guard.interval(),
         })
     }

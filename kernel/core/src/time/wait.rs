@@ -166,7 +166,10 @@ impl<'a> ManagedTimeout<'a> {
     pub(crate) fn freeze(&mut self) {
         self.timeout = match self.timeout {
             Timeout::When(instant) => Timeout::When(instant),
-            Timeout::After(duration) => Timeout::When(self.manager.clock().read_time() + duration),
+            Timeout::After(duration) => {
+                self.manager = self.manager.deadline_manager(true);
+                Timeout::When(self.manager.clock().read_time().saturating_add(duration))
+            }
         }
     }
 

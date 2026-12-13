@@ -9,4 +9,9 @@ pub(crate) mod timer;
 pub(crate) trait Clock: Send + Sync {
     /// Reads the current time of this clock.
     fn read_time(&self) -> Duration;
+
+    /// Whether relative deadlines need a separate monotonic time base.
+    fn uses_monotonic_for_relative_timeouts(&self) -> bool {
+        false
+    }
 }

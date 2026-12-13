@@ -34,6 +34,8 @@ pub(crate) struct Timer<F: ?Sized = dyn TimerFn> {
 
 #[derive(Default)]
 struct TimerInner {
+    // Distinguish equal numeric deadlines in different clock domains.
+    relative: bool,
     // A `None` denotes that the timer has been cancelled.
     expired_time: Option<Duration>,
     // A `Duration::ZERO` denotes that the timer won't repeat.
@@ -109,21 +111,21 @@ impl TimerGuard<'_> {
 
 impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
     fn set_timeout_impl(&mut self, timeout: Timeout, timer_weak: Weak<Timer>) {
+        let relative = matches!(timeout, Timeout::After(_));
+        let manager = self.timer.timer_manager.deadline_manager(relative);
         let expired_time = match timeout {
-            Timeout::After(timeout) => {
-                let now = self.timer.timer_manager.clock.read_time();
-                now + timeout
-            }
-            Timeout::When(timeout) => timeout,
+            Timeout::After(delay) => manager.clock.read_time().saturating_add(delay),
+            Timeout::When(deadline) => deadline,
         };
-
+        self.inner.relative = relative;
         self.inner.expired_time = Some(expired_time);
 
         let timer_callback = TimerCallback {
+            relative,
             expired_time,
             timer: timer_weak,
         };
-        self.timer.timer_manager.insert(timer_callback);
+        manager.insert(timer_callback);
     }
 }
 
@@ -155,7 +157,12 @@ impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
     /// If the timer has not been set, this method
     /// will return a [`Duration::ZERO`].
     pub(crate) fn remain(&self) -> Duration {
-        let now = self.timer.timer_manager.clock.read_time();
+        let now = self
+            .timer
+            .timer_manager
+            .deadline_manager(self.inner.relative)
+            .clock
+            .read_time();
         let expired_time = self.expired_time();
         expired_time.saturating_sub(now)
     }
@@ -211,6 +218,16 @@ impl TimerManager {
             use_deadlines,
             timer_callbacks: SpinLock::new(BinaryHeap::new()),
         })
+    }
+
+    /// Keep elapsed and wall deadlines in separate queues. Clock adjustments
+    /// can reverse their order, so changing only the deadline value is insufficient.
+    pub(crate) fn deadline_manager(self: &Arc<Self>, relative: bool) -> &Arc<Self> {
+        if relative && self.clock.uses_monotonic_for_relative_timeouts() {
+            crate::time::clocks::MonotonicClock::timer_manager()
+        } else {
+            self
+        }
     }
 
     /// Returns the clock associated with this timer manager.
@@ -283,6 +300,7 @@ impl TimerManager {
 
 /// A `TimerCallback` can be used to execute a timer callback function.
 struct TimerCallback {
+    relative: bool,
     expired_time: Duration,
     timer: Weak<Timer>,
 }
@@ -295,7 +313,9 @@ impl TimerCallback {
 
         let mut timer_guard = timer.lock();
 
-        if timer_guard.inner.expired_time != Some(self.expired_time) {
+        if timer_guard.inner.relative != self.relative
+            || timer_guard.inner.expired_time != Some(self.expired_time)
+        {
             // The callback is cancelled.
             return;
         }
