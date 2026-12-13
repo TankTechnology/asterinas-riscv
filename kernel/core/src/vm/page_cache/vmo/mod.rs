@@ -691,15 +691,24 @@ impl Vmo {
             return Ok(());
         }
 
-        let range = (current_idx * PAGE_SIZE + page_offset)..read_end;
         let mut page_batch = Vec::with_capacity(min(
             page_idx_range.end - current_idx,
             Self::PAGE_BATCH_CAPACITY,
         ));
 
         if let Some(backed_vmo) = self.as_backed_vmo() {
-            backed_vmo.read(&range, &mut page_offset, writer, readahead, &mut page_batch)
+            // Preserve the request start for stream detection even when the
+            // resident fast path has already copied the first few pages.
+            backed_vmo.read(
+                page_idx_range,
+                current_idx,
+                &mut page_offset,
+                writer,
+                readahead,
+                &mut page_batch,
+            )
         } else {
+            let range = (current_idx * PAGE_SIZE + page_offset)..read_end;
             self.read_anonymous_pages(&range, &mut page_offset, writer, &mut page_batch)
         }
     }
@@ -931,14 +940,14 @@ impl<'a> BackedVmo<'a> {
     /// Reads a byte range, advancing readahead at cache misses and markers.
     fn read(
         &self,
-        range: &Range<usize>,
+        page_idx_range: Range<usize>,
+        mut current_idx: usize,
         page_offset: &mut usize,
         writer: &mut VmWriter,
         readahead: Option<&Readahead>,
         page_batch: &mut Vec<(usize, CachePage)>,
     ) -> Result<()> {
-        let page_idx_range = get_page_idx_range(range);
-        let mut current_idx = page_idx_range.start;
+        debug_assert!(page_idx_range.contains(&current_idx));
 
         // Include the boundary page, but do not scan past it.
         // Reference: <https://elixir.bootlin.com/linux/v6.12.113/source/mm/filemap.c#L2354-L2359>.

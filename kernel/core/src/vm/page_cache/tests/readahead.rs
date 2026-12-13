@@ -161,6 +161,43 @@ fn buffered_readahead_starts_after_cached_prefix() {
     assert_eq!(backend.read_count(5), 0);
 }
 
+/// A partial read across multiple resident batches should start prefetching
+/// at the first miss only if the original request belongs to a sequential stream.
+#[ktest]
+fn buffered_readahead_preserves_stream_across_resident_batches() {
+    for start in [0, 8] {
+        let backend = MockPageCacheBackend::new(48);
+        let page_cache = base::new_backend_page_cache(&backend, 48);
+        let readahead = Readahead::default();
+        let missing = start + 17;
+        for index in start..missing {
+            page_cache
+                .write_bytes(index * PAGE_SIZE, &[index as u8; PAGE_SIZE])
+                .unwrap();
+        }
+        backend.set_persisted_page_bytes(missing, &[0xa5; PAGE_SIZE]);
+
+        let mut buf = vec![0; 17 * PAGE_SIZE];
+        let mut writer = VmWriter::from(&mut buf[..]).to_fallible();
+        page_cache
+            .read_buffered(start * PAGE_SIZE + 13, &mut writer, Some(&readahead))
+            .unwrap();
+
+        assert_eq!(writer.avail(), 0);
+        assert_eq!(buf[0], start as u8);
+        assert_eq!(buf[buf.len() - 14], (missing - 1) as u8);
+        assert_eq!(&buf[buf.len() - 13..], &[0xa5; 13]);
+        for index in start..missing {
+            assert_eq!(backend.read_count(index), 0);
+        }
+        assert_eq!(backend.read_count(missing), 1);
+        for index in missing + 1..missing + 4 {
+            assert_eq!(backend.read_count(index), usize::from(start == 0));
+        }
+        assert_eq!(backend.read_count(missing + 4), 0);
+    }
+}
+
 /// Readahead clamps to the VMO size and skips cached gaps without changing
 /// the backend indices of missing runs or marking resident pages.
 #[ktest]
