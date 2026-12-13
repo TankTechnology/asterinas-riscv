@@ -6,7 +6,10 @@ use core::fmt::Display;
 
 use super::{
     AccessMode, CreationFlags, FileCommon, FileLike, InodeType, MappableObject,
-    SettableStatusFlags, StatusFlags, SyncMode, file_table::FdFlags, flock::FlockItem,
+    SettableStatusFlags, StatusFlags, SyncMode,
+    file_table::FdFlags,
+    flock::FlockItem,
+    lease::{OpenKind, OpenPermit},
 };
 use crate::{
     events::IoEvents,
@@ -40,6 +43,7 @@ pub(crate) struct InodeHandle {
     /// Observer of the mounted filesystem's aggregated writeback errors.
     fs_wb_error_observer: Option<SpinLock<ErrorObserver>>,
     readahead: Readahead,
+    open_permit: Option<OpenPermit>,
     /// Path and common states of the handle.
     //
     // This field is placed last so that its `Path` keeps the corresponding filesystem alive
@@ -76,11 +80,40 @@ impl InodeHandle {
 
     pub(crate) fn new_unchecked_access(
         path: Path,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Self> {
+        let kind = if access_mode.is_writable() {
+            OpenKind::Write
+        } else {
+            OpenKind::Read
+        };
+        Self::open_with_kind(path, access_mode, status_flags, kind)
+    }
+
+    /// Called after the loader checks execute permission and mount flags.
+    pub(crate) fn open_executable(path: Path) -> Result<Self> {
+        Self::open_with_kind(
+            path,
+            AccessMode::O_RDONLY,
+            StatusFlags::empty(),
+            OpenKind::Execute,
+        )
+    }
+
+    pub(crate) fn open_permit(&self) -> Option<&OpenPermit> {
+        self.open_permit.as_ref()
+    }
+
+    fn open_with_kind(
+        path: Path,
         mut access_mode: AccessMode,
         status_flags: StatusFlags,
+        kind: OpenKind,
     ) -> Result<Self> {
         let inode = path.inode();
         let inode_type = inode.type_();
+        let mut open_permit = None;
         let open_file = if status_flags.contains(StatusFlags::O_PATH) {
             // The file is opened with `O_PATH`. We follow Linux to report `O_RDONLY` here (e.g.,
             // in `/proc/[pid]/fdinfo/[n]`).
@@ -97,6 +130,13 @@ impl InodeHandle {
         } else if inode.type_() == InodeType::Socket {
             return Err(errno!(ENXIO, "a socket cannot be opened as a file"));
         } else {
+            if inode_type.is_regular_file() {
+                open_permit = Some(OpenPermit::acquire(
+                    inode,
+                    kind,
+                    status_flags.contains(StatusFlags::O_NONBLOCK),
+                )?);
+            }
             inode
                 .open(path.dentry(), access_mode, status_flags)
                 .transpose()?
@@ -122,6 +162,7 @@ impl InodeHandle {
             inode_wb_error_observer: SpinLock::new(inode_wb_error_observer),
             fs_wb_error_observer,
             readahead: Readahead::default(),
+            open_permit,
             common: FileCommon::new(path, access_mode, status_flags),
         })
     }

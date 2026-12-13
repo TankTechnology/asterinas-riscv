@@ -23,6 +23,7 @@ use crate::{
         file::{
             CreationFlags, InodeHandle, InodeMode, InodeType, OpenArgs, Permission, StatusFlags,
             SyncMode,
+            lease::{OpenKind, OpenPermit},
         },
         pseudofs::NsInode,
         vfs::{
@@ -256,11 +257,25 @@ impl Path {
                 self.check_mount_writable()?;
             }
             if creation_flags.contains(CreationFlags::O_TRUNC) {
-                self.resize(0)?;
+                inode.check_permission(Permission::MAY_WRITE)?;
+                self.check_mount_writable()?;
             }
         }
 
         let handle = InodeHandle::new(self.clone(), open_args.access_mode, *status_flags)?;
+        if inode_type.is_regular_file() && creation_flags.contains(CreationFlags::O_TRUNC) {
+            // Check for conflicts before truncation, including O_RDONLY | O_TRUNC.
+            let _write = if open_args.access_mode.is_writable() {
+                None
+            } else {
+                Some(OpenPermit::acquire(
+                    self.inode(),
+                    OpenKind::Write,
+                    status_flags.contains(StatusFlags::O_NONBLOCK),
+                )?)
+            };
+            self.resize_unchecked_access(0)?;
+        }
         if inode_type.is_device()
             && open_args.access_mode.is_readable()
             && !creation_flags.contains(CreationFlags::O_NOCTTY)
@@ -1176,6 +1191,12 @@ impl Path {
     /// Resizes the file.
     pub(crate) fn resize(&self, size: usize) -> Result<()> {
         self.inode().check_permission(Permission::MAY_WRITE)?;
+        self.check_mount_writable()?;
+        let _permit = if self.inode().type_().is_regular_file() {
+            Some(OpenPermit::acquire(self.inode(), OpenKind::Write, false)?)
+        } else {
+            None
+        };
         self.resize_unchecked_access(size)
     }
 

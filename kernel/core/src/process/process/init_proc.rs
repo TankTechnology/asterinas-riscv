@@ -67,7 +67,7 @@ fn create_init_process(
     };
 
     let pid = allocate_posix_tid();
-    let vmar = VmarHandle::new(ProcessVm::new(program_to_load.elf_path().clone()));
+    let vmar = VmarHandle::new(ProcessVm::for_exec(program_to_load.elf_file()));
     let resource_limits = new_resource_limits_for_init();
     let oom_score_adj = 0;
     let sig_dispositions = Arc::new(Mutex::new(SigDispositions::default()));

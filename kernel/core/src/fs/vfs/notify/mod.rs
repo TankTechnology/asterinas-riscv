@@ -13,6 +13,7 @@ use crate::{
     prelude::*,
 };
 
+pub(crate) mod dnotify;
 pub(crate) mod fanotify;
 pub(crate) mod inotify;
 
@@ -24,6 +25,7 @@ use crate::fs::vfs::{inode::Inode, inode_ext::InodeExt};
 /// subscribers interested in filesystem events. When an event occurs, the publisher
 /// notifies all subscribers whose interesting events match the event.
 pub(crate) struct FsEventPublisher {
+    dnotify: spin::Once<Box<dnotify::DirectoryWatches>>,
     /// List of FS event subscribers.
     subscribers: RwLock<Vec<Arc<dyn FsEventSubscriber>>>,
     /// All interesting FS event types (aggregated from all subscribers).
@@ -49,9 +51,28 @@ impl Default for FsEventPublisher {
 impl FsEventPublisher {
     pub(crate) fn new() -> Self {
         Self {
+            dnotify: spin::Once::new(),
             subscribers: RwLock::new(Vec::new()),
             all_interesting_events: AtomicFsEvents::new(FsEvents::empty()),
             accepts_new_subscribers: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn add_directory_watch(
+        &self,
+        table: usize,
+        file: &Arc<dyn FileLike>,
+        fd: crate::fs::file::file_table::FileDesc,
+        mask: u32,
+    ) {
+        self.dnotify
+            .call_once(|| Box::new(dnotify::DirectoryWatches::new(file.path().fs())))
+            .add(table, file, fd, mask);
+    }
+
+    pub(crate) fn remove_directory_watch(&self, table: usize, file: &Arc<dyn FileLike>) {
+        if let Some(watches) = self.dnotify.get() {
+            watches.remove(table, file);
         }
     }
 
@@ -129,6 +150,9 @@ impl FsEventPublisher {
     }
 
     fn publish_event_with_cookie(&self, events: FsEvents, cookie: u32, name: Option<String>) {
+        if let Some(watches) = self.dnotify.get() {
+            watches.notify(events);
+        }
         let interesting = self.all_interesting_events.load(Ordering::Relaxed);
         if !interesting.intersects(events) {
             return;
@@ -502,6 +526,11 @@ pub(crate) fn on_move(
     };
 
     if let Some(publisher) = old_dir.fs_event_publisher() {
+        if Arc::ptr_eq(old_dir, new_dir)
+            && let Some(watches) = publisher.dnotify.get()
+        {
+            watches.notify(FsEvents::RENAME);
+        }
         publisher.publish_event_with_cookie(
             FsEvents::MOVED_FROM | dir_flag,
             cookie,

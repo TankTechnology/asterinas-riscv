@@ -192,6 +192,42 @@ impl FileOwner {
     pub(crate) fn set_async_fd(&self, fd: i32) {
         self.settings().fd.store(fd, Ordering::Relaxed);
     }
+
+    /// Installs the default process owner together with a new lease or directory watch.
+    /// The registration lock is acquired inside this mutex. Signal delivery releases
+    /// the registration lock before accessing the owner.
+    pub(crate) fn install_with_default_owner(
+        &self,
+        file: &dyn FileLike,
+        ctx: &Context,
+        update: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let sender = Sender {
+            uid: ctx.posix_thread.credentials().ruid(),
+            euid: ctx.posix_thread.credentials().euid(),
+        };
+        let mut owner = self.inner.lock();
+        update()?;
+        if owner.target.is_none() {
+            owner.kind = FileOwnerKind::Process;
+            owner.target = Some(Target::Process(Arc::downgrade(&ctx.process)));
+            owner.sender = sender;
+            if file.status_flags().contains(StatusFlags::O_ASYNC) {
+                owner.register(file, self.settings());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn notify_message(&self, fd: i32) {
+        let (target, sender) = {
+            let owner = self.inner.lock();
+            (owner.target.clone(), owner.sender)
+        };
+        if let Some(target) = target {
+            deliver(&target, sender, self.signal(), fd, AsyncIoReason::Message);
+        }
+    }
 }
 
 impl Owner {
@@ -243,6 +279,7 @@ impl Observer<IoEvents> for OwnerObserver {
 enum AsyncIoReason {
     Input = 1,
     Output = 2,
+    Message = 3,
     Error = 4,
     Priority = 5,
     Hangup = 6,
@@ -268,6 +305,7 @@ impl AsyncIoReason {
         match self {
             Self::Input => 0x41,
             Self::Output => 0x304,
+            Self::Message => 0x441,
             Self::Priority => 0x82,
             Self::Hangup => 0x18,
             Self::Error => 0x8,

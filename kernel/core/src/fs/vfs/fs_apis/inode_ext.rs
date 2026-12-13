@@ -3,7 +3,7 @@
 use alloc::boxed::ThinBox;
 
 use crate::fs::{
-    file::flock::FlockList,
+    file::{flock::FlockList, lease::LeaseContext},
     vfs::{inode::Inode, notify::FsEventPublisher, range_lock::RangeLockList},
 };
 
@@ -11,6 +11,7 @@ use crate::fs::{
 pub(crate) struct FsLockContext {
     range_lock_list: RangeLockList,
     flock_list: FlockList,
+    leases: LeaseContext,
 }
 
 impl FsLockContext {
@@ -18,7 +19,13 @@ impl FsLockContext {
         Self {
             range_lock_list: RangeLockList::new(),
             flock_list: FlockList::new(),
+            leases: LeaseContext::new(),
         }
+    }
+
+    /// Lease decisions and regular-file opens share one admission lock per inode.
+    pub(crate) fn leases(&self) -> &LeaseContext {
+        &self.leases
     }
 
     /// Returns a reference to the range lock list.

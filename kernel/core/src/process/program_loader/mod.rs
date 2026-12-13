@@ -9,7 +9,7 @@ use self::{
 };
 use crate::{
     fs::{
-        file::{AccessMode, FileLike, InodeHandle, InodeType, Permission, StatusFlags},
+        file::{FileLike, InodeHandle, InodeType, Permission},
         vfs::{
             inode::Inode,
             notify,
@@ -106,12 +106,7 @@ fn open_executable_file(path: Path) -> Result<Arc<dyn FileLike>> {
 
     check_executable_inode(path.inode().as_ref())?;
 
-    let file: Arc<dyn FileLike> = Arc::new(InodeHandle::new_unchecked_access(
-        path,
-        // Reference: <https://elixir.bootlin.com/linux/v7.0/source/fs/exec.c#L769>.
-        AccessMode::O_RDONLY,
-        StatusFlags::empty(),
-    )?);
+    let file: Arc<dyn FileLike> = Arc::new(InodeHandle::open_executable(path)?);
     notify::on_open(file.common());
 
     Ok(file)
@@ -195,7 +190,11 @@ impl ProgramToLoad {
         })
     }
 
-    /// Returns the `Path` of the ELF file that will be loaded.
+    /// Returns the opened ELF file whose execution permit belongs to the new address space.
+    pub(super) fn elf_file(&self) -> &Arc<dyn FileLike> {
+        &self.elf_file
+    }
+
     pub(super) fn elf_path(&self) -> &Path {
         self.elf_file.path()
     }

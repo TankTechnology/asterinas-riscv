@@ -12,6 +12,7 @@ pub(crate) mod flock;
 mod fs_config_file;
 mod inode_attr;
 mod inode_handle;
+pub(crate) mod lease;
 
 pub use file_attr::status_flags::{SettableStatusFlags, StatusFlags};
 pub(crate) use file_attr::{

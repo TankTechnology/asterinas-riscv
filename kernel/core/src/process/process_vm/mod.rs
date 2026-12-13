@@ -26,7 +26,7 @@ pub(crate) use self::{
     },
 };
 use crate::{
-    fs::vfs::path::Path,
+    fs::{file::FileLike, vfs::path::Path},
     prelude::*,
     vm::vmar::{Vmar, VmarHandle},
 };
@@ -77,12 +77,20 @@ pub(crate) struct ProcessVm {
     data_range: SpinLock<Range<Vaddr>>,
     /// The path of the executable file.
     executable_path: Path,
+    // Keep writes excluded even if userspace unmaps all executable segments.
+    executable_file: Option<Arc<dyn FileLike>>,
     /// The base address for vDSO segment
     #[cfg(not(target_arch = "loongarch64"))]
     vdso_base: AtomicUsize,
 }
 
 impl ProcessVm {
+    pub(crate) fn for_exec(file: &Arc<dyn FileLike>) -> Self {
+        let mut vm = Self::new(file.path().clone());
+        vm.executable_file = Some(file.clone());
+        vm
+    }
+
     /// Creates a new `ProcessVm` without mapping anything.
     pub(crate) fn new(executable_path: Path) -> Self {
         Self {
@@ -91,6 +99,7 @@ impl ProcessVm {
             code_range: SpinLock::new(0..0),
             data_range: SpinLock::new(0..0),
             executable_path,
+            executable_file: None,
             #[cfg(not(target_arch = "loongarch64"))]
             vdso_base: AtomicUsize::new(0),
         }
@@ -104,6 +113,7 @@ impl ProcessVm {
             code_range: SpinLock::new(process_vm.code_range.lock().clone()),
             data_range: SpinLock::new(process_vm.data_range.lock().clone()),
             executable_path: process_vm.executable_path.clone(),
+            executable_file: process_vm.executable_file.clone(),
             #[cfg(not(target_arch = "loongarch64"))]
             vdso_base: AtomicUsize::new(process_vm.vdso_base.load(Ordering::Relaxed)),
         }

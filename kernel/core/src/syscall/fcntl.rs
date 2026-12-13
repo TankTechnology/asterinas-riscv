@@ -8,13 +8,15 @@ use crate::{
         file::{
             FileLike, FileOwnerKind, InodeHandle, StatusFlags, StatusFlagsUpdate,
             file_table::{FdFlags, FileDesc, FileTable, RawFileDesc, WithFileTable, get_file_fast},
+            lease::LeaseType,
         },
         pipe::PipeHandle,
         ramfs::memfd::{FileSeals, MemfdInodeHandle},
         vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockType},
     },
     prelude::*,
-    process::{Pid, signal::sig_num::SigNum},
+    process::{Pid, UserNamespace, credentials::capabilities::CapSet, signal::sig_num::SigNum},
+    security::lsm::hooks as lsm_hooks,
 };
 
 pub(super) fn sys_fcntl(
@@ -43,11 +45,88 @@ pub(super) fn sys_fcntl(
         FcntlCmd::F_SETSIG => handle_owner_signal(fd, Some(arg as i32), ctx),
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
+        FcntlCmd::F_NOTIFY => handle_notify(fd, arg as u32, ctx),
+        FcntlCmd::F_SETLEASE => handle_lease(fd, Some(arg as i32), ctx),
+        FcntlCmd::F_GETLEASE => handle_lease(fd, None, ctx),
         FcntlCmd::F_GETPIPE_SZ => handle_pipe_size(fd, None, ctx),
         FcntlCmd::F_SETPIPE_SZ => handle_pipe_size(fd, Some(arg as u32 as usize), ctx),
         FcntlCmd::F_ADD_SEALS => handle_addseal(fd, arg, ctx),
         FcntlCmd::F_GET_SEALS => handle_getseal(fd, ctx),
     }
+}
+
+fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn> {
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, fd).into_owned()
+    };
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+    }
+    let update = || {
+        let table = ctx.thread_local.borrow_file_table();
+        table.write().set_directory_watch(fd, &file, mask)
+    };
+    let result = if crate::fs::vfs::notify::dnotify::is_cancellation(mask) {
+        update()
+    } else {
+        if file.path().inode().type_() != crate::fs::file::InodeType::Dir {
+            return_errno_with_message!(Errno::ENOTDIR, "directory notification needs a directory");
+        }
+        file.common()
+            .owner()
+            .install_with_default_owner(&*file, ctx, update)
+    };
+    // Initial lookup already succeeded. A concurrent close or replacement flushes the
+    // original registration; Linux completes this fcntl without watching the new file.
+    if let Err(error) = result
+        && error.error() != Errno::EBADF
+    {
+        return Err(error);
+    }
+    Ok(SyscallReturn::Return(0))
+}
+
+fn handle_lease(fd: FileDesc, requested: Option<i32>, ctx: &Context) -> Result<SyscallReturn> {
+    let file = {
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut table, fd).into_owned()
+    };
+    if file.status_flags().contains(StatusFlags::O_PATH) {
+        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+    }
+    let inode_handle = file.downcast_ref::<InodeHandle>();
+    let permit = inode_handle.and_then(InodeHandle::open_permit);
+    let Some(requested) = requested else {
+        let mode = permit.map_or(LeaseType::Unlock, |permit| permit.lease_type());
+        return Ok(SyscallReturn::Return(mode as isize));
+    };
+    let Some(inode_handle) = inode_handle else {
+        return_errno_with_message!(Errno::EINVAL, "a lease requires a regular file");
+    };
+    if inode_handle.path().inode().metadata()?.uid != ctx.posix_thread.credentials().fsuid()
+        && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            UserNamespace::get_init_singleton().as_ref(),
+            ctx.posix_thread,
+            CapSet::LEASE,
+        ))
+        .is_err()
+    {
+        return_errno_with_message!(Errno::EACCES, "the caller cannot set a lease on this inode");
+    }
+    let Some(permit) = permit else {
+        return_errno_with_message!(Errno::EINVAL, "a lease requires a regular file");
+    };
+    let mode = LeaseType::try_from(requested)?;
+    let update = || permit.set_lease(mode, Arc::downgrade(&file), fd.into());
+    if mode == LeaseType::Unlock {
+        update()?;
+    } else {
+        file.common()
+            .owner()
+            .install_with_default_owner(&*file, ctx, update)?;
+    }
+    Ok(SyscallReturn::Return(0))
 }
 
 fn handle_pipe_size(
@@ -339,6 +418,9 @@ enum FcntlCmd {
     F_GETSIG = 11,
     F_SETOWN_EX = 15,
     F_GETOWN_EX = 16,
+    F_SETLEASE = 1024,
+    F_GETLEASE = 1025,
+    F_NOTIFY = 1026,
     F_DUPFD_QUERY = 1027,
     F_DUPFD_CLOEXEC = 1030,
     F_SETPIPE_SZ = 1031,

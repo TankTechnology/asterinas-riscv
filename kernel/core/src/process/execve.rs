@@ -71,7 +71,7 @@ pub(crate) fn do_execve(
 
     // `/proc/self/exe` must name the program that the kernel actually loaded.
     // For a shebang script that is its interpreter, not the script itself.
-    let new_vmar = VmarHandle::new(ProcessVm::new(program_to_load.elf_path().clone()));
+    let new_vmar = VmarHandle::new(ProcessVm::for_exec(program_to_load.elf_file()));
     let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver, &exec_cred)?;
 
     // Ensure no other thread is concurrently performing exit_group or execve.
