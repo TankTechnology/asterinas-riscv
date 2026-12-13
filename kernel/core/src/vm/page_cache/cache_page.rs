@@ -90,6 +90,9 @@ pub(crate) struct CachePageMeta {
     is_writing_back: AtomicBool,
     /// Whether accessing this page should continue readahead.
     readahead_marker: AtomicBool,
+    // Preallocated tmpfs pages are zeroed and safe to map, but remain
+    // holes for SEEK_DATA until first used. Independent of writeback state.
+    tmpfs_reserved: AtomicBool,
     // TODO: Add a reverse mapping from the page to VMO for eviction.
 }
 
@@ -110,6 +113,7 @@ impl Default for CachePageMeta {
             lock: AtomicBool::new(false),
             is_writing_back: AtomicBool::new(false),
             readahead_marker: AtomicBool::new(false),
+            tmpfs_reserved: AtomicBool::new(false),
         }
     }
 }
@@ -179,6 +183,27 @@ pub(crate) trait CachePageExt: Sized {
             .zeroed(true)
             .alloc_frame_with(meta)?;
         Ok(page)
+    }
+
+    /// Reserves a zeroed tmpfs frame without marking it as data.
+    fn alloc_tmpfs_reservation() -> Result<CachePage> {
+        let page = Self::alloc_zero()?;
+        page.metadata()
+            .tmpfs_reserved
+            .store(true, Ordering::Relaxed);
+        Ok(page)
+    }
+
+    fn materialize_tmpfs_reservation(&self) {
+        if self.is_tmpfs_reservation() {
+            self.metadata()
+                .tmpfs_reserved
+                .store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn is_tmpfs_reservation(&self) -> bool {
+        self.metadata().tmpfs_reserved.load(Ordering::Relaxed)
     }
 
     /// Returns the state of the cache page.

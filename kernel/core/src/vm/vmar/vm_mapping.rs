@@ -558,6 +558,8 @@ impl VmMapping {
         if !is_write
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
+            // Do not charge neighbouring holes for a single tmpfs fault.
+            && !self.vmo().is_some_and(|v| v.vmo().is_mounted_tmpfs())
         {
             self.handle_page_faults_around(
                 vm_space,
@@ -818,6 +820,12 @@ impl VmMapping {
         };
 
         let page_offset = page_aligned_addr - self.map_to_addr;
+        if vmo.vmo().is_mounted_tmpfs() && page_offset >= vmo.valid_size() {
+            return Err(VmoCommitError::Err(errno!(
+                EINVAL,
+                "page beyond the tmpfs object"
+            )));
+        }
         if !self.map_mode.is_shared() && page_offset >= vmo.valid_size() {
             // The page index is outside the VMO. This is only allowed in private mapping.
             return Ok((

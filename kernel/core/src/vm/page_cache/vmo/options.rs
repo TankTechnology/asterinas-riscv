@@ -8,7 +8,7 @@ use align_ext::AlignExt;
 use ostd::mm::{FrameAllocOptions, Paddr, Segment};
 use xarray::XArray;
 
-use super::{Vmo, VmoFlags, WritableMappingStatus};
+use super::{TmpfsPagePool, TmpfsPages, Vmo, VmoFlags, WritableMappingStatus};
 use crate::{
     prelude::*,
     vm::{
@@ -47,6 +47,12 @@ pub(crate) struct VmoOptions {
 }
 
 impl VmoOptions {
+    pub(in crate::vm::page_cache) fn alloc_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<Arc<Vmo>> {
+        let mut vmo = alloc_vmo(0, VmoFlags::RESIZABLE, None, None)?;
+        vmo.tmpfs = Some(TmpfsPages::new(pool));
+        Ok(Arc::new(vmo))
+    }
+
     /// Creates a default set of options with the specified size of the VMO
     /// (in bytes).
     ///
@@ -135,6 +141,7 @@ fn alloc_vmo(
         size: AtomicUsize::new(size),
         writable_mapping_status,
         rmap: Mutex::new(rmap),
+        tmpfs: None,
     })
 }
 

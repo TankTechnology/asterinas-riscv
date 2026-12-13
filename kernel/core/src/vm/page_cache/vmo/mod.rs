@@ -41,8 +41,10 @@ use crate::{
 };
 
 mod options;
-
+mod tmpfs;
 pub(crate) use options::VmoOptions;
+pub(crate) use tmpfs::TmpfsPagePool;
+use tmpfs::TmpfsPages;
 
 /// Page-indexed memory object used by the page cache and mapping code.
 ///
@@ -142,6 +144,8 @@ pub struct Vmo {
     pub(super) writable_mapping_status: WritableMappingStatus,
     /// Reverse mappings.
     pub(super) rmap: Mutex<Rmap>,
+    /// Page charges for a user-mounted tmpfs file.
+    tmpfs: Option<TmpfsPages>,
 }
 
 impl Debug for Vmo {
@@ -337,6 +341,7 @@ impl Vmo {
     }
 
     fn commit_on_anonymous(&self, page_idx: usize) -> Result<CachePage> {
+        let _allocation = self.tmpfs.as_ref().map(TmpfsPages::lock_allocation);
         let mut locked_pages = self.pages.lock();
         if page_idx >= self.size().div_ceil(PAGE_SIZE) {
             return Err(errno!(EINVAL, "the offset is outside the VMO"));
@@ -344,10 +349,16 @@ impl Vmo {
 
         let mut cursor = locked_pages.cursor_mut(page_idx as u64);
         if let Some(page) = cursor.load() {
+            if self.tmpfs.is_some() {
+                page.materialize_tmpfs_reservation();
+            }
             return Ok(page.clone());
         }
 
-        let new_page = CachePage::alloc_zero()?;
+        let new_page = match &self.tmpfs {
+            Some(pages) => pages.allocate()?,
+            None => CachePage::alloc_zero()?,
+        };
         cursor.store(new_page.clone());
         Ok(new_page)
     }
@@ -402,10 +413,15 @@ impl Vmo {
     ) -> Result<(usize, CachePage), VmoCommitError> {
         let index = cursor.index() as usize;
         if let Some(page) = cursor.load() {
+            if self.tmpfs.is_some() {
+                page.materialize_tmpfs_reservation();
+            }
             // Mapping callers check initialization through `VmoMapMode`.
             return Ok((index, page.clone()));
         }
-        if self.as_backed_vmo().is_some() {
+        // A tmpfs allocation takes a sleeping mutex. Release the page-table
+        // cursor first, using the same retry path as a backend read.
+        if self.as_backed_vmo().is_some() || self.tmpfs.is_some() {
             return Err(VmoCommitError::NeedIo { index });
         }
 
@@ -646,6 +662,9 @@ impl Vmo {
         let read_len = writer.avail().min(self.size().saturating_sub(offset));
         if read_len == 0 {
             return Ok(());
+        }
+        if self.tmpfs.is_some() {
+            return self.read_tmpfs(offset, read_len, writer);
         }
         let read_end = offset + read_len;
 

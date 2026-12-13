@@ -34,8 +34,7 @@ use crate::{
     prelude::*,
     process::{Gid, Uid},
     time::clocks::RealTimeCoarseClock,
-    util::ReadWithLen,
-    vm::page_cache::{PageCache, Vmo},
+    vm::page_cache::{PageCache, TmpfsPagePool, Vmo},
 };
 
 /// A volatile file system whose data and metadata exists only in memory.
@@ -45,6 +44,8 @@ pub(crate) struct RamFs {
     revalidation_policy: RevalidationPolicy,
     /// The super block
     sb: SuperBlock,
+    /// Data pages are charged only for user-mounted tmpfs instances.
+    tmpfs_pages: Option<Arc<TmpfsPagePool>>,
     /// Root inode
     root: Arc<RamInode>,
     /// An inode allocator
@@ -69,12 +70,14 @@ impl RamFs {
         revalidation_policy: RevalidationPolicy,
         root_mode: InodeMode,
         root_owner: (Uid, Gid),
+        tmpfs_pages: Option<Arc<TmpfsPagePool>>,
     ) -> Arc<Self> {
         let root_dev_id = anon_device_id.id();
         Arc::new_cyclic(move |weak_fs| Self {
             name,
             _anon_device_id: anon_device_id,
             revalidation_policy,
+            tmpfs_pages,
             sb,
             root: Arc::new_cyclic(|weak_root| RamInode {
                 inner: Inner::new_dir(weak_root.clone(), weak_root.clone()),
@@ -104,6 +107,7 @@ impl RamFs {
             RevalidationPolicy::empty(),
             mkmod!(a+rx, u+w),
             (Uid::new_root(), Gid::new_root()),
+            None,
         )
     }
 
@@ -127,7 +131,12 @@ impl FileSystem for RamFs {
     }
 
     fn sb(&self) -> SuperBlock {
-        self.sb.clone()
+        let mut sb = self.sb.clone();
+        if let Some(pool) = &self.tmpfs_pages {
+            sb.bfree = pool.free_pages();
+            sb.bavail = sb.bfree;
+        }
+        sb
     }
 
     fn max_name_len(&self) -> usize {
@@ -175,7 +184,12 @@ pub(in crate::fs::fs_impls) struct RamInode {
 /// Inode inner specifics.
 enum Inner {
     Dir(RwMutex<DirEntry>),
-    File(Mutex<PageCache>),
+    File {
+        cache: Mutex<PageCache>,
+        // Faults and metadata queries must not take the cache mutex while
+        // a buffered user copy may fault on a mapping of this same file.
+        vmo: Arc<Vmo>,
+    },
     SymLink(Mutex<String>),
     BlockDevice(u64),
     CharDevice(u64),
@@ -199,8 +213,16 @@ impl Inner {
         Self::Dir(RwMutex::new(DirEntry::new(this, parent)))
     }
 
-    pub(self) fn new_file() -> Self {
-        Self::File(Mutex::new(PageCache::new_anon(0).unwrap()))
+    fn new_file(pool: Option<&Arc<TmpfsPagePool>>) -> Self {
+        let cache = match pool {
+            Some(pool) => PageCache::new_tmpfs(pool.clone()),
+            None => PageCache::new_anon(0),
+        }
+        .expect("creating an empty page cache requires no data pages");
+        Self::File {
+            vmo: cache.as_vmo().clone(),
+            cache: Mutex::new(cache),
+        }
     }
 
     pub(self) fn new_symlink(target: &str) -> Self {
@@ -224,7 +246,7 @@ impl Inner {
     }
 
     pub(self) fn new_file_in_memfd() -> Self {
-        Self::File(Mutex::new(PageCache::new_anon(0).unwrap()))
+        Self::new_file(None)
     }
 
     fn as_direntry(&self) -> Option<&RwMutex<DirEntry>> {
@@ -236,7 +258,7 @@ impl Inner {
 
     fn as_file(&self) -> Option<&Mutex<PageCache>> {
         match self {
-            Self::File(page_cache) => Some(page_cache),
+            Self::File { cache, .. } => Some(cache),
             _ => None,
         }
     }
@@ -585,7 +607,7 @@ impl RamInode {
         to_be_revalidated: ToBeRevalidated,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -608,7 +630,7 @@ impl RamInode {
         to_be_revalidated: ToBeRevalidated,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| RamInode {
-            inner: Inner::new_file(),
+            inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: Mutex::new(InodeMeta::new_tmpfile(mode, uid, gid, hard_linkability)),
             ino: fs.alloc_id(),
             typ: InodeType::File,
@@ -1029,6 +1051,11 @@ impl RamInode {
         let mut inode_meta = self.metadata.lock();
         let file_size = inode_meta.size;
         if file_size == new_size {
+            // A same-size truncate still discards KEEP_SIZE reservations.
+            drop(inode_meta);
+            if page_cache.as_vmo().is_mounted_tmpfs() {
+                page_cache.resize(new_size, file_size)?;
+            }
             return Ok(());
         }
         let now = now();
@@ -1057,17 +1084,21 @@ impl FileOps for RamInode {
         _status_flags: StatusFlags,
     ) -> Result<usize> {
         let read_len = match &self.inner {
-            Inner::File(page_cache) => {
-                // Lock before reading the size or the `resize` may shrink the cache.
-                let page_cache = page_cache.lock();
-                let (offset, read_len) = {
-                    let file_size = self.size();
-                    let start = file_size.min(offset);
-                    let end = file_size.min(offset + writer.avail());
-                    (start, end - start)
-                };
-                page_cache.read_with_len(offset, writer, read_len)?;
-                read_len
+            Inner::File { cache, vmo } => {
+                let cache = cache.lock();
+                let len = self.size().saturating_sub(offset).min(writer.avail());
+                if len == 0 {
+                    return Ok(0);
+                }
+                let mut bounded = writer.clone_exclusive();
+                bounded.limit(len);
+                let result = cache.read(offset, &mut bounded);
+                let copied = len - bounded.avail();
+                writer.skip(copied);
+                if copied == 0 || !vmo.is_mounted_tmpfs() {
+                    result?;
+                }
+                copied
             }
             _ => return Err(errno!(EISDIR, "read is not supported")),
         };
@@ -1102,6 +1133,22 @@ impl FileOps for RamInode {
                     return Err(errno!(EFBIG, "the file size exceeds the maximum"));
                 }
                 let write_len = write_len.min(MAX_FILE_SIZE - offset);
+                if page_cache.as_vmo().is_mounted_tmpfs() {
+                    drop(inode_meta);
+                    let mut limited = reader.clone();
+                    let written = page_cache.write_tmpfs(offset, limited.limit(write_len))?;
+                    reader.skip(written);
+                    let mut meta = self.metadata.lock();
+                    meta.set_mtime(now);
+                    meta.set_ctime(now);
+                    if written > 0 && offset + written > file_size {
+                        let end = offset + written;
+                        meta.resize(end);
+                        drop(meta);
+                        page_cache.resize(end, file_size)?;
+                    }
+                    return Ok(written);
+                }
                 let new_size = offset + write_len;
                 let should_expand_size = new_size > file_size;
                 let new_size_aligned = new_size.align_up(BLOCK_SIZE);
@@ -1148,9 +1195,10 @@ impl FileOps for RamInode {
 
 impl Inode for RamInode {
     fn page_cache(&self) -> Option<Arc<Vmo>> {
-        self.inner
-            .as_file()
-            .map(|page_cache| page_cache.lock().as_vmo().clone())
+        match &self.inner {
+            Inner::File { vmo, .. } => Some(vmo.clone()),
+            _ => None,
+        }
     }
 
     fn size(&self) -> usize {
@@ -1539,7 +1587,12 @@ impl Inode for RamInode {
             ino: self.ino as _,
             size: inode_metadata.size,
             optimal_block_size: BLOCK_SIZE,
-            nr_sectors_allocated: inode_metadata.nr_sectors_allocated(),
+            nr_sectors_allocated: match &self.inner {
+                Inner::File { vmo, .. } if vmo.is_mounted_tmpfs() => {
+                    vmo.tmpfs_page_count().unwrap() * (PAGE_SIZE / SECTOR_SIZE)
+                }
+                _ => inode_metadata.nr_sectors_allocated(),
+            },
             last_access_at: inode_metadata.atime,
             last_modify_at: inode_metadata.mtime,
             last_meta_change_at: inode_metadata.ctime,
@@ -1575,7 +1628,48 @@ impl Inode for RamInode {
         false
     }
 
+    fn seek_sparse(&self, offset: usize, data: bool) -> Result<usize> {
+        if let Inner::File { cache, vmo } = &self.inner
+            && vmo.is_mounted_tmpfs()
+        {
+            return cache.lock().seek_tmpfs(offset, self.size(), data);
+        }
+        Err(errno!(EINVAL, "sparse seeks are not supported"))
+    }
+
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
+        if let Inner::File { cache, vmo } = &self.inner
+            && vmo.is_mounted_tmpfs()
+        {
+            let end = offset
+                .checked_add(len)
+                .filter(|end| *end <= MAX_FILE_SIZE)
+                .ok_or_else(|| errno!(EFBIG, "tmpfs range exceeds the maximum file size"))?;
+            let mut cache = cache.lock();
+            match mode {
+                FallocMode::Allocate | FallocMode::AllocateKeepSize => {
+                    cache.reserve_tmpfs(offset..end)?;
+                    let mut meta = self.metadata.lock();
+                    let old_size = meta.size;
+                    meta.set_ctime(now());
+                    if mode == FallocMode::Allocate && end > old_size {
+                        meta.resize(end);
+                        meta.set_mtime(now());
+                        drop(meta);
+                        cache.resize(end, old_size)?;
+                    }
+                }
+                FallocMode::PunchHoleKeepSize => {
+                    cache.punch_tmpfs(offset..end);
+                    let mut meta = self.metadata.lock();
+                    let now = now();
+                    meta.set_ctime(now);
+                    meta.set_mtime(now);
+                }
+                _ => return Err(errno!(EOPNOTSUPP, "unsupported tmpfs fallocate flags")),
+            }
+            return Ok(());
+        }
         // The support for flags is consistent with Linux
         match mode {
             FallocMode::Allocate => {

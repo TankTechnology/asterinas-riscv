@@ -55,8 +55,9 @@ impl Vmar {
                     .check_perms_for_page_fault(page_fault_info)
                     .is_ok()
                     && let Some(mapping) = vm_mapping.vmo()
-                    && (address - vm_mapping.map_to_addr()).align_down(PAGE_SIZE)
+                    && ((address - vm_mapping.map_to_addr()).align_down(PAGE_SIZE)
                         >= mapping.valid_size()
+                        || (mapping.vmo().is_mounted_tmpfs() && error.error() == Errno::ENOSPC))
                 {
                     return Err(PageFaultError::OutsideObject(address));
                 }

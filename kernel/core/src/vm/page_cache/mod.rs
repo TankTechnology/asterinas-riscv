@@ -131,7 +131,7 @@ pub(crate) use cache_page::{CachePage, CachePageExt, CachePageMeta, LockedCacheP
 pub(crate) use error_record::{ErrorObserver, ErrorRecord};
 pub use readahead::Readahead;
 pub use vmo::Vmo;
-pub(crate) use vmo::{VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
+pub(crate) use vmo::{TmpfsPagePool, VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
 
 /// The page cache for a file-like object.
 ///
@@ -168,6 +168,26 @@ pub(crate) use vmo::{VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
 pub(crate) struct PageCache(Arc<Vmo>);
 
 impl PageCache {
+    pub(crate) fn new_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<Self> {
+        Ok(Self(VmoOptions::alloc_tmpfs(pool)?))
+    }
+
+    pub(crate) fn write_tmpfs(&mut self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+        self.0.write_tmpfs(offset, reader)
+    }
+
+    pub(crate) fn reserve_tmpfs(&mut self, range: Range<usize>) -> Result<()> {
+        self.0.reserve_tmpfs(range)
+    }
+
+    pub(crate) fn punch_tmpfs(&mut self, range: Range<usize>) {
+        self.0.punch_tmpfs(range)
+    }
+
+    pub(crate) fn seek_tmpfs(&self, offset: usize, eof: usize, data: bool) -> Result<usize> {
+        self.0.seek_tmpfs(offset, eof, data)
+    }
+
     /// Creates a page cache with a backend and the specified initial capacity
     /// in bytes.
     pub(crate) fn new_with_backend(
@@ -255,6 +275,9 @@ impl PageCache {
     /// ```
     pub(crate) fn resize(&mut self, new_file_size: usize, old_file_size: usize) -> Result<()> {
         let vmo = &self.0;
+        if vmo.is_mounted_tmpfs() {
+            return vmo.resize_tmpfs(new_file_size, old_file_size);
+        }
         assert!(vmo.flags.contains(VmoFlags::RESIZABLE));
 
         if new_file_size < old_file_size && !new_file_size.is_multiple_of(PAGE_SIZE) {
