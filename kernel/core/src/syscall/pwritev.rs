@@ -4,6 +4,7 @@ use super::SyscallReturn;
 use crate::{
     fs,
     fs::file::file_table::{RawFileDesc, get_file_fast},
+    net::socket::util::{MessageHeader, SendFlags},
     prelude::*,
     util::VmReaderArray,
 };
@@ -154,6 +155,21 @@ fn do_sys_writev(
         && let Some(pipe) = inode.downcast_open_file::<fs::pipe::PipeHandle>()?
     {
         let len = pipe.write(&mut reader_array, inode.status_flags())?;
+        if len > 0 {
+            fs::vfs::notify::on_modify(&file);
+        }
+        return Ok(len);
+    }
+    // A vector denotes a single socket operation. Iterating over its elements
+    // would split a datagram on write or consume multiple packets on read.
+    if !reader_array.readers_mut().is_empty()
+        && let Some(socket) = file.as_socket()
+    {
+        let len = socket.sendmsg(
+            &mut reader_array,
+            MessageHeader::new(None, Vec::new()),
+            SendFlags::empty(),
+        )?;
         if len > 0 {
             fs::vfs::notify::on_modify(&file);
         }
