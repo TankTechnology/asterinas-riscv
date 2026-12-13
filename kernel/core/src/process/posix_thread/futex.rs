@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use int_to_c_enum::TryFromInt;
 use ostd::{
     cpu::num_cpus,
@@ -76,8 +78,14 @@ pub(crate) fn futex_wait_bitset(
 
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, bitset, &user_space, visibility)?;
-    let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let (futex_item, waiter) = FutexItem::create(futex_key);
+    let (index, futex_bucket_ref) = get_futex_bucket(&futex_key);
+    let location = Arc::new(AtomicUsize::new(index));
+    let (waiter, waker) = Waiter::new_pair();
+    let futex_item = FutexItem {
+        key: futex_key,
+        waker,
+        location: location.clone(),
+    };
 
     let (mut futex_bucket, val) = loop {
         // Lock the futex bucket first to avoid race conditions.
@@ -127,8 +135,7 @@ pub(crate) fn futex_wait_bitset(
     // If the futex wait operation was interrupted by a signal or timed out, the
     // `FutexItem` must be dequeued and dropped. Otherwise, malicious user programs
     // could repeatedly issue futex wait operations to exhaust kernel memory.
-    let item = futex_bucket_ref.lock().remove_by_waker(&waiter.waker());
-    if item.is_none() {
+    if !remove_waiter(&location) {
         // The futex item will be removed asynchronously if and only if it has been woken up. In
         // that case, we should report success to the user.
         // FIXME: `pause_timeout` should return `Ok(())` in this case, but it currently may return
@@ -201,12 +208,13 @@ pub(crate) fn futex_wait_multiple(
 
     loop {
         let (waiter, waker) = Waiter::new_pair();
-        let mut added_count = 0usize;
+        let mut locations = Vec::with_capacity(keys.len());
         let mut fault_addr: Option<Vaddr> = None;
         let mut mismatch = false;
 
         for (target, key) in targets.iter().zip(keys.iter()) {
-            let (_, futex_bucket_ref) = get_futex_bucket(key);
+            let (index, futex_bucket_ref) = get_futex_bucket(key);
+            let location = Arc::new(AtomicUsize::new(index));
             let mut futex_bucket = futex_bucket_ref.lock();
             let pf_result = ctx
                 .thread_local
@@ -220,14 +228,7 @@ pub(crate) fn futex_wait_multiple(
                 Ok(val) => val,
                 Err(err) => {
                     drop(futex_bucket);
-                    let mut woken_idx = None;
-                    for (j, prev_key) in keys[..added_count].iter().enumerate() {
-                        let (_, b_ref) = get_futex_bucket(prev_key);
-                        if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
-                            woken_idx = Some(j);
-                        }
-                    }
-                    if let Some(j) = woken_idx {
+                    if let Some(j) = finish_waiters(&locations) {
                         return Ok(j);
                     }
                     return Err(err);
@@ -241,21 +242,15 @@ pub(crate) fn futex_wait_multiple(
 
             futex_bucket.add_item(FutexItem {
                 key: key.clone(),
+                location: location.clone(),
                 waker: waker.clone(),
             });
             drop(futex_bucket);
-            added_count += 1;
+            locations.push(location);
         }
 
         if let Some(addr) = fault_addr {
-            let mut woken_idx = None;
-            for (j, prev_key) in keys[..added_count].iter().enumerate() {
-                let (_, b_ref) = get_futex_bucket(prev_key);
-                if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
-                    woken_idx = Some(j);
-                }
-            }
-            if let Some(j) = woken_idx {
+            if let Some(j) = finish_waiters(&locations) {
                 return Ok(j);
             }
             user_space
@@ -271,14 +266,7 @@ pub(crate) fn futex_wait_multiple(
         }
 
         if mismatch {
-            let mut woken_idx = None;
-            for (j, prev_key) in keys[..added_count].iter().enumerate() {
-                let (_, b_ref) = get_futex_bucket(prev_key);
-                if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
-                    woken_idx = Some(j);
-                }
-            }
-            if let Some(j) = woken_idx {
+            if let Some(j) = finish_waiters(&locations) {
                 return Ok(j);
             }
             return Err(errno!(
@@ -295,14 +283,7 @@ pub(crate) fn futex_wait_multiple(
                 _ => err,
             });
 
-        let mut woken_idx = None;
-        for (idx, key) in keys.iter().enumerate() {
-            let (_, b_ref) = get_futex_bucket(key);
-            if b_ref.lock().remove_by_waker(&waker).is_none() && woken_idx.is_none() {
-                woken_idx = Some(idx);
-            }
-        }
-        if let Some(idx) = woken_idx {
+        if let Some(idx) = finish_waiters(&locations) {
             return Ok(idx);
         }
         if let Err(err) = result {
@@ -493,34 +474,47 @@ pub(crate) fn futex_requeue(
     max_nwakes: usize,
     max_nrequeues: usize,
     futex_new_addr: Vaddr,
+    expected: Option<u32>,
     ctx: &Context,
     visibility: FutexVisibility,
 ) -> Result<usize> {
     let user_space = ctx.user_space();
-    let futex_key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
-    let futex_new_key = FutexKey::new(
-        futex_new_addr,
-        FUTEX_BITSET_MATCH_ANY,
-        &user_space,
-        visibility,
-    )?;
+    loop {
+        let key = FutexKey::new(futex_addr, FUTEX_BITSET_MATCH_ANY, &user_space, visibility)?;
+        let new_key = FutexKey::new(
+            futex_new_addr,
+            FUTEX_BITSET_MATCH_ANY,
+            &user_space,
+            visibility,
+        )?;
+        let (mut source, target) = lock_bucket_pairs(&key, &new_key);
+        if let Some(expected) = expected {
+            let Some(word) = ctx
+                .thread_local
+                .with_page_fault_disabled(|| user_space.atomic_load::<u32>(futex_addr))
+            else {
+                drop(target);
+                drop(source);
+                user_space
+                    .vmar()
+                    .handle_page_fault(&PageFaultInfo::new(futex_addr, VmPerms::READ))
+                    .map_err(|_| errno!(EFAULT, "cannot read the source futex word"))?;
+                // The backing of a shared address may have changed while handling the fault.
+                continue;
+            };
+            if word? != expected {
+                return Err(errno!(EAGAIN, "the futex word changed"));
+            }
+        }
 
-    let (mut futex_bucket, futex_new_bucket) = lock_bucket_pairs(&futex_key, &futex_new_key);
-
-    let nwakes = futex_bucket.remove_and_wake_items(&futex_key, max_nwakes);
-
-    let nrequeues = if let Some(mut futex_new_bucket) = futex_new_bucket {
-        futex_bucket.requeue_items_to_another_bucket(
-            &futex_key,
-            &mut futex_new_bucket,
-            &futex_new_key,
-            max_nrequeues,
-        )
-    } else {
-        futex_bucket.update_item_keys(&futex_key, &futex_new_key, max_nrequeues)
-    };
-
-    Ok(nwakes + nrequeues)
+        let woken = source.remove_and_wake_items(&key, max_nwakes);
+        let moved = if let Some(mut target) = target {
+            source.requeue_items_to_another_bucket(&key, &mut target, &new_key, max_nrequeues)
+        } else {
+            source.update_item_keys(&key, &new_key, max_nrequeues)
+        };
+        return Ok(woken + moved);
+    }
 }
 
 static FUTEX_BUCKETS: Once<FutexBucketVec> = Once::new();
@@ -616,14 +610,6 @@ impl FutexBucket {
         self.items.push(item);
     }
 
-    pub(self) fn remove_by_waker(&mut self, waker: &Arc<Waker>) -> Option<FutexItem> {
-        let idx = self
-            .items
-            .iter()
-            .position(|item| Arc::ptr_eq(&item.waker, waker))?;
-        Some(self.items.swap_remove(idx))
-    }
-
     pub(self) fn remove_and_wake_items(&mut self, key: &FutexKey, max_count: usize) -> usize {
         let mut count = 0;
 
@@ -690,6 +676,10 @@ impl FutexBucket {
                     bitset: extracted.key.bitset,
                     ..new_key.clone()
                 };
+                // Publish the new bucket while holding both bucket locks.
+                extracted
+                    .location
+                    .store(get_futex_bucket(new_key).0, Ordering::Release);
                 another.add_item(extracted);
             });
 
@@ -697,19 +687,44 @@ impl FutexBucket {
     }
 }
 
+/// Remove one queued wait, following concurrent requeues. Each waitv entry
+/// has its own location even when the entries share a waker or bucket.
+fn remove_waiter(location: &Arc<AtomicUsize>) -> bool {
+    loop {
+        let index = location.load(Ordering::Acquire);
+        let mut bucket = FUTEX_BUCKETS.get().unwrap().vec[index].lock();
+        if location.load(Ordering::Relaxed) != index {
+            continue;
+        }
+        let Some(idx) = bucket
+            .items
+            .iter()
+            .position(|item| Arc::ptr_eq(&item.location, location))
+        else {
+            return false;
+        };
+        bucket.items.swap_remove(idx);
+        return true;
+    }
+}
+
+fn finish_waiters(locations: &[Arc<AtomicUsize>]) -> Option<usize> {
+    let mut woken = None;
+    for (index, location) in locations.iter().enumerate() {
+        if !remove_waiter(location) && woken.is_none() {
+            woken = Some(index);
+        }
+    }
+    woken
+}
+
 struct FutexItem {
+    location: Arc<AtomicUsize>,
     key: FutexKey,
     waker: Arc<Waker>,
 }
 
 impl FutexItem {
-    pub(self) fn create(key: FutexKey) -> (Self, Waiter) {
-        let (waiter, waker) = Waiter::new_pair();
-        let futex_item = FutexItem { key, waker };
-
-        (futex_item, waiter)
-    }
-
     #[must_use]
     pub(self) fn wake(&self) -> bool {
         self.waker.wake_up()

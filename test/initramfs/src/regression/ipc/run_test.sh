@@ -5,6 +5,7 @@
 set -e
 
 ./futex/futex_requeue
+./futex/requeue
 
 ./mqueue/handoff
 ./mqueue/lifetime

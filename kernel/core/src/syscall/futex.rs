@@ -76,7 +76,10 @@ pub(super) fn sys_futex(
             let max_count = futex_val_to_max_count(futex_val);
             futex_wake_bitset(futex_addr as _, max_count, bitset as _, visibility)
         }
-        FutexOp::FUTEX_REQUEUE => {
+        FutexOp::FUTEX_REQUEUE | FutexOp::FUTEX_CMP_REQUEUE => {
+            if futex_flags.contains(FutexFlags::FUTEX_CLOCK_REALTIME) {
+                return Err(errno!(ENOSYS, "requeue does not accept a clock flag"));
+            }
             let (Ok(max_nwakes), Ok(max_nrequeues)) = (
                 usize::try_from(futex_val as i32),
                 usize::try_from(utime_addr as i32),
@@ -89,6 +92,7 @@ pub(super) fn sys_futex(
                 max_nwakes,
                 max_nrequeues,
                 futex_new_addr as _,
+                (futex_op == FutexOp::FUTEX_CMP_REQUEUE).then_some(bitset),
                 ctx,
                 visibility,
             )
