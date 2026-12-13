@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 
+#include <fcntl.h>
 #include <linux/sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -224,5 +225,48 @@ FN_TEST(set_tid_concurrent_reservations)
 	CHECK(close(report[0]));
 	CHECK(close(release[0]));
 	CHECK(close(release[1]));
+}
+END_TEST()
+
+FN_TEST(set_tid_does_not_retarget_process_descriptors)
+{
+	const pid_t requested_pid = 500006;
+	struct clone_args args = {
+		.exit_signal = SIGCHLD,
+		.set_tid = ptr_to_u64(&requested_pid),
+		.set_tid_size = 1,
+	};
+	int status, stale_dir = -1, stale_pidfd = -1;
+	char path[64];
+
+	snprintf(path, sizeof(path), "/proc/%d", requested_pid);
+	for (int round = 0; round < 2; round++) {
+		pid_t child = sys_clone3(&args);
+		if (child == 0)
+			_exit(0);
+		CHECK_WITH(child, _ret == requested_pid);
+
+		/* Keep the child waitable until both handles have been checked. */
+		siginfo_t info;
+		CHECK(waitid(P_PID, child, &info, WEXITED | WNOWAIT));
+		int dir = CHECK(open(path, O_RDONLY | O_DIRECTORY));
+		int pidfd = CHECK(syscall(SYS_pidfd_open, child, 0));
+		TEST_SUCC(syscall(SYS_pidfd_send_signal, dir, 0, NULL, 0));
+		TEST_SUCC(syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0));
+		if (round == 0) {
+			stale_dir = dir;
+			stale_pidfd = pidfd;
+		} else {
+			TEST_ERRNO(syscall(SYS_pidfd_send_signal, stale_dir, 0,
+					   NULL, 0), ESRCH);
+			TEST_ERRNO(syscall(SYS_pidfd_send_signal, stale_pidfd, 0,
+					   NULL, 0), ESRCH);
+			CHECK(close(dir));
+			CHECK(close(pidfd));
+		}
+		CHECK_WITH(waitpid(child, &status, 0), _ret == child && status == 0);
+	}
+	CHECK(close(stale_dir));
+	CHECK(close(stale_pidfd));
 }
 END_TEST()

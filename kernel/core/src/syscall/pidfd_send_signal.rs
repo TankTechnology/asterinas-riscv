@@ -150,7 +150,7 @@ fn get_target_from_pidfd(
                 {
                     return Err(errno!(EBADF, "a path-only handle is not a PID file"));
                 }
-                return Err(errno!(EBADF, "the file is not a PID file"));
+                crate::fs::procfs::signal_process_from_inode(file.common().path().inode().as_ref())?
             };
             // Zombies may still be signalled successfully until reaped. Check
             // object identity in the PID table, not just the numeric PID or

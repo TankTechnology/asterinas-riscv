@@ -63,6 +63,16 @@ mod trace;
 mod uptime;
 mod version;
 
+/// Resolves only an open process directory, never a numeric path string.
+pub(crate) fn signal_process_from_inode(inode: &dyn Inode) -> Result<Arc<Process>> {
+    let dir = inode
+        .downcast_ref::<ProcDir<PidDirOps>>()
+        .ok_or_else(|| errno!(EBADF, "the file is not a process directory"))?;
+    dir.inner()
+        .signal_process()
+        .ok_or_else(|| errno!(ESRCH, "the process has exited"))
+}
+
 pub(super) fn init() {
     crate::fs::vfs::registry::register(&ProcFsType).unwrap();
 }

@@ -27,13 +27,26 @@ pub(super) struct PidDirOps(
     // So we embed `TidDirOps` here so that `PidDirOps` can "inherit" entries and methods
     // from `TidDirOps`.
     TidDirOps,
+    Weak<crate::process::Process>,
 );
 
 impl PidDirOps {
     pub(super) fn new_inode(pid_entry: Arc<PidEntry>, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        let this = Self(TidDirOps::new(pid_entry, super::mount_pid_ns(&parent)));
+        // Retain the identity even if the numeric PID is subsequently reused.
+        let process = pid_entry
+            .process_of_thread()
+            .map(|p| Arc::downgrade(&p))
+            .unwrap_or_default();
+        let this = Self(
+            TidDirOps::new(pid_entry, super::mount_pid_ns(&parent)),
+            process,
+        );
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3493>
         ProcDir::new(this, parent, mkmod!(a+rx))
+    }
+
+    pub(super) fn signal_process(&self) -> Option<Arc<crate::process::Process>> {
+        self.1.upgrade()
     }
 
     pub(super) fn pid_entry(&self) -> &Arc<PidEntry> {
