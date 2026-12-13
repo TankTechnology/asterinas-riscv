@@ -61,7 +61,7 @@ fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn
         get_file_fast!(&mut table, fd).into_owned()
     };
     if file.status_flags().contains(StatusFlags::O_PATH) {
-        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+        return Err(errno!(EBADF, "the file is opened as a path"));
     }
     let update = || {
         let table = ctx.thread_local.borrow_file_table();
@@ -71,7 +71,7 @@ fn handle_notify(fd: FileDesc, mask: u32, ctx: &Context) -> Result<SyscallReturn
         update()
     } else {
         if file.path().inode().type_() != crate::fs::file::InodeType::Dir {
-            return_errno_with_message!(Errno::ENOTDIR, "directory notification needs a directory");
+            return Err(errno!(ENOTDIR, "directory notification needs a directory"));
         }
         file.common()
             .owner()
@@ -93,7 +93,7 @@ fn handle_lease(fd: FileDesc, requested: Option<i32>, ctx: &Context) -> Result<S
         get_file_fast!(&mut table, fd).into_owned()
     };
     if file.status_flags().contains(StatusFlags::O_PATH) {
-        return_errno_with_message!(Errno::EBADF, "the file is opened as a path");
+        return Err(errno!(EBADF, "the file is opened as a path"));
     }
     let inode_handle = file.downcast_ref::<InodeHandle>();
     let permit = inode_handle.and_then(InodeHandle::open_permit);
@@ -102,7 +102,7 @@ fn handle_lease(fd: FileDesc, requested: Option<i32>, ctx: &Context) -> Result<S
         return Ok(SyscallReturn::Return(mode as isize));
     };
     let Some(inode_handle) = inode_handle else {
-        return_errno_with_message!(Errno::EINVAL, "a lease requires a regular file");
+        return Err(errno!(EINVAL, "a lease requires a regular file"));
     };
     if inode_handle.path().inode().metadata()?.uid != ctx.posix_thread.credentials().fsuid()
         && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
@@ -112,10 +112,13 @@ fn handle_lease(fd: FileDesc, requested: Option<i32>, ctx: &Context) -> Result<S
         ))
         .is_err()
     {
-        return_errno_with_message!(Errno::EACCES, "the caller cannot set a lease on this inode");
+        return Err(errno!(
+            EACCES,
+            "the caller cannot set a lease on this inode"
+        ));
     }
     let Some(permit) = permit else {
-        return_errno_with_message!(Errno::EINVAL, "a lease requires a regular file");
+        return Err(errno!(EINVAL, "a lease requires a regular file"));
     };
     let mode = LeaseType::try_from(requested)?;
     let update = || permit.set_lease(mode, Arc::downgrade(&file), fd.into());

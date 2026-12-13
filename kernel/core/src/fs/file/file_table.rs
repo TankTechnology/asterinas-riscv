@@ -222,7 +222,7 @@ impl FileTable {
         mask: u32,
     ) -> Result<()> {
         if !Arc::ptr_eq(self.get_file(fd)?, file) {
-            return_errno_with_message!(Errno::EBADF, "the file descriptor was replaced");
+            return Err(errno!(EBADF, "the file descriptor was replaced"));
         }
         if crate::fs::vfs::notify::dnotify::is_cancellation(mask) {
             self.remove_directory_watch(file);

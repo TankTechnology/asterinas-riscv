@@ -10,8 +10,7 @@ use super::{FileLike, file_table::RawFileDesc};
 use crate::{
     fs::vfs::{inode::Inode, inode_ext::InodeExt},
     prelude::*,
-    process::signal::Pause,
-    time::{Clock, clocks::MonotonicClock, timer::Timeout, wait::ManagedTimeout},
+    time::{clocks::MonotonicClock, timer::Timeout, wait::ManagedTimeout},
 };
 
 const BREAK_TIME: Duration = Duration::from_secs(45);
@@ -125,10 +124,7 @@ impl LeaseContext {
                 if (kind == OpenKind::Write && state.executors != 0)
                     || (kind == OpenKind::Execute && state.writers != 0)
                 {
-                    return_errno_with_message!(
-                        Errno::ETXTBSY,
-                        "the executable has a conflicting use"
-                    );
+                    return Err(errno!(ETXTBSY, "the executable has a conflicting use"));
                 }
                 if state.leases.is_empty() {
                     return state.register(kind);
@@ -170,7 +166,7 @@ impl LeaseContext {
                 }
             }
             if nonblocking {
-                return_errno_with_message!(Errno::EAGAIN, "a file lease conflicts with this open");
+                return Err(errno!(EAGAIN, "a file lease conflicts with this open"));
             }
             let timeout = ManagedTimeout::new_with_manager(
                 Timeout::When(deadline),
@@ -213,10 +209,10 @@ impl LeaseContext {
                             && (mode == LeaseType::Write || entry.unlock_deadline.is_some())
                     })
                 {
-                    return_errno_with_message!(
-                        Errno::EAGAIN,
+                    return Err(errno!(
+                        EAGAIN,
                         "the requested lease conflicts with another use"
-                    );
+                    ));
                 }
                 let mut next = Lease {
                     mode,
