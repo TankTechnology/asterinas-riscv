@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/fanotify.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -52,7 +53,8 @@ static void check_handles(void)
 	struct stat a, b;
 	assert(!fstat(fd, &a) && !fstat(next, &b) && a.st_ino == b.st_ino);
 	close(next);
-	buf.data[0] = 1;
+	// The original root handle may already start with 1.
+	memset(buf.data, 0xff, sizeof(buf.data));
 	assert(open_by_handle_at(fd, &buf.h, O_RDONLY) == -1 && errno == ESTALE);
 	close(fd);
 	assert(!umount("cg"));

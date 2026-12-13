@@ -15,6 +15,13 @@
 
 #include "../../common/test.h"
 
+#if defined(__riscv) && !defined(SYS_listmount)
+#define SYS_listmount 458
+#endif
+#ifndef LISTMOUNT_REVERSE
+#define LISTMOUNT_REVERSE (1U << 0)
+#endif
+
 #define MNT_UNIQUE_ID_MIN ((1ULL << 31) + 1)
 
 #define LM_PARENT "/tmp/lm_parent"
@@ -109,7 +116,8 @@ FN_TEST(listmount_rejects_unmounted_parent)
 {
 	uint64_t child_uid = TEST_RES(mount_unique_id(LM_CHILD), _ret != 0);
 	TEST_SUCC(chdir(LM_CHILD));
-	TEST_SUCC(umount(LM_CHILD));
+	// Keep the cwd reference alive while detaching the mount.
+	TEST_SUCC(umount2(LM_CHILD, MNT_DETACH));
 
 	struct mnt_id_req req = {
 		.size = MNT_ID_REQ_SIZE_VER0,
@@ -156,15 +164,24 @@ FN_TEST(listmount_rejects_undersized_req)
 }
 END_TEST()
 
-FN_TEST(listmount_rejects_oversized_req)
+FN_TEST(listmount_validates_extended_req)
 {
-	// Pretending to be a future VER1-sized request must be rejected, not
-	// silently truncated to VER0 semantics.
-	struct mnt_id_req req = {
-		.size = MNT_ID_REQ_SIZE_VER0 + 8,
+	// Older UAPI headers only allocate the first 24 bytes. Provide real
+	// storage for mnt_ns_id and an additional, unknown field.
+	struct {
+		uint32_t size, spare;
+		uint64_t mnt_id, param, mnt_ns_id, extra;
+	} req = {
+		.size = MNT_ID_REQ_SIZE_VER0 + sizeof(uint64_t),
 		.mnt_id = LSMT_ROOT,
 	};
 	uint64_t ids[1];
+	TEST_RES(syscall(SYS_listmount, &req, ids, 1, 0), _ret == 1);
+	req.size = sizeof(req);
+	TEST_RES(syscall(SYS_listmount, &req, ids, 1, 0), _ret == 1);
+	req.extra = 1;
+	TEST_ERRNO(syscall(SYS_listmount, &req, ids, 1, 0), E2BIG);
+	req.size = MNT_ID_REQ_SIZE_VER0 - 1;
 	TEST_ERRNO(syscall(SYS_listmount, &req, ids, 1, 0), EINVAL);
 }
 END_TEST()
