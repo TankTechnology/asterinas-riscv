@@ -10,7 +10,7 @@ use spin::Once;
 use crate::{
     events::IoEvents,
     fs::{
-        file::{AccessMode, PerOpenFileOps, SeekFrom, StatusFlags},
+        file::{PerOpenFileOps, SeekFrom, StatusFlags},
         vfs::inode::FileOps,
     },
     prelude::*,
@@ -173,8 +173,8 @@ impl FileOps for KmsgFile {
 }
 
 impl PerOpenFileOps for KmsgFile {
-    fn check_access_mode(&self, mode: AccessMode) -> Result<()> {
-        if mode.is_readable() && klog::klog().dmesg_restrict() {
+    fn check_read_open(&self) -> Result<()> {
+        if klog::klog().dmesg_restrict() {
             check_privileged()?;
         }
         Ok(())

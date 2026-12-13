@@ -2,7 +2,7 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 78 regression programs and ten standalone probes in
+The default target builds 78 regression programs and eleven standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
@@ -15,6 +15,9 @@ cache coherence and page access. The others
 preserve historical behavior checks, including known failures. In particular
 `rseq` and `quotactl` expect ENOSYS on Asterinas. The route namespace test
 uses Linux netlink headers directly to avoid a target libnl dependency.
+The current `syslog` probe writes 513 records to overrun the 512-record
+ring. Keep older results for the 300-write probe separate. Run `trace_pipe`
+in an isolated guest with tracing events disabled. It drains the ring.
 
 ## Disposable QEMU guests
 

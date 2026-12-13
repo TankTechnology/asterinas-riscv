@@ -247,8 +247,8 @@ END_TEST()
 FN_TEST(overwritten_cursor)
 {
 	int fd = reader_at_end();
-	/* The bounded Asterinas ring retains 256 whole records. */
-	for (int i = 0; i < 300; i++)
+	/* Overrun the 512-record ring even if no other task emits a log. */
+	for (int i = 0; i < 513; i++)
 		inject("aster-klog-overwrite");
 	struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLPRI };
 	TEST_RES(poll(&pfd, 1, 0), _ret == 1);

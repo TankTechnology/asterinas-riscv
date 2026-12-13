@@ -10,6 +10,7 @@ use crate::{
             sys::kernel::{
                 asterinas_reboot_watchdog::AsterinasRebootWatchdogFileOps,
                 cap_last_cap::CapLastCapFileOps,
+                dmesg_restrict::DmesgRestrictFileOps,
                 overflow_gid::OverflowGidFileOps,
                 overflow_uid::OverflowUidFileOps,
                 pid_max::PidMaxFileOps,
@@ -32,6 +33,7 @@ use crate::{
 mod asterinas_rcu;
 mod asterinas_reboot_watchdog;
 mod cap_last_cap;
+mod dmesg_restrict;
 mod msg;
 mod overflow_gid;
 mod overflow_uid;
@@ -114,6 +116,11 @@ impl KernelDirOps {
         ),
         ("pid_max", InodeType::File, PidMaxFileOps::new_inode),
         ("random", InodeType::Dir, RandomDirOps::new_inode),
+        (
+            "dmesg_restrict",
+            InodeType::File,
+            DmesgRestrictFileOps::new_inode,
+        ),
         ("tainted", InodeType::File, TaintedFileOps::new_inode),
         ("version", InodeType::File, VersionFileOps::new_inode),
     ];

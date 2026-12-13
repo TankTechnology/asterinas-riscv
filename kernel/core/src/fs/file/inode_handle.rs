@@ -142,8 +142,10 @@ impl InodeHandle {
                 .transpose()?
         };
 
-        if let Some(file) = &open_file {
-            file.check_access_mode(access_mode)?;
+        if access_mode.is_readable()
+            && let Some(file) = &open_file
+        {
+            file.check_read_open()?;
         }
 
         let (inode_wb_error_observer, fs_wb_error_observer) =
@@ -753,8 +755,8 @@ pub enum SeekFrom {
 /// operations that are not purely inode-backed, such as state and operations for
 /// devices, pipes, namespace files, and procfs files.
 pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
-    /// Checks mode-dependent permissions when opening a device.
-    fn check_access_mode(&self, _mode: AccessMode) -> Result<()> {
+    /// Checks permissions when opening a file for reading.
+    fn check_read_open(&self) -> Result<()> {
         Ok(())
     }
 
