@@ -3,9 +3,12 @@
 use super::SyscallReturn;
 use crate::{
     fs::{
-        file::{Permission, file_table::RawFileDesc},
+        file::{InodeType, Permission, file_table::RawFileDesc},
         utils::PATH_MAX,
-        vfs::path::{AT_FDCWD, EmptyPathStr, FsPath, PerMountFlags},
+        vfs::{
+            file_system::FsFlags,
+            path::{AT_FDCWD, EmptyPathStr, FsPath, PerMountFlags},
+        },
     },
     prelude::*,
 };
@@ -107,6 +110,7 @@ fn do_faccessat(
         dirfd, path_name, mode, flags
     );
 
+    let real_ids = !flags.contains(FaccessatFlags::AT_EACCESS);
     let path = {
         let path_name = path_name.to_string_lossy();
         let fs_path =
@@ -114,11 +118,11 @@ fn do_faccessat(
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();
-        if flags.contains(FaccessatFlags::AT_SYMLINK_NOFOLLOW) {
-            path_resolver.lookup_no_follow(&fs_path)?
-        } else {
-            path_resolver.lookup(&fs_path)?
-        }
+        path_resolver.lookup_for_access(
+            &fs_path,
+            !flags.contains(FaccessatFlags::AT_SYMLINK_NOFOLLOW),
+            real_ids,
+        )?
     };
 
     let inode = path.inode();
@@ -136,13 +140,31 @@ fn do_faccessat(
         ));
     }
 
+    // Device and FIFO writes do not modify the backing filesystem.
+    let writes_filesystem = mode.contains(AccessMode::W_OK)
+        && matches!(
+            inode.type_(),
+            InodeType::File | InodeType::Dir | InodeType::SymLink
+        );
+    if writes_filesystem && path.fs().flags().contains(FsFlags::RDONLY) {
+        return Err(errno!(EROFS, "the filesystem is read-only"));
+    }
+
     // `F_OK` is represented by `AccessMode::empty()`.
     // It only asks whether the file exists,
     // which the successful path lookup above has already established.
     // So we can skip the permission check, which is not free.
-    let permission = mode.required_permission();
+    let mut permission = mode.required_permission();
     if !permission.is_empty() {
+        if real_ids {
+            permission |= Permission::MAY_ACCESS;
+        }
         inode.check_permission(permission)?;
+    }
+
+    // DAC denial takes precedence over a read-only per-mount flag.
+    if writes_filesystem && path.mount_node().flags().contains(PerMountFlags::RDONLY) {
+        return Err(errno!(EROFS, "the mount is read-only"));
     }
 
     Ok(SyscallReturn::Return(0))

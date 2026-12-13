@@ -630,9 +630,13 @@ impl PathResolver {
 impl PathResolver {
     /// Looks up a child entry with `name` within a directory `path`.
     pub(crate) fn lookup_at_path(&self, path: &Path, name: &str) -> Result<Path> {
+        self.lookup_component(path, name, Permission::MAY_EXEC)
+    }
+
+    fn lookup_component(&self, path: &Path, name: &str, search: Permission) -> Result<Path> {
         let dir_dentry = path.dentry.as_dir_dentry_or_err()?;
 
-        if path.inode().check_permission(Permission::MAY_EXEC).is_err() {
+        if path.inode().check_permission(search).is_err() {
             return Err(errno!(EACCES, "the path cannot be looked up"));
         }
         let target_path = if super::is_dot(name) {
@@ -692,15 +696,42 @@ impl PathResolver {
         follow_tail_link: bool,
         policy: SymlinkPolicy,
     ) -> Result<LookupResult> {
+        self.walk(fs_path, follow_tail_link, policy, Permission::MAY_EXEC)
+    }
+
+    /// Apply the access(2) caller's identity to directory search as well as
+    /// the final component, including when following symbolic links.
+    pub(crate) fn lookup_for_access(
+        &self,
+        fs_path: &FsPath,
+        follow_tail_link: bool,
+        real_ids: bool,
+    ) -> Result<Path> {
+        let mut search = Permission::MAY_EXEC;
+        if real_ids {
+            search |= Permission::MAY_ACCESS;
+        }
+        self.walk(fs_path, follow_tail_link, SymlinkPolicy::Follow, search)?
+            .into_path()
+    }
+
+    fn walk(
+        &self,
+        fs_path: &FsPath,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        search: Permission,
+    ) -> Result<LookupResult> {
         let lookup_res = match fs_path.inner {
             FsPathInner::Absolute(path) => self.lookup_from_parent(
                 &self.root,
                 path.trim_start_matches('/'),
                 follow_tail_link,
                 policy,
+                search,
             )?,
             FsPathInner::CwdRelative(path) => {
-                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy)?
+                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy, search)?
             }
             FsPathInner::Cwd => LookupResult::Resolved(self.cwd.clone()),
             FsPathInner::FdRelative(fd, path) => {
@@ -710,7 +741,7 @@ impl PathResolver {
                     let file = get_file_fast!(&mut file_table, fd);
                     file.path().clone()
                 };
-                self.lookup_from_parent(&parent, path, follow_tail_link, policy)?
+                self.lookup_from_parent(&parent, path, follow_tail_link, policy, search)?
             }
             FsPathInner::Fd(fd) => {
                 let task = Task::current().unwrap();
@@ -741,6 +772,7 @@ impl PathResolver {
         relative_path: &str,
         follow_tail_link: bool,
         policy: SymlinkPolicy,
+        search: Permission,
     ) -> Result<LookupResult> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -769,7 +801,7 @@ impl PathResolver {
 
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
-            let next_path = match self.lookup_at_path(&current_path, next_name) {
+            let next_path = match self.lookup_component(&current_path, next_name, search) {
                 Ok(child) => child,
                 Err(e) => {
                     if next_is_tail && e.error() == Errno::ENOENT {

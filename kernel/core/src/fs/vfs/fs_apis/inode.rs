@@ -686,8 +686,29 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         let metadata = self.metadata()?;
         let mode = metadata.mode;
 
+        let (uid, gid, can_override) = if perm.contains(Permission::MAY_ACCESS) {
+            perm.remove(Permission::MAY_ACCESS);
+            let subject = lsm_hooks::CapabilitySubject::for_access(posix_thread);
+            let context = lsm_hooks::CapableContext::new(
+                crate::process::UserNamespace::get_init_singleton(),
+                posix_thread,
+                CapSet::DAC_OVERRIDE,
+            );
+            (
+                creds.ruid(),
+                creds.rgid(),
+                lsm_hooks::on_capable(context.with_opener(&subject)).is_ok(),
+            )
+        } else {
+            (
+                creds.fsuid(),
+                creds.fsgid(),
+                lsm_hooks::check_global_capability(posix_thread, CapSet::DAC_OVERRIDE).is_ok(),
+            )
+        };
+
         // With DAC_OVERRIDE capability, the user can bypass some permission checks.
-        if lsm_hooks::check_global_capability(posix_thread, CapSet::DAC_OVERRIDE).is_ok() {
+        if can_override {
             if metadata.type_ == InodeType::Dir {
                 // DACs are overridable for directories, including the search permission
                 // even when the directory has no execute bits set.
@@ -721,9 +742,9 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             self,
             metadata.uid,
             metadata.gid,
-            creds.fsuid(),
-            creds.fsgid(),
-            |group| creds.has_group_for_fs_access(group),
+            uid,
+            gid,
+            |group| gid == group || creds.groups().contains(&group),
             perm,
         ) {
             return if granted {
@@ -733,14 +754,14 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             };
         }
 
-        if metadata.uid == creds.fsuid() {
+        if metadata.uid == uid {
             if (perm.may_read() && !mode.is_owner_readable())
                 || (perm.may_write() && !mode.is_owner_writable())
                 || (perm.may_exec() && !mode.is_owner_executable())
             {
                 return Err(errno!(EACCES, "owner permission check failed"));
             }
-        } else if creds.has_group_for_fs_access(metadata.gid) {
+        } else if metadata.gid == gid || creds.groups().contains(&metadata.gid) {
             if (perm.may_read() && !mode.is_group_readable())
                 || (perm.may_write() && !mode.is_group_writable())
                 || (perm.may_exec() && !mode.is_group_executable())

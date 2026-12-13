@@ -47,6 +47,18 @@ pub(super) fn sys_mount(
     };
 
     if let Err(err) = check_mount_api_capability(ctx) {
+        let bind_flags = MountFlags::MS_BIND | MountFlags::MS_REC;
+        if mount_flags.contains(MountFlags::MS_BIND) && flags & !u64::from(bind_flags.bits()) == 0 {
+            check_nested_mount_admin(ctx)?;
+            do_bind_mount(
+                src_name_addr,
+                dst_path,
+                mount_flags.contains(MountFlags::MS_REC),
+                true,
+                ctx,
+            )?;
+            return Ok(SyscallReturn::Return(0));
+        }
         let allowed = MountFlags::MS_RDONLY
             | MountFlags::MS_NODEV
             | MountFlags::MS_NOEXEC
@@ -78,6 +90,7 @@ pub(super) fn sys_mount(
             src_name_addr,
             dst_path,
             mount_flags.contains(MountFlags::MS_REC),
+            false,
             ctx,
         )?;
     } else if mount_flags.intersects(MS_PROPAGATION) {
@@ -108,14 +121,9 @@ pub(super) fn check_mount_api_capability(ctx: &Context) -> Result<()> {
     ))
 }
 
-/// Only a nested mount namespace and a PID namespace administered by the
-/// caller can use the restricted procfs path.
-pub(super) fn check_proc_mount_capability(ctx: &Context) -> Result<()> {
-    use crate::{
-        fs::pseudofs::NsCommonOps,
-        process::{UserNamespace, credentials::capabilities::CapSet},
-        security::lsm::hooks as lsm_hooks,
-    };
+/// Requires administrative capability in a non-initial owner namespace.
+pub(super) fn check_nested_mount_admin(ctx: &Context) -> Result<()> {
+    use crate::{fs::pseudofs::NsCommonOps, process::UserNamespace};
 
     let proxy = ctx.thread_local.borrow_ns_proxy();
     let ns = proxy.mnt_ns();
@@ -125,7 +133,18 @@ pub(super) fn check_proc_mount_capability(ctx: &Context) -> Result<()> {
     {
         return Err(errno!(EPERM));
     }
-    ns.check_admin(ctx.posix_thread)?;
+    ns.check_admin(ctx.posix_thread)
+}
+
+/// Only a nested mount namespace and a PID namespace administered by the
+/// caller can use the restricted procfs path.
+pub(super) fn check_proc_mount_capability(ctx: &Context) -> Result<()> {
+    use crate::{
+        fs::pseudofs::NsCommonOps, process::credentials::capabilities::CapSet,
+        security::lsm::hooks as lsm_hooks,
+    };
+
+    check_nested_mount_admin(ctx)?;
     let owner = ctx
         .process
         .pid_ns()
@@ -172,6 +191,7 @@ fn do_bind_mount(
     src_name_addr: Vaddr,
     dst_path: Path,
     recursive: bool,
+    restricted: bool,
     ctx: &Context,
 ) -> Result<()> {
     let src_path = {
@@ -187,7 +207,7 @@ fn do_bind_mount(
             .lookup(&fs_path)?
     };
 
-    src_path.bind_mount_to(dst_path, recursive, ctx)?;
+    src_path.bind_mount_to(dst_path, recursive, restricted, ctx)?;
     Ok(())
 }
 

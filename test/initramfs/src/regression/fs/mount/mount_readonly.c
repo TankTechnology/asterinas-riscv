@@ -47,6 +47,12 @@ END_SETUP()
 FN_TEST(readonly_bind_preserves_writable_source)
 {
 	TEST_ERRNO(open(ALIAS "/file", O_WRONLY), EROFS);
+	TEST_ERRNO(access(ALIAS "/file", W_OK), EROFS);
+	TEST_ERRNO(access(ALIAS, W_OK), EROFS);
+	TEST_SUCC(access(ALIAS "/file", R_OK));
+	TEST_SUCC(access(SOURCE "/file", W_OK));
+	TEST_SUCC(access(ALIAS "/null", W_OK));
+	TEST_SUCC(access(ALIAS "/fifo", W_OK));
 
 	int fd = TEST_SUCC(open(SOURCE "/file", O_RDWR));
 	TEST_RES(pwrite(fd, CONTENT, sizeof(CONTENT) - 1, 0),

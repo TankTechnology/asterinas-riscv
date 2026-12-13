@@ -63,8 +63,9 @@ pub(crate) struct Mount {
     propagation: RwLock<MountPropagation>,
     /// The flags of this mount.
     flags: AtomicPerMountFlags,
-    /// Permission to detach a private proc mount never follows a clone or bind.
-    pub(super) private_proc: AtomicBool,
+    /// Only the root of a mount created by the local administrator can be
+    /// detached by it. Never inherit this permission when cloning a tree.
+    pub(super) namespace_local: AtomicBool,
     /// Reference to self.
     this: Weak<Self>,
 }
@@ -167,7 +168,7 @@ impl Mount {
             mnt_ns,
             propagation: RwLock::new(MountPropagation::default()),
             flags: AtomicPerMountFlags::new(flags),
-            private_proc: AtomicBool::new(false),
+            namespace_local: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         // `upgrade` returns `None` for pseudo mounts (no namespace) and for
@@ -292,7 +293,7 @@ impl Mount {
             mnt_ns: new_ns.clone(),
             propagation: RwLock::new(propagation),
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
-            private_proc: AtomicBool::new(false),
+            namespace_local: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         if let Some(ns) = mount.mnt_ns.upgrade() {
@@ -331,8 +332,9 @@ impl Mount {
         pending_changes: &mut PendingPropagationChanges,
         _topology: &MountTopology,
     ) -> Result<Arc<Self>> {
-        let skip_unbindable = clone_mode == MountTreeCloneMode::Bind;
-        if skip_unbindable && self.is_unbindable() {
+        let restricted = clone_mode == MountTreeCloneMode::PrivateBind;
+        let bind = restricted || clone_mode == MountTreeCloneMode::Bind;
+        if bind && self.is_unbindable() {
             return Err(errno!(EINVAL, "the source mount is unbindable"));
         }
         if clone_mode != MountTreeCloneMode::Bind && try_get_mnt_ns_inode(root_dentry).is_some() {
@@ -340,6 +342,22 @@ impl Mount {
                 EINVAL,
                 "a mount namespace file cannot be the root of this mount tree clone"
             ));
+        }
+
+        if restricted && !recursive {
+            // Omitting an inherited mount could uncover the directory it masks.
+            // A sibling outside the selected source subtree is irrelevant.
+            let children = self.children.read().values().cloned().collect::<Vec<_>>();
+            for child in children {
+                if !child.namespace_local.load(Ordering::Relaxed)
+                    && child
+                        .mountpoint()
+                        .unwrap()
+                        .is_equal_or_descendant_of(root_dentry)
+                {
+                    return Err(errno!(EINVAL, "a shallow bind would expose a covered path"));
+                }
+            }
         }
 
         let mut clone_mount_fn = |source_mount: &Mount,
@@ -355,6 +373,14 @@ impl Mount {
                         .peer_group_id()
                         .expect("the propagation source must be shared");
                     MountPropagation::slave(source_peer_group_id)
+                }
+                MountTreeCloneMode::PrivateBind => {
+                    if !source_mount.is_private()
+                        || try_get_mnt_ns_inode(cloned_root_dentry).is_some()
+                    {
+                        return Err(errno!(EPERM, "the bind tree must be private"));
+                    }
+                    source_mount.propagation()
                 }
                 MountTreeCloneMode::Bind | MountTreeCloneMode::Namespace => {
                     source_mount.propagation()
@@ -380,12 +406,10 @@ impl Mount {
                     .cloned()
                     .collect::<Vec<_>>();
                 for old_child_mount in old_children {
-                    if skip_unbindable && old_child_mount.is_unbindable() {
+                    if clone_mode == MountTreeCloneMode::Bind && old_child_mount.is_unbindable() {
                         continue;
                     }
-                    if clone_mode != MountTreeCloneMode::Bind
-                        && try_get_mnt_ns_inode(old_child_mount.root_dentry()).is_some()
-                    {
+                    if !bind && try_get_mnt_ns_inode(old_child_mount.root_dentry()).is_some() {
                         continue;
                     }
 
@@ -910,6 +934,8 @@ impl PendingMountTreeAttachment {
 pub(super) enum MountTreeCloneMode {
     /// A bind-mount clone that omits unbindable subtrees.
     Bind,
+    /// A namespace-local bind must copy every covered mount or fail.
+    PrivateBind,
     /// A namespace clone that omits mounts rooted at mount-namespace files.
     Namespace,
     /// A propagation clone whose mounts are peers of the source mounts.

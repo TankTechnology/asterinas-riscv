@@ -750,7 +750,7 @@ impl Path {
             &mut topology_guard,
         )?;
         child_mount
-            .private_proc
+            .namespace_local
             .store(private_proc, Ordering::Relaxed);
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
@@ -767,8 +767,13 @@ impl Path {
     /// - The current path is not a mount root.
     /// - The mount of the current path is the root mount.
     /// - The current path is not in the current mount namespace.
-    pub(crate) fn unmount(&self, ctx: &Context, private_proc_only: bool) -> Result<Arc<Mount>> {
-        if private_proc_only && !self.mount.private_proc.load(Ordering::Relaxed) {
+    pub(crate) fn unmount(
+        &self,
+        ctx: &Context,
+        restricted: bool,
+        detach: bool,
+    ) -> Result<Arc<Mount>> {
+        if restricted && !self.mount.namespace_local.load(Ordering::Relaxed) {
             return Err(errno!(EPERM, "cannot detach inherited mounts"));
         }
         if !self.is_mount_root() {
@@ -796,10 +801,9 @@ impl Path {
             .parent()
             .and_then(|p| p.upgrade())
             .ok_or_else(|| errno!(EINVAL))?;
-        if private_proc_only
+        if restricted
             && (!parent_mount.is_private()
                 || !self.mount.is_private()
-                || self.mount.has_children()
                 || !parent_mount
                     .get(&mountpoint)
                     .is_some_and(|m| Arc::ptr_eq(&m, &self.mount))
@@ -809,6 +813,19 @@ impl Path {
                 ))
         {
             return Err(errno!(EPERM));
+        }
+        if restricted && self.mount.has_children() {
+            if !detach {
+                return Err(errno!(EBUSY, "a child mount is still attached"));
+            }
+            // Detach a recursive bind as a unit. No inherited child can be
+            // detached individually or propagate the operation elsewhere.
+            self.mount.try_walk_tree(|mount| {
+                if !mount.is_private() {
+                    return Err(errno!(EPERM));
+                }
+                Ok(())
+            })?;
         }
         let child_mount = parent_mount.do_unmount(&mountpoint, &mut topology_guard)?;
         drop(topology_guard);
@@ -874,6 +891,7 @@ impl Path {
         &self,
         dst_path: Self,
         recursive: bool,
+        restricted: bool,
         ctx: &Context,
     ) -> Result<()> {
         let can_bind = {
@@ -907,17 +925,47 @@ impl Path {
             ));
         }
 
+        let fs_ref = ctx.thread_local.borrow_fs();
+        let resolver = fs_ref.resolver().read();
         let mut topology_guard = MountTopology::write_lock();
+        let clone_mode = if restricted {
+            // Revalidate both views under the topology lock. In particular a
+            // path through a foreign or detached mount must not import a tree.
+            for path in [self, &dst_path] {
+                if path.is_pseudo()
+                    || !current_mnt_ns.owns(&path.mount)
+                    || !Arc::ptr_eq(
+                        &mount_tree_root(&path.mount, &topology_guard),
+                        current_mnt_ns.root(),
+                    )
+                    || path.mount.get(&path.dentry).is_some()
+                {
+                    return Err(errno!(EPERM, "a visible local path is required"));
+                }
+            }
+            if !dst_path.mount.is_private() || resolver.root() == &dst_path {
+                return Err(errno!(
+                    EPERM,
+                    "the target must be private and below the root"
+                ));
+            }
+            MountTreeCloneMode::PrivateBind
+        } else {
+            MountTreeCloneMode::Bind
+        };
         let current_mnt_ns_weak = Arc::downgrade(current_mnt_ns);
         let mut pending_changes = PendingPropagationChanges::default();
         let new_mount = self.mount.clone_mount_tree_deferred(
             &self.dentry,
             &current_mnt_ns_weak,
             recursive,
-            MountTreeCloneMode::Bind,
+            clone_mode,
             &mut pending_changes,
             &topology_guard,
         )?;
+        new_mount
+            .namespace_local
+            .store(restricted, Ordering::Relaxed);
         let attachment =
             new_mount.prepare_mount_tree_attachment(dst_path, pending_changes, &topology_guard)?;
         attachment.attach(&mut topology_guard);

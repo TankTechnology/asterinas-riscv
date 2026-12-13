@@ -146,6 +146,7 @@ TEST_TMPDIR=/ext2 ./link/link_unlinked
 ./mount/mount_move
 ./mount/mount_propagation
 ./mount/mount_readonly
+./mount/mount_scope
 
 TEST_TMPDIR=/tmp ./name_max/name_max
 TEST_TMPDIR=/ext2 ./name_max/name_max

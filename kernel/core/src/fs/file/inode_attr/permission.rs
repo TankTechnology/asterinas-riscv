@@ -11,6 +11,7 @@ bitflags! {
         const MAY_WRITE     = 0x0002;
         const MAY_READ      = 0x0004;
         const MAY_APPEND    = 0x0008;
+        // Check the real IDs for access(2) without AT_EACCESS.
         const MAY_ACCESS    = 0x0010;
         const MAY_OPEN      = 0x0020;
         const MAY_CHDIR     = 0x0040;

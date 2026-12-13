@@ -51,6 +51,24 @@ pub(crate) struct CapabilitySubject {
 }
 
 impl CapabilitySubject {
+    /// Use the real user's capabilities for access(2) without changing the
+    /// calling thread's credentials, even during a concurrent path walk.
+    pub(crate) fn for_access(thread: &PosixThread) -> Self {
+        use crate::process::credentials::SecureBits;
+
+        let creds = thread.credentials();
+        let mut subject = Self::capture(thread);
+        subject.euid = creds.ruid();
+        if !creds.securebits().contains(SecureBits::NO_SETUID_FIXUP) {
+            subject.effective = if subject.euid.is_root() {
+                creds.permitted_capset()
+            } else {
+                CapSet::empty()
+            };
+        }
+        subject
+    }
+
     pub(crate) fn capture(thread: &PosixThread) -> Self {
         let credentials = thread.credentials();
         Self {
