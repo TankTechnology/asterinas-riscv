@@ -32,6 +32,9 @@ pub(crate) fn shm_attach(
     ipc_ns: &Arc<IpcNamespace>,
     ctx: &Context,
 ) -> Result<Vaddr> {
+    if shmaddr == 0 && shmflg.contains(ShmFlags::SHM_REMAP) {
+        return Err(errno!(EINVAL, "SHM_REMAP requires an address"));
+    }
     let mut required_perm = PermissionMode::READ;
     if !shmflg.contains(ShmFlags::SHM_RDONLY) {
         required_perm |= PermissionMode::WRITE;
@@ -63,6 +66,9 @@ pub(crate) fn shm_attach(
             .map_mode(MmapMode::Shared)
             .vmo(vmo);
 
+        if shmflg.contains(ShmFlags::SHM_RDONLY) {
+            options = options.may_perms(VmPerms::ALL_MAY_PERMS - VmPerms::MAY_WRITE);
+        }
         if shmaddr != 0 {
             let addr = if shmflg.contains(ShmFlags::SHM_RND) {
                 shmaddr.align_down(PAGE_SIZE)
@@ -80,7 +86,13 @@ pub(crate) fn shm_attach(
             options = options.offset(offset);
         }
 
-        options.build()
+        options.build().map_err(|error| {
+            if error.error() == Errno::EEXIST {
+                errno!(EINVAL, "the requested shared memory address is occupied")
+            } else {
+                error
+            }
+        })
     })();
     let map_addr = match map_result {
         Ok(addr) => addr,

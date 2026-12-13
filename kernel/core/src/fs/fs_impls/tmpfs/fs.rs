@@ -2,6 +2,7 @@
 
 use crate::{
     fs::{
+        file::{InodeMode, mkmod},
         fs_impls::ramfs::{self, RamFs},
         pseudofs::AnonDeviceId,
         vfs::{
@@ -11,20 +12,21 @@ use crate::{
         },
     },
     prelude::*,
+    process::{Gid, Uid},
 };
 
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 
 /// The temporary file system (tmpfs) structure.
 //
-// TODO: `TmpFs` currently aliases `RamFs` and relies on `RamFs::new_tmpfs()`
+// TODO: `TmpFs` currently aliases `RamFs` and relies on `RamFs::new_tmpfs_with_root()`
 // to create tmpfs-flavored ramfs instances. In the future we need to
 // implement a dedicated tmpfs with tmpfs-specific features such as memory
 // limits and swap support.
 pub(crate) type TmpFs = RamFs;
 
 impl TmpFs {
-    /// Creates a tmpfs filesystem instance.
+    /// Creates an internal tmpfs instance for memfd.
     pub(in crate::fs) fn new_tmpfs() -> Arc<Self> {
         Self::new_tmpfs_backing("tmpfs", RevalidationPolicy::empty())
     }
@@ -34,6 +36,20 @@ impl TmpFs {
     pub(in crate::fs) fn new_tmpfs_backing(
         name: &'static str,
         revalidation_policy: RevalidationPolicy,
+    ) -> Arc<Self> {
+        Self::new_tmpfs_with_root(
+            name,
+            revalidation_policy,
+            mkmod!(a+rx, u+w),
+            (Uid::new_root(), Gid::new_root()),
+        )
+    }
+
+    fn new_tmpfs_with_root(
+        name: &'static str,
+        revalidation_policy: RevalidationPolicy,
+        root_mode: InodeMode,
+        owner: (Uid, Gid),
     ) -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for tmpfs");
         let sb = {
@@ -52,7 +68,14 @@ impl TmpFs {
             super_block.ffree = max_inodes;
             super_block
         };
-        Self::new_with_sb(name, anon_device_id, sb, revalidation_policy)
+        Self::new_with_sb(
+            name,
+            anon_device_id,
+            sb,
+            revalidation_policy,
+            root_mode,
+            owner,
+        )
     }
 }
 
@@ -79,8 +102,42 @@ impl FsType for TmpFsType {
         FsProperties::empty()
     }
 
-    fn create(&self, _fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
-        Ok(TmpFs::new_tmpfs())
+    fn create(&self, fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
+        // Initialize the root before publishing the mount. The internal devtmpfs
+        // and memfd backings do not use these user-supplied mount options.
+        let mut mode = mkmod!(a+rwx) | InodeMode::S_ISVTX;
+        let mut uid = Uid::new_root();
+        let mut gid = Gid::new_root();
+        for option in fs_creation_ctx.args().unwrap_or_default().split(',') {
+            let (key, value) = option.split_once('=').unwrap_or((option, ""));
+            match key {
+                "mode" => {
+                    let bits = u32::from_str_radix(value, 8)
+                        .map_err(|_| errno!(EINVAL, "invalid tmpfs mode"))?;
+                    mode = InodeMode::from_bits_truncate((bits & 0o7777) as u16);
+                }
+                "uid" | "gid" => {
+                    // Only the initial user namespace is currently supported.
+                    let id = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|id| *id != u32::MAX)
+                        .ok_or_else(|| errno!(EINVAL, "invalid tmpfs owner"))?;
+                    if key == "uid" {
+                        uid = Uid::new(id);
+                    } else {
+                        gid = Gid::new(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(TmpFs::new_tmpfs_with_root(
+            "tmpfs",
+            RevalidationPolicy::empty(),
+            mode,
+            (uid, gid),
+        ))
     }
 
     fn sysnode(&self) -> Option<Arc<dyn aster_systree::SysNode>> {

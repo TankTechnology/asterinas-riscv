@@ -110,18 +110,19 @@ impl ShmSet {
     }
 
     pub(crate) fn shmid_ds(&self) -> ShmidDs {
+        let removed = self.is_marked_for_removal();
         let ipc_perm = IpcPerm {
-            key: self.permission.key().cast_unsigned(),
+            key: if removed {
+                crate::ipc::IPC_PRIVATE
+            } else {
+                self.permission.key()
+            }
+            .cast_unsigned(),
             uid: self.permission.uid().into(),
             gid: self.permission.gid().into(),
             cuid: self.permission.cuid().into(),
             cgid: self.permission.cguid().into(),
-            mode: self.permission.mode()
-                | if self.is_marked_for_removal() {
-                    SHM_DEST
-                } else {
-                    0
-                },
+            mode: self.permission.mode() | if removed { SHM_DEST } else { 0 },
             ..IpcPerm::default()
         };
 
