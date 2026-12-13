@@ -19,7 +19,8 @@ set -u
 
 gateway=""
 if [ -r /proc/cmdline ]; then
-    gateway="$(sed -n 's/.*asterinas\.net=[^,]*,\([0-9.]*\)\/[0-9]*,\([0-9.]*\).*/\2/p' /proc/cmdline)"
+    # U-Boot DHCP can supply a dotted netmask instead of a prefix length.
+    gateway="$(sed -n 's/.*asterinas\.net=[^,]*,\([0-9.]*\)\/[0-9.]*,\([0-9.]*\).*/\2/p' /proc/cmdline)"
 fi
 # The fallback is an RFC 5737 documentation address, overridable from the
 # environment (the guest normally gets the gateway from asterinas.net).
