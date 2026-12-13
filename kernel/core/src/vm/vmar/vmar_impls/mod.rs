@@ -25,7 +25,7 @@ use super::{
     interval_set::{Interval, IntervalSet},
     is_userspace_vaddr, is_userspace_vaddr_range,
     util::{self, get_intersected_range},
-    vm_mapping::{MappedMemory, MappedVmo, VmMapping},
+    vm_mapping::{MappedMemory, MappedVmo, MemoryLock, VmMapping},
 };
 use crate::{
     prelude::*,
@@ -234,7 +234,7 @@ struct VmarInner {
     /// The largest mapped size before a mapping was removed, in bytes.
     peak_vm: usize,
     /// Whether future mappings should be locked, as requested by `mlockall`.
-    lock_future: bool,
+    lock_future: MemoryLock,
     /// The locked-memory limit captured by the latest `MCL_FUTURE` request.
     /// `None` means that the caller may bypass the limit.
     lock_future_limit: Option<usize>,
@@ -246,7 +246,7 @@ impl VmarInner {
             vm_mappings: IntervalSet::new(),
             total_vm: 0,
             peak_vm: 0,
-            lock_future: false,
+            lock_future: MemoryLock::None,
             lock_future_limit: None,
         }
     }

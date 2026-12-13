@@ -11,11 +11,11 @@ use crate::{
             pid::task::{
                 auxv::AuxvFileOps, cgroup::CgroupFileOps, cmdline::CmdlineFileOps,
                 comm::CommFileOps, environ::EnvironFileOps, exe::ExeSymOps, fd::FdDirOps,
-                gid_map::GidMapFileOps, maps::MapsFileOps, mem::MemFileOps,
+                fs_path::FsPathSymOps, gid_map::GidMapFileOps, maps::MapsFileOps, mem::MemFileOps,
                 mountinfo::MountInfoFileOps, mounts::MountsFileOps, mountstats::MountStatsFileOps,
                 net::NetDirOps, ns::NsDirOps, oom_score_adj::OomScoreAdjFileOps,
-                schedstat::SchedstatFileOps, stat::StatFileOps, status::StatusFileOps,
-                uid_map::UidMapFileOps,
+                schedstat::SchedstatFileOps, smaps::SmapsFileOps, stat::StatFileOps,
+                status::StatusFileOps, uid_map::UidMapFileOps,
             },
             template::{
                 ListedEntry, ProcDir, ProcDirOps, ReaddirEntry, keyed_readdir_entries,
@@ -37,6 +37,7 @@ mod comm;
 mod environ;
 mod exe;
 mod fd;
+mod fs_path;
 mod gid_map;
 mod maps;
 mod mem;
@@ -47,6 +48,7 @@ mod net;
 mod ns;
 mod oom_score_adj;
 mod schedstat;
+mod smaps;
 pub(super) mod stat;
 mod status;
 mod uid_map;
@@ -113,6 +115,7 @@ impl TidDirOps {
         ("cmdline", InodeType::File, CmdlineFileOps::new_inode),
         ("comm", InodeType::File, CommFileOps::new_inode),
         ("environ", InodeType::File, EnvironFileOps::new_inode),
+        ("cwd", InodeType::SymLink, FsPathSymOps::new_cwd_inode),
         ("exe", InodeType::SymLink, ExeSymOps::new_inode),
         ("fd", InodeType::Dir, FdDirOps::<fd::FileSymOps>::new_inode),
         (
@@ -132,6 +135,8 @@ impl TidDirOps {
             OomScoreAdjFileOps::new_inode,
         ),
         ("schedstat", InodeType::File, SchedstatFileOps::new_inode),
+        ("root", InodeType::SymLink, FsPathSymOps::new_root_inode),
+        ("smaps", InodeType::File, SmapsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
         ("uid_map", InodeType::File, UidMapFileOps::new_inode),

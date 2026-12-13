@@ -105,6 +105,15 @@ impl SigAction {
         }
     }
 
+    /// Resets only the handler for SA_RESETHAND, retaining flags and the mask.
+    ///
+    /// Linux get_signal() changes sa_handler without replacing the sigaction.
+    pub(crate) fn reset_handler(&mut self) {
+        let mut action = self.as_c_type();
+        action.handler_ptr = SIG_DFL;
+        *self = Self::from(action);
+    }
+
     pub(crate) fn will_ignore(&self, signum: SigNum) -> bool {
         match self {
             Self::Dfl { .. } => {

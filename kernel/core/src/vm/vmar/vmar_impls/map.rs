@@ -2,7 +2,7 @@
 
 use core::num::NonZeroUsize;
 
-use super::{MappedMemory, MappedVmo, RssDelta, VmMapping, Vmar};
+use super::{MappedMemory, MappedVmo, MemoryLock, RssDelta, VmMapping, Vmar};
 use crate::{
     fs::{
         file::{FileLike, MappableObject},
@@ -425,7 +425,11 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             file,
             map_mode,
             handle_page_faults_around,
-            new_mapping_lock_limit.is_some(),
+            if explicit_lock_limit.is_some() {
+                MemoryLock::Eager
+            } else {
+                inner.lock_future
+            },
             perms | may_perms,
         );
 

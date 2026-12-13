@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use super::{Interval, Vmar, VmarInner, util::get_intersected_range};
+use super::{Interval, MemoryLock, Vmar, VmarInner, util::get_intersected_range};
 use crate::prelude::*;
 
 impl Vmar {
@@ -17,6 +17,7 @@ impl Vmar {
     pub(crate) fn lock_memory(
         &self,
         range: Range<Vaddr>,
+        on_fault: bool,
         max_locked_size: Option<usize>,
     ) -> Result<()> {
         debug_assert!(range.start.is_multiple_of(PAGE_SIZE));
@@ -27,7 +28,15 @@ impl Vmar {
         let mapped_prefix = range.start..mapped_prefix_end;
         let additional_size = inner.unlocked_size_in_range(&mapped_prefix);
         inner.check_locked_size_limit(additional_size, max_locked_size)?;
-        inner.set_mapping_lock(self, &mapped_prefix, true);
+        inner.set_mapping_lock(
+            self,
+            &mapped_prefix,
+            if on_fault {
+                MemoryLock::OnFault
+            } else {
+                MemoryLock::Eager
+            },
+        );
 
         if mapped_prefix_end < range.end {
             return Err(errno!(
@@ -69,7 +78,7 @@ impl Vmar {
 
         let mut inner = self.inner.write();
         let mapped_prefix_end = inner.mapped_prefix_end(&range);
-        inner.set_mapping_lock(self, &(range.start..mapped_prefix_end), false);
+        inner.set_mapping_lock(self, &(range.start..mapped_prefix_end), MemoryLock::None);
 
         if mapped_prefix_end < range.end {
             return Err(errno!(
@@ -85,18 +94,24 @@ impl Vmar {
         &self,
         lock_current: bool,
         lock_future: bool,
+        on_fault: bool,
         max_locked_size: Option<usize>,
     ) -> Result<()> {
         let mut inner = self.inner.write();
 
+        let mode = if on_fault {
+            MemoryLock::OnFault
+        } else {
+            MemoryLock::Eager
+        };
         if lock_current {
             let additional_size = inner.total_vm.saturating_sub(inner.locked_size());
             inner.check_locked_size_limit(additional_size, max_locked_size)?;
             let full_range = 0..super::VMAR_CAP_ADDR;
-            inner.set_mapping_lock(self, &full_range, true);
+            inner.set_mapping_lock(self, &full_range, mode);
         }
 
-        inner.lock_future = lock_future;
+        inner.lock_future = if lock_future { mode } else { MemoryLock::None };
         inner.lock_future_limit = max_locked_size;
         Ok(())
     }
@@ -105,8 +120,8 @@ impl Vmar {
     pub(crate) fn unlock_all_memory(&self) {
         let mut inner = self.inner.write();
         let full_range = 0..super::VMAR_CAP_ADDR;
-        inner.set_mapping_lock(self, &full_range, false);
-        inner.lock_future = false;
+        inner.set_mapping_lock(self, &full_range, MemoryLock::None);
+        inner.lock_future = MemoryLock::None;
         inner.lock_future_limit = None;
     }
 }
@@ -116,7 +131,11 @@ impl VmarInner {
         &self,
         explicit_limit: Option<Option<usize>>,
     ) -> Option<Option<usize>> {
-        explicit_limit.or_else(|| self.lock_future.then_some(self.lock_future_limit))
+        explicit_limit.or_else(|| {
+            self.lock_future
+                .is_locked()
+                .then_some(self.lock_future_limit)
+        })
     }
 
     pub(super) fn check_new_locked_mapping(
@@ -179,7 +198,7 @@ impl VmarInner {
         last_mapping_end
     }
 
-    fn set_mapping_lock(&mut self, vmar: &Vmar, range: &Range<Vaddr>, is_locked: bool) {
+    fn set_mapping_lock(&mut self, vmar: &Vmar, range: &Range<Vaddr>, memory_lock: MemoryLock) {
         if range.is_empty() {
             return;
         }
@@ -205,7 +224,7 @@ impl VmarInner {
             if let Some(right) = right {
                 self.insert_without_try_merge(vmar, right, rmap.as_deref_mut());
             }
-            self.insert_try_merge(vmar, within.set_locked(is_locked), rmap.as_deref_mut());
+            self.insert_try_merge(vmar, within.set_locked(memory_lock), rmap.as_deref_mut());
         }
     }
 }

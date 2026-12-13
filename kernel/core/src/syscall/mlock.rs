@@ -38,7 +38,7 @@ pub(super) fn sys_mlock2(
     };
     let space = ctx.user_space();
     let vmar = space.vmar();
-    vmar.lock_memory(range.clone(), limit)?;
+    vmar.lock_memory(range.clone(), flags & MLOCK_ONFAULT != 0, limit)?;
     if flags & MLOCK_ONFAULT == 0 {
         vmar.populate_locked_range(range)?;
     }
@@ -74,9 +74,12 @@ pub(super) fn sys_mlockall(flags: u32, ctx: &Context) -> Result<SyscallReturn> {
     let lock_current = flags & MCL_CURRENT != 0;
     let lock_future = flags & MCL_FUTURE != 0;
     let user_space = ctx.user_space();
-    user_space
-        .vmar()
-        .lock_all_memory(lock_current, lock_future, locked_memory_limit(ctx)?)?;
+    user_space.vmar().lock_all_memory(
+        lock_current,
+        lock_future,
+        flags & MCL_ONFAULT != 0,
+        locked_memory_limit(ctx)?,
+    )?;
 
     Ok(SyscallReturn::Return(0))
 }

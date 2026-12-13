@@ -9,7 +9,6 @@ use core::{
 };
 
 use align_ext::AlignExt;
-use aster_util::printer::VmPrinter;
 use ostd::{
     io::IoMem,
     mm::{
@@ -84,7 +83,7 @@ pub(crate) struct VmMapping {
     /// page fault.
     handle_page_faults_around: bool,
     /// Whether the mapping is locked in memory.
-    is_locked: bool,
+    memory_lock: MemoryLock,
     /// The permissions of pages in the mapping.
     ///
     /// All pages within the same `VmMapping` have the same permissions.
@@ -111,6 +110,19 @@ impl Interval<Vaddr> for VmMapping {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MemoryLock {
+    None,
+    Eager,
+    OnFault,
+}
+
+impl MemoryLock {
+    pub(super) fn is_locked(self) -> bool {
+        self != Self::None
+    }
+}
+
 /***************************** Basic methods *********************************/
 
 impl VmMapping {
@@ -121,7 +133,7 @@ impl VmMapping {
         file: Option<Arc<dyn FileLike>>,
         map_mode: MmapMode,
         handle_page_faults_around: bool,
-        is_locked: bool,
+        memory_lock: MemoryLock,
         perms: VmPerms,
     ) -> Self {
         Self {
@@ -131,7 +143,7 @@ impl VmMapping {
             file,
             map_mode,
             handle_page_faults_around,
-            is_locked,
+            memory_lock,
             perms,
         }
     }
@@ -140,7 +152,7 @@ impl VmMapping {
         VmMapping {
             mapped_mem: self.mapped_mem.dup(),
             file: self.file.clone(),
-            is_locked: false,
+            memory_lock: MemoryLock::None,
             ..*self
         }
     }
@@ -148,7 +160,7 @@ impl VmMapping {
     pub(super) fn clone_for_remap_at(&self, va: Vaddr) -> VmMapping {
         let mut vm_mapping = self.new_fork();
         vm_mapping.map_to_addr = va;
-        vm_mapping.is_locked = self.is_locked;
+        vm_mapping.memory_lock = self.memory_lock;
         vm_mapping
     }
 
@@ -184,7 +196,7 @@ impl VmMapping {
     }
 
     pub(super) fn is_locked(&self) -> bool {
-        self.is_locked
+        self.memory_lock.is_locked()
     }
 
     pub(super) fn is_device(&self) -> bool {
@@ -292,7 +304,7 @@ impl VmMapping {
     /// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/task_mmu.c#L304-L359>
     pub(crate) fn print_to_maps(
         &self,
-        printer: &mut VmPrinter,
+        printer: &mut impl core::fmt::Write,
         parent_vmar: &Vmar,
         parent_heap_guard: &LockedHeap,
         path_resolver: &PathResolver,
@@ -387,11 +399,98 @@ impl VmMapping {
         let name = name();
 
         if let Some(name) = name {
-            writeln!(printer, "{:<72} {}", line, name)?;
+            writeln!(printer, "{:<72} {}", line, name)
+                .map_err(|_| errno!(EFAULT, "cannot print mapping"))?;
         } else {
-            writeln!(printer, "{}", line)?;
+            writeln!(printer, "{}", line).map_err(|_| errno!(EFAULT, "cannot print mapping"))?;
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn print_smaps_stats(
+        &self,
+        printer: &mut impl core::fmt::Write,
+        vm_space: &VmSpace,
+    ) -> Result<()> {
+        let mut resident = 0;
+        let mut exclusive = true;
+        let mut start = self.map_to_addr;
+        let end = self.map_end();
+        while start < end {
+            // Bound the time spent holding a page-table cursor with preemption
+            // disabled. find_next skips large untouched anonymous reservations.
+            {
+                let preempt = disable_preempt();
+                let mut cursor = vm_space.cursor(&preempt, &(start..end))?;
+                for _ in 0..128 {
+                    let remaining = end - cursor.virt_addr();
+                    if cursor.find_next(remaining).is_none() {
+                        start = end;
+                        break;
+                    }
+                    let current_addr = cursor.virt_addr();
+                    let (range, item) = cursor.query()?;
+                    let next = range.end.min(end);
+                    if let Some(VmQueriedItem::MappedRam { frame, .. }) = item {
+                        resident += next - range.start.max(current_addr);
+                        // A count of one proves exclusive ownership at this
+                        // sample. Higher counts include non-mapping owners;
+                        // they cannot be used as a PSS divisor.
+                        exclusive &= frame.reference_count() == 1;
+                    }
+                    start = next;
+                    if next == end {
+                        break;
+                    }
+                    cursor.jump(next)?;
+                }
+            }
+        }
+        let locked = if self.memory_lock.is_locked() {
+            resident
+        } else {
+            0
+        };
+        write!(
+            printer,
+            "Size: {:>18} kB\nKernelPageSize: {:>8} kB\nMMUPageSize: {:>11} kB\nRss: {:>19} kB\n",
+            self.map_size() / 1024,
+            PAGE_SIZE / 1024,
+            PAGE_SIZE / 1024,
+            resident / 1024,
+        )
+        .map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        // Locked is proportional even for private pages shared by fork/COW.
+        // Without map counts, only report it for an exclusive private mapping
+        // (or the exact zero of an unlocked mapping).
+        if !self.memory_lock.is_locked() || (!self.map_mode.is_shared() && exclusive) {
+            writeln!(printer, "Locked: {:>16} kB", locked / 1024)
+                .map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        }
+        write!(printer, "VmFlags:").map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        for (perm, name) in [
+            (VmPerms::READ, "rd"),
+            (VmPerms::WRITE, "wr"),
+            (VmPerms::EXEC, "ex"),
+            (VmPerms::MAY_READ, "mr"),
+            (VmPerms::MAY_WRITE, "mw"),
+            (VmPerms::MAY_EXEC, "me"),
+        ] {
+            if self.perms.contains(perm) {
+                write!(printer, " {name}").map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+            }
+        }
+        if self.map_mode.is_shared() {
+            write!(printer, " sh").map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        }
+        if self.memory_lock.is_locked() {
+            write!(printer, " lo").map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        }
+        if self.memory_lock == MemoryLock::OnFault {
+            write!(printer, " lf").map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
+        }
+        writeln!(printer).map_err(|_| errno!(EFAULT, "cannot print smaps"))?;
         Ok(())
     }
 
@@ -902,8 +1001,11 @@ impl VmMapping {
     }
 
     /// Changes whether the mapping is locked in memory.
-    pub(super) fn set_locked(self, is_locked: bool) -> Self {
-        Self { is_locked, ..self }
+    pub(super) fn set_locked(self, memory_lock: MemoryLock) -> Self {
+        Self {
+            memory_lock,
+            ..self
+        }
     }
 
     /// Splits the mapping at the specified address.
@@ -1245,7 +1347,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
     let is_adjacent = left.map_end() == right.map_to_addr();
     let is_type_equal = left.map_mode == right.map_mode
         && left.handle_page_faults_around == right.handle_page_faults_around
-        && left.is_locked == right.is_locked
+        && left.memory_lock == right.memory_lock
         && left.perms == right.perms
         && match (&left.file, &right.file) {
             (Some(left_file), Some(right_file)) => Arc::ptr_eq(left_file, right_file),

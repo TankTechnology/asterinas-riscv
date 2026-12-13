@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{constants::*, sig_action::SigAction, sig_num::SigNum};
+use super::{c_types::sigaction_t, constants::*, sig_action::SigAction, sig_num::SigNum};
 use crate::{
     prelude::*,
     process::signal::{sig_action::SigActionFlags, signals::Signal},
@@ -49,7 +49,7 @@ impl SigDispositions {
 
     pub(crate) fn set_default(&mut self, num: SigNum) {
         let idx = Self::num_to_idx(num);
-        self.map[idx] = SigAction::default();
+        self.map[idx].reset_handler();
     }
 
     /// man 7 signal:
@@ -58,9 +58,13 @@ impl SigDispositions {
     /// This function should be used when execve.
     pub(crate) fn inherit(&mut self) {
         for sigaction in &mut self.map {
-            if let SigAction::User { .. } = sigaction {
-                *sigaction = SigAction::default();
+            // Linux flush_signal_handlers preserves SIG_IGN, but clears the
+            // flags, restorer and mask of every disposition on exec.
+            let mut action = sigaction_t::default();
+            if matches!(sigaction, SigAction::Ign { .. }) {
+                action.handler_ptr = SIG_IGN;
             }
+            *sigaction = SigAction::from(action);
         }
     }
 
