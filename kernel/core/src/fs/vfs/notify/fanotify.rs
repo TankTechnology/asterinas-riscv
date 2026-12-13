@@ -86,7 +86,13 @@ impl FanotifySubscriber {
 }
 
 impl FsEventSubscriber for FanotifySubscriber {
-    fn deliver_event(&self, event: FsEvents, _cookie: u32, _name: Option<String>) -> bool {
+    fn deliver_event(
+        &self,
+        event: FsEvents,
+        _cookie: u32,
+        _name: Option<String>,
+        _unlinked_child: bool,
+    ) -> bool {
         // fanotify has no IGNORED event (unlike inotify), so there is nothing to
         // do for a publisher teardown notification.
         if event.contains(FsEvents::IN_IGNORED) {

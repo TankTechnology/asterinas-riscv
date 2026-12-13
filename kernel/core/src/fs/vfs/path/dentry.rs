@@ -298,6 +298,16 @@ impl Dentry {
         &self.inode
     }
 
+    pub(super) fn is_unlinked(&self) -> bool {
+        self.flags().contains(DentryFlags::UNLINKED)
+            || matches!(self.name_and_parent, NameAndParent::Anonymous(_))
+    }
+
+    fn mark_unlinked(&self) {
+        self.flags
+            .fetch_or(DentryFlags::UNLINKED.bits(), Ordering::Relaxed);
+    }
+
     fn flags(&self) -> DentryFlags {
         let flags = self.flags.load(Ordering::Relaxed);
         DentryFlags::from_bits(flags).unwrap()
@@ -694,21 +704,9 @@ impl DirDentry<'_> {
 
         let nlinks = child_inode.metadata()?.nr_hard_links;
         fs::vfs::notify::on_link_count(child_inode);
-        if nlinks == 0 {
-            // FIXME: `DELETE_SELF` should be generated after closing the last FD.
-            fs::vfs::notify::on_inode_removed(child_inode);
-        }
         fs::vfs::notify::on_delete(dir_inode, child_inode, || name.to_string());
         if nlinks == 0 {
-            // Ideally, we would use `fs_event_publisher()` here to avoid creating a
-            // `FsEventPublisher` instance on a dying inode. However, it isn't possible because we
-            // need to disable new subscribers.
-            let publisher = child_inode.fs_event_publisher_or_init();
-            let removed_nr_subscribers = publisher.disable_new_and_remove_subscribers();
-            child_inode
-                .fs()
-                .fs_event_subscriber_stats()
-                .remove_subscribers(removed_nr_subscribers);
+            fs::vfs::notify::on_last_unlink(child_inode);
         }
         Ok(())
     }
@@ -790,6 +788,7 @@ impl DirDentry<'_> {
         }
 
         remove_child_fn(dir_inode.as_ref(), &child_dentry)?;
+        child_dentry.mark_unlinked();
         if cached_child.is_some() {
             children.upgrade().delete(name);
         }
@@ -865,6 +864,9 @@ impl DirDentry<'_> {
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
+                    if let Some(target) = &new_dentry {
+                        target.mark_unlinked();
+                    }
                     children.delete(old_name);
                     old_dentry
                         .name_and_parent
@@ -935,6 +937,9 @@ impl DirDentry<'_> {
 
             match mode {
                 RenameMode::Replace | RenameMode::NoReplace => {
+                    if let Some(target) = &new_dentry {
+                        target.mark_unlinked();
+                    }
                     old_children.delete(old_name);
                     old_dentry
                         .name_and_parent
@@ -973,6 +978,12 @@ impl DirDentry<'_> {
                 &source_inode,
                 target_inode.as_ref(),
             );
+            if let Some(target) = &target_inode
+                && target.type_().is_regular_file()
+                && target.metadata().is_ok_and(|meta| meta.nr_hard_links == 0)
+            {
+                fs::vfs::notify::on_last_unlink(target);
+            }
         }
         Ok(())
     }
@@ -1096,6 +1107,7 @@ bitflags! {
     #[derive(Clone, Copy, Debug)]
     struct DentryFlags: u32 {
         const MOUNTED = 1 << 0;
+        const UNLINKED = 1 << 1;
     }
 }
 

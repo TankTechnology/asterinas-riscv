@@ -8,7 +8,7 @@ use super::{
     AccessMode, AtomicStatusFlags, FileLike, StatusFlags, async_owner::FileOwner,
     file_handle::StatusFlagsUpdate,
 };
-use crate::fs::vfs::{notify, path::Path};
+use crate::fs::vfs::{inode_ext::InodeExt, notify, path::Path};
 
 /// Common fields for a file description.
 ///
@@ -24,6 +24,9 @@ pub(crate) struct FileCommon {
 impl FileCommon {
     /// Creates common state for a file description.
     pub(crate) fn new(path: Path, access_mode: AccessMode, status_flags: StatusFlags) -> Self {
+        if path.inode().type_().is_regular_file() {
+            path.inode().fs_lock_context_or_init().open_description();
+        }
         Self {
             path,
             access_mode,
@@ -88,5 +91,9 @@ impl FileCommon {
 impl Drop for FileCommon {
     fn drop(&mut self) {
         notify::on_close(self);
+        let inode = self.path.inode();
+        if inode.type_().is_regular_file() && inode.fs_lock_context_or_init().close_description() {
+            notify::retire_file_watches(inode);
+        }
     }
 }

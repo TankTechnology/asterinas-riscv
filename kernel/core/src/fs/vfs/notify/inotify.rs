@@ -217,14 +217,7 @@ impl InotifyFile {
             .add_subscriber(subscriber)
         {
             stats.remove_subscriber();
-            // FIXME: This can be triggered by `unlink()` race conditions or
-            // `inotify_add_watch("/proc/self/fd/[fd]")`, where `[fd]` is a file descriptor
-            // pointing to a deleted file. Although Linux allows this, we don't support it, so an
-            // error is returned here.
-            return Err(errno!(
-                ENOENT,
-                "adding an inotify watch to a deleted inode is not supported yet"
-            ));
+            return Err(errno!(ENOENT, "the inode no longer accepts watches"));
         }
         registry.watches.lock().insert(
             Arc::as_ptr(&inotify_subscriber) as usize,
@@ -576,7 +569,13 @@ impl Drop for InotifySubscriber {
 
 impl FsEventSubscriber for InotifySubscriber {
     /// Sends FS events to the inotify file.
-    fn deliver_event(&self, event: FsEvents, cookie: u32, name: Option<String>) -> bool {
+    fn deliver_event(
+        &self,
+        event: FsEvents,
+        cookie: u32,
+        name: Option<String>,
+        unlinked_child: bool,
+    ) -> bool {
         if event.contains(FsEvents::UNMOUNT) {
             if !self.is_dead.load(Ordering::Relaxed) {
                 self.queue.receive_event(self.wd(), event, cookie, name);
@@ -585,6 +584,9 @@ impl FsEventSubscriber for InotifySubscriber {
         }
         let (interesting, options) = self.interesting_and_controls();
 
+        if unlinked_child && options.contains(InotifyControls::EXCL_UNLINK) {
+            return false;
+        }
         if !event.contains(FsEvents::IN_IGNORED) && !is_interesting(interesting, event) {
             return false;
         }

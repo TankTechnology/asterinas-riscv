@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::boxed::ThinBox;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fs::{
     file::{flock::FlockList, lease::LeaseContext},
@@ -12,6 +13,10 @@ pub(crate) struct FsLockContext {
     range_lock_list: RangeLockList,
     flock_list: FlockList,
     leases: LeaseContext,
+    // Count file descriptions, including O_PATH, rather than descriptor numbers.
+    // The low bit records the last unlink. Just one of close and unlink sees
+    // the transition to an unlinked inode with no remaining descriptions.
+    open_state: AtomicUsize,
 }
 
 impl FsLockContext {
@@ -20,7 +25,22 @@ impl FsLockContext {
             range_lock_list: RangeLockList::new(),
             flock_list: FlockList::new(),
             leases: LeaseContext::new(),
+            open_state: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn open_description(&self) {
+        self.open_state.fetch_add(2, Ordering::Relaxed);
+    }
+
+    /// Returns whether this close must retire the inode's remaining watches.
+    pub(crate) fn close_description(&self) -> bool {
+        self.open_state.fetch_sub(2, Ordering::AcqRel) == 3
+    }
+
+    /// Returns whether the last unlink can immediately retire the watches.
+    pub(crate) fn last_unlink(&self) -> bool {
+        self.open_state.fetch_or(1, Ordering::AcqRel) == 0
     }
 
     /// Lease decisions and regular-file opens share one admission lock per inode.

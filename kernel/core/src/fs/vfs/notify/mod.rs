@@ -109,9 +109,9 @@ impl FsEventPublisher {
         let removed = subscribers.len() != orig_len;
         if removed {
             if unmounted {
-                subscriber.deliver_event(FsEvents::UNMOUNT, 0, None);
+                subscriber.deliver_event(FsEvents::UNMOUNT, 0, None, false);
             }
-            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None);
+            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None, false);
         }
 
         removed
@@ -122,7 +122,7 @@ impl FsEventPublisher {
         let mut subscribers = self.subscribers.write();
 
         for subscriber in subscribers.iter() {
-            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None);
+            subscriber.deliver_event(FsEvents::IN_IGNORED, 0, None, false);
         }
 
         let num_subscribers = subscribers.len();
@@ -150,6 +150,10 @@ impl FsEventPublisher {
     }
 
     fn publish_event_with_cookie(&self, events: FsEvents, cookie: u32, name: Option<String>) {
+        self.publish(events, cookie, name, false);
+    }
+
+    fn publish(&self, events: FsEvents, cookie: u32, name: Option<String>, unlinked_child: bool) {
         if let Some(watches) = self.dnotify.get() {
             watches.notify(events);
         }
@@ -161,7 +165,7 @@ impl FsEventPublisher {
         let subscribers = self.subscribers.read();
         let mut has_oneshot = false;
         for subscriber in subscribers.iter() {
-            has_oneshot |= subscriber.deliver_event(events, cookie, name.clone());
+            has_oneshot |= subscriber.deliver_event(events, cookie, name.clone(), unlinked_child);
         }
         drop(subscribers);
 
@@ -239,7 +243,13 @@ pub(crate) trait FsEventSubscriber: Any + Send + Sync {
     ///
     /// Invariant: This method must not sleep or perform blocking operations. The publisher
     /// may hold a spin lock when calling this method.
-    fn deliver_event(&self, events: FsEvents, cookie: u32, name: Option<String>) -> bool;
+    fn deliver_event(
+        &self,
+        events: FsEvents,
+        cookie: u32,
+        name: Option<String>,
+        unlinked_child: bool,
+    ) -> bool;
 
     /// Returns the events that this subscriber is interested in.
     fn interesting_events(&self) -> FsEvents;
@@ -362,6 +372,36 @@ pub(crate) fn on_link_count(inode: &Arc<dyn Inode>) {
     notify_inode(inode, FsEvents::ATTRIB);
 }
 
+/// An unlinked file can still be watched via an open descriptor.
+pub(crate) fn on_last_unlink(inode: &Arc<dyn Inode>) {
+    if inode.type_().is_regular_file() {
+        if inode.fs_lock_context_or_init().last_unlink() {
+            retire_file_watches(inode);
+        }
+    } else {
+        on_inode_removed(inode);
+        let removed = inode
+            .fs_event_publisher_or_init()
+            .disable_new_and_remove_subscribers();
+        inode
+            .fs()
+            .fs_event_subscriber_stats()
+            .remove_subscribers(removed);
+    }
+}
+
+/// Deliver DELETE_SELF after the last close event, followed by IN_IGNORED.
+pub(crate) fn retire_file_watches(inode: &Arc<dyn Inode>) {
+    if let Some(publisher) = inode.fs_event_publisher() {
+        publisher.publish_event(FsEvents::DELETE_SELF, None);
+        let removed = publisher.remove_all_subscribers();
+        inode
+            .fs()
+            .fs_event_subscriber_stats()
+            .remove_subscribers(removed);
+    }
+}
+
 /// Notifies that an inode was removed (link count reached 0).
 pub(crate) fn on_inode_removed(inode: &Arc<dyn Inode>) {
     if !inode.fs().fs_event_subscriber_stats().has_any_subscribers() {
@@ -470,8 +510,10 @@ fn notify_parent(path: &Path, mut events: FsEvents) {
     }
 
     let parent = path.parent_within_mount();
-    if let Some(parent) = parent {
-        notify_inode_with_name(parent.inode(), events, || path.name());
+    if let Some(parent) = parent
+        && let Some(publisher) = parent.inode().fs_event_publisher()
+    {
+        publisher.publish(events, 0, Some(path.name()), path.dentry().is_unlinked());
     }
     notify_inode(path.inode(), events);
 }
