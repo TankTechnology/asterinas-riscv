@@ -46,6 +46,18 @@ FN_TEST(getregset_riscv_prstatus)
 	TEST_RES(first_two[0], _ret == regs.pc);
 	TEST_RES(first_two[1], _ret == regs.ra);
 
+	// A short write must leave every register outside the prefix intact.
+	first_two[1] ^= 0x10;
+	TEST_SUCC(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &iov));
+	struct user_regs_struct changed = { 0 };
+	struct iovec all = { .iov_base = &changed, .iov_len = sizeof(changed) };
+	TEST_SUCC(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &all));
+	TEST_RES(changed.ra, _ret == first_two[1]);
+	TEST_RES(changed.sp, _ret == regs.sp);
+	TEST_RES(changed.pc, _ret == regs.pc);
+	first_two[1] = regs.ra;
+	TEST_SUCC(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &iov));
+
 	struct {
 		struct user_regs_struct regs;
 		unsigned long guard;

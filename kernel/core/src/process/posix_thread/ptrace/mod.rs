@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ostd::{arch::cpu::context::UserContext, sync::Waiter};
 
 use super::{AsPosixThread, PosixThread};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 use crate::arch::ptrace as arch_ptrace;
 use crate::{
     prelude::*,
@@ -17,6 +17,7 @@ use crate::{
             DequeuedSignal, PauseReason,
             c_types::siginfo_t,
             constants::{CLD_TRAPPED, SIGCHLD, SIGKILL, SIGTRAP},
+            sig_num::SigNum,
             signals::{kernel::KernelSignal, raw::RawSignal, user::UserSignal},
         },
     },
@@ -171,7 +172,7 @@ impl PosixThread {
     /// # Errors
     ///
     /// Returns `ESRCH` if this thread is not ptrace-stopped.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     pub(crate) fn ptrace_get_regset(
         &self,
         regset: arch_ptrace::Regset,
@@ -186,7 +187,7 @@ impl PosixThread {
     /// # Errors
     ///
     /// Returns `ESRCH` if this thread is not ptrace-stopped.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     pub(crate) fn ptrace_set_regset(
         &self,
         regset: arch_ptrace::Regset,
@@ -336,6 +337,30 @@ impl PosixThread {
             .ok_or_else(|| errno!(ESRCH, "no such tracee"))
     }
 
+    /// Reject a running tracee before touching any user-supplied regset arguments.
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    pub(crate) fn ensure_ptrace_stopped(&self) -> Result<()> {
+        let status = self.get_tracee_status()?;
+        status.check_ptrace_stopped(&status.state.lock())
+    }
+
+    /// Detach under the same lock order as attach, then wake the tracee.
+    pub(crate) fn detach_from(
+        &self,
+        tid: Tid,
+        sig_num: Option<SigNum>,
+        ctx: &Context,
+    ) -> Result<()> {
+        let mut tracees = self.tracees().ok_or(Errno::ESRCH)?.lock();
+        let thread = tracees.get(&tid).ok_or(Errno::ESRCH)?.clone();
+        let tracee = thread.as_posix_thread().unwrap();
+        tracee.get_tracee_status()?.detach(sig_num, ctx)?;
+        tracees.remove(&tid);
+        drop(tracees);
+        tracee.wake_signalled_waker();
+        Ok(())
+    }
+
     /// Clears all tracees of this tracer on exit.
     pub(in crate::process) fn clear_tracees(&self) {
         let Some(tracees) = self.tracees() else {
@@ -411,6 +436,31 @@ impl TraceeStatus {
         // Hold the lock first to avoid race conditions.
         let mut state = self.state.lock();
 
+        detach_callback(&state);
+        self.finish_detach(&mut state);
+    }
+
+    /// Detaches the tracee from its tracer on `PTRACE_DETACH`, injecting the
+    /// requested signal (or clearing the stop signal) before resuming.
+    fn detach(&self, sig_num: Option<SigNum>, ctx: &Context) -> Result<()> {
+        // Hold the lock first to avoid race conditions.
+        let mut state = self.state.lock();
+        self.check_ptrace_stopped(&state)?;
+
+        if let Some(sig_num) = sig_num {
+            state
+                .signal
+                .inject(Box::new(UserSignal::new_kill(sig_num, ctx)));
+        } else {
+            state.signal.clear();
+        }
+
+        self.finish_detach(&mut state);
+
+        Ok(())
+    }
+
+    fn finish_detach(&self, state: &mut TraceeState) {
         state.tracer = Weak::new();
         #[cfg(target_arch = "x86_64")]
         {
@@ -419,7 +469,7 @@ impl TraceeStatus {
             }
         }
         state.is_tracing_syscall = false;
-        detach_callback(&state);
+        state.options = PtraceOptions::empty();
         self.is_stopped.store(false, Ordering::Relaxed);
     }
 
@@ -429,7 +479,7 @@ impl TraceeStatus {
         ctx: &Context,
         user_ctx: &mut UserContext,
     ) -> PtraceStopResult {
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
         let _ = user_ctx;
 
         // Hold the lock first to avoid race conditions.
@@ -515,7 +565,7 @@ impl TraceeStatus {
         ctx: &Context,
         user_ctx: &mut UserContext,
     ) -> PtraceStopResult {
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
         let _ = user_ctx;
 
         debug_assert!(!self.is_ptrace_stopped());
@@ -529,6 +579,10 @@ impl TraceeStatus {
                 ctx.thread_local.supp_user_context(),
                 ctx.thread_local.orig_syscall_ret(),
             ));
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            state.arch_state = Some(arch_ptrace::PtraceState::from_user_context(user_ctx));
         }
         self.is_stopped.store(true, Ordering::Relaxed);
         drop(state);
@@ -553,7 +607,7 @@ impl TraceeStatus {
             let mut state = self.state.lock();
             state.signal.clear();
             state.event = None;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
             {
                 state.arch_state = None;
             }
@@ -574,6 +628,12 @@ impl TraceeStatus {
             arch_state.restore(user_ctx, ctx.thread_local.supp_user_context());
         }
 
+        #[cfg(target_arch = "riscv64")]
+        state
+            .arch_state
+            .take()
+            .unwrap()
+            .apply_to_user_context(user_ctx);
         PtraceStopResult::Continued(signal)
     }
 
@@ -667,7 +727,7 @@ impl TraceeStatus {
         state.arch_state.as_mut().unwrap().set_user_regs(regs)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     fn get_regset(&self, regset: arch_ptrace::Regset, writer: &mut VmWriter) -> Result<()> {
         let state = self.state.lock();
         self.check_ptrace_stopped(&state)?;
@@ -679,7 +739,7 @@ impl TraceeStatus {
             .get_regset(regset, writer)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     fn set_regset(&self, regset: arch_ptrace::Regset, reader: &mut VmReader) -> Result<()> {
         let mut state = self.state.lock();
         self.check_ptrace_stopped(&state)?;
@@ -767,7 +827,11 @@ impl TraceeStatus {
         let state = self.state.lock();
         self.check_ptrace_stopped(&state)?;
 
-        Ok(state.signal.get().unwrap().to_info())
+        let signal = state
+            .signal
+            .get()
+            .ok_or_else(|| errno!(EINVAL, "stop has no signal information"))?;
+        Ok(signal.to_info())
     }
 }
 
@@ -782,7 +846,7 @@ struct TraceeState {
     /// Whether the tracee should stop at the next syscall enter or exit.
     is_tracing_syscall: bool,
     /// Architecture-specific register state captured at the current ptrace-stop.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     arch_state: Option<arch_ptrace::PtraceState>,
 }
 
@@ -794,7 +858,7 @@ impl TraceeState {
             event: None,
             options: PtraceOptions::empty(),
             is_tracing_syscall: false,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
             arch_state: None,
         }
     }

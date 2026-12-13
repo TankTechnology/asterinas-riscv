@@ -3,17 +3,22 @@
 use ostd::mm::VmIo;
 
 use super::SyscallReturn;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 use crate::{arch::ptrace as arch_ptrace, util::UserIoVec};
 use crate::{
     prelude::*,
     process::{
+        pid_table,
         posix_thread::{
             AsPosixThread,
             alien_access::AlienAccessMode,
             ptrace::{PtraceContRequest, PtraceOptions},
         },
-        signal::{constants::SIGKILL, sig_num::SigNum, signals::user::UserSignal},
+        signal::{
+            constants::{SIGKILL, SIGSTOP},
+            sig_num::SigNum,
+            signals::user::UserSignal,
+        },
     },
     thread::{Thread, Tid},
 };
@@ -75,6 +80,26 @@ pub(super) fn sys_ptrace(
 
             tracee.ptrace_poke_user(addr, data)?;
         }
+        PtraceRequest::PTRACE_ATTACH => {
+            let tracee_thread = pid_table::pid_table_mut()
+                .get_thread(tid)
+                .ok_or_else(|| errno!(ESRCH, "no such thread"))?;
+            if tracee_thread.is_exited() || tracee_thread.as_posix_thread().is_none() {
+                return Err(errno!(ESRCH, "no live user thread"));
+            }
+            let tracer_thread = current_thread!();
+
+            do_ptrace_attach(&tracer_thread, tracee_thread.clone())?;
+
+            // Linux stops an attached tracee with SIGSTOP so the tracer sees
+            // the initial stop through `waitpid`.
+            let tracee = tracee_thread.as_posix_thread().unwrap();
+            tracee.enqueue_signal(Box::new(UserSignal::new_kill(SIGSTOP, ctx)));
+        }
+        PtraceRequest::PTRACE_DETACH => {
+            let sig_num = parse_ptrace_injected_signal(data)?;
+            ctx.posix_thread.detach_from(tid, sig_num, ctx)?;
+        }
         PtraceRequest::PTRACE_CONT => {
             let sig_num = parse_ptrace_injected_signal(data)?;
 
@@ -116,11 +141,12 @@ pub(super) fn sys_ptrace(
                 .read_val::<arch_ptrace::CUserRegsStruct>(data)?;
             tracee.ptrace_set_regs(regs)?;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         PtraceRequest::PTRACE_GETREGSET => {
             let tracee = ctx.posix_thread.get_tracee(tid)?;
             let tracee = tracee.as_posix_thread().unwrap();
 
+            tracee.ensure_ptrace_stopped()?;
             let user_space = ctx.user_space();
             let iov: UserIoVec = user_space.read_val(data)?;
             let regset = arch_ptrace::Regset::try_from(addr as u32)
@@ -135,11 +161,12 @@ pub(super) fn sys_ptrace(
 
             user_space.write_val(data + core::mem::offset_of!(UserIoVec, len), &len)?;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         PtraceRequest::PTRACE_SETREGSET => {
             let tracee = ctx.posix_thread.get_tracee(tid)?;
             let tracee = tracee.as_posix_thread().unwrap();
 
+            tracee.ensure_ptrace_stopped()?;
             let user_space = ctx.user_space();
             let iov: UserIoVec = user_space.read_val(data)?;
             let regset = arch_ptrace::Regset::try_from(addr as u32)
@@ -275,6 +302,10 @@ enum PtraceRequest {
     /// Sets all general-purpose registers used by the thread.
     #[cfg(target_arch = "x86_64")]
     PTRACE_SETREGS = 13,
+    /// Attaches to a live thread.
+    PTRACE_ATTACH = 16,
+    /// Detaches and resumes a stopped tracee.
+    PTRACE_DETACH = 17,
     /// Continues and stops at the next entry to or return from syscall.
     PTRACE_SYSCALL = 24,
     /// Sets ptrace options.
@@ -284,20 +315,16 @@ enum PtraceRequest {
     /// Gets the `siginfo` of the last ptrace-stop.
     PTRACE_GETSIGINFO = 0x4202,
     /// Gets the register set selected by the ELF note type in `addr`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     PTRACE_GETREGSET = 0x4204,
     /// Sets the register set selected by the ELF note type in `addr`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     PTRACE_SETREGSET = 0x4205,
     // TODO: Support other operations.
     // /// Gets all floating-point registers used by the thread.
     // PTRACE_GETFPREGS = 14,
     // /// Sets all floating-point registers used by the thread.
     // PTRACE_SETFPREGS = 15,
-    // /// Attaches to a thread that is already running.
-    // PTRACE_ATTACH = 16,
-    // /// Detaches from an attached thread.
-    // PTRACE_DETACH = 17,
     // /// Gets all extended floating-point registers used by the thread.
     // PTRACE_GETFPXREGS = 18,
     // /// Sets all extended floating-point registers used by the thread.
