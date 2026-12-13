@@ -4,8 +4,10 @@ use core::sync::atomic::Ordering;
 
 use super::{INIT_PROCESS_PID, Pid, Process, pid_table};
 use crate::{
-    events::IoEvents, fs::cgroupfs::CgroupMembership, prelude::*,
-    process::signal::signals::kernel::KernelSignal,
+    events::IoEvents,
+    fs::cgroupfs::CgroupMembership,
+    prelude::*,
+    process::signal::{constants::SIGCHLD, signals::kernel::KernelSignal},
 };
 
 /// Exits the current POSIX process.
@@ -155,6 +157,9 @@ fn move_process_children(
     for child_process in children.values() {
         let mut parent = child_process.parent.lock();
         reaper_process_children.insert(child_process.pid(), child_process.clone());
+        // An adopted child reports SIGCHLD even if clone requested a different
+        // exit signal. Publish this before the new parent can reap the child.
+        child_process.set_exit_signal(SIGCHLD);
         parent.set_process(reaper_process);
     }
 
