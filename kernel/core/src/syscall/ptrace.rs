@@ -84,7 +84,15 @@ pub(super) fn sys_ptrace(
             let tracee_thread = pid_table::pid_table_mut()
                 .get_thread(tid)
                 .ok_or_else(|| errno!(ESRCH, "no such thread"))?;
-            if tracee_thread.is_exited() || tracee_thread.as_posix_thread().is_none() {
+            let tracee = tracee_thread
+                .as_posix_thread()
+                .ok_or_else(|| errno!(ESRCH))?;
+            // Keep the process alive across access checks and SIGSTOP delivery.
+            let _tracee_process = tracee
+                .weak_process()
+                .upgrade()
+                .ok_or_else(|| errno!(ESRCH))?;
+            if tracee_thread.is_exited() {
                 return Err(errno!(ESRCH, "no live user thread"));
             }
             let tracer_thread = current_thread!();
@@ -93,7 +101,6 @@ pub(super) fn sys_ptrace(
 
             // Linux stops an attached tracee with SIGSTOP so the tracer sees
             // the initial stop through `waitpid`.
-            let tracee = tracee_thread.as_posix_thread().unwrap();
             tracee.enqueue_signal(Box::new(UserSignal::new_kill(SIGSTOP, ctx)));
         }
         PtraceRequest::PTRACE_DETACH => {

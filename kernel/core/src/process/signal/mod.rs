@@ -314,7 +314,6 @@ pub(crate) fn deliver_seccomp_trap(ctx: &Context, user_ctx: &mut UserContext, in
     if ctx.posix_thread.sig_mask().contains(sig_num) {
         do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
         return;
-        return;
     }
     let SigAction::User {
         handler_addr,
@@ -324,7 +323,6 @@ pub(crate) fn deliver_seccomp_trap(ctx: &Context, user_ctx: &mut UserContext, in
     } = get_sig_action(ctx, sig_num)
     else {
         do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
-        return;
         return;
     };
     if flags.contains(SigActionFlags::SA_RESETHAND) {

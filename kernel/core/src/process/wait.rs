@@ -130,6 +130,7 @@ pub(crate) enum WaitStatus {
     Zombie(Arc<Process>),
     Stop(Arc<Process>, SigNum),
     Continue(Arc<Process>),
+    TraceeContinue(Arc<Thread>, Arc<Process>),
     TraceeExit(Arc<Thread>, Arc<Process>),
     TraceeStop(Arc<Thread>, Arc<Process>, PtraceWaitStatus),
 }
@@ -140,7 +141,9 @@ impl WaitStatus {
             Self::Zombie(process) | Self::Stop(process, _) | Self::Continue(process) => {
                 process.pid_in(observer)
             }
-            Self::TraceeExit(thread, process) | Self::TraceeStop(thread, process, _) => {
+            Self::TraceeContinue(thread, process)
+            | Self::TraceeExit(thread, process)
+            | Self::TraceeStop(thread, process, _) => {
                 thread.as_posix_thread().unwrap().tid_in(process, observer)
             }
         }
@@ -171,9 +174,9 @@ impl WaitStatus {
             Self::Zombie(process) | Self::Stop(process, _) | Self::Continue(process) => {
                 family_peak_rss_pages(process)
             }
-            Self::TraceeExit(_, process) | Self::TraceeStop(_, process, _) => {
-                process.lock_vmar().peak_rss_pages()
-            }
+            Self::TraceeContinue(_, process)
+            | Self::TraceeExit(_, process)
+            | Self::TraceeStop(_, process, _) => process.lock_vmar().peak_rss_pages(),
         }
     }
 
@@ -189,7 +192,9 @@ impl WaitStatus {
             WaitStatus::Zombie(process)
             | WaitStatus::Stop(process, _)
             | WaitStatus::Continue(process) => WaitStatusSource::Process(process.as_ref()),
-            WaitStatus::TraceeExit(thread, _) | WaitStatus::TraceeStop(thread, _, _) => {
+            WaitStatus::TraceeContinue(thread, _)
+            | WaitStatus::TraceeExit(thread, _)
+            | WaitStatus::TraceeStop(thread, _, _) => {
                 WaitStatusSource::Thread(thread.as_posix_thread().unwrap())
             }
         }
@@ -280,6 +285,16 @@ fn try_wait_tracees(
         if let Some(sig_num) = tracee.wait_ptrace_stopped(wait_options) {
             return WaitResult::Found(WaitStatus::TraceeStop(thread.clone(), process, sig_num));
         }
+        // Unlike stopped state, continuation has one process-wide wait slot.
+        // A tracer explicitly requesting WCONTINUED can consume it before the
+        // real parent. Never consume the parent's group-stop slot here.
+        let continued_options = wait_options & (WaitOptions::WCONTINUED | WaitOptions::WNOWAIT);
+        if matches!(
+            process.wait_stopped_or_continued(continued_options),
+            Some(StopWaitStatus::Continue)
+        ) {
+            return WaitResult::Found(WaitStatus::TraceeContinue(thread.clone(), process));
+        }
     }
 
     fallback_result
@@ -346,11 +361,13 @@ fn try_wait_children(
         // We have found at least one child matching `child_filter`.
         fallback_result = WaitResult::MatchedButUnready;
 
-        if child.main_thread().as_posix_thread().unwrap().is_traced() {
-            continue;
-        }
-
         if child.status().is_zombie() {
+            // Exit remains owned by the tracer until it consumes the result.
+            // This does not hide a live child's independent group-stop state
+            // from its real parent when a different process is the tracer.
+            if child.main_thread().as_posix_thread().unwrap().is_traced() {
+                continue;
+            }
             let child = child.clone();
             if !wait_options.contains(WaitOptions::WNOWAIT) {
                 reap_zombie_child(
@@ -365,7 +382,12 @@ fn try_wait_children(
         if !wait_options.intersects(WaitOptions::WSTOPPED | WaitOptions::WCONTINUED) {
             continue;
         }
-        let Some(stop_wait_status) = child.wait_stopped_or_continued(wait_options) else {
+        let Some(stop_wait_status) = child
+            .main_thread()
+            .as_posix_thread()
+            .unwrap()
+            .wait_child_group_status(wait_options, &ctx.process)
+        else {
             continue;
         };
         let wait_status = match stop_wait_status {

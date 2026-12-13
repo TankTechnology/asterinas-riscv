@@ -142,6 +142,27 @@ impl PosixThread {
             .and_then(|status| status.wait(options))
     }
 
+    /// Consumes the real parent's group status independently of the tracer's
+    /// per-thread stop. A parent tracing its own child must not see both stops.
+    pub(in crate::process) fn wait_child_group_status(
+        &self,
+        mut options: WaitOptions,
+        parent: &Process,
+    ) -> Option<StopWaitStatus> {
+        // Serialize eligibility and consumption with even the first attach.
+        // Lock order: parent children -> tracee state -> group wait status.
+        let state = self.tracee_status.call_once(TraceeStatus::new).state.lock();
+        if state.tracer().is_some_and(|tracer| {
+            core::ptr::eq(
+                tracer.as_posix_thread().unwrap().weak_process().as_ptr(),
+                parent,
+            )
+        }) {
+            options.remove(WaitOptions::WSTOPPED);
+        }
+        self.process().wait_stopped_or_continued(options)
+    }
+
     /// Continues this thread from a ptrace-stop.
     ///
     /// # Errors
