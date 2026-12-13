@@ -104,7 +104,7 @@ def main():
     results = []
     manifest = {k: hashlib.sha256(getattr(args, k).read_bytes()).hexdigest()
                 for k in ("kernel", "initrd")}
-    for case in [*CUTS, *ERRORS, "exfat-clean"]:
+    for case in [*CUTS, *ERRORS, "exfat-alias", "exfat-clean"]:
         with tempfile.TemporaryDirectory(dir=args.out) as folder:
             root = Path(folder)
             disk = root / "disk.img"

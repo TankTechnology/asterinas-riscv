@@ -678,6 +678,22 @@ impl ExfatName {
         }
     }
 
+    pub(super) fn matches(&self, name: &str, table: &ExfatUpcaseTable) -> bool {
+        let mut units = name.encode_utf16();
+        for &stored in &self.0 {
+            let Some(unit) = units.next() else {
+                return false;
+            };
+            if !matches!(
+                (table.char_to_upcase(stored), table.char_to_upcase(unit)),
+                (Ok(a), Ok(b)) if a == b
+            ) {
+                return false;
+            }
+        }
+        units.next().is_none()
+    }
+
     fn checksum(&self, upcase_table: &ExfatUpcaseTable) -> Result<u16> {
         let mut checksum = 0;
         for &character in &self.0 {

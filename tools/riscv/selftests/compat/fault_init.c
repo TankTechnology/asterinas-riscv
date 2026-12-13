@@ -2,6 +2,7 @@
 
 // PID 1 for the isolated QEMU storage tests. Only a disposable vda is attached.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,24 @@ static void after_sync_cut(void)
 		pause();
 }
 
+static void check_aliases(void)
+{
+	const char *lower = "/exfat/alias.txt";
+	const char *upper = "/exfat/ALIAS.TXT";
+	struct stat st;
+
+	require(stat(upper, &st) == -1 && errno == ENOENT, "initial miss");
+	int fd = open(lower, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	require(fd >= 0 && close(fd) == 0, "create");
+	require(stat(upper, &st) == 0, "alias after create");
+	require(rename(lower, "/exfat/new.txt") == 0, "rename");
+	require(stat(upper, &st) == -1 && errno == ENOENT, "old alias after rename");
+	require(stat("/exfat/NEW.TXT", &st) == 0, "new alias");
+	require(unlink("/exfat/new.txt") == 0, "unlink");
+	require(stat("/exfat/NEW.TXT", &st) == -1 && errno == ENOENT,
+		"alias after unlink");
+}
+
 int main(void)
 {
 	int console = open("/dev/console", O_RDWR);
@@ -72,6 +91,10 @@ int main(void)
 	pid_t child = fork();
 	require(child >= 0, "fork");
 	if (child == 0) {
+		if (!strcmp(arg, "exfat-alias")) {
+			check_aliases();
+			_exit(0);
+		}
 		if (exfat)
 			execl("/exfat_flush_eio", "exfat_flush_eio", arg + 6, NULL);
 		else if (!strcmp(arg, "file") || !strcmp(arg, "directory"))

@@ -34,7 +34,10 @@ use crate::{
         utils::DirentVisitor,
         vfs::{
             file_system::FileSystem,
-            inode::{Extension, FileOps, Inode, Metadata, MknodType, RenameMode, SymbolicLink},
+            inode::{
+                Extension, FileOps, Inode, Metadata, MknodType, RenameMode, RevalidationPolicy,
+                SymbolicLink,
+            },
             path::Dentry,
         },
     },
@@ -1695,6 +1698,28 @@ impl Inode for ExfatInode {
         }
 
         Ok(())
+    }
+
+    // VFS dentries are keyed by their exact spelling. Mutating one spelling
+    // can invalidate both positive and negative entries for other spellings.
+    fn revalidation_policy(&self) -> RevalidationPolicy {
+        RevalidationPolicy::REVALIDATE_EXISTS | RevalidationPolicy::REVALIDATE_ABSENT
+    }
+
+    fn revalidate_absent(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
+        let Some(child) = child.downcast_ref::<Self>() else {
+            return false;
+        };
+        let parent_hash = self.hash_index();
+        let inner = child.inner.read();
+        if inner.is_deleted || inner.parent_hash != parent_hash {
+            return false;
+        }
+        inner.name.matches(name, &inner.fs().upcase_table().lock())
     }
 
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
