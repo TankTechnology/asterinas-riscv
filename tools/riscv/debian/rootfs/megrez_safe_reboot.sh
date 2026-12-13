@@ -21,6 +21,7 @@ readonly DESKTOP_READY_FILE="${ASTERINAS_SAFE_REBOOT_DESKTOP_READY_FILE:-/run/as
 readonly BOOT_ID_FILE="${ASTERINAS_SAFE_REBOOT_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 readonly WATCHDOG_FILE="${ASTERINAS_SAFE_REBOOT_WATCHDOG_FILE:-/proc/sys/kernel/asterinas_reboot_watchdog}"
 readonly -a WRITE_HEAVY_UNITS=(
+    asterinas-codium-web.service
     asterinas-browser-web.service
     asterinas-desktop-m5-network.service
     asterinas-desktop-m5.service

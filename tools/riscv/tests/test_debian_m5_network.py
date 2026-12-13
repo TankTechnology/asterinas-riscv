@@ -1211,6 +1211,7 @@ configure_and_normalize_rootfs
         fake_bin.mkdir()
         units = self.directory / "manual-reboot-units"
         units.mkdir()
+        (units / "asterinas-codium-web.service").touch()
         (units / "asterinas-desktop-m5.service").touch()
         actions = self.directory / "manual-reboot-actions"
         console = self.directory / "manual-reboot-console"
@@ -1270,6 +1271,11 @@ configure_and_normalize_rootfs
                 self.assertEqual(result.returncode == 0, should_reboot, result.stderr)
                 entries = actions.read_text(encoding="utf-8").splitlines()
                 self.assertEqual("reboot:-f" in entries, should_reboot)
+                if should_reboot:
+                    stop = next(line for line in entries if line.startswith("systemctl:stop "))
+                    self.assertIn("asterinas-codium-web.service", stop.split())
+                    self.assertNotIn("user@1000.service", stop.split())
+                    self.assertLess(entries.index(stop), entries.index("sync:"))
                 if not should_reboot:
                     self.assertIn(
                         "ASTERINAS_USERSPACE_REBOOT_FAIL reason=manual-reboot-not-ready",
