@@ -2,7 +2,7 @@
 
 //! Handles IPv4 route dumps, lookups, and insertions for rtnetlink.
 
-use aster_bigtcp::wire::Ipv4Cidr;
+use aster_bigtcp::{iface::InterfaceFlags, wire::Ipv4Cidr};
 
 use super::util::{self, ResponseMode};
 use crate::{
@@ -17,6 +17,8 @@ use crate::{
     util::net::CSocketAddrFamily,
 };
 
+const LOCAL_ROUTE: u8 = 2;
+const BROADCAST_ROUTE: u8 = 3;
 const MAIN_TABLE: u8 = 254;
 const LOCAL_TABLE: u8 = 255;
 const KERNEL_PROTOCOL: u8 = 2;
@@ -188,25 +190,49 @@ fn lookup_route(
         destination[2],
         destination[3],
     );
-    let route = lookup_ipv4_route(net_ns, target)
+    let mut route = lookup_ipv4_route(net_ns, target)
         .ok_or_else(|| errno!(ENETUNREACH, "no route to destination"))?;
 
-    Ok(vec![route_to_lookup(request.header(), target, route)])
+    // A limited broadcast uses the selected interface directly, even when
+    // the matching entry is a default route with a gateway.
+    if target.is_broadcast() {
+        route.type_ = BROADCAST_ROUTE;
+        route.gateway = None;
+    }
+
+    // Local delivery uses loopback. Keep the address-owning interface for
+    // preferred source selection and for subsequent routing table dumps.
+    let output_index = if route.type_ == LOCAL_ROUTE {
+        let loopback = net_ns.loopback();
+        if !loopback.flags().contains(InterfaceFlags::UP) {
+            return Err(errno!(ENETUNREACH, "loopback interface is down"));
+        }
+        loopback.index()
+    } else {
+        route.iface.index()
+    };
+    Ok(vec![route_to_lookup(
+        request.header(),
+        target,
+        route,
+        output_index,
+    )])
 }
 
 fn route_to_lookup(
     request_header: &CMsgSegHdr,
     target: aster_bigtcp::wire::Ipv4Address,
     route: Ipv4RouteSnapshot,
+    output_index: u32,
 ) -> RtnlSegment {
     let scope = match route.type_ {
-        2 => RtScope::HOST,
-        3 => RtScope::LINK,
+        LOCAL_ROUTE => RtScope::HOST,
+        BROADCAST_ROUTE => RtScope::LINK,
         _ => RtScope::UNIVERSE,
     };
     let mut attrs = vec![
         RouteAttr::Destination(target.octets()),
-        RouteAttr::OutputInterface(route.iface.index()),
+        RouteAttr::OutputInterface(output_index),
     ];
     if let Some(gateway) = route.gateway {
         attrs.push(RouteAttr::Gateway(gateway.octets()));
