@@ -2,7 +2,7 @@
 
 //! Symmetric multiprocessing (SMP) boot support.
 
-use alloc::{boxed::Box, collections::btree_map::BTreeMap, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 
 use spin::Once;
 
@@ -13,7 +13,6 @@ use crate::{
         frame::{Segment, meta::KernelMeta},
         paddr_to_vaddr,
     },
-    sync::SpinLock,
     task::Task,
     util::id_set::Id,
 };
@@ -57,7 +56,9 @@ pub(crate) struct PerApRawInfo {
 unsafe impl Send for PerApRawInfo {}
 unsafe impl Sync for PerApRawInfo {}
 
-static HW_CPU_ID_MAP: SpinLock<BTreeMap<u32, HwCpuId>> = SpinLock::new(BTreeMap::new());
+// Each CPU publishes its own ID exactly once. The BSP must not repeatedly
+// acquire a lock that the APs need to finish booting.
+static HW_CPU_IDS: Once<Box<[Once<HwCpuId>]>> = Once::new();
 
 /// Boots all application processors.
 ///
@@ -70,10 +71,11 @@ static HW_CPU_ID_MAP: SpinLock<BTreeMap<u32, HwCpuId>> = SpinLock::new(BTreeMap:
 /// This function can only be called in the boot context of the BSP where APs have
 /// not yet been booted.
 pub(crate) unsafe fn boot_all_aps() {
+    let num_cpus = crate::cpu::num_cpus();
+    let slots = HW_CPU_IDS.call_once(|| (0..num_cpus).map(|_| Once::new()).collect());
+
     // Mark the BSP as started.
     report_online_and_hw_cpu_id(crate::cpu::CpuId::bsp().as_usize().try_into().unwrap());
-
-    let num_cpus = crate::cpu::num_cpus();
 
     if num_cpus == 1 {
         return;
@@ -110,7 +112,10 @@ pub(crate) unsafe fn boot_all_aps() {
     // the arguments are valid to boot APs (generated above).
     unsafe { crate::arch::boot::smp::bringup_all_aps(info_ptr, pt_ptr, num_cpus as u32) };
 
-    wait_for_all_aps_started(num_cpus);
+    // Wait in logical CPU order even if the APs start in a different order.
+    for slot in slots {
+        slot.wait();
+    }
 
     crate::info!("All application processors started. The BSP continues to run.");
 }
@@ -186,41 +191,24 @@ pub(crate) unsafe extern "C" fn ap_early_entry(cpu_id: u32) -> ! {
 }
 
 fn report_online_and_hw_cpu_id(cpu_id: u32) {
-    // There are no races because this method will only be called in the boot
-    // context, where preemption won't occur.
-    let hw_cpu_id = HwCpuId::read_current(&crate::task::disable_preempt());
-
-    let old_val = HW_CPU_ID_MAP.lock().insert(cpu_id, hw_cpu_id);
-    assert!(old_val.is_none());
-}
-
-fn wait_for_all_aps_started(num_cpus: usize) {
-    fn is_all_aps_started(num_cpus: usize) -> bool {
-        HW_CPU_ID_MAP.lock().len() == num_cpus
-    }
-
-    while !is_all_aps_started(num_cpus) {
-        core::hint::spin_loop();
-    }
+    let slot = &HW_CPU_IDS.get().unwrap()[cpu_id as usize];
+    // Each logical ID is assigned to just one processor by the boot code.
+    assert!(!slot.is_completed());
+    slot.call_once(|| HwCpuId::read_current(&crate::task::disable_preempt()));
 }
 
 /// Constructs a boxed slice that maps [`CpuId`] to [`HwCpuId`].
 ///
 /// # Panics
 ///
-/// This method will panic if it is called either before all APs have booted or more than once.
+/// This method panics if called before all CPUs have reported their IDs.
 ///
 /// [`CpuId`]: crate::cpu::CpuId
 pub(crate) fn construct_hw_cpu_id_mapping() -> Box<[HwCpuId]> {
-    let mut hw_cpu_id_map = HW_CPU_ID_MAP.lock();
-    assert_eq!(hw_cpu_id_map.len(), crate::cpu::num_cpus());
-
-    let result = hw_cpu_id_map
-        .values()
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    hw_cpu_id_map.clear();
-
-    result
+    HW_CPU_IDS
+        .get()
+        .unwrap()
+        .iter()
+        .map(|slot| *slot.get().unwrap())
+        .collect()
 }
