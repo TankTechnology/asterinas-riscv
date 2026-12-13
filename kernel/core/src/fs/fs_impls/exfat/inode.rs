@@ -513,16 +513,11 @@ impl ExfatInodeInner {
     fn lookup_by_name(
         &self,
         target_name: &str,
-        case_sensitive: bool,
         fs_guard: &MutexGuard<()>,
     ) -> Result<Arc<ExfatInode>> {
         let fs = self.fs();
 
-        let target_upcase = if !case_sensitive {
-            fs.upcase_table().lock().str_to_upcase(target_name)?
-        } else {
-            target_name.to_string()
-        };
+        let target_upcase = fs.upcase_table().lock().str_to_upcase(target_name)?;
 
         // FIXME: This isn't expected by the compiler.
         #[expect(non_local_definitions)]
@@ -548,11 +543,7 @@ impl ExfatInodeInner {
         )?;
 
         for (name, offset) in name_and_offsets {
-            let name_upcase = if !case_sensitive {
-                fs.upcase_table().lock().str_to_upcase(&name)?
-            } else {
-                name
-            };
+            let name_upcase = fs.upcase_table().lock().str_to_upcase(&name)?;
 
             if name_upcase.eq(&target_upcase) {
                 let chain_off = self.start_chain.walk_to_cluster_at_offset(offset)?;
@@ -1618,7 +1609,7 @@ impl Inode for ExfatInode {
                 return Err(errno!(ENOTDIR));
             }
 
-            if inner.lookup_by_name(name, false, &fs_guard).is_ok() {
+            if inner.lookup_by_name(name, &fs_guard).is_ok() {
                 return Err(errno!(EEXIST));
             }
         }
@@ -1716,7 +1707,7 @@ impl Inode for ExfatInode {
         let inode = {
             let fs = inner.fs();
             let fs_guard = fs.lock();
-            inner.lookup_by_name(name, true, &fs_guard)?
+            inner.lookup_by_name(name, &fs_guard)?
         };
 
         inner.upgrade().update_atime()?;
@@ -1761,7 +1752,7 @@ impl Inode for ExfatInode {
                 new_dir_inode
                     .inner
                     .read()
-                    .lookup_by_name(new_name, false, &fs_guard)
+                    .lookup_by_name(new_name, &fs_guard)
                     .ok()
             }
         };
@@ -1812,9 +1803,7 @@ impl Inode for ExfatInode {
             SyncMode::Full => inner.sync_all(&fs_guard)?,
         }
 
-        fs.block_device().sync()?;
-
-        Ok(())
+        fs.flush_device()
     }
 
     fn extension(&self) -> &Extension {

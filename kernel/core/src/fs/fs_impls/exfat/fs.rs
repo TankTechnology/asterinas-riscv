@@ -11,7 +11,7 @@ use core::{
 
 use aster_block::{
     BlockDevice,
-    bio::{BioCompleteFn, BioSegment},
+    bio::{BioCompleteFn, BioSegment, BioStatus},
     id::BlockId,
 };
 use device_id::DeviceId;
@@ -312,6 +312,13 @@ impl ExfatFs {
         Ok(())
     }
 
+    pub(super) fn flush_device(&self) -> Result<()> {
+        if self.block_device.sync()? != BioStatus::Complete {
+            return Err(errno!(EIO, "failed to flush exFAT block device"));
+        }
+        Ok(())
+    }
+
     pub(super) fn block_device(&self) -> &dyn BlockDevice {
         self.block_device.as_ref()
     }
@@ -437,7 +444,7 @@ impl FileSystem for ExfatFs {
             inode.sync(SyncMode::Full)?;
         }
         self.meta_cache.flush_range(0..self.fs_size())?;
-        Ok(())
+        self.flush_device()
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

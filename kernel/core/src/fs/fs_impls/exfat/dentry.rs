@@ -231,7 +231,7 @@ impl ExfatDentrySet {
             }
         };
 
-        let name = ExfatName::from_str(name, fs.upcase_table())?;
+        let name = ExfatName::from_str(name)?;
         let mut name_dentries = name.to_dentries();
 
         let dos_time = DosTimestamp::now()?;
@@ -262,7 +262,7 @@ impl ExfatDentrySet {
             flags: FatChainFlags::FAT_CHAIN_NOT_IN_USE.bits(),
             reserved1: 0,
             name_len: name.0.len() as u8,
-            name_hash: name.checksum(),
+            name_hash: name.checksum(&fs.upcase_table().lock())?,
             reserved2: 0,
             valid_size: 0,
             reserved3: 0,
@@ -397,8 +397,8 @@ impl ExfatDentrySet {
             })
             .collect();
 
-        let name = ExfatName::from_name_dentries(&name_dentries, upcase_table)?;
-        if name.checksum() != self.get_stream_dentry().name_hash {
+        let name = ExfatName::from_name_dentries(&name_dentries)?;
+        if name.checksum(&upcase_table.lock())? != self.get_stream_dentry().name_hash {
             return Err(errno!(EINVAL, "name hash mismatched"));
         }
         Ok(name)
@@ -641,32 +641,24 @@ pub(super) struct ExfatDeletedDentry {
 pub(super) struct ExfatName(Vec<UTF16Char>);
 
 impl ExfatName {
-    pub(crate) fn from_name_dentries(
-        names: &[ExfatNameDentry],
-        upcase_table: Arc<SpinLock<ExfatUpcaseTable>>,
-    ) -> Result<Self> {
+    pub(crate) fn from_name_dentries(names: &[ExfatNameDentry]) -> Result<Self> {
         let mut exfat_name = ExfatName::new();
         for name in names {
             for value in name.unicode_0_14 {
                 if value == 0 {
                     return Ok(exfat_name);
                 }
-                exfat_name.push_char(value, upcase_table.clone())?;
+                exfat_name.push_char(value)?;
             }
         }
         Ok(exfat_name)
     }
 
-    fn push_char(
-        &mut self,
-        value: UTF16Char,
-        _upcase_table: Arc<SpinLock<ExfatUpcaseTable>>,
-    ) -> Result<()> {
+    fn push_char(&mut self, value: UTF16Char) -> Result<()> {
         if !Self::is_valid_char(value) {
             return Err(errno!(EINVAL, "not a valid char"));
         }
         self.0.push(value);
-        // self.0.push(upcase_table.lock().transform_char_to_upcase(value)?);
         Ok(())
     }
 
@@ -686,22 +678,17 @@ impl ExfatName {
         }
     }
 
-    pub(crate) fn checksum(&self) -> u16 {
-        let bytes = self
-            .0
-            .iter()
-            .flat_map(|character| character.to_le_bytes())
-            .collect::<Vec<u8>>();
-        const EMPTY_RANGE: Range<usize> = 0..0;
-        calc_checksum_16(&bytes, EMPTY_RANGE, 0)
+    fn checksum(&self, upcase_table: &ExfatUpcaseTable) -> Result<u16> {
+        let mut checksum = 0;
+        for &character in &self.0 {
+            let upper = upcase_table.char_to_upcase(character)?;
+            checksum = calc_checksum_16(&upper.to_le_bytes(), 0..0, checksum);
+        }
+        Ok(checksum)
     }
 
-    pub(crate) fn from_str(
-        name: &str,
-        _upcase_table: Arc<SpinLock<ExfatUpcaseTable>>,
-    ) -> Result<Self> {
+    pub(crate) fn from_str(name: &str) -> Result<Self> {
         let name = ExfatName(name.encode_utf16().collect());
-        // upcase_table.lock().transform_to_upcase(&mut name.0)?;
         name.verify()?;
         Ok(name)
     }
