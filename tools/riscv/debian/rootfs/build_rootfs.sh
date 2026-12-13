@@ -1793,6 +1793,7 @@ install_online_desktop_shell() {
     install -m 0755 -o 1000 -g 1000 -- \
         "$script_directory/asterinas_firefox.desktop" \
         "$stage/home/asterinas/Desktop/asterinas-browser.desktop"
+    install_service_workbench "$stage"
     local launcher
     for launcher in files terminal; do
         install -D -m 0644 -- \
@@ -2219,7 +2220,6 @@ EOF
     elif [[ "$generation" == m5 ]]; then
         if [[ "$browser_mode" == online ]]; then
             install_online_desktop_shell "$stage"
-            install_service_workbench "$stage"
             install -D -m 0755 -- "$script_directory/browser_web_marionette_gate.py" \
                 "$stage/usr/lib/asterinas/browser-web-marionette-gate"
             configure_dns_shim "$stage" "$script_directory"

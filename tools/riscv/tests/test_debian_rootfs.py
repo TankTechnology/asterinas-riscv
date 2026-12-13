@@ -3237,8 +3237,18 @@ WantedBy=multi-user.target
                 "asterinas-browser.desktop",
                 "asterinas-files.desktop",
                 "asterinas-terminal.desktop",
+                "asterinas-workbench.desktop",
             ],
         )
+        workbench = desktop / "asterinas-workbench.desktop"
+        self.assertEqual(stat.S_IMODE(workbench.stat().st_mode), 0o755)
+        self.assertEqual(workbench.stat().st_uid, 1000)
+        worker = "/usr/lib/asterinas/workstation/workbench.py"
+        self.assertIn(f"Exec=/usr/bin/python3 {worker} launch", workbench.read_text())
+        service = stage / "usr/lib/systemd/user/asterinas-workbench.service"
+        self.assertIn(f"ExecStart=/usr/bin/python3 {worker} serve", service.read_text())
+        self.assertTrue((stage / worker.lstrip("/")).is_file())
+        self.assertTrue((stage / "usr/lib/asterinas/workstation/index.html").is_file())
         browser = desktop / "asterinas-browser.desktop"
         self.assertIn("Exec=", browser.read_text())
         self.assertIn("firefox", browser.read_text().lower())
@@ -3270,7 +3280,10 @@ WantedBy=multi-user.target
         ).read_text()
         self.assertIn("/usr/bin/pcmanfm --desktop --profile Asterinas", session)
         self.assertIn("/usr/bin/lxpanel --profile Asterinas", session)
-        self.assertIn("/usr/sbin/runuser --user asterinas", session)
+        self.assertIn("--property=User=asterinas --property=PAMName=login", session)
+        self.assertIn("(( EUID == 1000 ))", session)
+        self.assertIn('systemctl --user stop asterinas-workbench.service',
+                      " ".join(session.replace("\\\n", " ").split()))
 
         m4_session = DESKTOP_M4_SESSION_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("map_client_windows", m4_session)
