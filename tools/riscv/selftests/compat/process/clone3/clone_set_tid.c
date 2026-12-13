@@ -139,3 +139,90 @@ FN_TEST(set_tid_checks_the_target_user_namespace)
 						     WEXITSTATUS(status) == 0);
 }
 END_TEST()
+
+FN_TEST(set_tid_rolls_back_after_invalid_namespace_request)
+{
+	pid_t ids[] = { 2, 500003 };
+	struct clone_args args = {
+		.exit_signal = SIGCHLD,
+		.set_tid = UINT64_MAX,
+		.set_tid_size = 1,
+	};
+	int status;
+
+	TEST_ERRNO(sys_clone3(&args), EFAULT);
+	args.set_tid = ptr_to_u64(ids);
+	args.set_tid_size = 2;
+	TEST_ERRNO(sys_clone3(&args), EINVAL);
+	args.flags = CLONE_NEWPID;
+	TEST_ERRNO(sys_clone3(&args), EINVAL);
+
+	/* Failure in the child namespace must release the outer PID. */
+	ids[0] = 1;
+	pid_t child = sys_clone3(&args);
+	if (child == 0)
+		_exit(getpid() == 1 ? 0 : 1);
+	CHECK_WITH(child, _ret == ids[1]);
+	TEST_RES(waitpid(child, &status, 0),
+		 _ret == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+END_TEST()
+
+FN_TEST(set_tid_concurrent_reservations)
+{
+	const pid_t requested_pid = 500004;
+	struct clone_args args = {
+		.exit_signal = SIGCHLD,
+		.set_tid = ptr_to_u64(&requested_pid),
+		.set_tid_size = 1,
+	};
+	int start[2], report[2], release[2], status;
+	pid_t workers[2];
+	char byte, results[2];
+
+	CHECK(pipe(start));
+	CHECK(pipe(report));
+	CHECK(pipe(release));
+	for (int i = 0; i < 2; i++) {
+		workers[i] = CHECK(fork());
+		if (workers[i] != 0)
+			continue;
+
+		if (read(start[0], &byte, 1) != 1)
+			_exit(1);
+		pid_t child = sys_clone3(&args);
+		if (child == 0)
+			_exit(getpid() == requested_pid ? 0 : 2);
+		byte = child == requested_pid ? 'W' :
+		       child == -1 && errno == EEXIST ? 'L' : '?';
+		if (write(report[1], &byte, 1) != 1)
+			_exit(3);
+		if (child < 0)
+			_exit(byte == 'L' ? 0 : 4);
+
+		/* Keep the PID allocated until both contenders have returned. */
+		if (read(release[0], &byte, 1) != 1)
+			_exit(5);
+		if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+		    WEXITSTATUS(status) != 0)
+			_exit(6);
+		_exit(0);
+	}
+	CHECK(close(report[1]));
+	CHECK_WITH(write(start[1], "xx", 2), _ret == 2);
+	for (int i = 0; i < 2; i++)
+		CHECK_WITH(read(report[0], &results[i], 1), _ret == 1);
+	CHECK_WITH(write(release[1], "xx", 2), _ret == 2);
+	TEST_RES(results[0], (_ret == 'W' && results[1] == 'L') ||
+				     (_ret == 'L' && results[1] == 'W'));
+	for (int i = 0; i < 2; i++)
+		TEST_RES(waitpid(workers[i], &status, 0),
+			 _ret == workers[i] && WIFEXITED(status) &&
+				 WEXITSTATUS(status) == 0);
+	CHECK(close(start[0]));
+	CHECK(close(start[1]));
+	CHECK(close(report[0]));
+	CHECK(close(release[0]));
+	CHECK(close(release[1]));
+}
+END_TEST()

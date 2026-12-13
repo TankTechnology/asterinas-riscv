@@ -14,10 +14,16 @@
 use ostd::sync::WaitQueue;
 use spin::Once;
 
-use super::super::{Process, ProcessGroup, UserNamespace, posix_thread::AsPosixThread};
+use super::super::{
+    Process, ProcessGroup, UserNamespace,
+    credentials::capabilities::CapSet,
+    pid_table::TidReservation,
+    posix_thread::{AsPosixThread, PosixThread},
+};
 use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
+    security::lsm::hooks as lsm_hooks,
     thread::Thread,
 };
 
@@ -323,6 +329,26 @@ impl PidNamespace {
         self.parent.as_ref()
     }
 
+    /// Check every namespace for which the caller explicitly selects an ID.
+    /// Keep the global reservation alive through publication in the PID table.
+    pub(in crate::process) fn reserve_child_ids(
+        self: &Arc<Self>,
+        set_tid: &[u32],
+        thread: &PosixThread,
+    ) -> Result<(TidReservation, PidNsReservation)> {
+        let mut target = Some(self);
+        for _ in set_tid {
+            let ns = target.ok_or_else(|| errno!(EINVAL, "too many requested PIDs"))?;
+            let check =
+                |cap| lsm_hooks::on_capable(lsm_hooks::CapableContext::new(&ns.owner, thread, cap));
+            check(CapSet::CHECKPOINT_RESTORE).or_else(|_| check(CapSet::SYS_ADMIN))?;
+            target = ns.parent_ns();
+        }
+        let global = TidReservation::reserve(set_tid.get(self.level as usize).copied())?;
+        let ids = self.reserve_process_ids(global.tid(), set_tid)?;
+        Ok((global, ids))
+    }
+
     /// Reserves a virtual PID in this namespace and all of its ancestors.
     ///
     /// In the initial namespace the virtual PID is the process's global PID.
@@ -380,10 +406,9 @@ impl PidNamespace {
                     {
                         return Err(errno!(EEXIST, "the requested PID is in use"));
                     }
-                    if requested >= inner.next_vpid {
-                        inner.next_vpid = requested
-                            .checked_add(1)
-                            .ok_or_else(|| errno!(EAGAIN, "PID namespace is exhausted"))?;
+                    // Explicit high IDs must not exhaust the automatic allocator.
+                    if requested == inner.next_vpid {
+                        inner.next_vpid += 1;
                     }
                     requested
                 } else {

@@ -12,11 +12,43 @@ use alloc::collections::btree_map::Entry;
 use super::{Pgid, Pid, Process, ProcessGroup, Session, Sid};
 use crate::{
     prelude::*,
-    process::posix_thread::AsPosixThread,
+    process::posix_thread::{AsPosixThread, PID_MAX, allocate_posix_tid},
     thread::{Thread, Tid},
 };
 
 static PID_TABLE: Mutex<PidTable> = Mutex::new(PidTable::new());
+
+/// Holds a global ID until publication or failed clone cleanup. Pending
+/// IDs must stay invisible to lookups but exclude both allocation paths.
+pub(super) struct TidReservation(Tid);
+
+impl TidReservation {
+    pub(super) fn reserve(requested: Option<Tid>) -> Result<Self> {
+        let mut table = pid_table_mut();
+        loop {
+            let tid = requested.unwrap_or_else(allocate_posix_tid);
+            if tid >= PID_MAX {
+                return Err(errno!(EAGAIN));
+            }
+            if !table.entries.contains_key(&tid) && table.reserved.insert(tid) {
+                return Ok(Self(tid));
+            }
+            if requested.is_some() {
+                return Err(errno!(EEXIST, "the requested PID is in use"));
+            }
+        }
+    }
+
+    pub(super) fn tid(&self) -> Tid {
+        self.0
+    }
+}
+
+impl Drop for TidReservation {
+    fn drop(&mut self) {
+        pid_table_mut().reserved.remove(&self.0);
+    }
+}
 
 /// The unified PID table.
 ///
@@ -24,6 +56,7 @@ static PID_TABLE: Mutex<PidTable> = Mutex::new(PidTable::new());
 /// single structure.
 pub(crate) struct PidTable {
     entries: BTreeMap<u32, Arc<PidEntry>>,
+    reserved: BTreeSet<Tid>,
     process_count: usize,
 }
 
@@ -31,6 +64,7 @@ impl PidTable {
     const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            reserved: BTreeSet::new(),
             process_count: 0,
         }
     }

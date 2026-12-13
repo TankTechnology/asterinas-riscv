@@ -114,8 +114,8 @@ impl TryFrom<Clone3Args> for CloneArgs {
         const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
         const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
-        if value.set_tid != 0 || value.set_tid_size != 0 {
-            debug!("set_tid is not supported");
+        if (value.set_tid == 0) != (value.set_tid_size == 0) || value.set_tid_size > 32 {
+            return Err(errno!(EINVAL, "invalid set_tid array"));
         }
 
         // This checks arguments only for the `clone3()` system call.
@@ -184,8 +184,7 @@ impl TryFrom<Clone3Args> for CloneArgs {
             stack,
             stack_size,
             tls: value.tls,
-            _set_tid: Some(value.set_tid),
-            _set_tid_size: Some(value.set_tid_size),
+            set_tid: (value.set_tid as Vaddr, value.set_tid_size as usize),
             cgroup,
         })
     }

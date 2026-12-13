@@ -29,7 +29,7 @@ use crate::{
     process::{
         NsProxy, UserNamespace,
         pid_file::PidFile,
-        posix_thread::{PosixThread, allocate_posix_tid},
+        posix_thread::{PID_MAX, PosixThread},
         stats::PROCESS_CREATION_COUNTER,
     },
     thread::{AsThread, Tid},
@@ -112,8 +112,7 @@ pub(crate) struct CloneArgs {
     pub stack: Option<NonZeroU64>,
     pub stack_size: Option<NonZeroU64>,
     pub tls: u64,
-    pub _set_tid: Option<u64>,
-    pub _set_tid_size: Option<u64>,
+    pub set_tid: (Vaddr, usize),
     pub cgroup: Option<u64>,
 }
 
@@ -312,8 +311,22 @@ pub(crate) fn clone_child(
 ) -> Result<Tid> {
     clone_args.check(ctx)?;
 
+    // Copy user input before acquiring any PID or cgroup locks.
+    let (addr, count) = clone_args.set_tid;
+    let mut set_tid = Vec::with_capacity(count);
+    for index in 0..count {
+        let ptr = addr
+            .checked_add(index * size_of::<u32>())
+            .ok_or_else(|| errno!(EFAULT))?;
+        let tid = ctx.user_space().read_val::<u32>(ptr)?;
+        if tid == 0 || tid >= PID_MAX {
+            return Err(errno!(EINVAL, "invalid requested PID"));
+        }
+        set_tid.push(tid);
+    }
+
     if clone_args.flags.contains(CloneFlags::CLONE_THREAD) {
-        let child_task = clone_child_task(ctx, parent_context, clone_args)?;
+        let child_task = clone_child_task(ctx, parent_context, clone_args, &set_tid)?;
         let child_thread = child_task.as_thread().unwrap();
         {
             child_thread.atomic_cpu_affinity().store(
@@ -363,7 +376,7 @@ pub(crate) fn clone_child(
             None
         };
 
-        let child_process = clone_child_process(ctx, parent_context, clone_args)?;
+        let child_process = clone_child_process(ctx, parent_context, clone_args, &set_tid)?;
 
         // Use the same cgroup snapshot that was charged above to avoid
         // a mismatch if the parent migrates concurrently.
@@ -419,6 +432,7 @@ fn clone_child_task(
     ctx: &Context,
     parent_context: &UserContext,
     clone_args: CloneArgs,
+    set_tid: &[u32],
 ) -> Result<Arc<Task>> {
     let clone_flags = clone_args.flags;
 
@@ -494,8 +508,8 @@ fn clone_child_task(
     // Inherit the thread name.
     let thread_name = *posix_thread.thread_name().lock();
 
-    let child_tid = allocate_posix_tid();
-    let reservation = process.pid_ns().reserve_process_ids(child_tid, &[])?;
+    let (global, reservation) = process.pid_ns().reserve_child_ids(set_tid, posix_thread)?;
+    let child_tid = global.tid();
     let child_task = {
         let credentials = {
             let credentials = ctx.posix_thread.credentials();
@@ -578,6 +592,7 @@ fn clone_child_process(
     ctx: &Context,
     parent_context: &UserContext,
     clone_args: CloneArgs,
+    set_tid: &[u32],
 ) -> Result<Arc<Process>> {
     let Context {
         process,
@@ -588,8 +603,6 @@ fn clone_child_process(
 
     let clone_flags = clone_args.flags;
 
-    // Inherited SysV attachments retain the child PID.
-    let child_tid = allocate_posix_tid();
     // Clone the user context
     #[cfg_attr(target_arch = "x86_64", expect(unused_mut))]
     let mut child_user_ctx = Box::new(clone_user_ctx(
@@ -650,9 +663,10 @@ fn clone_child_process(
     // Inherit the parent's OOM score adjustment
     let child_oom_score_adj = process.oom_score_adj().load(Ordering::Relaxed);
 
-    let reservation = child_ns_proxy
+    let (global, reservation) = child_ns_proxy
         .pid_ns_for_children()
-        .reserve_process_ids(child_tid, &[])?;
+        .reserve_child_ids(set_tid, posix_thread)?;
+    let child_tid = global.tid();
     // Clone the virtual memory space. Attachments retain the new owner PID.
     let child_vmar = clone_vmar(
         thread_local.vmar().borrow().as_ref().unwrap(),
