@@ -44,6 +44,7 @@ use crate::{
 /// Acquire interface and socket-table locks before the shared indexes.
 /// Release the port lock before publishing or removing a listener.
 pub struct SocketBindings<E: Ext> {
+    next_index: AtomicU32,
     used_ports: SpinLock<PortTable, BottomHalfDisabled>,
     wildcards:
         SpinLock<BTreeMap<(NormalizedAddress, u16), Arc<TcpListenerBg<E>>>, BottomHalfDisabled>,
@@ -53,6 +54,7 @@ pub struct SocketBindings<E: Ext> {
 impl<E: Ext> SocketBindings<E> {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            next_index: AtomicU32::new(1),
             used_ports: SpinLock::new(PortTable::new()),
             wildcards: SpinLock::new(BTreeMap::new()),
             datagrams: SpinLock::new(BTreeMap::new()),
@@ -150,7 +152,7 @@ impl<E: Ext> IfaceCommon<E> {
         bindings: Arc<SocketBindings<E>>,
         owner: Weak<dyn Iface<E>>,
     ) -> Self {
-        let index = INTERFACE_INDEX_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
+        let index = bindings.next_index.fetch_add(1, Ordering::Relaxed);
 
         Self {
             index,
@@ -223,11 +225,6 @@ impl<E: Ext> IfaceCommon<E> {
         &self.sched_poll
     }
 }
-
-/// An allocator that allocates a unique index for each interface.
-//
-// FIXME: This allocator is specific to each network namespace.
-static INTERFACE_INDEX_ALLOCATOR: AtomicU32 = AtomicU32::new(1);
 
 // Lock order: `interface` -> `sockets`
 impl<E: Ext> IfaceCommon<E> {

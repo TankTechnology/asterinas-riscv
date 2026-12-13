@@ -32,6 +32,13 @@ pub(super) fn sys_ptrace(
         request, tid, addr, data
     );
 
+    // Tracee relations are indexed by kernel TID. Resolve the userspace TID
+    // once, including for detach and subsequent requests on an attached task.
+    let tid = match request {
+        PtraceRequest::PTRACE_TRACEME => tid,
+        _ => ctx.process.pid_ns().global_id(tid).ok_or(Errno::ESRCH)?,
+    };
+
     match request {
         PtraceRequest::PTRACE_TRACEME => {
             let current_thread = current_thread!();

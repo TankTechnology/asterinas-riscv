@@ -12,7 +12,6 @@ use crate::{
     process::{
         UserNamespace,
         credentials::capabilities::CapSet,
-        pid_table,
         posix_thread::{AsPosixThread, alien_access::AlienAccessMode},
     },
     security::lsm::hooks::{CapableContext, on_capable},
@@ -214,8 +213,10 @@ pub(super) fn sys_perf_event_open(
         let target_thread = if pid == 0 {
             current_thread!()
         } else {
-            let thread = pid_table::pid_table_mut()
-                .get_thread(pid as u32)
+            let thread = ctx
+                .process
+                .pid_ns()
+                .thread_of_vtid(pid as u32)
                 .ok_or_else(|| errno!(ESRCH, "no such thread"))?;
             let posix_thread = thread
                 .as_posix_thread()

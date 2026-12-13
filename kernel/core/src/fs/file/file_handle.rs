@@ -14,7 +14,7 @@ use crate::{
     fs::vfs::{inode::FallocMode, path::Path},
     net::socket::Socket,
     prelude::*,
-    process::{Process, signal::Pollable},
+    process::signal::Pollable,
     util::ioctl::RawIoctl,
     vm::{
         page_cache::{Readahead, Vmo},
@@ -262,15 +262,6 @@ impl dyn FileLike {
 
         self.common().update_status_flags(self, update);
         Ok(())
-    }
-
-    /// Sets a process as the owner of the file description.
-    ///
-    /// Passing `None` clears the current owner.
-    ///
-    /// The owner receives `SIGIO` for I/O events on the file description when `O_ASYNC` is set.
-    pub(crate) fn set_owner(&self, owner: Option<&Arc<Process>>) {
-        self.common().owner().set(self, owner);
     }
 
     pub(crate) fn downcast_ref<T: FileLike>(&self) -> Option<&T> {

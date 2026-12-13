@@ -256,7 +256,7 @@ pub(crate) fn init() {
 
         // Keep loopback first so physical interface indexes are deterministic.
         let bindings = aster_bigtcp::iface::SocketBindings::new();
-        ifaces.push(new_loopback(bindings.clone()));
+        ifaces.push(new_loopback(bindings.clone(), true));
 
         for (index, (key, is_link_up, device)) in devices.into_iter().enumerate() {
             let profile = profiles
@@ -297,7 +297,11 @@ pub(crate) fn init() {
 
 type SocketBindings = aster_bigtcp::iface::SocketBindings<super::ext::BigtcpExt>;
 
-fn new_loopback(bindings: Arc<SocketBindings>) -> Arc<Iface> {
+pub(in crate::net) fn new_ns_loopback() -> Arc<Iface> {
+    new_loopback(SocketBindings::new(), false)
+}
+
+fn new_loopback(bindings: Arc<SocketBindings>, up: bool) -> Arc<Iface> {
     const LOOPBACK_ADDRESS: Ipv4Address = Ipv4Address::new(127, 0, 0, 1);
     const LOOPBACK_ADDRESS_PREFIX_LEN: u8 = 8;
     const LOOPBACK_IPV6_ADDRESS: Ipv6Address = Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1);
@@ -317,10 +321,10 @@ fn new_loopback(bindings: Arc<SocketBindings>) -> Arc<Iface> {
         }
     }
 
-    let flags = InterfaceFlags::UP
-        | InterfaceFlags::LOOPBACK
-        | InterfaceFlags::RUNNING
-        | InterfaceFlags::LOWER_UP;
+    let mut flags = InterfaceFlags::LOOPBACK;
+    if up {
+        flags |= InterfaceFlags::UP | InterfaceFlags::RUNNING | InterfaceFlags::LOWER_UP;
+    }
 
     IpIface::new(
         Wrapper(Mutex::new(Loopback::new())),

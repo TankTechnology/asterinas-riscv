@@ -139,6 +139,12 @@ pub struct UserNamespace {
 }
 
 impl UserNamespace {
+    #[cfg(ktest)]
+    pub(crate) fn initial_for_ktest() -> &'static Arc<Self> {
+        crate::time::clocks::init_for_ktest();
+        Self::get_init_singleton()
+    }
+
     /// Returns a reference to the singleton initial user namespace.
     pub fn get_init_singleton() -> &'static Arc<UserNamespace> {
         static INIT: Once<Arc<UserNamespace>> = Once::new();

@@ -13,19 +13,24 @@ use crate::{
 };
 
 /// Represents the inode at `/proc/self-thread`.
-pub(super) struct ThreadSelfSymOps;
+pub(super) struct ThreadSelfSymOps(Arc<crate::process::PidNamespace>);
 
 impl ThreadSelfSymOps {
     pub(super) fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/thread_self.c#L50>
-        ProcSym::new(Self, parent, mkmod!(a+rwx))
+        ProcSym::new(Self(super::mount_pid_ns(&parent)), parent, mkmod!(a+rwx))
     }
 }
 
 impl ProcSymOps for ThreadSelfSymOps {
     fn read_link(&self) -> Result<SymbolicLink> {
-        let pid = current!().pid();
-        let tid = current_thread!().as_posix_thread().unwrap().tid();
+        let process = current!();
+        let pid = process.pid_in(&self.0).ok_or(Errno::ENOENT)?;
+        let tid = current_thread!()
+            .as_posix_thread()
+            .unwrap()
+            .tid_in(&process, &self.0)
+            .ok_or(Errno::ENOENT)?;
         Ok(SymbolicLink::Plain(format!("{}/task/{}", pid, tid)))
     }
 }

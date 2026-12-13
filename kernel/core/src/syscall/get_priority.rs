@@ -11,16 +11,18 @@ pub(super) fn sys_get_priority(which: i32, who: u32, ctx: &Context) -> Result<Sy
     let prio_target = PriorityTarget::new(which, who, ctx)?;
     debug!("get_priority: prio_target = {:?}", prio_target);
 
-    let threads = get_threads(prio_target)?;
+    let threads = get_threads(prio_target, ctx)?;
     let minimum = threads.iter().map(|t| t.sched_attr().nice()).min().unwrap();
     // The kernel ABI encodes nice -20 through 19 as 40 through 1.
     Ok(SyscallReturn::Return((20 - minimum.value().get()) as _))
 }
 
-pub(super) fn get_threads(target: PriorityTarget) -> Result<Vec<Arc<Thread>>> {
+pub(super) fn get_threads(target: PriorityTarget, ctx: &Context) -> Result<Vec<Arc<Thread>>> {
     let threads: Vec<_> = match target {
-        PriorityTarget::Process(tid) => pid_table::pid_table_mut()
-            .get_thread(tid)
+        PriorityTarget::Process(tid) => ctx
+            .process
+            .pid_ns()
+            .thread_of_vtid(tid)
             .into_iter()
             .collect(),
         PriorityTarget::ProcessGroup(_) | PriorityTarget::User(_) => {
@@ -29,11 +31,14 @@ pub(super) fn get_threads(target: PriorityTarget) -> Result<Vec<Arc<Thread>>> {
                 .into_iter()
                 .filter(|thread| {
                     let target_thread = thread.as_posix_thread().unwrap();
+                    let Some(process) = target_thread.weak_process().upgrade() else {
+                        return false;
+                    };
+                    if process.pid_in(ctx.process.pid_ns()).is_none() {
+                        return false;
+                    }
                     match target {
-                        PriorityTarget::ProcessGroup(pgid) => target_thread
-                            .weak_process()
-                            .upgrade()
-                            .is_some_and(|process| process.pgid() == pgid),
+                        PriorityTarget::ProcessGroup(pgid) => process.pgid() == pgid,
                         PriorityTarget::User(uid) => target_thread.credentials().ruid() == uid,
                         PriorityTarget::Process(_) => unreachable!(),
                     }
@@ -63,7 +68,7 @@ impl PriorityTarget {
         match which {
             Which::PRIO_PROCESS => {
                 let pid = if who == 0 {
-                    ctx.posix_thread.tid()
+                    ctx.posix_thread.local_tid(&ctx.process)
                 } else {
                     who as Pid
                 };
@@ -73,7 +78,11 @@ impl PriorityTarget {
                 let pgid = if who == 0 {
                     ctx.process.pgid()
                 } else {
-                    who as Pgid
+                    ctx.process
+                        .pid_ns()
+                        .group_of_vpgid(who as Pgid)
+                        .ok_or_else(|| Error::new(Errno::ESRCH))?
+                        .pgid()
                 };
                 Ok(Self::ProcessGroup(pgid))
             }

@@ -17,14 +17,21 @@ pub(crate) enum UnixSocketAddr {
 }
 
 impl UnixSocketAddr {
-    pub(super) fn bind(self) -> Result<UnixSocketAddrBound> {
+    pub(super) fn bind(
+        self,
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> Result<UnixSocketAddrBound> {
         let bound = match self {
-            Self::Unnamed => UnixSocketAddrBound::Abstract(ns::alloc_ephemeral_abstract_name()?),
+            Self::Unnamed => {
+                UnixSocketAddrBound::Abstract(net_ns.unix_abstract_names.alloc_ephemeral()?)
+            }
             Self::Path(path_name) => {
                 let path = ns::create_socket_file(&path_name.to_string_lossy())?;
                 UnixSocketAddrBound::Path(path_name, path)
             }
-            Self::Abstract(name) => UnixSocketAddrBound::Abstract(ns::create_abstract_name(name)?),
+            Self::Abstract(name) => {
+                UnixSocketAddrBound::Abstract(net_ns.unix_abstract_names.create(name)?)
+            }
         };
 
         Ok(bound)
@@ -38,7 +45,10 @@ impl UnixSocketAddr {
         }
     }
 
-    pub(super) fn connect(&self) -> Result<UnixSocketAddrKey> {
+    pub(super) fn connect(
+        &self,
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> Result<UnixSocketAddrKey> {
         let bound = match self {
             Self::Unnamed => {
                 return Err(errno!(
@@ -51,9 +61,9 @@ impl UnixSocketAddr {
                     .inode()
                     .clone(),
             )),
-            Self::Abstract(name) => {
-                UnixSocketAddrKey::Abstract(KeyableArc::from(ns::lookup_abstract_name(name)?))
-            }
+            Self::Abstract(name) => UnixSocketAddrKey::Abstract(KeyableArc::from(
+                net_ns.unix_abstract_names.lookup(name)?,
+            )),
         };
 
         Ok(bound)

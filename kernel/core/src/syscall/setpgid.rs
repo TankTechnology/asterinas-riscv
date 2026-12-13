@@ -17,14 +17,28 @@ pub(super) fn sys_setpgid(pid: Pid, pgid: Pgid, ctx: &Context) -> Result<Syscall
     }
 
     // "If `pid` is zero, then the process ID of the calling process is used."
-    let pid = if pid == 0 { current.pid() } else { pid };
+    let pid = if pid == 0 { current.local_pid() } else { pid };
     // "If `pgid` is zero, then the PGID of the process specified by `pid` is made the same as its
     // process ID."
     let pgid = if pgid == 0 { pid } else { pgid };
 
     debug!("pid = {}, pgid = {}", pid, pgid);
 
-    current.move_process_to_group(pid, pgid)?;
+    let namespace = current.pid_ns();
+    let global_pid = namespace
+        .global_id(pid)
+        .ok_or_else(|| Error::new(Errno::ESRCH))?;
+    let global_group = if pgid == pid {
+        global_pid
+    } else if namespace.is_init() {
+        pgid
+    } else {
+        namespace
+            .group_of_vpgid(pgid)
+            .ok_or_else(|| Error::new(Errno::EPERM))?
+            .pgid()
+    };
+    current.move_process_to_group(global_pid, global_group)?;
 
     Ok(SyscallReturn::Return(0))
 }

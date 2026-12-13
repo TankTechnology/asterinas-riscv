@@ -6,8 +6,7 @@ use crate::{
     fs::file::file_table::{RawFileDesc, get_file_fast},
     prelude::*,
     process::{
-        Pgid, Pid, PidFile, kill, kill_group,
-        posix_thread::AsPosixThread,
+        Pgid, Pid, PidFile, Process, kill_group, kill_process, pid_table,
         signal::{
             c_types::siginfo_t,
             constants::SI_TKILL,
@@ -31,7 +30,9 @@ pub(super) fn sys_pidfd_send_signal(
     let sig_num = if sig_num == 0 {
         None
     } else {
-        Some(SigNum::try_from(sig_num as u8)?)
+        Some(SigNum::try_from(
+            u8::try_from(sig_num as i32).map_err(|_| errno!(EINVAL, "invalid signal number"))?,
+        )?)
     };
     debug!(
         "pidfd={}, info_ptr={:#x}, flags={:?}",
@@ -47,8 +48,10 @@ pub(super) fn sys_pidfd_send_signal(
         // When `info_ptr` is `NULL`, the kernel generates the siginfo, so no restriction applies.
         if info_ptr != 0 {
             let is_self = match &target {
-                SignalTarget::Thread { tid, tgid: _ } => *tid == ctx.posix_thread.tid(),
-                SignalTarget::Process { pid } => *pid == ctx.posix_thread.tid(),
+                SignalTarget::Thread { tid, tgid: _ } => {
+                    *tid == ctx.posix_thread.local_tid(&ctx.process)
+                }
+                SignalTarget::Process { process } => Arc::ptr_eq(process, &ctx.process),
                 SignalTarget::ProcessGroup { pgid: _ } => false,
             };
 
@@ -60,7 +63,11 @@ pub(super) fn sys_pidfd_send_signal(
             }
         }
 
-        Some(RawSignal::new(siginfo))
+        Some(if info_ptr == 0 {
+            RawSignal::generated(siginfo, ctx.posix_thread.credentials().ruid())
+        } else {
+            RawSignal::new(siginfo)
+        })
     } else {
         None
     };
@@ -70,9 +77,9 @@ pub(super) fn sys_pidfd_send_signal(
             let signal = signal.map(|s| Box::new(s) as Box<dyn Signal>);
             tgkill(tid, Some(tgid), signal, ctx)?;
         }
-        SignalTarget::Process { pid } => {
+        SignalTarget::Process { process } => {
             let signal = signal.map(|s| Box::new(s) as Box<dyn Signal>);
-            kill(pid, signal, ctx)?;
+            kill_process(&process, signal, ctx)?;
         }
         SignalTarget::ProcessGroup { pgid } => {
             kill_group(pgid, signal, ctx)?;
@@ -106,56 +113,71 @@ fn get_target_from_pidfd(
 ) -> Result<SignalTarget> {
     // Helper closures to create signal targets.
     let thread_target = |tid: Tid, tgid: Pid| SignalTarget::Thread { tid, tgid };
-    let process_target = |pid: Pid| SignalTarget::Process { pid };
+    let process_target = |process: Arc<Process>| SignalTarget::Process { process };
     let group_target = |pgid: Pgid| SignalTarget::ProcessGroup { pgid };
 
     let target = match pidfd {
         PIDFD_SELF_THREAD => match flags {
-            PidfdSendSignalFlags::Default | PidfdSendSignalFlags::Thread => {
-                thread_target(ctx.posix_thread.tid(), ctx.process.pid())
-            }
-            PidfdSendSignalFlags::ThreadGroup => process_target(ctx.process.pid()),
+            PidfdSendSignalFlags::Default | PidfdSendSignalFlags::Thread => thread_target(
+                ctx.posix_thread.local_tid(&ctx.process),
+                ctx.process.local_pid(),
+            ),
+            PidfdSendSignalFlags::ThreadGroup => process_target(ctx.process.clone()),
             PidfdSendSignalFlags::ProcessGroup => group_target(ctx.posix_thread.tid()),
         },
         PIDFD_SELF_THREAD_GROUP => match flags {
             PidfdSendSignalFlags::Default | PidfdSendSignalFlags::ThreadGroup => {
-                process_target(ctx.process.pid())
+                process_target(ctx.process.clone())
             }
-            PidfdSendSignalFlags::Thread => thread_target(
-                ctx.process.main_thread().as_posix_thread().unwrap().tid(),
-                ctx.process.pid(),
-            ),
+            PidfdSendSignalFlags::Thread => {
+                thread_target(ctx.process.local_pid(), ctx.process.local_pid())
+            }
             PidfdSendSignalFlags::ProcessGroup => group_target(ctx.process.pid()),
         },
         _ => {
             let mut file_table = ctx.thread_local.borrow_file_table_mut();
             let file = get_file_fast!(&mut file_table, pidfd.try_into()?);
 
-            // FIXME: On Linux, a pidfd can be also obtained by opening a `/proc/pid` directory.
-            // Reference: <https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html>
-            let Some(pid_file) = file.downcast_ref::<PidFile>() else {
+            let process = if let Some(pid_file) = file.downcast_ref::<PidFile>() {
+                pid_file
+                    .process_opt()
+                    .ok_or_else(|| errno!(ESRCH, "the target process has been reaped"))?
+            } else {
+                if file
+                    .common()
+                    .status_flags()
+                    .contains(crate::fs::file::StatusFlags::O_PATH)
+                {
+                    return Err(errno!(EBADF, "a path-only handle is not a PID file"));
+                }
                 return Err(errno!(EBADF, "the file is not a PID file"));
             };
+            // Zombies may still be signalled successfully until reaped. Check
+            // object identity in the PID table, not just the numeric PID or
+            // zombie flag, so a retained descriptor cannot reach a replacement.
+            let registered = pid_table::pid_table_mut()
+                .get_process(process.pid())
+                .is_some_and(|live| Arc::ptr_eq(&live, &process));
+            if !registered {
+                return Err(errno!(ESRCH, "the process has been reaped"));
+            }
 
-            let Some(process) = pid_file.process_opt() else {
-                return Err(errno!(ESRCH, "the target process has been reaped"));
-            };
+            let visible_pid = process
+                .pid_in(ctx.process.pid_ns())
+                .ok_or_else(|| errno!(EINVAL, "the PID file is outside the caller's namespace"))?;
 
             match flags {
                 PidfdSendSignalFlags::Default => {
                     // FIXME: On Linux, a pidfd can refer to either a process or a thread.
                     // We currently only support pidfds that refer to processes.
-                    process_target(process.pid())
+                    process_target(process.clone())
                 }
                 PidfdSendSignalFlags::Thread => {
                     // FIXME: On Linux, the signal can be sent to any thread.
                     // We currently only support the main thread.
-                    thread_target(
-                        process.main_thread().as_posix_thread().unwrap().tid(),
-                        process.pid(),
-                    )
+                    thread_target(visible_pid, visible_pid)
                 }
-                PidfdSendSignalFlags::ThreadGroup => process_target(process.pid()),
+                PidfdSendSignalFlags::ThreadGroup => process_target(process.clone()),
                 PidfdSendSignalFlags::ProcessGroup => group_target(process.pid()),
             }
         }
@@ -166,7 +188,7 @@ fn get_target_from_pidfd(
 
 enum SignalTarget {
     Thread { tid: Tid, tgid: Pid },
-    Process { pid: Pid },
+    Process { process: Arc<Process> },
     ProcessGroup { pgid: Pgid },
 }
 

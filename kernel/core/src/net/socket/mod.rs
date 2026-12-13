@@ -80,6 +80,9 @@ mod private {
 
 /// Operations defined on a socket.
 pub(crate) trait Socket: private::SocketPrivate + Send + Sync {
+    /// The network namespace that owns the socket, including after descriptor passing.
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace;
+
     /// Assigns the specified address to the socket.
     fn bind(&self, _socket_addr: SocketAddr) -> Result<()> {
         Err(errno!(EOPNOTSUPP, "bind() is not supported"))

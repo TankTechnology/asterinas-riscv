@@ -10,7 +10,7 @@ use super::sem::{
 use crate::{
     ipc::{IpcKey, IpcPerm, IpcPermission},
     prelude::*,
-    process::{Credentials, Gid, Pid, Uid},
+    process::{Credentials, Gid, SavedPid, Uid},
     time::clocks::RealTimeCoarseClock,
 };
 
@@ -178,7 +178,7 @@ impl SemaphoreSet {
         self.num_sems
     }
 
-    pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: Pid) -> Result<()> {
+    pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: SavedPid) -> Result<()> {
         if !(0..=SEMVMX).contains(&val) {
             return Err(errno!(ERANGE, "the semaphore value exceeds SEMVMX"));
         }
@@ -205,7 +205,7 @@ impl SemaphoreSet {
         Ok(values)
     }
 
-    pub(crate) fn setall(&self, values: &[u16], pid: Pid) -> Result<()> {
+    pub(crate) fn setall(&self, values: &[u16], pid: SavedPid) -> Result<()> {
         debug_assert_eq!(values.len(), self.num_sems);
         if values.iter().any(|&value| i32::from(value) > SEMVMX) {
             return Err(errno!(ERANGE, "a semaphore value exceeds SEMVMX"));
@@ -214,17 +214,17 @@ impl SemaphoreSet {
         let mut inner = self.inner();
         for (sem, &value) in inner.sems.iter_mut().zip(values) {
             sem.set_val(i32::from(value));
-            sem.set_latest_modified_pid(pid);
+            sem.set_latest_modified_pid(pid.clone());
         }
         self.update_ctime();
         self.finish_set(&mut inner, values.contains(&0));
         Ok(())
     }
 
-    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: Pid) {
+    pub(in crate::ipc) fn apply_undo(&self, owner: u64, pid: SavedPid) {
         let mut inner = self.inner();
         for sem in &mut inner.sems {
-            sem.apply_undo(owner, pid);
+            sem.apply_undo(owner, pid.clone());
         }
         self.finish_set(&mut inner, true);
         self.update_otime();

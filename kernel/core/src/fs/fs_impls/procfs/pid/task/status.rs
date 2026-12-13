@@ -4,13 +4,18 @@ use aster_util::printer::VmPrinter;
 
 use super::TidDirOps;
 use crate::{
+    events::IoEvents,
     fs::{
-        file::mkmod,
-        procfs::template::{ProcFile, ProcFileOps},
-        vfs::inode::Inode,
+        file::{AccessMode, PerOpenFileOps, StatusFlags, mkmod},
+        procfs::template::{ProcFile, ProcFileOpsByHandle},
+        vfs::inode::{FileOps, Inode},
     },
     prelude::*,
-    process::posix_thread::{AsPosixThread, SleepingState},
+    process::{
+        UserNamespace,
+        posix_thread::{AsPosixThread, SleepingState},
+        signal::{PollHandle, Pollable},
+    },
     thread::Thread,
     vm::vmar::RssType,
 };
@@ -70,12 +75,45 @@ impl StatusFileOps {
     }
 }
 
-impl ProcFileOps for StatusFileOps {
+impl ProcFileOpsByHandle for StatusFileOps {
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.0.thread()
     }
 
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+    fn open(&self, _access: AccessMode, _flags: StatusFlags) -> Result<Box<dyn PerOpenFileOps>> {
+        let user_ns = current!().user_ns().lock().clone();
+        Ok(Box::new(StatusHandle(self.0.clone(), user_ns)))
+    }
+}
+
+struct StatusHandle(TidDirOps, Arc<UserNamespace>);
+
+impl Pollable for StatusHandle {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl PerOpenFileOps for StatusHandle {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+}
+
+impl FileOps for StatusHandle {
+    fn write_at(
+        &self,
+        _offset: usize,
+        _reader: &mut VmReader,
+        _flags: StatusFlags,
+    ) -> Result<usize> {
+        return Err(errno!(EPERM));
+    }
+
+    fn read_at(&self, offset: usize, writer: &mut VmWriter, _flags: StatusFlags) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
 
         let Some((thread, process)) = self.0.thread_and_process() else {
@@ -114,19 +152,49 @@ impl ProcFileOps for StatusFileOps {
         };
         writeln!(printer, "State:\t{}", state)?;
 
-        writeln!(printer, "Tgid:\t{}", process.pid())?;
-        writeln!(printer, "Pid:\t{}", posix_thread.tid())?;
-        writeln!(printer, "PPid:\t{}", process.parent().pid())?;
+        writeln!(
+            printer,
+            "Tgid:\t{}",
+            process.pid_in(&self.0.pid_ns).unwrap_or(0)
+        )?;
+        writeln!(
+            printer,
+            "Pid:\t{}",
+            posix_thread.tid_in(&process, &self.0.pid_ns).unwrap_or(0)
+        )?;
+        writeln!(printer, "PPid:\t{}", process.ppid_in(&self.0.pid_ns))?;
+        // Linux lists identifiers from the proc mount's PID namespace inward.
+        let mut levels = Vec::new();
+        let mut level = process.pid_ns();
+        while !Arc::ptr_eq(level, &self.0.pid_ns) {
+            levels.push(level);
+            level = level.parent_ns().ok_or(Errno::ESRCH)?;
+        }
+        for (name, is_thread) in [("NStgid", false), ("NSpid", true)] {
+            write!(printer, "{name}:")?;
+            for ns in core::iter::once(level).chain(levels.iter().rev().copied()) {
+                let id = if is_thread {
+                    posix_thread.tid_in(&process, ns)
+                } else {
+                    process.pid_in(ns)
+                };
+                write!(printer, "\t{}", id.ok_or(Errno::ESRCH)?)?;
+            }
+            writeln!(printer)?;
+        }
         writeln!(
             printer,
             "TracerPid:\t{}",
             posix_thread
                 .tracer()
-                .map(|tracer| tracer.as_posix_thread().unwrap().tid())
+                .and_then(|tracer| {
+                    let tracer = tracer.as_posix_thread().unwrap();
+                    tracer.tid_in(&tracer.process(), &self.0.pid_ns)
+                })
                 .unwrap_or(0)
         )?;
 
-        let reader_ns = current!().user_ns().lock().clone();
+        let reader_ns = &self.1;
         writeln!(
             printer,
             "Uid:\t{}\t{}\t{}\t{}",

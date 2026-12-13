@@ -81,6 +81,7 @@ impl InitStream {
 
     pub(super) fn bind(
         &mut self,
+        net_ns: &crate::net::net_ns::NetNamespace,
         endpoint: &IpEndpoint,
         family: IpAddressFamily,
         can_reuse: bool,
@@ -98,7 +99,7 @@ impl InitStream {
             ));
         }
 
-        self.bound_port = Some(bind_port(endpoint, can_reuse)?);
+        self.bound_port = Some(bind_port(net_ns, endpoint, can_reuse)?);
 
         Ok(())
     }
@@ -109,6 +110,7 @@ impl InitStream {
 
     pub(super) fn connect(
         self,
+        net_ns: &crate::net::net_ns::NetNamespace,
         remote_endpoint: &IpEndpoint,
         family: IpAddressFamily,
         option: &RawTcpOption,
@@ -147,7 +149,7 @@ impl InitStream {
         );
 
         let remote_endpoint = map_unspecified_to_localhost(*remote_endpoint);
-        if is_broadcast_endpoint(&remote_endpoint) {
+        if is_broadcast_endpoint(net_ns, &remote_endpoint) {
             return Err((
                 errno!(
                     ENETUNREACH,
@@ -163,13 +165,16 @@ impl InitStream {
         };
 
         let bound_port = if let Some(bound_port) = self.bound_port {
+            if let Err(error) = crate::net::route::lookup_iface(net_ns, route_endpoint.addr) {
+                return Err((error, InitStream::new_refused(bound_port)));
+            }
             bound_port
         } else {
-            let endpoint = match get_ephemeral_endpoint(&route_endpoint) {
+            let endpoint = match get_ephemeral_endpoint(net_ns, &route_endpoint) {
                 Ok(endpoint) => endpoint,
                 Err(err) => return Err((err, self)),
             };
-            match bind_port(&endpoint, can_reuse) {
+            match bind_port(net_ns, &endpoint, can_reuse) {
                 Ok(bound_port) => bound_port,
                 Err(err) => return Err((err, self)),
             }
@@ -302,7 +307,11 @@ impl InitStream {
     }
 }
 
-fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
-    let (iface, config) = resolve_bind_iface_and_config(endpoint, can_reuse)?;
+fn bind_port(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    endpoint: &IpEndpoint,
+    can_reuse: bool,
+) -> Result<BoundTcpPort> {
+    let (iface, config) = resolve_bind_iface_and_config(net_ns, endpoint, can_reuse)?;
     Ok(iface.bind_tcp(config)?)
 }

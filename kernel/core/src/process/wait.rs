@@ -105,11 +105,20 @@ pub(crate) fn do_wait(
     Ok(zombie_child)
 }
 
-fn wait_filter(child_pid: Pid, child: &Arc<Process>, child_filter: &ProcessFilter) -> bool {
+fn wait_filter(
+    child_pid: Option<Pid>,
+    child: &Arc<Process>,
+    child_filter: &ProcessFilter,
+    observer: &Arc<crate::process::PidNamespace>,
+) -> bool {
+    let Some(child_pid) = child_pid else {
+        return false;
+    };
     match &child_filter {
         ProcessFilter::Any => true,
         ProcessFilter::WithPid(pid) => child_pid == *pid,
-        ProcessFilter::WithPgid(pgid) => child.pgid() == *pgid,
+        ProcessFilter::WithPgid(pgid) => child.pgid_in(observer) == Some(*pgid),
+        ProcessFilter::CallerGroup(pgid) => child.pgid() == *pgid,
         ProcessFilter::WithPidfd(pid_file) => match pid_file.process_opt() {
             Some(process) => Arc::ptr_eq(&process, child),
             None => false,
@@ -126,11 +135,16 @@ pub(crate) enum WaitStatus {
 }
 
 impl WaitStatus {
-    pub(crate) fn pid(&self) -> Pid {
-        match self.source() {
-            WaitStatusSource::Process(process) => process.pid(),
-            WaitStatusSource::Thread(thread) => thread.tid(),
+    pub(crate) fn pid_in(&self, observer: &Arc<crate::process::PidNamespace>) -> Pid {
+        match self {
+            Self::Zombie(process) | Self::Stop(process, _) | Self::Continue(process) => {
+                process.pid_in(observer)
+            }
+            Self::TraceeExit(thread, process) | Self::TraceeStop(thread, process, _) => {
+                thread.as_posix_thread().unwrap().tid_in(process, observer)
+            }
         }
+        .expect("wait only returns targets visible to the caller")
     }
 
     pub(crate) fn uid(&self) -> Uid {
@@ -219,7 +233,12 @@ fn try_wait_tracees(
         let Some(process) = tracee.weak_process().upgrade() else {
             continue;
         };
-        if !wait_filter(tracee.tid(), &process, child_filter) {
+        if !wait_filter(
+            tracee.tid_in(&process, ctx.process.pid_ns()),
+            &process,
+            child_filter,
+            ctx.process.pid_ns(),
+        ) {
             continue;
         }
 
@@ -315,7 +334,12 @@ fn try_wait_children(
     let mut fallback_result = WaitResult::NoMatch;
 
     for child in children_mut.values() {
-        if !wait_filter(child.pid(), child, child_filter) {
+        if !wait_filter(
+            child.pid_in(ctx.process.pid_ns()),
+            child,
+            child_filter,
+            ctx.process.pid_ns(),
+        ) {
             continue;
         }
 
@@ -365,6 +389,17 @@ fn family_usage_counts(process: &Process) -> UsageCounts {
     counts
 }
 
+/// Once all namespace members have exited, reap the namespace init's children
+/// before reporting the init's own death to its parent.
+pub(super) fn reap_namespace_orphans(init: &Process) {
+    let mut children = init.children().lock();
+    let children = children.as_mut().unwrap();
+    while let Some((&pid, child)) = children.first_key_value() {
+        debug_assert!(child.status().is_zombie());
+        reap_zombie_child(pid, children, init.reaped_children_stats());
+    }
+}
+
 /// Free zombie child with `child_pid`, returns the exit code of child process.
 fn reap_zombie_child(
     child_pid: Pid,
@@ -410,6 +445,7 @@ fn unlink_zombie_child(
 
     // Remove the process from the global table
     pid_table.remove_process(child_process.pid());
+    child_process.unlink_namespace_pids();
 
     // Remove the process group and the session from global table, if necessary
     let mut child_group_mut = child_process.process_group.lock();

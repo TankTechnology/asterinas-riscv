@@ -5,8 +5,11 @@ use crate::{
     events::IoEvents,
     net::socket::{
         netlink::{
-            NetlinkSocketAddr, common::BoundNetlink, message::{ContinueRead, ProtocolSegment},
-            options::NetlinkOptionSet, route::kernel::get_netlink_route_kernel,
+            NetlinkSocketAddr,
+            common::BoundNetlink,
+            message::{ContinueRead, ProtocolSegment},
+            options::NetlinkOptionSet,
+            route::kernel::get_netlink_route_kernel,
         },
         util::{RecvFlags, RecvOutput, SendFlags, datagram_common},
     },
@@ -68,7 +71,7 @@ impl datagram_common::Bound for BoundNetlinkRoute {
                 // There is at least a valid segment header, so we can create an error segment to
                 // report any errors found while parsing the segment body or attributes.
                 Ok(ContinueRead::SkippedInvalid(err_segment)) => {
-                    rtnl_kernel.report_error(err_segment, local_port);
+                    rtnl_kernel.report_error(&self.net_ns, err_segment, local_port);
                     continue;
                 }
                 // EFAULT indicates an error occurred while copying data from user space,
@@ -83,6 +86,7 @@ impl datagram_common::Bound for BoundNetlinkRoute {
 
             // The original header must be echoed unchanged inside NLMSG_ERROR.
             rtnl_kernel.handle_request(
+                &self.net_ns,
                 &segment,
                 local_port,
                 strict_check,

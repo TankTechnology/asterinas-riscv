@@ -130,7 +130,8 @@ impl ProcFileOps for StatFileOps {
         //
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/array.c#L467-L681>
 
-        let pid = posix_thread.tid();
+        let ns = &self.dir.pid_ns;
+        let pid = posix_thread.tid_in(&process, ns).unwrap_or(0);
 
         let comm = posix_thread
             .thread_name()
@@ -149,9 +150,9 @@ impl ProcFileOps for StatFileOps {
                 SleepingState::StopByPtrace => 't',
             }
         };
-        let ppid = process.parent().pid();
-        let pgrp = process.pgid();
-        let session = process.sid();
+        let ppid = process.ppid_in(ns);
+        let pgrp = process.pgid_in(ns).unwrap_or(0);
+        let session = process.sid_in(ns).unwrap_or(0);
 
         let (tty_nr, tpgid) = if let Some(terminal) = process.terminal() {
             (
@@ -159,7 +160,7 @@ impl ProcFileOps for StatFileOps {
                 terminal
                     .job_control()
                     .foreground()
-                    .map(|pgrp| pgrp.pgid() as i64)
+                    .map(|pgrp| i64::from(pgrp.pgid_in(ns).unwrap_or(0)))
                     .unwrap_or(-1),
             )
         } else {

@@ -2,7 +2,6 @@
 
 use multicast::MulticastGroup;
 pub(super) use multicast::MulticastMessage;
-use spin::Once;
 
 use super::{
     addr::{GroupIdSet, MAX_GROUPS, NetlinkProtocolId, NetlinkSocketAddr, PortNum},
@@ -19,21 +18,19 @@ use crate::{
 
 mod multicast;
 
-static NETLINK_SOCKET_TABLE: Once<NetlinkSocketTable> = Once::new();
-
 /// All bound netlink sockets.
-struct NetlinkSocketTable {
-    route: RwMutex<ProtocolSocketTable<RtnlMessage>>,
-    uevent: RwMutex<ProtocolSocketTable<UeventMessage>>,
-    generic: RwMutex<ProtocolSocketTable<GenericMessage>>,
+pub(crate) struct NetlinkSocketTable {
+    route: Arc<RwMutex<ProtocolSocketTable<RtnlMessage>>>,
+    uevent: Arc<RwMutex<ProtocolSocketTable<UeventMessage>>>,
+    generic: Arc<RwMutex<ProtocolSocketTable<GenericMessage>>>,
 }
 
 impl NetlinkSocketTable {
-    fn new() -> Self {
+    pub(in crate::net) fn new() -> Self {
         Self {
-            route: RwMutex::new(ProtocolSocketTable::new()),
-            uevent: RwMutex::new(ProtocolSocketTable::new()),
-            generic: RwMutex::new(ProtocolSocketTable::new()),
+            route: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
+            uevent: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
+            generic: Arc::new(RwMutex::new(ProtocolSocketTable::new())),
         }
     }
 }
@@ -43,29 +40,40 @@ pub(crate) trait SupportedNetlinkProtocol {
 
     fn protocol_id() -> NetlinkProtocolId;
 
-    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>>;
+    fn socket_table(
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> &Arc<RwMutex<ProtocolSocketTable<Self::Message>>>;
 
     fn bind(
+        net_ns: &crate::net::net_ns::NetNamespace,
         addr: &NetlinkSocketAddr,
         receiver: MessageReceiver<Self::Message>,
     ) -> Result<BoundHandle<Self::Message>> {
-        let mut socket_table = Self::socket_table().write();
-        socket_table.bind(Self::socket_table(), addr, receiver)
+        let mut socket_table = Self::socket_table(net_ns).write();
+        socket_table.bind(Self::socket_table(net_ns).clone(), addr, receiver)
     }
 
-    fn unicast(dst_port: PortNum, message: Self::Message) -> Result<()>
+    fn unicast(
+        net_ns: &crate::net::net_ns::NetNamespace,
+        dst_port: PortNum,
+        message: Self::Message,
+    ) -> Result<()>
     where
         Self::Message: QueueableMessage,
     {
-        let socket_table = Self::socket_table().read();
+        let socket_table = Self::socket_table(net_ns).read();
         socket_table.unicast(dst_port, message)
     }
 
-    fn multicast(dst_groups: GroupIdSet, message: Self::Message) -> Result<()>
+    fn multicast(
+        net_ns: &crate::net::net_ns::NetNamespace,
+        dst_groups: GroupIdSet,
+        message: Self::Message,
+    ) -> Result<()>
     where
         Self::Message: MulticastMessage,
     {
-        let socket_table = Self::socket_table().read();
+        let socket_table = Self::socket_table(net_ns).read();
         socket_table.multicast(dst_groups, message)
     }
 }
@@ -79,8 +87,10 @@ impl SupportedNetlinkProtocol for NetlinkRouteProtocol {
         StandardNetlinkProtocol::ROUTE as u32
     }
 
-    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>> {
-        &NETLINK_SOCKET_TABLE.get().unwrap().route
+    fn socket_table(
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> &Arc<RwMutex<ProtocolSocketTable<Self::Message>>> {
+        &net_ns.netlink_sockets.route
     }
 }
 
@@ -93,8 +103,10 @@ impl SupportedNetlinkProtocol for NetlinkUeventProtocol {
         StandardNetlinkProtocol::KOBJECT_UEVENT as u32
     }
 
-    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>> {
-        &NETLINK_SOCKET_TABLE.get().unwrap().uevent
+    fn socket_table(
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> &Arc<RwMutex<ProtocolSocketTable<Self::Message>>> {
+        &net_ns.netlink_sockets.uevent
     }
 }
 
@@ -107,8 +119,10 @@ impl SupportedNetlinkProtocol for NetlinkGenericProtocol {
         StandardNetlinkProtocol::GENERIC as u32
     }
 
-    fn socket_table() -> &'static RwMutex<ProtocolSocketTable<Self::Message>> {
-        &NETLINK_SOCKET_TABLE.get().unwrap().generic
+    fn socket_table(
+        net_ns: &crate::net::net_ns::NetNamespace,
+    ) -> &Arc<RwMutex<ProtocolSocketTable<Self::Message>>> {
+        &net_ns.netlink_sockets.generic
     }
 }
 
@@ -144,14 +158,14 @@ impl<Message: 'static> ProtocolSocketTable<Message> {
     /// as specified in `addr.groups()`.
     fn bind(
         &mut self,
-        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,
+        socket_table: Arc<RwMutex<ProtocolSocketTable<Message>>>,
         addr: &NetlinkSocketAddr,
         receiver: MessageReceiver<Message>,
     ) -> Result<BoundHandle<Message>> {
         let port = if addr.port() != UNSPECIFIED_PORT {
             addr.port()
         } else {
-            let mut random_port = current!().pid();
+            let mut random_port = current!().local_pid();
             while random_port == UNSPECIFIED_PORT || self.unicast_sockets.contains_key(&random_port)
             {
                 getrandom(random_port.as_mut_bytes());
@@ -212,14 +226,14 @@ impl<Message: 'static> ProtocolSocketTable<Message> {
 /// When dropping a `BoundHandle`,
 /// the port will be automatically released.
 pub(crate) struct BoundHandle<Message: 'static> {
-    socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,
+    socket_table: Arc<RwMutex<ProtocolSocketTable<Message>>>,
     port: PortNum,
     groups: GroupIdSet,
 }
 
 impl<Message: 'static> BoundHandle<Message> {
     fn new(
-        socket_table: &'static RwMutex<ProtocolSocketTable<Message>>,
+        socket_table: Arc<RwMutex<ProtocolSocketTable<Message>>>,
         port: PortNum,
         groups: GroupIdSet,
     ) -> Self {
@@ -290,10 +304,6 @@ impl<Message: 'static> Drop for BoundHandle<Message> {
             group.remove_member(self.port);
         }
     }
-}
-
-pub(super) fn init() {
-    NETLINK_SOCKET_TABLE.call_once(NetlinkSocketTable::new);
 }
 
 /// Returns whether the `protocol` is valid.

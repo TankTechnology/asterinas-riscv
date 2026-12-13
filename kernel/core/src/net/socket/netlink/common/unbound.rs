@@ -16,13 +16,15 @@ use crate::{
 };
 
 pub(super) struct UnboundNetlink<P: SupportedNetlinkProtocol> {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     groups: GroupIdSet,
     phantom: PhantomData<BoundNetlink<P::Message>>,
 }
 
 impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new(net_ns: Arc<crate::net::net_ns::NetNamespace>) -> Self {
         Self {
+            net_ns,
             groups: GroupIdSet::new_empty(),
             phantom: PhantomData,
         }
@@ -62,10 +64,14 @@ impl<P: SupportedNetlinkProtocol> datagram_common::Unbound for UnboundNetlink<P>
                 endpoint.add_groups(self.groups);
                 endpoint
             };
-            <P as SupportedNetlinkProtocol>::bind(&endpoint, message_receiver)?
+            <P as SupportedNetlinkProtocol>::bind(&self.net_ns, &endpoint, message_receiver)?
         };
 
-        Ok(BoundNetlink::new(bound_handle, message_queue))
+        Ok(BoundNetlink::new(
+            self.net_ns.clone(),
+            bound_handle,
+            message_queue,
+        ))
     }
 
     fn bind_ephemeral(
@@ -82,10 +88,14 @@ impl<P: SupportedNetlinkProtocol> datagram_common::Unbound for UnboundNetlink<P>
                 endpoint.add_groups(self.groups);
                 endpoint
             };
-            <P as SupportedNetlinkProtocol>::bind(&endpoint, message_receiver)?
+            <P as SupportedNetlinkProtocol>::bind(&self.net_ns, &endpoint, message_receiver)?
         };
 
-        Ok(BoundNetlink::new(bound_handle, message_queue))
+        Ok(BoundNetlink::new(
+            self.net_ns.clone(),
+            bound_handle,
+            message_queue,
+        ))
     }
 
     fn check_io_events(&self) -> IoEvents {

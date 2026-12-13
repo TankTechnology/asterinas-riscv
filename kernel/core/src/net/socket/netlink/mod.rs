@@ -47,7 +47,6 @@ mod options;
 mod receiver;
 mod route;
 mod table;
-
 pub(crate) use addr::{GroupIdSet, NetlinkSocketAddr};
 pub(crate) use ctrl_msg::NetlinkControlMessage;
 pub(crate) use generic::NetlinkGenericSocket;
@@ -58,8 +57,5 @@ pub(crate) use options::{
 };
 pub(super) use receiver::NETLINK_DEFAULT_BUF_SIZE;
 pub(crate) use route::NetlinkRouteSocket;
+pub(in crate::net) use table::NetlinkSocketTable;
 pub(crate) use table::{StandardNetlinkProtocol, is_valid_protocol};
-
-pub(in crate::net) fn init() {
-    table::init();
-}

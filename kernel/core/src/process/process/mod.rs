@@ -7,6 +7,7 @@ use core::{
 
 use self::timer_manager::PosixTimerManager;
 use super::{
+    namespace::pid_ns::PidNsReservation,
     pid_table::{self, PidTable},
     posix_thread::{AsPosixThread, FIRST_POSIX_TID},
     process_vm::{ProcessVmarGuard, ProcessVmarState},
@@ -24,7 +25,7 @@ use crate::{
     fs::cgroupfs::CgroupNode,
     prelude::*,
     process::{
-        UsageCounts, UserNamespace, WaitOptions,
+        PidNamespace, UsageCounts, UserNamespace, WaitOptions,
         signal::{Pollee, sig_queues::SigQueues},
         status::StopWaitStatus,
     },
@@ -83,6 +84,9 @@ pub(super) fn init_on_each_cpu() {
 pub struct Process {
     // Immutable Part
     pid: Pid,
+    pid_ns: Arc<PidNamespace>,
+    /// Virtual PIDs in non-initial namespaces, starting with the active one.
+    local_pids: Box<[Pid]>,
 
     vmar: Mutex<ProcessVmarState>,
     /// Wait for child status changed
@@ -226,6 +230,7 @@ impl Process {
         oom_score_adj: i16,
         sig_dispositions: Arc<Mutex<SigDispositions>>,
         user_ns: Arc<UserNamespace>,
+        reservation: &PidNsReservation,
     ) -> Arc<Self> {
         Arc::new_cyclic(|process_ref: &Weak<Process>| {
             // SIGCHID does not interrupt pauser. Child process will
@@ -237,6 +242,8 @@ impl Process {
 
             Self {
                 pid,
+                pid_ns: reservation.active_namespace().clone(),
+                local_pids: reservation.local_ids(),
                 vmar: Mutex::new(ProcessVmarState::new(vmar)),
                 children_wait_queue,
                 pidfile_pollee: Pollee::new(),
@@ -280,6 +287,68 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub(crate) fn saved_pid(&self) -> crate::process::SavedPid {
+        crate::process::SavedPid::new(self.pid, self.namespace_pids())
+    }
+
+    /// The active PID namespace of this process, fixed at process creation.
+    pub(crate) fn pid_ns(&self) -> &Arc<PidNamespace> {
+        &self.pid_ns
+    }
+
+    /// Returns the PID as seen by this process.
+    pub(crate) fn local_pid(&self) -> Pid {
+        self.local_pids.first().copied().unwrap_or(self.pid)
+    }
+
+    /// Returns this process's PID as seen by an observer in `namespace`.
+    /// A process has no PID in a descendant or sibling namespace.
+    pub(crate) fn pid_in(&self, namespace: &Arc<PidNamespace>) -> Option<Pid> {
+        if namespace.is_init() {
+            return Some(self.pid);
+        }
+        self.namespace_pids()
+            .find_map(|(ns, pid)| Arc::ptr_eq(ns, namespace).then_some(pid))
+    }
+
+    pub(crate) fn namespace_pids(&self) -> impl Iterator<Item = (&Arc<PidNamespace>, Pid)> {
+        core::iter::successors(Some(&self.pid_ns), |ns| ns.parent_ns())
+            .zip(self.local_pids.iter().copied())
+    }
+
+    /// A parent outside the caller's PID namespace is reported as PID zero.
+    pub(crate) fn local_ppid(&self) -> Pid {
+        self.ppid_in(&self.pid_ns)
+    }
+
+    pub(crate) fn ppid_in(&self, namespace: &Arc<PidNamespace>) -> Pid {
+        if namespace.is_init() {
+            return self.parent.pid();
+        }
+        self.parent
+            .lock()
+            .process()
+            .upgrade()
+            .and_then(|parent| parent.pid_in(namespace))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn pgid_in(&self, namespace: &Arc<PidNamespace>) -> Option<Pgid> {
+        self.process_group.lock().as_ref()?.pgid_in(namespace)
+    }
+
+    pub(in crate::process) fn kill_on_namespace_exit(&self) {
+        use crate::process::signal::{constants::SIGKILL, signals::kernel::KernelSignal};
+        self.enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
+    }
+
+    /// Release virtual PIDs at reap, even if a pidfd still holds the process.
+    pub(super) fn unlink_namespace_pids(&self) {
+        for (namespace, pid) in self.namespace_pids() {
+            namespace.remove_vpid(pid);
+        }
     }
 
     /// Gets the profiling clock of the process.
@@ -357,6 +426,14 @@ impl Process {
             .lock()
             .as_ref()
             .map_or(0, |group| group.session().sid())
+    }
+
+    pub(crate) fn sid_in(&self, namespace: &Arc<PidNamespace>) -> Option<Sid> {
+        self.process_group
+            .lock()
+            .as_ref()?
+            .session()
+            .sid_in(namespace)
     }
 
     /// Returns the controlling terminal of the process, if any.
@@ -863,5 +940,68 @@ impl ReapedChildrenStats {
 
     pub(crate) fn get(&self) -> (Duration, Duration) {
         (self.user_time, self.kernel_time)
+    }
+}
+
+#[cfg(ktest)]
+mod namespace_pid_tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    fn process_in(namespace: &Arc<PidNamespace>, global_pid: Pid) -> Arc<Process> {
+        let ids = namespace.reserve_process_ids(global_pid, &[]).unwrap();
+        let process = Process::new(
+            global_pid,
+            Vmar::new_for_test(),
+            ResourceLimits::default(),
+            0,
+            Arc::new(Mutex::new(SigDispositions::default())),
+            UserNamespace::initial_for_ktest().clone(),
+            &ids,
+        );
+        ids.commit(&process);
+        process
+    }
+
+    #[ktest]
+    fn process_pids_translate_through_ancestors_and_survive_until_reap() {
+        let owner = UserNamespace::initial_for_ktest();
+        let initial = PidNamespace::get_init_singleton();
+        let outer = initial
+            .new_child(owner.clone(), crate::process::Uid::new(0))
+            .unwrap();
+        let inner = outer
+            .new_child(owner.clone(), crate::process::Uid::new(0))
+            .unwrap();
+        let sibling = outer
+            .new_child(owner.clone(), crate::process::Uid::new(0))
+            .unwrap();
+
+        let parent = process_in(initial, 73);
+        let outer_init = process_in(&outer, 74);
+        outer_init.parent().lock().set_process(&parent);
+        assert_eq!(parent.local_pid(), 73);
+        assert_eq!(outer_init.local_pid(), 1);
+        assert_eq!(outer_init.local_ppid(), 0);
+
+        let inner_init = process_in(&inner, 75);
+        inner_init.parent().lock().set_process(&outer_init);
+        assert_eq!(inner_init.local_ppid(), 0);
+        let child = process_in(&inner, 76);
+        child.parent().lock().set_process(&inner_init);
+        assert_eq!(child.local_ppid(), 1);
+        assert_eq!(child.local_pid(), 2);
+        assert_eq!(child.pid_in(&outer), Some(3));
+        assert_eq!(child.pid_in(initial), Some(76));
+        assert_eq!(child.pid_in(&sibling), None);
+
+        child.status().set_zombie();
+        assert!(Arc::ptr_eq(&inner.process_of_vpid(2).unwrap(), &child));
+        assert!(Arc::ptr_eq(&outer.process_of_vpid(3).unwrap(), &child));
+        child.unlink_namespace_pids();
+        assert!(inner.process_of_vpid(2).is_none());
+        assert!(outer.process_of_vpid(3).is_none());
+        assert!(Arc::ptr_eq(&outer.process_of_vpid(2).unwrap(), &inner_init));
     }
 }

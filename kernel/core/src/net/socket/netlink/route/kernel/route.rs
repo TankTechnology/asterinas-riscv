@@ -7,8 +7,7 @@ use aster_bigtcp::wire::Ipv4Cidr;
 use super::util::{self, ResponseMode};
 use crate::{
     net::{
-        Ipv4RouteSnapshot, add_ipv4_route, ipv4_route_snapshots, iter_all_ifaces,
-        lookup_ipv4_route,
+        Ipv4RouteSnapshot, add_ipv4_route, ipv4_route_snapshots, lookup_ipv4_route,
         socket::netlink::{
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
             route::message::{CRtMsg, RouteAttr, RouteSegment, RtScope, RtnlSegment},
@@ -23,10 +22,13 @@ const LOCAL_TABLE: u8 = 255;
 const KERNEL_PROTOCOL: u8 = 2;
 const BOOT_PROTOCOL: u8 = 3;
 
-pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
+pub(super) fn do_get_route(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request: &RouteSegment,
+) -> Result<Vec<RtnlSegment>> {
     let flags = GetRequestFlags::from_bits_truncate(request.header().flags);
     if !flags.contains(GetRequestFlags::DUMP) {
-        return lookup_route(request);
+        return lookup_route(net_ns, request);
     }
 
     let body = request.body();
@@ -53,7 +55,7 @@ pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
     }
 
     let mut response_segments = Vec::new();
-    for route in ipv4_route_snapshots() {
+    for route in ipv4_route_snapshots(net_ns) {
         if requested_table != 0 && route.table != requested_table {
             continue;
         }
@@ -65,7 +67,10 @@ pub(super) fn do_get_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
 }
 
 /// Handles an `RTM_NEWROUTE` request.
-pub(super) fn do_new_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
+pub(super) fn do_new_route(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request: &RouteSegment,
+) -> Result<Vec<RtnlSegment>> {
     let body = request.body();
     if body.family != CSocketAddrFamily::AF_INET as u8 {
         return Err(errno!(EAFNOSUPPORT, "route family is not supported"));
@@ -119,31 +124,38 @@ pub(super) fn do_new_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
     });
 
     let iface = if let Some(index) = output_index {
-        iter_all_ifaces()
+        net_ns
+            .ifaces()
+            .iter()
             .find(|iface| iface.index() == index)
             .cloned()
             .ok_or_else(|| errno!(ENODEV, "output interface is absent"))?
     } else if gateway.is_some() {
-        default_iface().ok_or_else(|| errno!(ENETUNREACH, "no output interface"))?
+        default_iface(net_ns).ok_or_else(|| errno!(ENETUNREACH, "no output interface"))?
     } else {
-        iter_all_ifaces()
+        net_ns
+            .ifaces()
+            .iter()
             .find(|iface| {
                 iface
                     .ipv4_cidr()
                     .is_some_and(|cidr| cidr.contains_addr(&dst.address()))
             })
             .cloned()
-            .or_else(default_iface)
+            .or_else(|| default_iface(net_ns))
             .ok_or_else(|| errno!(ENETUNREACH, "no output interface"))?
     };
 
     let route_type = if body.type_ == 0 { 1 } else { body.type_ };
-    add_ipv4_route(dst, gateway, iface, table, 0, route_type)?;
+    add_ipv4_route(net_ns, dst, gateway, iface, table, 0, route_type)?;
 
     Ok(Vec::new())
 }
 
-fn lookup_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
+fn lookup_route(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request: &RouteSegment,
+) -> Result<Vec<RtnlSegment>> {
     let body = request.body();
     if body.family != CSocketAddrFamily::AF_INET as u8 {
         return Err(errno!(EAFNOSUPPORT, "route family is not supported"));
@@ -176,8 +188,8 @@ fn lookup_route(request: &RouteSegment) -> Result<Vec<RtnlSegment>> {
         destination[2],
         destination[3],
     );
-    let route =
-        lookup_ipv4_route(target).ok_or_else(|| errno!(ENETUNREACH, "no route to destination"))?;
+    let route = lookup_ipv4_route(net_ns, target)
+        .ok_or_else(|| errno!(ENETUNREACH, "no route to destination"))?;
 
     Ok(vec![route_to_lookup(request.header(), target, route)])
 }
@@ -272,11 +284,13 @@ fn route_to_new_route(request_header: &CMsgSegHdr, route: Ipv4RouteSnapshot) -> 
     )
 }
 
-fn default_iface() -> Option<Arc<crate::net::Iface>> {
-    iter_all_ifaces()
+fn default_iface(net_ns: &crate::net::net_ns::NetNamespace) -> Option<Arc<crate::net::Iface>> {
+    net_ns
+        .ifaces()
+        .iter()
         .find(|iface| iface.type_() != aster_bigtcp::iface::InterfaceType::LOOPBACK)
         .cloned()
-        .or_else(|| iter_all_ifaces().next().cloned())
+        .or_else(|| net_ns.ifaces().iter().next().cloned())
 }
 
 struct RouteSpec {

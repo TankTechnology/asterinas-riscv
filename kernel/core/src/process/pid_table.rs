@@ -192,6 +192,7 @@ impl PidTable {
     pub(super) fn insert_process_group(&mut self, pgid: Pgid, group: &Arc<ProcessGroup>) {
         let entry = self.get_or_create_entry(pgid);
         entry.lock().set_process_group(group);
+        group.register_local_ids();
     }
 
     /// Removes a process group from the table.
@@ -202,6 +203,9 @@ impl PidTable {
 
         let should_remove = {
             let mut pid_entry = map_entry.get().lock();
+            if let Some(group) = pid_entry.process_group() {
+                group.unregister_local_ids();
+            }
             pid_entry.clear_process_group();
             // Drop the locked PID entry before removing the B-tree entry.
             pid_entry.is_empty()

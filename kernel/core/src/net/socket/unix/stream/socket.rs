@@ -38,6 +38,7 @@ use crate::{
 };
 
 pub(crate) struct UnixStreamSocket {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `state` first, `options` second
     state: RwMutex<Takeable<State>>,
     options: RwLock<OptionSet>,
@@ -174,6 +175,7 @@ impl UnixStreamSocket {
 
     fn new_init(init: Init, is_nonblocking: bool, socket_type: SockType) -> Arc<Self> {
         Arc::new(Self {
+            net_ns: crate::net::net_ns::current_net_ns(),
             state: RwMutex::new(Takeable::new(State::Init(init))),
             options: RwLock::new(OptionSet::new()),
             timeouts: SocketTimeouts::new(),
@@ -199,12 +201,25 @@ impl UnixStreamSocket {
             cred.restrict(),
         );
         (
-            Self::new_connected(conn_a, OptionSet::new(), is_nonblocking, socket_type),
-            Self::new_connected(conn_b, OptionSet::new(), is_nonblocking, socket_type),
+            Self::new_connected(
+                crate::net::net_ns::current_net_ns(),
+                conn_a,
+                OptionSet::new(),
+                is_nonblocking,
+                socket_type,
+            ),
+            Self::new_connected(
+                crate::net::net_ns::current_net_ns(),
+                conn_b,
+                OptionSet::new(),
+                is_nonblocking,
+                socket_type,
+            ),
         )
     }
 
     pub(super) fn new_connected(
+        net_ns: Arc<crate::net::net_ns::NetNamespace>,
         connected: Connected,
         options: OptionSet,
         is_nonblocking: bool,
@@ -212,6 +227,7 @@ impl UnixStreamSocket {
     ) -> Arc<Self> {
         let cloned_pollee = connected.cloned_pollee();
         Arc::new(Self {
+            net_ns,
             state: RwMutex::new(Takeable::new(State::Connected(connected))),
             options: RwLock::new(options),
             timeouts: SocketTimeouts::new(),
@@ -282,7 +298,9 @@ impl UnixStreamSocket {
 
     fn try_accept(&self, is_nonblocking: bool) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
         match self.state.read().as_ref() {
-            State::Listen(listen) => listen.try_accept(self.socket_type, is_nonblocking) as _,
+            State::Listen(listen) => {
+                listen.try_accept(self.net_ns.clone(), self.socket_type, is_nonblocking) as _
+            }
             State::Init(_) | State::Connected(_) => {
                 Err(errno!(EINVAL, "the socket is not listening"))
             }
@@ -312,12 +330,16 @@ impl SocketPrivate for UnixStreamSocket {
 }
 
 impl Socket for UnixStreamSocket {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
+
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let addr = UnixSocketAddr::try_from(socket_addr)?;
 
         match self.state.write().as_mut() {
-            State::Init(init) => init.bind(addr),
-            State::Connected(connected) => connected.bind(addr),
+            State::Init(init) => init.bind(&self.net_ns, addr),
+            State::Connected(connected) => connected.bind(&self.net_ns, addr),
             State::Listen(_) => {
                 // Listening sockets are always already bound.
                 addr.bind_unnamed()
@@ -326,7 +348,7 @@ impl Socket for UnixStreamSocket {
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
-        let remote_addr = UnixSocketAddr::try_from(socket_addr)?.connect()?;
+        let remote_addr = UnixSocketAddr::try_from(socket_addr)?.connect(&self.net_ns)?;
         let backlog = get_backlog(&remote_addr)?;
 
         if self.is_nonblocking() {

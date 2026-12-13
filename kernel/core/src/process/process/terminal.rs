@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{JobControl, Pgid, Process, Session, session::SessionGuard};
-use crate::{
-    device::Device, dispatch_ioctl, prelude::*, process::pid_table, util::ioctl::RawIoctl,
-};
+use crate::{device::Device, dispatch_ioctl, prelude::*, util::ioctl::RawIoctl};
 
 /// A terminal.
 ///
@@ -81,7 +79,8 @@ impl dyn Terminal {
                 let operate = || {
                     self.job_control()
                         .foreground()
-                        .map_or(0, |foreground| foreground.pgid())
+                        .and_then(|group| group.pgid_in(current!().pid_ns()))
+                        .unwrap_or(0)
                 };
 
                 let pgid = if via_master {
@@ -129,9 +128,12 @@ impl dyn Terminal {
                                 "the terminal is not a controlling termainal of any session",
                             )
                         })?
-                        .sid()
+                        .sid_in(current!().pid_ns())
+                        .unwrap_or(0)
                 } else {
-                    self.is_control_and(&current!(), |session, _| Ok(session.sid()))?
+                    self.is_control_and(&current!(), |session, _| {
+                        Ok(session.sid_in(current!().pid_ns()).unwrap_or(0))
+                    })?
                 };
 
                 cmd.write(&sid)?;
@@ -211,10 +213,10 @@ impl dyn Terminal {
     /// Sets the foreground process group of the terminal.
     fn set_foreground(self: Arc<Self>, pgid: Pgid, process: &Process) -> Result<()> {
         // Lock order: PID table -> group of process -> session inner -> job control
-        let pid_table = pid_table::pid_table_mut();
+        let group = process.pid_ns().group_of_vpgid(pgid);
 
         self.is_control_and(process, |session, _| {
-            let Some(process_group) = pid_table.get_process_group(&pgid) else {
+            let Some(process_group) = group else {
                 return Err(errno!(
                     ESRCH,
                     "the process group to be foreground does not exist"

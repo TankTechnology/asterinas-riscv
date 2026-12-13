@@ -37,8 +37,8 @@ use crate::{
     },
     prelude::*,
     process::{
-        Pid,
-        pid_table::{self, PidEntryType},
+        Pid, PidNamespace, Process,
+        pid_table::{self, PidEntry, PidEntryType},
     },
 };
 
@@ -83,6 +83,7 @@ const BLOCK_SIZE: usize = 1024;
 
 struct ProcFs {
     _anon_device_id: AnonDeviceId,
+    pid_ns: Arc<PidNamespace>,
     sb: SuperBlock,
     root: Arc<dyn Inode>,
     inode_allocator: AtomicU64,
@@ -93,10 +94,16 @@ impl ProcFs {
     pub(self) fn new() -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for procfs");
         let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
+        // A procfs mount keeps the view of its creator, including when inherited.
+        let pid_ns = Process::current().map_or_else(
+            || PidNamespace::get_init_singleton().clone(),
+            |process| process.pid_ns().clone(),
+        );
         Arc::new_cyclic(|weak_fs| Self {
             _anon_device_id: anon_device_id,
             sb: sb.clone(),
-            root: RootDirOps::new_inode(weak_fs.clone(), &sb),
+            root: RootDirOps::new_inode(weak_fs.clone(), &sb, pid_ns.clone()),
+            pid_ns,
             inode_allocator: AtomicU64::new(PROC_ROOT_INO + 1),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
         })
@@ -156,13 +163,27 @@ impl FsType for ProcFsType {
 }
 
 /// Represents the inode at `/proc`.
-struct RootDirOps;
+struct RootDirOps(Arc<PidNamespace>);
+
+fn mount_pid_ns(parent: &Weak<dyn Inode>) -> Arc<PidNamespace> {
+    let fs = parent.upgrade().unwrap().fs();
+    fs.downcast_ref::<ProcFs>().unwrap().pid_ns.clone()
+}
 
 impl RootDirOps {
-    pub(crate) fn new_inode(fs: Weak<ProcFs>, sb: &SuperBlock) -> Arc<dyn Inode> {
+    pub(crate) fn new_inode(
+        fs: Weak<ProcFs>,
+        sb: &SuperBlock,
+        pid_ns: Arc<PidNamespace>,
+    ) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/root.c#L368>
         let fs: Weak<dyn FileSystem> = fs;
-        ProcDir::new_root(Self, fs, PROC_ROOT_INO, sb, mkmod!(a+rx))
+        ProcDir::new_root(Self(pid_ns), fs, PROC_ROOT_INO, sb, mkmod!(a+rx))
+    }
+
+    fn entry(&self, pid: Pid) -> Option<Arc<PidEntry>> {
+        let table = pid_table::pid_table_mut();
+        table.get_entry(self.0.global_id(pid)?)
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
@@ -205,11 +226,7 @@ impl RootDirOps {
 impl ProcDirOps for RootDirOps {
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
         if let Ok(pid) = name.parse::<Pid>() {
-            let pid_entry = {
-                let pid_table = pid_table::pid_table_mut();
-                pid_table.get_entry(pid)
-            };
-            if let Some(pid_entry) = pid_entry
+            if let Some(pid_entry) = self.entry(pid)
                 && let Some(type_) = pid_entry.type_()
             {
                 return Ok(match type_ {
@@ -243,12 +260,18 @@ impl ProcDirOps for RootDirOps {
         )?;
 
         // Collect PIDs before visiting entries, as `visit_fn` may copy data to user memory.
-        let process_pids = {
+        let process_pids = if self.0.is_init() {
             let pid_table = pid_table::pid_table_mut();
             pid_table
                 .iter_processes()
                 .filter_map(|process| usize::try_from(process.pid()).ok())
                 .collect::<Vec<_>>()
+        } else {
+            self.0
+                .vpids_snapshot()
+                .into_iter()
+                .map(|(pid, _)| pid as usize)
+                .collect()
         };
 
         visit_readdir_entries(
@@ -294,10 +317,7 @@ impl ProcDirOps for RootDirOps {
             return true;
         };
 
-        let pid_entry = {
-            let pid_table = pid_table::pid_table_mut();
-            pid_table.get_entry(pid)
-        };
+        let pid_entry = self.entry(pid);
 
         pid_entry.is_none_or(|pid_entry| pid_entry.type_().is_none())
     }

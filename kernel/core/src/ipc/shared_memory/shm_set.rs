@@ -10,7 +10,7 @@ use crate::{
     ipc::{IPC_PRIVATE, IpcFlags, IpcKey, IpcPerm},
     prelude::*,
     process::{
-        Pid, Process, ResourceType, UserNamespace, credentials::capabilities::CapSet,
+        Process, ResourceType, SavedPid, UserNamespace, credentials::capabilities::CapSet,
         posix_thread::PosixThread,
     },
     security::lsm::hooks as lsm_hooks,
@@ -72,8 +72,8 @@ struct ShmSet {
     size: usize,
     vmo: Arc<Vmo>,
     permission: IpcPerm,
-    cpid: Pid,
-    lpid: Pid,
+    cpid: SavedPid,
+    lpid: SavedPid,
     atime: u64,
     dtime: u64,
     ctime: u64,
@@ -97,8 +97,8 @@ impl ShmSet {
             shm_atime: self.atime,
             shm_dtime: self.dtime,
             shm_ctime: self.ctime,
-            shm_cpid: self.cpid,
-            shm_lpid: self.lpid,
+            shm_cpid: self.cpid.in_namespace(current!().pid_ns()),
+            shm_lpid: self.lpid.in_namespace(current!().pid_ns()),
             shm_nattch: self.nattch,
             ..Default::default()
         }
@@ -268,7 +268,7 @@ impl ShmRegistry {
         key: IpcKey,
         size: usize,
         raw_flags: u32,
-        pid: Pid,
+        pid: SavedPid,
         thread: &PosixThread,
     ) -> Result<i32> {
         let flags = IpcFlags::from_bits_truncate(raw_flags);
@@ -334,7 +334,7 @@ impl ShmRegistry {
                 vmo,
                 permission,
                 cpid: pid,
-                lpid: 0,
+                lpid: SavedPid::default(),
                 atime: 0,
                 dtime: 0,
                 ctime: now(),
@@ -462,7 +462,7 @@ impl ShmRegistry {
         self: &Arc<Self>,
         id: i32,
         requested: u16,
-        pid: Pid,
+        pid: SavedPid,
         thread: &PosixThread,
     ) -> Result<(Arc<Vmo>, ShmAttachment)> {
         let mut inner = self.inner.lock();
@@ -474,7 +474,7 @@ impl ShmRegistry {
             .ok_or_else(|| errno!(ENOSPC, "attachment count overflow"))?;
         // Linux permits attachment by ID after RMID while an attach remains.
         segment.atime = now();
-        segment.lpid = pid;
+        segment.lpid = pid.clone();
         Ok((
             segment.vmo.clone(),
             ShmAttachment {
@@ -617,19 +617,19 @@ impl ShmRegistry {
 pub(crate) struct ShmAttachment {
     registry: Arc<ShmRegistry>,
     id: i32,
-    owner_pid: Pid,
+    owner_pid: SavedPid,
     map_key: IpcKey,
 }
 
 impl ShmAttachment {
-    pub(crate) fn set_owner(&mut self, pid: Pid) {
+    pub(crate) fn set_owner(&mut self, pid: SavedPid) {
         self.owner_pid = pid;
     }
     pub(crate) fn key(&self) -> IpcKey {
         self.map_key
     }
-    fn actor(&self) -> Pid {
-        Process::current().map_or(self.owner_pid, |process| process.pid())
+    fn actor(&self) -> SavedPid {
+        Process::current().map_or_else(|| self.owner_pid.clone(), |process| process.saved_pid())
     }
 }
 
@@ -648,7 +648,7 @@ impl Clone for ShmAttachment {
         Self {
             registry: self.registry.clone(),
             id: self.id,
-            owner_pid: self.owner_pid,
+            owner_pid: self.owner_pid.clone(),
             map_key: self.map_key,
         }
     }

@@ -2,7 +2,12 @@
 
 use aster_bigtcp::{iface::InterfaceFlags, wire::Ipv4Address};
 
-use crate::{dispatch_ioctl, net::socket::util::ioctl::CIfReq, prelude::*, util::ioctl::RawIoctl};
+use crate::{
+    dispatch_ioctl,
+    net::{net_ns::NetNamespace, socket::util::ioctl::CIfReq},
+    prelude::*,
+    util::ioctl::RawIoctl,
+};
 
 mod ioctl_defs {
     use super::CIfReq;
@@ -15,13 +20,13 @@ mod ioctl_defs {
     pub(super) type GetIfNetmask = ioc!(SIOCGIFNETMASK, 0x891B, InOutData<CIfReq>);
 }
 
-pub(super) fn ipv4_ioctl(raw_ioctl: RawIoctl) -> Result<i32> {
+pub(super) fn ipv4_ioctl(net_ns: &NetNamespace, raw_ioctl: RawIoctl) -> Result<i32> {
     use ioctl_defs::*;
 
     dispatch_ioctl!(match raw_ioctl {
         cmd @ GetIfAddr => {
             let mut ifreq = cmd.read()?;
-            let iface = ifreq.get_iface_by_name()?;
+            let iface = ifreq.get_iface_by_name(net_ns)?;
             let ipv4_addr = iface
                 .ipv4_cidr()
                 .ok_or_else(|| errno!(EADDRNOTAVAIL, "no IPv4 address found"))?
@@ -32,7 +37,7 @@ pub(super) fn ipv4_ioctl(raw_ioctl: RawIoctl) -> Result<i32> {
         }
         cmd @ GetIfDstAddr => {
             let mut ifreq = cmd.read()?;
-            let iface = ifreq.get_iface_by_name()?;
+            let iface = ifreq.get_iface_by_name(net_ns)?;
             // Asterinas does not yet support point-to-point interfaces,
             // so we report the local IPv4 address instead, consistent with Linux's behavior.
             let ipv4_addr = iface
@@ -45,7 +50,7 @@ pub(super) fn ipv4_ioctl(raw_ioctl: RawIoctl) -> Result<i32> {
         }
         cmd @ GetIfBrdAddr => {
             let mut ifreq = cmd.read()?;
-            let iface = ifreq.get_iface_by_name()?;
+            let iface = ifreq.get_iface_by_name(net_ns)?;
             let broadcast_addr = if iface.flags().contains(InterfaceFlags::BROADCAST)
                 && let Some(broadcast_addr) = iface.broadcast_addr()
             {
@@ -59,7 +64,7 @@ pub(super) fn ipv4_ioctl(raw_ioctl: RawIoctl) -> Result<i32> {
         }
         cmd @ GetIfNetmask => {
             let mut ifreq = cmd.read()?;
-            let iface = ifreq.get_iface_by_name()?;
+            let iface = ifreq.get_iface_by_name(net_ns)?;
             let netmask = iface
                 .ipv4_cidr()
                 .ok_or_else(|| errno!(EADDRNOTAVAIL, "no IPv4 address found"))?

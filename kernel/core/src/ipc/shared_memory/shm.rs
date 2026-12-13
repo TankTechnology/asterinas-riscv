@@ -58,7 +58,7 @@ pub(crate) fn shm_attach(
     let (vmo, attachment) = ipc_ns.shared_memory().reserve_attach(
         shmid,
         access,
-        ctx.process.pid(),
+        ctx.process.saved_pid(),
         ctx.posix_thread,
     )?;
     let user_space = ctx.user_space();

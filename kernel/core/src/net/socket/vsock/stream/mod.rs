@@ -27,6 +27,7 @@ use crate::{
 };
 
 pub(crate) struct VsockStreamSocket {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     state: Mutex<Takeable<State>>,
     // Note that for vsock, all pollee notifications and invalidations live in the transport module
     // (e.g., `super::transport`) rather than in this module.
@@ -44,6 +45,7 @@ enum State {
 impl VsockStreamSocket {
     pub(crate) fn new(is_nonblocking: bool) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            net_ns: crate::net::net_ns::current_net_ns(),
             state: Mutex::new(Takeable::new(State::Init(InitStream::new()))),
             pollee: Pollee::new(),
             common: new_socket_common(is_nonblocking),
@@ -131,6 +133,7 @@ impl VsockStreamSocket {
         let pollee = connected.pollee().clone();
 
         let accepted = Arc::new(Self {
+            net_ns: self.net_ns.clone(),
             state: Mutex::new(Takeable::new(State::Connected(connected))),
             pollee,
             common: new_socket_common(is_nonblocking),
@@ -224,6 +227,10 @@ impl SocketPrivate for VsockStreamSocket {
 }
 
 impl Socket for VsockStreamSocket {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
+
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let addr = VsockSocketAddr::try_from(socket_addr)?;
 

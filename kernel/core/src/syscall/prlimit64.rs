@@ -8,7 +8,6 @@ use crate::{
     process::{
         Pid, Process, ResourceType,
         credentials::capabilities::CapSet,
-        pid_table,
         posix_thread::AsPosixThread,
         rlimit::{RawRLimit64, SYSCTL_NR_OPEN},
     },
@@ -50,11 +49,13 @@ pub(super) fn sys_prlimit64(
         Some(user_space.read_val(new_rlim_addr)?)
     };
 
-    let old_raw = if pid == 0 || pid == ctx.process.pid() {
+    let old_raw = if pid == 0 || pid == ctx.process.local_pid() {
         do_prlimit64(&ctx.process, resource, new_raw, ctx)?
     } else {
-        let target_process = pid_table::pid_table_mut()
-            .get_process(pid)
+        let target_process = ctx
+            .process
+            .pid_ns()
+            .process_of_vpid(pid)
             .ok_or_else(|| errno!(ESRCH, "the target process does not exist"))?;
         // Check permissions
         check_rlimit_perm(&target_process, ctx)?;

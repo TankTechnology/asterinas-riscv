@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::mm::VmIo;
+use ostd::{mm::VmIo, task::Task};
 
 use super::{
     RawSocketOption, impl_raw_sock_option_get_only, impl_raw_socket_option, utils::ReadFromUser,
@@ -235,9 +235,11 @@ impl RawSocketOption for PeerGroups {
             return Err(errno!(ERANGE, "the buffer is too small"));
         }
 
+        let task = Task::current().unwrap();
+        let user_ns = task.as_thread_local().unwrap().borrow_user_ns();
         for (i, gid) in groups.iter().enumerate() {
             let dst = addr + i * size_of::<Gid>();
-            current_userspace!().write_val(dst, gid)?;
+            current_userspace!().write_val(dst, &user_ns.map_kgid(*gid))?;
         }
 
         Ok(*buffer_len as usize)

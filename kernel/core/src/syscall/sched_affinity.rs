@@ -11,7 +11,7 @@ use ostd::{
 use super::SyscallReturn;
 use crate::{
     prelude::*,
-    process::{credentials::capabilities::CapSet, pid_table, posix_thread::AsPosixThread},
+    process::{credentials::capabilities::CapSet, posix_thread::AsPosixThread},
     security::lsm::hooks as lsm_hooks,
     thread::Tid,
 };
@@ -24,7 +24,7 @@ pub(super) fn sys_sched_getaffinity(
 ) -> Result<SyscallReturn> {
     let cpu_set = match tid {
         0 => ctx.thread.atomic_cpu_affinity().load(Ordering::Relaxed),
-        _ => match pid_table::pid_table_mut().get_thread(tid) {
+        _ => match ctx.process.pid_ns().thread_of_vtid(tid) {
             Some(thread) => thread.atomic_cpu_affinity().load(Ordering::Relaxed),
             None => return Err(errno!(ESRCH, "the target thread does not exist")),
         },
@@ -53,8 +53,10 @@ pub(super) fn sys_sched_setaffinity(
             .atomic_cpu_affinity()
             .store(&user_cpu_set, Ordering::Relaxed),
         _ => {
-            let thread = pid_table::pid_table_mut()
-                .get_thread(tid)
+            let thread = ctx
+                .process
+                .pid_ns()
+                .thread_of_vtid(tid)
                 .ok_or_else(|| errno!(ESRCH, "the target thread does not exist"))?;
             let posix_thread = thread.as_posix_thread().unwrap();
 
@@ -80,7 +82,8 @@ pub(super) fn sys_sched_setaffinity(
 
     // A successful self-affinity change must be observable immediately by getcpu.
     // Another thread will pick up its mask the next time it is enqueued.
-    if (tid == 0 || tid == ctx.posix_thread.tid()) && !user_cpu_set.contains(CpuId::current_racy())
+    if (tid == 0 || tid == ctx.posix_thread.local_tid(&ctx.process))
+        && !user_cpu_set.contains(CpuId::current_racy())
     {
         ostd::task::Task::migrate_current();
     }

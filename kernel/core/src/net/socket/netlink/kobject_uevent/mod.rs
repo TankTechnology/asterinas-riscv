@@ -25,5 +25,7 @@ pub(crate) fn broadcast_uevent(payload: Vec<u8>) {
     let groups = GroupIdSet::from_group_id(KOBJECT_UEVENT_GROUP_ID).unwrap();
     let src_addr = NetlinkSocketAddr::new(0, groups);
     let message = UeventMessage::new(payload, src_addr);
-    let _ = NetlinkUeventProtocol::multicast(groups, message);
+    if let Some(initial) = crate::net::net_ns::NetNamespace::initial_if_ready() {
+        let _ = NetlinkUeventProtocol::multicast(initial, groups, message);
+    }
 }

@@ -66,7 +66,7 @@ pub(super) fn sys_semctl(
         }
         IpcControlCmd::SEM_GETPID => {
             fn sem_pid(sem: &Semaphore) -> Pid {
-                sem.latest_modified_pid()
+                sem.latest_modified_pid().in_namespace(current!().pid_ns())
             }
             let pid: Pid =
                 ipc_ns.with_sem_set(semid, PermissionMode::READ, ctx.posix_thread, |sem_set| {
@@ -114,7 +114,7 @@ pub(super) fn sys_semctl(
             let val = arg as i32;
 
             ipc_ns.with_sem_set(semid, PermissionMode::ALTER, ctx.posix_thread, |sem_set| {
-                sem_set.setval(semnum as usize, val, ctx.process.pid())
+                sem_set.setval(semnum as usize, val, ctx.process.saved_pid())
             })?;
         }
         IpcControlCmd::SEM_SETALL => {
@@ -125,7 +125,7 @@ pub(super) fn sys_semctl(
                     .map_err(|_| errno!(ENOMEM))?;
                 values.resize(set.num_sems(), 0u16);
                 user_space.read_slice(arg, &mut values)?;
-                set.setall(&values, ctx.process.pid())
+                set.setall(&values, ctx.process.saved_pid())
             })?;
         }
         IpcControlCmd::IPC_INFO | IpcControlCmd::SEM_INFO => unreachable!(),

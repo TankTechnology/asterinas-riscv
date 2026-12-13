@@ -21,12 +21,15 @@ use crate::{
 /// any signal.
 pub(crate) fn kill(pid: Pid, signal: Option<Box<dyn Signal>>, ctx: &Context) -> Result<()> {
     // Fast path: If the signal is sent to self, we can skip most checks.
-    if pid == ctx.process.pid() {
-        let Some(signal) = signal else {
+    if pid == ctx.process.local_pid() {
+        let Some(mut signal) = signal else {
             return Ok(());
         };
 
         if !ctx.posix_thread.has_signal_blocked(signal.num()) {
+            if !prepare_user_signal(&ctx.process, signal.as_mut(), ctx) {
+                return Ok(());
+            }
             // Killing the current thread does not raise any permission issues.
             ctx.posix_thread.enqueue_signal(signal);
             return Ok(());
@@ -35,15 +38,23 @@ pub(crate) fn kill(pid: Pid, signal: Option<Box<dyn Signal>>, ctx: &Context) -> 
         return kill_process(ctx.process.as_ref(), Some(signal), ctx);
     }
 
-    // Positive IDs can also name nonleaders. Check the selected task's
-    // credentials, then deliver to its thread group.
-    let thread = pid_table::pid_table_mut()
-        .get_thread(pid)
+    // Slow path
+    // Linux resolves a positive PID as a task ID, then sends to its thread group.
+    // In particular, a nonleader TID is also valid for kill/rt_sigqueueinfo.
+    let thread = ctx
+        .process
+        .pid_ns()
+        .thread_of_vtid(pid)
         .ok_or_else(|| errno!(ESRCH, "the target thread does not exist"))?;
-    let target = thread.as_posix_thread().ok_or_else(|| errno!(ESRCH))?;
-    check_signal_perm(target, ctx, signal.as_ref().map(|s| s.num()))?;
-    if let Some(signal) = signal {
-        target.process().enqueue_signal(signal);
+    let target = thread.as_posix_thread().unwrap();
+    let signum = signal.as_ref().map(|signal| signal.num());
+    check_signal_perm(target, ctx, signum)?;
+
+    let receiver = target.process();
+    if let Some(mut signal) = signal
+        && prepare_user_signal(&receiver, signal.as_mut(), ctx)
+    {
+        receiver.enqueue_signal(signal);
     }
     Ok(())
 }
@@ -65,10 +76,21 @@ pub(crate) fn kill_group<S: Signal + Clone>(
         .get_process_group(&pgid)
         .ok_or_else(|| errno!(ESRCH, "the target group does not exist"))?;
 
+    kill_group_members(&process_group, signal, ctx)
+}
+
+pub(crate) fn kill_group_members<S: Signal + Clone>(
+    process_group: &super::ProcessGroup,
+    signal: Option<S>,
+    ctx: &Context,
+) -> Result<()> {
     let mut result = Ok(());
 
-    let inner = process_group.lock();
-    for process in inner.iter() {
+    let members: Vec<_> = process_group.lock().iter().collect();
+    for process in members {
+        if process.pid_in(ctx.process.pid_ns()).is_none() {
+            continue;
+        }
         let res = kill_process(
             &process,
             signal.clone().map(|s| Box::new(s) as Box<dyn Signal>),
@@ -95,20 +117,19 @@ pub(crate) fn tgkill(
     signal: Option<Box<dyn Signal>>,
     ctx: &Context,
 ) -> Result<()> {
-    let thread = pid_table::pid_table_mut()
-        .get_thread(tid)
+    let thread = ctx
+        .process
+        .pid_ns()
+        .thread_of_vtid(tid)
         .ok_or_else(|| errno!(ESRCH, "the target thread does not exist"))?;
     let target_posix_thread = thread.as_posix_thread().unwrap();
-
-    if let Some(tgid) = tgid {
-        // Check the TGID
-        let pid = target_posix_thread.process().pid();
-        if pid != tgid {
-            return Err(errno!(
-                ESRCH,
-                "the combination of the TGID and the TID is not valid"
-            ));
-        }
+    if let Some(tgid) = tgid
+        && target_posix_thread.process().pid_in(ctx.process.pid_ns()) != Some(tgid)
+    {
+        return Err(errno!(
+            ESRCH,
+            "the combination of the TGID and the TID is not valid"
+        ));
     }
 
     // Check permission
@@ -119,7 +140,9 @@ pub(crate) fn tgkill(
         return Ok(());
     }
 
-    if let Some(signal) = signal {
+    if let Some(mut signal) = signal
+        && prepare_user_signal(&target_posix_thread.process(), signal.as_mut(), ctx)
+    {
         // We've checked the permission issues above.
         // FIXME: We should take some lock while checking the permission to avoid race conditions.
         target_posix_thread.enqueue_signal(signal);
@@ -136,8 +159,13 @@ pub(crate) fn tgkill(
 pub(crate) fn kill_all<S: Signal + Clone>(signal: Option<S>, ctx: &Context) -> Result<()> {
     let mut result = Ok(());
 
-    for process in pid_table::pid_table_mut().iter_processes() {
-        if Arc::ptr_eq(&ctx.process, &process) || process.is_init_process() {
+    let members: Vec<_> = pid_table::pid_table_mut().iter_processes().collect();
+    for process in members {
+        if Arc::ptr_eq(&ctx.process, &process)
+            || !process
+                .pid_in(ctx.process.pid_ns())
+                .is_some_and(|pid| pid > 1)
+        {
             continue;
         }
 
@@ -154,16 +182,44 @@ pub(crate) fn kill_all<S: Signal + Clone>(signal: Option<S>, ctx: &Context) -> R
     result
 }
 
-fn kill_process(process: &Process, signal: Option<Box<dyn Signal>>, ctx: &Context) -> Result<()> {
+pub(crate) fn kill_process(
+    process: &Process,
+    signal: Option<Box<dyn Signal>>,
+    ctx: &Context,
+) -> Result<()> {
     let signum = signal.as_ref().map(|signal| signal.num());
     let target_main_thread = process.main_thread();
     check_signal_perm(target_main_thread.as_posix_thread().unwrap(), ctx, signum)?;
 
-    if let Some(signal) = signal {
+    if let Some(mut signal) = signal
+        && prepare_user_signal(process, signal.as_mut(), ctx)
+    {
         process.enqueue_signal(signal);
     }
 
     Ok(())
+}
+
+/// Within a nested namespace its init only receives signals it handles.
+/// Ancestor namespaces may additionally deliver SIGKILL and SIGSTOP.
+fn prepare_user_signal(receiver: &Process, signal: &mut dyn Signal, ctx: &Context) -> bool {
+    use crate::process::signal::{
+        constants::{SIGKILL, SIGSTOP},
+        sig_action::SigAction,
+    };
+    signal.set_sender_for(&ctx.process, receiver);
+    if receiver.local_pid() != 1 || receiver.pid_ns().is_init() {
+        return true;
+    }
+    if matches!(signal.num(), SIGKILL | SIGSTOP)
+        && !Arc::ptr_eq(ctx.process.pid_ns(), receiver.pid_ns())
+    {
+        return true;
+    }
+    matches!(
+        receiver.sig_dispositions().lock().lock().get(signal.num()),
+        SigAction::User { .. }
+    )
 }
 
 // Reference: <https://elixir.bootlin.com/linux/v6.17/source/kernel/signal.c#L799>.

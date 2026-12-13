@@ -139,6 +139,8 @@ pub struct PosixThread {
 
     // Mutable part
     tid: AtomicU32,
+    /// Non-leader thread IDs from the active namespace out to its non-initial ancestors.
+    local_tids: Box<[Tid]>,
 
     name: Mutex<ThreadName>,
 
@@ -250,7 +252,7 @@ impl PosixThread {
         if address == 0 {
             return;
         }
-        robust_list::wake_robust_list(address, self.tid());
+        robust_list::wake_robust_list(address, self.local_tid(&self.process()));
     }
 
     pub(crate) fn process(&self) -> Arc<Process> {
@@ -264,6 +266,35 @@ impl PosixThread {
     /// Returns the thread id
     pub(crate) fn tid(&self) -> Tid {
         self.tid.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn tid_in(
+        &self,
+        process: &Process,
+        namespace: &Arc<crate::process::PidNamespace>,
+    ) -> Option<Tid> {
+        let tid = self.tid();
+        if namespace.is_init() {
+            return Some(tid);
+        }
+        if tid == process.pid() {
+            return process.pid_in(namespace);
+        }
+        core::iter::successors(Some(process.pid_ns()), |ns| ns.parent_ns())
+            .zip(self.local_tids.iter())
+            .find_map(|(level, id)| Arc::ptr_eq(level, namespace).then_some(*id))
+    }
+
+    pub(crate) fn local_tid(&self, process: &Process) -> Tid {
+        self.tid_in(process, process.pid_ns()).unwrap()
+    }
+
+    pub(in crate::process) fn unlink_nonleader_tids(&self, process: &Process) {
+        for (namespace, tid) in core::iter::successors(Some(process.pid_ns()), |ns| ns.parent_ns())
+            .zip(self.local_tids.iter())
+        {
+            namespace.remove_vpid(*tid);
+        }
     }
 
     /// Sets the thread as the main thread by changing its thread ID.

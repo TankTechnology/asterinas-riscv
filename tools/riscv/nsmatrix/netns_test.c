@@ -7,11 +7,13 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <netinet/in.h>
@@ -136,10 +138,33 @@ static int lo_index(int fd)
     return found;
 }
 
-static void ns_child(void)
+/* Both inherited descriptors belong to the original socket namespace. */
+static void check_abstract_sockets(int parent_rx, int parent_tx,
+                                   const struct sockaddr_un *addr, socklen_t len)
+{
+    const struct sockaddr *dest = (const struct sockaddr *)addr;
+    int child_rx = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int child_tx = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    CHECK(child_rx >= 0 && child_tx >= 0, "create child UNIX datagram sockets");
+    CHECK(connect(child_tx, dest, len) == -1 && errno == ECONNREFUSED,
+          "parent abstract address is absent from child netns");
+    CHECK(bind(child_rx, dest, len) == 0, "bind the same abstract name in child netns");
+    CHECK(connect(child_tx, dest, len) == 0, "connect to the child abstract address");
+    CHECK(send(child_tx, "c", 1, 0) == 1, "send to child endpoint");
+    CHECK(sendto(parent_tx, "p", 1, 0, dest, len) == 1,
+          "inherited socket resolves sendto in its original netns");
+    char byte;
+    CHECK(recv(child_rx, &byte, 1, 0) == 1 && byte == 'c', "child endpoint receives own data");
+    CHECK(recv(parent_rx, &byte, 1, 0) == 1 && byte == 'p', "parent endpoint receives own data");
+    close(child_tx);
+    close(child_rx);
+}
+
+static void ns_child(int parent_rx, int parent_tx, const struct sockaddr_un *unix_addr, socklen_t len)
 {
     CHECK(unshare(CLONE_NEWUSER) == 0, "child unshare(NEWUSER)");
     CHECK(unshare(CLONE_NEWNET) == 0, "child unshare(NEWNET)");
+    check_abstract_sockets(parent_rx, parent_tx, unix_addr, len);
 
     int nl = nl_open();
     CHECK(nl >= 0, "child netlink socket");
@@ -206,11 +231,24 @@ int main(void)
         printf("parent sees link: %s flags=0x%x\n", names[i], flags[i]);
     int parent_links = count;
 
+    struct sockaddr_un unix_addr = { .sun_family = AF_UNIX };
+    int n = snprintf(unix_addr.sun_path + 1, sizeof(unix_addr.sun_path) - 1,
+                     "aster-netns-%ld", (long)getpid());
+    CHECK(n > 0 && (size_t)n < sizeof(unix_addr.sun_path) - 1, "format abstract address");
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + n;
+    int parent_rx = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int parent_tx = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    CHECK(parent_rx >= 0 && parent_tx >= 0, "create parent UNIX datagram sockets");
+    CHECK(bind(parent_rx, (struct sockaddr *)&unix_addr, len) == 0, "bind parent abstract address");
+
     pid_t c = fork();
-    if (c == 0) ns_child();
+    if (c == 0) ns_child(parent_rx, parent_tx, &unix_addr, len);
     int st;
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0,
           "netns child checks passed");
+
+    close(parent_rx);
+    close(parent_tx);
 
     count = dump_links(nl, names, flags, 8);
     CHECK(count == parent_links, "parent link view unchanged");

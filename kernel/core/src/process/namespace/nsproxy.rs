@@ -5,9 +5,13 @@ use spin::Once;
 use crate::{
     fs::{cgroupfs::CgroupNamespace, vfs::path::MountNamespace},
     ipc::IpcNamespace,
-    net::uts_ns::UtsNamespace,
+    net::{net_ns::NetNamespace, uts_ns::UtsNamespace},
     prelude::*,
-    process::{CloneFlags, Process, UserNamespace, posix_thread::PosixThread},
+    process::{
+        CloneFlags, PidNamespace, Process, UserNamespace, credentials::capabilities::CapSet,
+        posix_thread::PosixThread,
+    },
+    security::lsm::hooks as lsm_hooks,
 };
 
 /// A struct that acts as a per-thread proxy to give access to most namespaces.
@@ -16,11 +20,14 @@ use crate::{
 /// and keeps a local copy in `ThreadLocal` for fast access.
 /// `NsProxy` contains all types of namespaces except
 /// 1. The user namespace, which is included in the `Process` struct.
-/// 2. The PID namespace, which is included in the `Process` struct (TODO).
+/// 2. The active PID namespace, which is fixed on `Process`. This proxy holds
+///    the PID namespace that future children will enter.
 pub(crate) struct NsProxy {
     cgroup_ns: Arc<CgroupNamespace>,
     ipc_ns: Arc<IpcNamespace>,
     mnt_ns: Arc<MountNamespace>,
+    net_ns: Arc<NetNamespace>,
+    pid_ns_for_children: Arc<PidNamespace>,
     uts_ns: Arc<UtsNamespace>,
 }
 
@@ -33,6 +40,8 @@ impl NsProxy {
                 cgroup_ns: CgroupNamespace::get_init_singleton().clone(),
                 ipc_ns: IpcNamespace::get_init_singleton().clone(),
                 mnt_ns: MountNamespace::get_init_singleton().clone(),
+                net_ns: NetNamespace::get_init_singleton().clone(),
+                pid_ns_for_children: PidNamespace::get_init_singleton().clone(),
                 uts_ns: UtsNamespace::get_init_singleton().clone(),
             })
         })
@@ -86,6 +95,33 @@ impl NsProxy {
             builder.mnt_ns(new_mnt_ns);
         }
 
+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWPID) {
+            if !Arc::ptr_eq(process.pid_ns(), &self.pid_ns_for_children) {
+                return Err(errno!(
+                    EINVAL,
+                    "the active and future PID namespaces differ"
+                ));
+            }
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                user_ns,
+                posix_thread,
+                CapSet::SYS_ADMIN,
+            ))?;
+            builder.pid_ns_for_children(
+                self.pid_ns_for_children
+                    .new_child(user_ns.clone(), posix_thread.credentials().euid())?,
+            );
+        }
+
+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWNET) {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                user_ns,
+                posix_thread,
+                CapSet::SYS_ADMIN,
+            ))?;
+            builder.net_ns(NetNamespace::new_child(user_ns.clone()));
+        }
+
         if clone_ns_flags.contains(CloneFlags::CLONE_NEWUTS) {
             let new_uts_ns = self.uts_ns.new_clone(user_ns.clone(), posix_thread)?;
             builder.uts_ns(new_uts_ns);
@@ -111,6 +147,16 @@ impl NsProxy {
         &self.mnt_ns
     }
 
+    /// Returns the network namespace used when this thread creates a socket.
+    pub(crate) fn net_ns(&self) -> &Arc<NetNamespace> {
+        &self.net_ns
+    }
+
+    /// The PID namespace used when this thread creates a process.
+    pub(crate) fn pid_ns_for_children(&self) -> &Arc<PidNamespace> {
+        &self.pid_ns_for_children
+    }
+
     /// Returns the associated UTS namespace.
     pub(crate) fn uts_ns(&self) -> &Arc<UtsNamespace> {
         &self.uts_ns
@@ -126,6 +172,8 @@ pub(crate) struct NsProxyBuilder<'a> {
     cgroup_ns: Option<Arc<CgroupNamespace>>,
     ipc_ns: Option<Arc<IpcNamespace>>,
     mnt_ns: Option<Arc<MountNamespace>>,
+    net_ns: Option<Arc<NetNamespace>>,
+    pid_ns_for_children: Option<Arc<PidNamespace>>,
     uts_ns: Option<Arc<UtsNamespace>>,
 }
 
@@ -137,6 +185,8 @@ impl<'a> NsProxyBuilder<'a> {
             cgroup_ns: None,
             ipc_ns: None,
             mnt_ns: None,
+            net_ns: None,
+            pid_ns_for_children: None,
             uts_ns: None,
         }
     }
@@ -159,6 +209,17 @@ impl<'a> NsProxyBuilder<'a> {
         self
     }
 
+    /// Sets the network namespace for the context being built.
+    pub(crate) fn net_ns(&mut self, net_ns: Arc<NetNamespace>) -> &mut Self {
+        self.net_ns = Some(net_ns);
+        self
+    }
+
+    pub(crate) fn pid_ns_for_children(&mut self, ns: Arc<PidNamespace>) -> &mut Self {
+        self.pid_ns_for_children = Some(ns);
+        self
+    }
+
     /// Sets the new UTS namespace for the context being built.
     pub(crate) fn uts_ns(&mut self, uts_ns: Arc<UtsNamespace>) -> &mut Self {
         self.uts_ns = Some(uts_ns);
@@ -172,6 +233,8 @@ impl<'a> NsProxyBuilder<'a> {
             cgroup_ns: new_cgroup,
             ipc_ns: new_ipc,
             mnt_ns: new_mnt,
+            net_ns: new_net,
+            pid_ns_for_children,
             uts_ns: new_uts,
         } = self;
 
@@ -184,6 +247,9 @@ impl<'a> NsProxyBuilder<'a> {
             cgroup_ns: new_cgroup,
             ipc_ns: new_ipc,
             mnt_ns: new_mnt,
+            net_ns: new_net.unwrap_or_else(|| old_proxy.net_ns.clone()),
+            pid_ns_for_children: pid_ns_for_children
+                .unwrap_or_else(|| old_proxy.pid_ns_for_children.clone()),
             uts_ns: new_uts,
         }
     }
@@ -195,7 +261,9 @@ impl<'a> NsProxyBuilder<'a> {
 pub(crate) fn check_unsupported_ns_flags(flags: CloneFlags) -> Result<()> {
     const SUPPORTED_FLAGS: CloneFlags = CloneFlags::CLONE_NEWCGROUP
         .union(CloneFlags::CLONE_NEWIPC)
+        .union(CloneFlags::CLONE_NEWPID)
         .union(CloneFlags::CLONE_NEWNS)
+        .union(CloneFlags::CLONE_NEWNET)
         .union(CloneFlags::CLONE_NEWUTS);
 
     let unsupported_flags =

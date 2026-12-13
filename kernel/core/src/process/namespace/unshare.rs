@@ -28,7 +28,9 @@ impl ContextUnshareAdminApi for Context<'_> {
     }
 
     fn unshare_sysvsem(&self) {
-        self.posix_thread.sem_undo().detach(self.process.pid());
+        self.posix_thread
+            .sem_undo()
+            .detach(self.process.saved_pid());
     }
 
     fn unshare_fs_and_namespaces(&self, flags: CloneFlags) -> Result<()> {

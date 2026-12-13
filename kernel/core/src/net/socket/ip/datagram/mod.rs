@@ -43,6 +43,7 @@ pub(super) mod observer;
 mod unbound;
 
 pub(crate) struct DatagramSocket {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `inner` first, `options` second
     inner: RwMutex<Inner<UnboundDatagram, BoundDatagram>>,
     family: IpAddressFamily,
@@ -72,8 +73,10 @@ impl OptionSet {
 
 impl DatagramSocket {
     pub(crate) fn new(is_nonblocking: bool, family: IpAddressFamily) -> Arc<Self> {
-        let unbound_datagram = UnboundDatagram::new();
+        let net_ns = crate::net::net_ns::current_net_ns();
+        let unbound_datagram = UnboundDatagram::new(net_ns.clone());
         Arc::new(Self {
+            net_ns,
             inner: RwMutex::new(Inner::Unbound(unbound_datagram)),
             family,
             options: RwLock::new(OptionSet::new()),
@@ -158,13 +161,16 @@ impl SocketPrivate for DatagramSocket {
     fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         // Handle common IPv4/IPv6 ioctl commands.
         // TODO: Handle IPv6 ioctls once UDP sockets support IPv6.
-        ipv4_ioctl(raw_ioctl)
+        ipv4_ioctl(&self.net_ns, raw_ioctl)
 
         // Handle ioctl commands that require UDP-specific handling.
     }
 }
 
 impl Socket for DatagramSocket {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
         self.check_endpoint_family(&endpoint)?;
@@ -180,13 +186,14 @@ impl Socket for DatagramSocket {
         self.check_endpoint_family(&raw_endpoint)?;
         let endpoint = map_unspecified_to_localhost(raw_endpoint);
         let can_broadcast = self.options.read().socket.broadcast();
-        if !can_broadcast && is_broadcast_endpoint(&endpoint) {
+        if !can_broadcast && is_broadcast_endpoint(&self.net_ns, &endpoint) {
             return Err(errno!(
                 EACCES,
                 "connecting to a broadcast address without SO_BROADCAST is not allowed"
             ));
         }
 
+        crate::net::route::lookup_iface(&self.net_ns, endpoint.addr)?;
         self.inner.write().connect(&endpoint, &self.pollee)
     }
 
@@ -239,8 +246,12 @@ impl Socket for DatagramSocket {
 
         if let Some(endpoint) = endpoint.as_ref() {
             self.check_endpoint_family(endpoint)?;
+            crate::net::route::lookup_iface(
+                &self.net_ns,
+                map_unspecified_to_localhost(*endpoint).addr,
+            )?;
             let can_broadcast = self.options.read().socket.broadcast();
-            if !can_broadcast && is_broadcast_endpoint(endpoint) {
+            if !can_broadcast && is_broadcast_endpoint(&self.net_ns, endpoint) {
                 return Err(errno!(
                     EACCES,
                     "sending to a broadcast address without SO_BROADCAST is not allowed"

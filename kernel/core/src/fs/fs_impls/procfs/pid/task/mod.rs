@@ -26,7 +26,7 @@ use crate::{
         vfs::inode::{Inode, RevalidationPolicy},
     },
     prelude::*,
-    process::{Process, pid_table, pid_table::PidEntry, posix_thread::AsPosixThread},
+    process::{PidNamespace, Process, pid_table, pid_table::PidEntry, posix_thread::AsPosixThread},
     thread::{Thread, Tid},
 };
 
@@ -54,16 +54,16 @@ pub(super) mod stat;
 mod status;
 
 /// Represents the inode at `/proc/[pid]/task`.
-pub(super) struct TaskDirOps(Arc<PidEntry>);
+pub(super) struct TaskDirOps(TidDirOps);
 
 impl TaskDirOps {
     pub(super) fn new_inode(dir: &PidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3316>
-        ProcDir::new(Self(dir.pid_entry().clone()), parent, mkmod!(a+rx))
+        ProcDir::new(Self(dir.tid_dir_ops().clone()), parent, mkmod!(a+rx))
     }
 
     fn process(&self) -> Option<Arc<Process>> {
-        self.0.process_of_thread()
+        self.0.process()
     }
 }
 
@@ -71,11 +71,12 @@ impl TaskDirOps {
 #[derive(Clone)]
 pub(in procfs) struct TidDirOps {
     pid_entry: Arc<PidEntry>,
+    pid_ns: Arc<PidNamespace>,
 }
 
 impl TidDirOps {
-    pub(super) fn new(pid_entry: Arc<PidEntry>) -> Self {
-        Self { pid_entry }
+    pub(super) fn new(pid_entry: Arc<PidEntry>, pid_ns: Arc<PidNamespace>) -> Self {
+        Self { pid_entry, pid_ns }
     }
 
     pub(in procfs) fn new_inode(
@@ -83,7 +84,7 @@ impl TidDirOps {
         parent: Weak<dyn Inode>,
     ) -> Arc<dyn Inode> {
         ProcDir::new(
-            Self { pid_entry },
+            Self::new(pid_entry, crate::fs::procfs::mount_pid_ns(&parent)),
             parent,
             // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3796>
             mkmod!(a+rx),
@@ -232,6 +233,7 @@ impl ProcDirOps for TaskDirOps {
 
         let pid_table = pid_table::pid_table_mut();
 
+        let tid = self.0.pid_ns.global_id(tid).ok_or(Errno::ENOENT)?;
         let contains_tid = process
             .tasks()
             .lock()
@@ -266,7 +268,12 @@ impl ProcDirOps for TaskDirOps {
             .lock()
             .as_slice()
             .iter()
-            .filter_map(|task| usize::try_from(task.as_posix_thread().unwrap().tid()).ok())
+            .filter_map(|task| {
+                task.as_posix_thread()
+                    .unwrap()
+                    .tid_in(&process, &self.0.pid_ns)
+                    .map(|tid| tid as usize)
+            })
             .collect::<Vec<_>>();
 
         visit_readdir_entries(
@@ -306,11 +313,11 @@ impl ProcDirOps for TaskDirOps {
             return true;
         };
 
-        process
-            .tasks()
-            .lock()
-            .as_slice()
-            .iter()
-            .all(|task| task.as_posix_thread().unwrap().tid() != tid)
+        process.tasks().lock().as_slice().iter().all(|task| {
+            task.as_posix_thread()
+                .unwrap()
+                .tid_in(&process, &self.0.pid_ns)
+                != Some(tid)
+        })
     }
 }

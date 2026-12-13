@@ -29,6 +29,7 @@ use crate::{
 };
 
 pub(crate) struct UnixDatagramSocket {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     local_receiver: MessageReceiver,
     remote_queue: RwLock<Option<Arc<MessageQueue>>>,
     options: RwLock<OptionSet>,
@@ -79,6 +80,7 @@ impl UnixDatagramSocket {
 
     fn new_raw(is_nonblocking: bool) -> Self {
         Self {
+            net_ns: crate::net::net_ns::current_net_ns(),
             local_receiver: MessageReceiver::new(),
             remote_queue: RwLock::new(None),
             options: RwLock::new(OptionSet::new()),
@@ -102,7 +104,7 @@ impl UnixDatagramSocket {
         }
 
         let queue = if let Some(remote_addr) = remote.as_ref() {
-            let connected_addr = remote_addr.connect()?;
+            let connected_addr = remote_addr.connect(&self.net_ns)?;
             MessageQueue::lookup_bound(&connected_addr)?
         } else {
             let remote_queue = self.remote_queue.read();
@@ -165,15 +167,19 @@ impl SocketPrivate for UnixDatagramSocket {
 }
 
 impl Socket for UnixDatagramSocket {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
+
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let addr = UnixSocketAddr::try_from(socket_addr)?;
-        self.local_receiver.bind(addr)
+        self.local_receiver.bind(&self.net_ns, addr)
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
         let remote_addr = UnixSocketAddr::try_from(socket_addr)?;
 
-        let connected_addr = remote_addr.connect()?;
+        let connected_addr = remote_addr.connect(&self.net_ns)?;
         let queue = MessageQueue::lookup_bound(&connected_addr)?;
 
         let mut remote_queue = self.remote_queue.write();

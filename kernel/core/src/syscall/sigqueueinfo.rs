@@ -63,7 +63,8 @@ fn queued_signal(
     // Linux reserves these codes except when the caller targets its own TID.
     // The exception is per thread, not per process (including for a root caller).
     // Reference: <https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c>.
-    if (siginfo.si_code >= 0 || siginfo.si_code == SI_TKILL) && target_tid != ctx.posix_thread.tid()
+    if (siginfo.si_code >= 0 || siginfo.si_code == SI_TKILL)
+        && target_tid != ctx.posix_thread.local_tid(&ctx.process)
     {
         return Err(errno!(
             EPERM,

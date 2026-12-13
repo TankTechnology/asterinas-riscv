@@ -7,17 +7,18 @@ use aster_bigtcp::{
 };
 
 use crate::{
-    net::{iface::Iface, route, socket::util::check_port_privilege},
+    net::{iface::Iface, net_ns::NetNamespace, route, socket::util::check_port_for_owner},
     prelude::*,
 };
 
 pub(super) fn resolve_bind_iface_and_config(
+    net_ns: &NetNamespace,
     endpoint: &IpEndpoint,
     can_reuse: bool,
 ) -> Result<(Arc<Iface>, BindPortConfig)> {
-    check_port_privilege(endpoint.port)?;
+    check_port_for_owner(endpoint.port, net_ns.owner())?;
 
-    let iface = route::lookup_local_iface(endpoint.addr)?;
+    let iface = route::lookup_local_iface(net_ns, endpoint.addr)?;
 
     let bind_port_config = BindPortConfig::new(*endpoint, can_reuse);
 
@@ -38,9 +39,12 @@ impl From<BindError> for Error {
     }
 }
 
-pub(super) fn get_ephemeral_endpoint(remote_endpoint: &IpEndpoint) -> Result<IpEndpoint> {
+pub(super) fn get_ephemeral_endpoint(
+    net_ns: &NetNamespace,
+    remote_endpoint: &IpEndpoint,
+) -> Result<IpEndpoint> {
     let route_dst = remote_endpoint.addr;
-    let iface = route::lookup_iface(route_dst)?;
+    let iface = route::lookup_iface(net_ns, route_dst)?;
 
     let source = match route_dst {
         IpAddress::Ipv4(_) => iface

@@ -112,7 +112,10 @@ impl FileLike for PidFile {
         if fd_flags.contains(FdFlags::CLOEXEC) {
             flags |= CreationFlags::O_CLOEXEC.bits();
         }
-        let pid = self.process.upgrade().map_or(u32::MAX, |p| p.pid());
+        let pid = self
+            .process
+            .upgrade()
+            .map_or(u32::MAX, |p| p.pid_in(current!().pid_ns()).unwrap_or(0));
 
         Box::new(FdInfo { flags, pid })
     }

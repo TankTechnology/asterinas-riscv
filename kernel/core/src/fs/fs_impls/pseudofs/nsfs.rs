@@ -363,10 +363,29 @@ impl Ord for StashedDentry {
     }
 }
 
+// Linux exposes this stable inode through /proc/PID/ns/pid. User space
+// (including systemd) uses it to identify the initial PID namespace.
+const PROC_PID_INIT_INO: u64 = 0xefff_fffc;
+
 impl StashedDentry {
     /// Creates a new, empty cache (no dentry allocated yet).
     pub(crate) fn new() -> Self {
-        let ino = NsFs::singleton().alloc_id();
+        let fs = NsFs::singleton();
+        let ino = fs.alloc_id();
+        let ino = if ino == PROC_PID_INIT_INO {
+            fs.alloc_id()
+        } else {
+            ino
+        };
+        Self::with_ino(ino)
+    }
+
+    /// Creates the nsfs entry for the initial PID namespace.
+    pub(crate) fn for_initial_pid_namespace() -> Self {
+        Self::with_ino(PROC_PID_INIT_INO)
+    }
+
+    fn with_ino(ino: u64) -> Self {
         Self {
             ino,
             dentry: Mutex::new(Weak::new()),
@@ -393,9 +412,7 @@ pub(crate) enum NsType {
     Cgroup,
     Ipc,
     Mnt,
-    #[expect(unused)]
     Net,
-    #[expect(unused)]
     Pid,
     #[expect(unused)]
     Time,

@@ -23,7 +23,10 @@ pub(crate) struct NetlinkOptionSet {
 impl NetlinkOptionSet {
     pub(super) fn new() -> Self {
         Self {
-            opener_net_admin: crate::net::socket::util::options::check_current_privileged().is_ok(),
+            opener_net_admin: crate::net::socket::util::options::check_net_admin(
+                crate::net::net_ns::current_net_ns().owner(),
+            )
+            .is_ok(),
             pktinfo: false,
             no_enobufs: false,
             listen_all_nsid: false,

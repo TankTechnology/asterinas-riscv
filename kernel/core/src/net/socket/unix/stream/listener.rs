@@ -61,6 +61,7 @@ impl Listener {
 
     pub(super) fn try_accept(
         &self,
+        net_ns: Arc<crate::net::net_ns::NetNamespace>,
         socket_type: SockType,
         is_nonblocking: bool,
     ) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
@@ -73,8 +74,13 @@ impl Listener {
         let peer_addr = connected.peer_addr().into();
         let options = OptionSet::new_accepted(connected.is_pass_cred());
 
-        let socket =
-            UnixStreamSocket::new_connected(connected, options, is_nonblocking, socket_type);
+        let socket = UnixStreamSocket::new_connected(
+            net_ns,
+            connected,
+            options,
+            is_nonblocking,
+            socket_type,
+        );
         Ok((socket, peer_addr))
     }
 

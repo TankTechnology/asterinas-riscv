@@ -60,7 +60,7 @@ fn exit_internal(
     let posix_process = posix_thread.process();
 
     // Apply adjustments before the last thread can publish group exit.
-    posix_thread.sem_undo().detach(posix_process.pid());
+    posix_thread.sem_undo().detach(posix_process.saved_pid());
 
     let is_last_thread = {
         let mut tasks = posix_process.tasks().lock();
@@ -109,7 +109,9 @@ fn exit_internal(
     // According to Linux behavior, the main thread shouldn't be removed from the table until the
     // process is reaped by its parent.
     if posix_thread.tid() != posix_process.pid() {
-        pid_table::pid_table_mut().remove_thread(posix_thread.tid());
+        let mut table = pid_table::pid_table_mut();
+        table.remove_thread(posix_thread.tid());
+        posix_thread.unlink_nonleader_tids(&posix_process);
     }
 
     // Drop fields in `PosixThread`.
@@ -143,7 +145,7 @@ pub(in crate::process) fn sigkill_other_threads(current_task: &Task, task_set: &
         }
         task.as_posix_thread()
             .unwrap()
-            .enqueue_signal(Box::new(KernelSignal::new(SIGKILL)));
+            .enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
     }
 }
 

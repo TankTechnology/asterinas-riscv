@@ -11,9 +11,10 @@ use ostd::{
 };
 
 use super::{
-    Credentials, Pid, Process, pid_table,
+    Credentials, Process,
+    namespace::pid_ns::PidNsReservation,
+    pid_table,
     posix_thread::{AsPosixThread, PosixThreadBuilder},
-    rlimit::ResourceLimits,
     signal::{constants::SIGCHLD, sig_disposition::SigDispositions, sig_num::SigNum},
 };
 use crate::{
@@ -203,7 +204,7 @@ impl CloneArgs {
                 ));
             }
 
-            if ctx.process.is_init_process() {
+            if ctx.process.local_pid() == 1 {
                 return Err(errno!(
                     EINVAL,
                     "`CLONE_PARENT` cannot be used if the process is the init process"
@@ -220,10 +221,12 @@ impl CloneArgs {
                 ));
             }
 
-            if clone_flags.intersects(CloneFlags::CLONE_PIDFD | CloneFlags::CLONE_NEWUSER) {
+            if clone_flags.intersects(
+                CloneFlags::CLONE_PIDFD | CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWPID,
+            ) {
                 return Err(errno!(
                     EINVAL,
-                    "`CLONE_THREAD` cannot be used together with `CLONE_PIDFD` or `CLONE_NEWUSER`"
+                    "`CLONE_THREAD` is incompatible with `CLONE_PIDFD`, `CLONE_NEWUSER` and `CLONE_NEWPID`"
                 ));
             }
         }
@@ -282,8 +285,10 @@ impl CloneFlags {
             | CloneFlags::CLONE_CHILD_SETTID
             | CloneFlags::CLONE_CHILD_CLEARTID
             | CloneFlags::CLONE_VFORK
-            | CloneFlags::CLONE_NEWCGROUP
+            | CloneFlags::CLONE_NEWNET
+            | CloneFlags::CLONE_NEWPID
             | CloneFlags::CLONE_NEWUSER
+            | CloneFlags::CLONE_NEWCGROUP
             | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWNS
             | CloneFlags::CLONE_NEWUTS
@@ -325,7 +330,10 @@ pub(crate) fn clone_child(
         }
         child_thread.run();
 
-        let child_tid = child_thread.as_posix_thread().unwrap().tid();
+        let child_tid = child_thread
+            .as_posix_thread()
+            .unwrap()
+            .local_tid(&ctx.process);
         Ok(child_tid)
     } else {
         // Hold the read lock before charge to ensure the cgroup of current process
@@ -402,7 +410,7 @@ pub(crate) fn clone_child(
             current.children_wait_queue().wait_until(cond);
         }
 
-        let child_pid = child_process.pid();
+        let child_pid = child_process.pid_in(ctx.process.pid_ns()).unwrap();
         Ok(child_pid)
     }
 }
@@ -420,6 +428,16 @@ fn clone_child_task(
         posix_thread,
         ..
     } = ctx;
+
+    if !Arc::ptr_eq(
+        process.pid_ns(),
+        thread_local.borrow_ns_proxy().pid_ns_for_children(),
+    ) {
+        return Err(errno!(
+            EINVAL,
+            "thread group members must share a PID namespace"
+        ));
+    }
 
     // Clone VMAR
     let child_vmar = thread_local
@@ -477,6 +495,7 @@ fn clone_child_task(
     let thread_name = *posix_thread.thread_name().lock();
 
     let child_tid = allocate_posix_tid();
+    let reservation = process.pid_ns().reserve_process_ids(child_tid, &[])?;
     let child_task = {
         let credentials = {
             let credentials = ctx.posix_thread.credentials();
@@ -491,8 +510,9 @@ fn clone_child_task(
             child_vmar,
         )
         .process(posix_thread.weak_process().clone())
+        .local_tids(reservation.local_ids())
         .inherit_scheduling(ctx.thread.sched_attr())
-        .personality(ctx.posix_thread.personality())
+        .personality(posix_thread.personality())
         .sig_mask(sig_mask)
         .file_table(child_file_table)
         .fs(child_fs)
@@ -516,7 +536,11 @@ fn clone_child_task(
         }
 
         // Deal with SETTID/CLEARTID flags
-        clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
+        clone_parent_settid(
+            reservation.id_in(child_tid, process.pid_ns()).unwrap(),
+            clone_args.parent_tid,
+            clone_flags,
+        )?;
         thread_builder = clone_child_cleartid(thread_builder, clone_args.child_tid, clone_flags);
         thread_builder = clone_child_settid(thread_builder, clone_args.child_tid, clone_flags);
 
@@ -538,7 +562,13 @@ fn clone_child_task(
 
     drop(tasks);
     let child_thread = child_task.as_thread().unwrap();
-    pid_table::pid_table_mut().insert_thread(child_tid, child_thread);
+    let mut table = pid_table::pid_table_mut();
+    table.insert_thread(child_tid, child_thread);
+    let closing = reservation.commit_thread(child_thread);
+    drop(table);
+    if closing {
+        process.kill_on_namespace_exit();
+    }
 
     Ok(child_task)
 }
@@ -559,12 +589,6 @@ fn clone_child_process(
 
     // Inherited SysV attachments retain the child PID.
     let child_tid = allocate_posix_tid();
-    let child_vmar = clone_vmar(
-        thread_local.vmar().borrow().as_ref().unwrap(),
-        clone_flags,
-        child_tid,
-    );
-
     // Clone the user context
     #[cfg_attr(target_arch = "x86_64", expect(unused_mut))]
     let mut child_user_ctx = Box::new(clone_user_ctx(
@@ -581,9 +605,6 @@ fn clone_child_process(
     // Clone the file table
     let child_file_table = clone_files(&thread_local.borrow_file_table(), clone_flags);
 
-    // Clone the filesystem information
-    let child_fs = clone_fs(&thread_local.borrow_fs(), clone_flags);
-
     // Clone signal dispositions
     let child_sig_dispositions = clone_sighand(
         process.sig_dispositions(),
@@ -595,6 +616,7 @@ fn clone_child_process(
     let child_fpu_context = thread_local.supp_user_context().fpu().get();
 
     // Clone the namespaces
+    let child_fs = clone_fs(&thread_local.borrow_fs(), clone_flags);
     let child_user_ns = if clone_flags.contains(CloneFlags::CLONE_NEWUSER) {
         UserNamespace::create_for(ctx)?
     } else {
@@ -626,6 +648,16 @@ fn clone_child_process(
 
     // Inherit the parent's OOM score adjustment
     let child_oom_score_adj = process.oom_score_adj().load(Ordering::Relaxed);
+
+    let reservation = child_ns_proxy
+        .pid_ns_for_children()
+        .reserve_process_ids(child_tid, &[])?;
+    // Clone the virtual memory space. Attachments retain the new owner PID.
+    let child_vmar = clone_vmar(
+        thread_local.vmar().borrow().as_ref().unwrap(),
+        clone_flags,
+        reservation.saved_pid(child_tid),
+    );
 
     let child = {
         let child_vmar_arc = child_vmar.clone_arc();
@@ -678,22 +710,35 @@ fn clone_child_process(
         }
 
         // Deal with SETTID/CLEARTID flags
-        clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
+        clone_parent_settid(
+            reservation.id_in(child_tid, process.pid_ns()).unwrap(),
+            clone_args.parent_tid,
+            clone_flags,
+        )?;
         child_thread_builder =
             clone_child_cleartid(child_thread_builder, clone_args.child_tid, clone_flags);
         child_thread_builder =
             clone_child_settid(child_thread_builder, clone_args.child_tid, clone_flags);
 
-        create_child_process(
-            ctx,
+        let child = Process::new(
             child_tid,
             child_vmar_arc,
             child_resource_limits,
             child_oom_score_adj,
             child_sig_dispositions,
             child_user_ns,
-            child_thread_builder,
-        )
+            &reservation,
+        );
+        let child_task = child_thread_builder.process(Arc::downgrade(&child)).build();
+        {
+            let _parent_tasks = ctx.process.tasks().lock();
+            child_task
+                .as_posix_thread()
+                .unwrap()
+                .inherit_seccomp(ctx.posix_thread);
+        }
+        child.tasks().lock().insert(child_task).unwrap();
+        child
     };
 
     clone_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
@@ -703,7 +748,9 @@ fn clone_child_process(
     };
 
     // Sets parent process and group for child process.
-    set_parent_and_group(clone_flags, process, &child);
+    if set_parent_and_group(clone_flags, process, &child, reservation) {
+        child.kill_on_namespace_exit();
+    }
 
     Ok(child)
 }
@@ -745,7 +792,11 @@ fn clone_parent_settid(
     Ok(())
 }
 
-fn clone_vmar(parent_vmar: &VmarHandle, clone_flags: CloneFlags, child_pid: Pid) -> VmarHandle {
+fn clone_vmar(
+    parent_vmar: &VmarHandle,
+    clone_flags: CloneFlags,
+    child_pid: crate::process::SavedPid,
+) -> VmarHandle {
     // If CLONE_VM is set, the child and parent share the same VMAR.
     // Otherwise, the child has a copy of the parent's VMAR.
     if clone_flags.contains(CloneFlags::CLONE_VM) {
@@ -888,40 +939,12 @@ fn clone_ns_proxy(
     parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)
 }
 
-#[expect(clippy::too_many_arguments)]
-fn create_child_process(
-    ctx: &Context,
-    pid: Pid,
-    vmar: Arc<Vmar>,
-    resource_limits: ResourceLimits,
-    oom_score_adj: i16,
-    sig_dispositions: Arc<Mutex<SigDispositions>>,
-    user_ns: Arc<UserNamespace>,
-    thread_builder: PosixThreadBuilder,
-) -> Arc<Process> {
-    let child_proc = Process::new(
-        pid,
-        vmar,
-        resource_limits,
-        oom_score_adj,
-        sig_dispositions,
-        user_ns,
-    );
-
-    let child_task = thread_builder.process(Arc::downgrade(&child_proc)).build();
-    {
-        let _parent_tasks = ctx.process.tasks().lock();
-        child_task
-            .as_posix_thread()
-            .unwrap()
-            .inherit_seccomp(ctx.posix_thread);
-    }
-    child_proc.tasks().lock().insert(child_task).unwrap();
-
-    child_proc
-}
-
-fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &Arc<Process>) {
+fn set_parent_and_group(
+    clone_flags: CloneFlags,
+    parent: &Arc<Process>,
+    child: &Arc<Process>,
+    reservation: PidNsReservation,
+) -> bool {
     loop {
         let real_parent = clone_parent(clone_flags, parent);
 
@@ -966,8 +989,7 @@ fn set_parent_and_group(clone_flags: CloneFlags, parent: &Arc<Process>, child: &
 
         // Put the child process in the global table
         pid_table.insert_process(child.pid(), child);
-
-        return;
+        return reservation.commit(child);
     }
 }
 

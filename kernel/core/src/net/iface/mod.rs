@@ -5,8 +5,10 @@ mod init;
 mod poll;
 mod sched;
 
+pub(in crate::net) use init::new_ns_loopback;
 pub(crate) use init::{init, iter_all_ifaces};
 pub(super) use poll::init_in_first_kthread;
+pub(in crate::net) use poll::spawn_poll_thread;
 
 pub(crate) type Iface = dyn aster_bigtcp::iface::Iface<ext::BigtcpExt>;
 pub(super) type BoundTcpPort = aster_bigtcp::iface::BoundTcpPort<ext::BigtcpExt>;

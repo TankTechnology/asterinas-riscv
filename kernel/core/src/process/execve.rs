@@ -89,7 +89,14 @@ pub(crate) fn do_execve(
     sigkill_other_threads(ctx.task, &task_set);
     drop(task_set);
 
-    let former_tid = ctx.posix_thread.tid();
+    let former_tid = ctx
+        .posix_thread
+        .tracer()
+        .and_then(|tracer| {
+            let observer = tracer.as_posix_thread()?.process();
+            ctx.posix_thread.tid_in(&ctx.process, observer.pid_ns())
+        })
+        .unwrap_or(0);
 
     // After this point, failures in subsequent operations are fatal: the process
     // state may be left inconsistent and it can never return to user mode.
@@ -108,7 +115,7 @@ pub(crate) fn do_execve(
             .ptrace_may_stop_on(PtraceEvent::Exec(former_tid), ctx, user_context);
     } else {
         ctx.posix_thread
-            .enqueue_signal(Box::new(KernelSignal::new(SIGKILL)));
+            .enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
     }
 
     ctx.process.tasks().lock().finish_execve();
@@ -311,6 +318,7 @@ fn make_current_main_thread(ctx: &Context) {
     assert_eq!(tasks.as_slice().len(), 2);
     assert!(core::ptr::eq(ctx.task, tasks.as_slice()[1].as_ref()));
 
+    ctx.posix_thread.unlink_nonleader_tids(&ctx.process);
     tasks.swap_main();
     ctx.posix_thread.set_main(pid);
 

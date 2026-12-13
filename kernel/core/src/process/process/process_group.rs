@@ -3,7 +3,10 @@
 use alloc::collections::btree_map::Values;
 
 use super::{BOOTSTRAP_PGID, BOOTSTRAP_SID, Pgid, Pid, Process, Session};
-use crate::{prelude::*, process::signal::signals::Signal};
+use crate::{
+    prelude::*,
+    process::{PidNamespace, signal::signals::Signal},
+};
 
 /// A process group.
 ///
@@ -11,6 +14,8 @@ use crate::{prelude::*, process::signal::signals::Signal};
 /// which has a unique identifier PGID (i.e., [`Pgid`]).
 pub(crate) struct ProcessGroup {
     pgid: Pgid,
+    /// Group identifiers remain valid after the group leader has been reaped.
+    local_pgids: Box<[(Arc<PidNamespace>, Pgid)]>,
     session: Arc<Session>,
     inner: Mutex<Inner>,
 }
@@ -51,6 +56,10 @@ impl ProcessGroup {
 
         Arc::new(ProcessGroup {
             pgid,
+            local_pgids: process
+                .namespace_pids()
+                .map(|(ns, id)| (ns.clone(), id))
+                .collect(),
             session,
             inner: Mutex::new(inner),
         })
@@ -59,6 +68,27 @@ impl ProcessGroup {
     /// Returns the process group identifier.
     pub(crate) fn pgid(&self) -> Pgid {
         self.pgid
+    }
+
+    pub(in crate::process) fn register_local_ids(self: &Arc<Self>) {
+        for (ns, id) in &self.local_pgids {
+            ns.register_group(*id, self);
+        }
+    }
+
+    pub(in crate::process) fn unregister_local_ids(&self) {
+        for (ns, id) in &self.local_pgids {
+            ns.unregister_group(*id);
+        }
+    }
+
+    pub(crate) fn pgid_in(&self, namespace: &Arc<PidNamespace>) -> Option<Pgid> {
+        if namespace.is_init() {
+            return Some(self.pgid);
+        }
+        self.local_pgids
+            .iter()
+            .find_map(|(ns, id)| Arc::ptr_eq(ns, namespace).then_some(*id))
     }
 
     /// Returns the session to which the process group belongs.

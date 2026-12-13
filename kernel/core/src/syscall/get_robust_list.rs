@@ -4,10 +4,7 @@ use ostd::mm::VmIo;
 
 use crate::{
     prelude::*,
-    process::{
-        pid_table,
-        posix_thread::{AsPosixThread, RobustListHead, alien_access::AlienAccessMode},
-    },
+    process::posix_thread::{AsPosixThread, RobustListHead, alien_access::AlienAccessMode},
     syscall::SyscallReturn,
     thread::Tid,
 };
@@ -21,8 +18,10 @@ pub(super) fn sys_get_robust_list(
     let head = if tid == 0 {
         ctx.posix_thread.robust_list_head()
     } else {
-        let thread = pid_table::pid_table_mut()
-            .get_thread(tid)
+        let thread = ctx
+            .process
+            .pid_ns()
+            .thread_of_vtid(tid)
             .ok_or_else(|| errno!(ESRCH, "the thread does not exist"))?;
         let target = thread.as_posix_thread().unwrap();
         target.check_alien_access_from(ctx.posix_thread, AlienAccessMode::READ_WITH_REAL_CREDS)?;

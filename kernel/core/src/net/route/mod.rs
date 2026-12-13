@@ -10,10 +10,10 @@ use aster_bigtcp::{
     iface::InterfaceType,
     wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr},
 };
-use spin::{Once, RwLock};
+use spin::RwLock;
 
 use self::{manager::RouteManager, rule::Rule};
-use super::iface::{self, Iface};
+use super::{iface::Iface, net_ns::NetNamespace};
 use crate::prelude::*;
 
 mod entry;
@@ -23,8 +23,10 @@ mod table;
 
 use entry::{RouteAddressFamily, RouteEntry, RouteMetric, RouteTableId, RouteType};
 
-static IPV4_ROUTE_MANAGER: Once<RwLock<RouteManager<Ipv4Address>>> = Once::new();
-static IPV6_ROUTE_MANAGER: Once<RouteManager<Ipv6Address>> = Once::new();
+pub(super) struct RoutingTables {
+    ipv4: RwLock<RouteManager<Ipv4Address>>,
+    ipv6: RouteManager<Ipv6Address>,
+}
 
 /// A route lookup key for one address family.
 #[derive(Clone, Debug)]
@@ -45,37 +47,36 @@ impl<A: RouteAddressFamily> RouteLookupKey<A> {
     }
 }
 
-pub(super) fn init() {
-    const LOCAL_RULE_PRIORITY: u32 = 0;
-    const MAIN_RULE_PRIORITY: u32 = 32766;
-    const DEFAULT_RULE_PRIORITY: u32 = 32767;
+impl RoutingTables {
+    pub(super) fn new(ifaces: &[Arc<Iface>]) -> Self {
+        const LOCAL_RULE_PRIORITY: u32 = 0;
+        const MAIN_RULE_PRIORITY: u32 = 32766;
+        const DEFAULT_RULE_PRIORITY: u32 = 32767;
 
-    IPV4_ROUTE_MANAGER.call_once(|| {
-        let routes = iface::iter_all_ifaces()
-            .flat_map(iface_ipv4_routes)
-            .collect();
-        RwLock::new(RouteManager::new(
-            &[
-                Rule::lookup(LOCAL_RULE_PRIORITY, RouteTableId::LOCAL),
-                Rule::lookup(MAIN_RULE_PRIORITY, RouteTableId::MAIN),
-                Rule::lookup(DEFAULT_RULE_PRIORITY, RouteTableId::DEFAULT),
-            ],
-            routes,
-        ))
-    });
+        let ipv4 = {
+            let routes = ifaces.iter().flat_map(iface_ipv4_routes).collect();
+            RwLock::new(RouteManager::new(
+                &[
+                    Rule::lookup(LOCAL_RULE_PRIORITY, RouteTableId::LOCAL),
+                    Rule::lookup(MAIN_RULE_PRIORITY, RouteTableId::MAIN),
+                    Rule::lookup(DEFAULT_RULE_PRIORITY, RouteTableId::DEFAULT),
+                ],
+                routes,
+            ))
+        };
 
-    IPV6_ROUTE_MANAGER.call_once(|| {
-        let routes = iface::iter_all_ifaces()
-            .flat_map(iface_ipv6_routes)
-            .collect();
-        RouteManager::new(
-            &[
-                Rule::lookup(LOCAL_RULE_PRIORITY, RouteTableId::LOCAL),
-                Rule::lookup(MAIN_RULE_PRIORITY, RouteTableId::MAIN),
-            ],
-            routes,
-        )
-    });
+        let ipv6 = {
+            let routes = ifaces.iter().flat_map(iface_ipv6_routes).collect();
+            RouteManager::new(
+                &[
+                    Rule::lookup(LOCAL_RULE_PRIORITY, RouteTableId::LOCAL),
+                    Rule::lookup(MAIN_RULE_PRIORITY, RouteTableId::MAIN),
+                ],
+                routes,
+            )
+        };
+        Self { ipv4, ipv6 }
+    }
 }
 
 /// A read-only view of one installed IPv4 route.
@@ -89,10 +90,10 @@ pub(crate) struct Ipv4RouteSnapshot {
 }
 
 /// Returns all IPv4 routes currently installed in the main routing tables.
-pub(crate) fn ipv4_route_snapshots() -> Vec<Ipv4RouteSnapshot> {
-    IPV4_ROUTE_MANAGER
-        .get()
-        .unwrap()
+pub(crate) fn ipv4_route_snapshots(net_ns: &NetNamespace) -> Vec<Ipv4RouteSnapshot> {
+    net_ns
+        .routes()
+        .ipv4
         .read()
         .snapshots()
         .into_iter()
@@ -101,10 +102,13 @@ pub(crate) fn ipv4_route_snapshots() -> Vec<Ipv4RouteSnapshot> {
 }
 
 /// Looks up the best IPv4 route for a destination.
-pub(crate) fn lookup_ipv4_route(dst: Ipv4Address) -> Option<Ipv4RouteSnapshot> {
-    IPV4_ROUTE_MANAGER
-        .get()
-        .unwrap()
+pub(crate) fn lookup_ipv4_route(
+    net_ns: &NetNamespace,
+    dst: Ipv4Address,
+) -> Option<Ipv4RouteSnapshot> {
+    net_ns
+        .routes()
+        .ipv4
         .read()
         .lookup_entry(&RouteLookupKey::new(dst))
         .ok()
@@ -113,6 +117,7 @@ pub(crate) fn lookup_ipv4_route(dst: Ipv4Address) -> Option<Ipv4RouteSnapshot> {
 
 /// Inserts one IPv4 route into a supported routing table.
 pub(crate) fn add_ipv4_route(
+    net_ns: &NetNamespace,
     dst: Ipv4Cidr,
     gateway: Option<Ipv4Address>,
     iface: Arc<Iface>,
@@ -132,7 +137,7 @@ pub(crate) fn add_ipv4_route(
         RouteMetric::new(metric),
         route_type,
     )?;
-    IPV4_ROUTE_MANAGER.get().unwrap().write().insert(entry)
+    net_ns.routes().ipv4.write().insert(entry)
 }
 
 fn route_snapshot(entry: RouteEntry<Ipv4Address>) -> Ipv4RouteSnapshot {
@@ -256,18 +261,18 @@ fn iface_ipv6_routes(iface: &Arc<Iface>) -> Vec<RouteEntry<Ipv6Address>> {
 }
 
 /// Looks up the output interface for an IP destination.
-pub(super) fn lookup_iface(dst: IpAddress) -> Result<Arc<Iface>> {
+pub(super) fn lookup_iface(net_ns: &NetNamespace, dst: IpAddress) -> Result<Arc<Iface>> {
     let iface = match dst {
-        IpAddress::Ipv4(dst) => IPV4_ROUTE_MANAGER
-            .get()
-            .unwrap()
+        IpAddress::Ipv4(dst) => net_ns
+            .routes()
+            .ipv4
             .read()
             .lookup_entry(&RouteLookupKey::new(dst))?
             .output_iface()
             .clone(),
-        IpAddress::Ipv6(dst) => IPV6_ROUTE_MANAGER
-            .get()
-            .unwrap()
+        IpAddress::Ipv6(dst) => net_ns
+            .routes()
+            .ipv6
             .lookup_entry(&RouteLookupKey::new(dst))?
             .output_iface()
             .clone(),
@@ -276,32 +281,40 @@ pub(super) fn lookup_iface(dst: IpAddress) -> Result<Arc<Iface>> {
 }
 
 /// Returns the default IPv4 interface for wildcard (`0.0.0.0`) binds.
-pub(in crate::net) fn lookup_wildcard_ipv4_iface() -> Option<Arc<Iface>> {
-    iface::iter_all_ifaces()
-        .find(|iface| {
-            iface.type_() != InterfaceType::LOOPBACK
-                && iface.ipv4_cidr().is_some()
+pub(in crate::net) fn lookup_wildcard_ipv4_iface(net_ns: &NetNamespace) -> Option<Arc<Iface>> {
+    net_ns
+        .ifaces()
+        .iter()
+        .find(|iface| iface.type_() != InterfaceType::LOOPBACK && iface.ipv4_cidr().is_some())
+        .or_else(|| {
+            net_ns
+                .ifaces()
+                .iter()
+                .find(|iface| iface.ipv4_cidr().is_some())
         })
-        .or_else(|| iface::iter_all_ifaces().find(|iface| iface.ipv4_cidr().is_some()))
         .cloned()
 }
 
 /// Returns the default IPv6 interface for wildcard (`::`) binds.
-pub(in crate::net) fn lookup_wildcard_ipv6_iface() -> Option<Arc<Iface>> {
-    iface::iter_all_ifaces()
-        .find(|iface| {
-            iface.type_() != InterfaceType::LOOPBACK
-                && iface.ipv6_cidr().is_some()
+pub(in crate::net) fn lookup_wildcard_ipv6_iface(net_ns: &NetNamespace) -> Option<Arc<Iface>> {
+    net_ns
+        .ifaces()
+        .iter()
+        .find(|iface| iface.type_() != InterfaceType::LOOPBACK && iface.ipv6_cidr().is_some())
+        .or_else(|| {
+            net_ns
+                .ifaces()
+                .iter()
+                .find(|iface| iface.ipv6_cidr().is_some())
         })
-        .or_else(|| iface::iter_all_ifaces().find(|iface| iface.ipv6_cidr().is_some()))
         .cloned()
 }
 
 /// Looks up the interface that owns a local IP address.
-pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
+pub(super) fn lookup_local_iface(net_ns: &NetNamespace, address: IpAddress) -> Result<Arc<Iface>> {
     match address {
         IpAddress::Ipv4(addr) if addr.is_unspecified() => {
-            return lookup_wildcard_ipv4_iface().ok_or_else(|| {
+            return lookup_wildcard_ipv4_iface(net_ns).ok_or_else(|| {
                 errno!(
                     EADDRNOTAVAIL,
                     "the address is not available from the local machine",
@@ -309,7 +322,7 @@ pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
             });
         }
         IpAddress::Ipv6(addr) if addr.is_unspecified() => {
-            return lookup_wildcard_ipv6_iface().ok_or_else(|| {
+            return lookup_wildcard_ipv6_iface(net_ns).ok_or_else(|| {
                 errno!(
                     EADDRNOTAVAIL,
                     "the address is not available from the local machine",
@@ -321,9 +334,9 @@ pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
 
     let (type_, iface) = match address {
         IpAddress::Ipv4(address) => {
-            let entry = IPV4_ROUTE_MANAGER
-                .get()
-                .unwrap()
+            let entry = net_ns
+                .routes()
+                .ipv4
                 .read()
                 .lookup_in_local_table(&RouteLookupKey::new(address))
                 .ok_or_else(|| {
@@ -335,9 +348,9 @@ pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
             (entry.type_(), entry.output_iface().clone())
         }
         IpAddress::Ipv6(address) => {
-            let entry = IPV6_ROUTE_MANAGER
-                .get()
-                .unwrap()
+            let entry = net_ns
+                .routes()
+                .ipv6
                 .lookup_in_local_table(&RouteLookupKey::new(address))
                 .ok_or_else(|| {
                     errno!(
@@ -365,15 +378,15 @@ pub(super) fn lookup_local_iface(address: IpAddress) -> Result<Arc<Iface>> {
 ///
 /// IPv6 does not define broadcast addresses,
 /// so IPv6 endpoints always return `false`.
-pub(super) fn is_broadcast_endpoint(endpoint: &IpEndpoint) -> bool {
+pub(super) fn is_broadcast_endpoint(net_ns: &NetNamespace, endpoint: &IpEndpoint) -> bool {
     let IpAddress::Ipv4(address) = endpoint.addr else {
         return false;
     };
 
     address.is_broadcast()
-        || IPV4_ROUTE_MANAGER
-            .get()
-            .unwrap()
+        || net_ns
+            .routes()
+            .ipv4
             .read()
             .lookup_entry(&RouteLookupKey::new(address))
             .is_ok_and(|entry| entry.type_() == RouteType::Broadcast)

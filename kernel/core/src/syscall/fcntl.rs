@@ -6,7 +6,7 @@ use super::SyscallReturn;
 use crate::{
     fs::{
         file::{
-            FileLike, InodeHandle, StatusFlags, StatusFlagsUpdate,
+            FileLike, FileOwnerKind, InodeHandle, StatusFlags, StatusFlagsUpdate,
             file_table::{FdFlags, FileDesc, FileTable, RawFileDesc, WithFileTable, get_file_fast},
         },
         pipe::PipeHandle,
@@ -14,7 +14,7 @@ use crate::{
         vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockType},
     },
     prelude::*,
-    process::{Pid, pid_table},
+    process::{Pid, signal::sig_num::SigNum},
 };
 
 pub(super) fn sys_fcntl(
@@ -36,6 +36,10 @@ pub(super) fn sys_fcntl(
         FcntlCmd::F_GETLK => handle_getlk(fd, arg, ctx),
         FcntlCmd::F_SETLK => handle_setlk(fd, arg, true, ctx),
         FcntlCmd::F_SETLKW => handle_setlk(fd, arg, false, ctx),
+        FcntlCmd::F_GETOWN_EX => handle_getown_ex(fd, arg, ctx),
+        FcntlCmd::F_SETOWN_EX => handle_setown_ex(fd, arg, ctx),
+        FcntlCmd::F_GETSIG => handle_owner_signal(fd, None, ctx),
+        FcntlCmd::F_SETSIG => handle_owner_signal(fd, Some(arg as i32), ctx),
         FcntlCmd::F_GETOWN => handle_getown(fd, ctx),
         FcntlCmd::F_SETOWN => handle_setown(fd, arg, ctx),
         FcntlCmd::F_GETPIPE_SZ => handle_pipe_size(fd, None, ctx),
@@ -125,6 +129,9 @@ fn handle_setfl(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> 
     let file = get_file_fast!(&mut file_table, fd);
 
     let new_flags = StatusFlags::from_bits_truncate(arg as _);
+    if new_flags.contains(StatusFlags::O_ASYNC) {
+        file.common().owner().set_async_fd(i32::from(fd));
+    }
     file.update_status_flags(StatusFlagsUpdate::replace(new_flags))?;
 
     Ok(SyscallReturn::Return(0))
@@ -202,36 +209,85 @@ fn handle_setlk(
 }
 
 fn handle_getown(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, fd);
-
-    let pid = file.common().owner().pid().unwrap_or(0);
-    Ok(SyscallReturn::Return(pid as _))
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    let (kind, pid) = file.common().owner().get();
+    let value = if matches!(kind, FileOwnerKind::Group) {
+        -(pid as isize)
+    } else {
+        pid as isize
+    };
+    Ok(SyscallReturn::Return(value))
 }
 
 fn handle_setown(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
-    // A process ID is specified as a positive value; a process group ID is specified as a negative value.
-    // TODO: Support process groups instead of falling back to processes.
-    let pid = (arg as i32).unsigned_abs();
-    if pid.cast_signed() < 0 {
-        return Err(errno!(EINVAL, "negative PIDs are not valid"));
+    let pid = arg as i32;
+    if pid == i32::MIN {
+        return Err(errno!(EINVAL, "invalid owner PID"));
     }
-
-    let owner_process = if pid == 0 {
-        None
+    let kind = if pid < 0 {
+        FileOwnerKind::Group
     } else {
-        Some(
-            pid_table::pid_table_mut()
-                .get_process(pid)
-                .ok_or_else(|| errno!(ESRCH, "the process to be a file owner does not exist",))?,
-        )
+        FileOwnerKind::Process
     };
-
-    let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let file = get_file_fast!(&mut file_table, fd);
-    file.set_owner(owner_process.as_ref());
-
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    file.common()
+        .owner()
+        .set(&**file, kind, pid.unsigned_abs(), ctx)?;
     Ok(SyscallReturn::Return(0))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct RawFileOwner {
+    kind: i32,
+    pid: i32,
+}
+
+fn handle_getown_ex(fd: FileDesc, addr: u64, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    let (kind, pid) = file.common().owner().get();
+    ctx.user_space().write_val(
+        addr as Vaddr,
+        &RawFileOwner {
+            kind: kind as i32,
+            pid: pid as i32,
+        },
+    )?;
+    Ok(SyscallReturn::Return(0))
+}
+
+fn handle_setown_ex(fd: FileDesc, addr: u64, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    let raw: RawFileOwner = ctx.user_space().read_val(addr as Vaddr)?;
+    let kind = FileOwnerKind::try_from(raw.kind)?;
+    if raw.pid < 0 {
+        return Err(errno!(ESRCH, "the owner PID does not exist"));
+    }
+    file.common()
+        .owner()
+        .set(&**file, kind, raw.pid as u32, ctx)?;
+    Ok(SyscallReturn::Return(0))
+}
+
+fn handle_owner_signal(fd: FileDesc, signum: Option<i32>, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    let file = get_file_fast!(&mut table, fd);
+    if let Some(signum) = signum {
+        let raw = u8::try_from(signum).map_err(|_| errno!(EINVAL, "invalid I/O signal"))?;
+        if raw != 0 {
+            SigNum::try_from(raw)?;
+        }
+        file.common().owner().set_signal(raw);
+        Ok(SyscallReturn::Return(0))
+    } else {
+        Ok(SyscallReturn::Return(
+            file.common().owner().signal() as isize
+        ))
+    }
 }
 
 fn handle_addseal(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
@@ -268,6 +324,10 @@ enum FcntlCmd {
     F_SETLKW = 7,
     F_SETOWN = 8,
     F_GETOWN = 9,
+    F_SETSIG = 10,
+    F_GETSIG = 11,
+    F_SETOWN_EX = 15,
+    F_GETOWN_EX = 16,
     F_DUPFD_CLOEXEC = 1030,
     F_SETPIPE_SZ = 1031,
     F_GETPIPE_SZ = 1032,

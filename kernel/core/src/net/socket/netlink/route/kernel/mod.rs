@@ -33,6 +33,7 @@ impl NetlinkRouteKernelSocket {
 
     pub(super) fn handle_request(
         &self,
+        net_ns: &crate::net::net_ns::NetNamespace,
         request: &RtnlSegment,
         dst_port: PortNum,
         strict_check: bool,
@@ -50,27 +51,28 @@ impl NetlinkRouteKernelSocket {
                 | RtnlSegment::NewAddr(_)
                 | RtnlSegment::NewRoute(_)
         ) && (!opener_net_admin
-            || crate::net::socket::util::options::check_current_privileged().is_err())
+            || crate::net::socket::util::options::check_net_admin(net_ns.owner()).is_err())
         {
             let error = errno!(EPERM, "route changes require CAP_NET_ADMIN");
             self.report_error(
+                net_ns,
                 ErrorSegment::new_from_request(request_header, Some(error)),
                 dst_port,
             );
             return;
         }
         let response_segments = match request {
-            RtnlSegment::NewLink(request_segment) => link::do_new_link(request_segment),
-            RtnlSegment::SetLink(request_segment) => link::do_set_link(request_segment),
+            RtnlSegment::NewLink(request_segment) => link::do_new_link(net_ns, request_segment),
+            RtnlSegment::SetLink(request_segment) => link::do_set_link(net_ns, request_segment),
             RtnlSegment::GetLink(request_segment) => {
-                link::do_get_link(request_segment, strict_check)
+                link::do_get_link(net_ns, request_segment, strict_check)
             }
-            RtnlSegment::NewAddr(request_segment) => addr::do_new_addr(request_segment),
+            RtnlSegment::NewAddr(request_segment) => addr::do_new_addr(net_ns, request_segment),
             RtnlSegment::GetAddr(request_segment) => {
-                addr::do_get_addr(request_segment, strict_check)
+                addr::do_get_addr(net_ns, request_segment, strict_check)
             }
-            RtnlSegment::GetRoute(request_segment) => route::do_get_route(request_segment),
-            RtnlSegment::NewRoute(request_segment) => route::do_new_route(request_segment),
+            RtnlSegment::GetRoute(request_segment) => route::do_get_route(net_ns, request_segment),
+            RtnlSegment::NewRoute(request_segment) => route::do_new_route(net_ns, request_segment),
             _ => Err(errno!(
                 EOPNOTSUPP,
                 "the netlink route request is not supported",
@@ -96,7 +98,7 @@ impl NetlinkRouteKernelSocket {
                 // Should we return `ErrorSegment` if ACK flag does not exist?
                 // Reference: <https://docs.kernel.org/userspace-api/netlink/intro.html#netlink-message-types>.
                 let err_segment = ErrorSegment::new_from_request(request_header, Some(error));
-                self.report_error(err_segment, dst_port);
+                self.report_error(net_ns, err_segment, dst_port);
                 return;
             }
         };
@@ -122,7 +124,7 @@ impl NetlinkRouteKernelSocket {
             let response = RtnlMessage::new(segments);
             debug!("netlink route response: {:?}", response);
 
-            NetlinkRouteProtocol::unicast(dst_port, response).unwrap();
+            NetlinkRouteProtocol::unicast(net_ns, dst_port, response).unwrap();
         }
     }
 
@@ -130,13 +132,18 @@ impl NetlinkRouteKernelSocket {
     // but some errors should be reported using `DoneSegment` with a negative errno.
     // For example, Linux reports validation failures in strict dump requests this way.
     // Adjust this API and its callers to support both response types.
-    pub(super) fn report_error(&self, mut err_segment: ErrorSegment, dst_port: PortNum) {
+    pub(super) fn report_error(
+        &self,
+        net_ns: &crate::net::net_ns::NetNamespace,
+        mut err_segment: ErrorSegment,
+        dst_port: PortNum,
+    ) {
         err_segment.header_mut().pid = dst_port;
         let response = RtnlMessage::new(vec![RtnlSegment::Error(err_segment)]);
 
         debug!("netlink route error: {:?}", response);
 
-        NetlinkRouteProtocol::unicast(dst_port, response).unwrap();
+        NetlinkRouteProtocol::unicast(net_ns, dst_port, response).unwrap();
     }
 }
 

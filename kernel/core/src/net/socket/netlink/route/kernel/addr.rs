@@ -10,7 +10,7 @@ use aster_bigtcp::{iface::InterfaceFlags, wire::IpCidr};
 use super::util::{self, ResponseMode};
 use crate::{
     net::{
-        iface::{Iface, iter_all_ifaces},
+        iface::Iface,
         socket::netlink::{
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
             route::message::{
@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub(super) fn do_get_addr(
+    net_ns: &crate::net::net_ns::NetNamespace,
     request_segment: &AddrSegment,
     strict_check: bool,
 ) -> Result<Vec<RtnlSegment>> {
@@ -45,7 +46,9 @@ pub(super) fn do_get_addr(
     let requested_index = strict_check
         .then(|| NonZeroU32::new(request_segment.body().index))
         .flatten();
-    let mut ifaces = iter_all_ifaces()
+    let mut ifaces = net_ns
+        .ifaces()
+        .iter()
         .filter(|iface| requested_index.is_none_or(|index| index.get() == iface.index()))
         .peekable();
     if requested_index.is_some() && ifaces.peek().is_none() {
@@ -115,14 +118,19 @@ fn validate_getaddr_request(request_segment: &AddrSegment, strict_check: bool) -
 /// The interface address set is currently fixed, so adding an address that is
 /// already configured reports `EEXIST` like Linux, and any other address
 /// reports `EOPNOTSUPP`.
-pub(super) fn do_new_addr(request_segment: &AddrSegment) -> Result<Vec<RtnlSegment>> {
+pub(super) fn do_new_addr(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request_segment: &AddrSegment,
+) -> Result<Vec<RtnlSegment>> {
     let body = request_segment.body();
 
     if body.index == 0 {
         return Err(errno!(ENODEV, "no interface index specified"));
     }
 
-    let iface = iter_all_ifaces()
+    let iface = net_ns
+        .ifaces()
+        .iter()
         .find(|iface| iface.index() == body.index)
         .ok_or_else(|| errno!(ENODEV, "no link found"))?;
 

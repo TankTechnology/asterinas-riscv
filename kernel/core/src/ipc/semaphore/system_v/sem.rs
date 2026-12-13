@@ -16,7 +16,7 @@ use super::{
 use crate::{
     ipc::{IpcFlags, IpcId, IpcNamespace},
     prelude::*,
-    process::Pid,
+    process::SavedPid,
 };
 
 #[repr(C)]
@@ -60,7 +60,7 @@ pub(super) struct PendingOp {
     sops: Vec<SemBuf>,
     status: Arc<AtomicStatus>,
     waker: Option<Arc<Waker>>,
-    pid: Pid,
+    pid: SavedPid,
     undo_owner: Option<u64>,
 }
 
@@ -72,7 +72,7 @@ pub(super) enum PendingBlocker {
 }
 
 impl PendingOp {
-    fn new(sops: Vec<SemBuf>, pid: Pid, undo_owner: Option<u64>) -> Self {
+    fn new(sops: Vec<SemBuf>, pid: SavedPid, undo_owner: Option<u64>) -> Self {
         Self {
             sops,
             status: Arc::new(AtomicStatus::new(Status::Pending)),
@@ -169,7 +169,7 @@ pub(crate) struct Semaphore {
     /// - through `semop` with a zero or non-zero `sem_op`,
     /// - through `semctl` with `SETVAL` and `SETALL`, and
     /// - through `SEM_UNDO` on process exit.
-    latest_modified_pid: Pid,
+    latest_modified_pid: SavedPid,
 }
 
 impl Semaphore {
@@ -178,7 +178,7 @@ impl Semaphore {
         self.undo.clear();
     }
 
-    pub(super) fn apply_undo(&mut self, owner: u64, pid: Pid) {
+    pub(super) fn apply_undo(&mut self, owner: u64, pid: SavedPid) {
         if let Some(delta) = self.undo.remove(&owner) {
             self.val = (self.val + delta).clamp(0, SEMVMX);
             self.latest_modified_pid = pid;
@@ -189,19 +189,19 @@ impl Semaphore {
         self.val
     }
 
-    pub(super) fn set_latest_modified_pid(&mut self, pid: Pid) {
+    pub(super) fn set_latest_modified_pid(&mut self, pid: SavedPid) {
         self.latest_modified_pid = pid;
     }
 
-    pub(crate) fn latest_modified_pid(&self) -> Pid {
-        self.latest_modified_pid
+    pub(crate) fn latest_modified_pid(&self) -> &SavedPid {
+        &self.latest_modified_pid
     }
 
     pub(super) fn new(val: i32) -> Self {
         Self {
             val,
             undo: BTreeMap::new(),
-            latest_modified_pid: 0,
+            latest_modified_pid: SavedPid::default(),
         }
     }
 }
@@ -252,8 +252,11 @@ pub(crate) fn sem_op(
         required_perm,
         ctx.posix_thread,
         |sem_set| {
-            let mut pending_op =
-                PendingOp::new(sops, ctx.process.pid(), undo.as_ref().map(|list| list.id()));
+            let mut pending_op = PendingOp::new(
+                sops,
+                ctx.process.saved_pid(),
+                undo.as_ref().map(|list| list.id()),
+            );
 
             let mut inner = sem_set.inner();
 
@@ -489,7 +492,7 @@ fn perform_atomic_semop(sems: &mut [Semaphore], pending_op: &mut PendingOp) -> O
             }
         }
         sem.val += delta;
-        sem.latest_modified_pid = pending_op.pid;
+        sem.latest_modified_pid = pending_op.pid.clone();
     }
 
     Some(Status::Normal)

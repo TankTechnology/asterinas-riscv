@@ -18,11 +18,13 @@ use crate::{
         vfs::path::MountNamespace,
     },
     ipc::IpcNamespace,
-    net::uts_ns::UtsNamespace,
+    net::{net_ns::NetNamespace, uts_ns::UtsNamespace},
     prelude::*,
     process::{
-        CloneFlags, ContextSetNsAdminApi, NsProxy, NsProxyBuilder, PidFile,
-        check_unsupported_ns_flags, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
+        CloneFlags, ContextSetNsAdminApi, NsProxy, NsProxyBuilder, PidFile, PidNamespace,
+        check_unsupported_ns_flags,
+        credentials::capabilities::CapSet,
+        posix_thread::{AsPosixThread, alien_access::AlienAccessMode},
     },
     security::lsm::hooks as lsm_hooks,
     syscall::SyscallReturn,
@@ -51,7 +53,7 @@ pub(super) fn sys_setns(fd: RawFileDesc, flags: u32, ctx: &Context) -> Result<Sy
     // Detach only after every requested namespace has been validated. Even
     // reinstalling the current IPC namespace detaches the task's undo list.
     if installed_ipc {
-        ctx.posix_thread.sem_undo().detach(ctx.process.pid());
+        ctx.posix_thread.sem_undo().detach(ctx.process.saved_pid());
     }
     // Install the newly created `NsProxy`.
     ctx.set_ns_proxy(Arc::new(new_ns_proxy));
@@ -80,14 +82,17 @@ fn build_proxy_from_pid_file(
         return Err(errno!(EINVAL, "setting a user namespace is not supported"));
     }
 
-    check_unsupported_ns_flags(flags)?;
+    // Joining existing PID namespaces is independent of creation.
+    check_unsupported_ns_flags(flags - CloneFlags::CLONE_NEWPID)?;
 
-    let target_thread = pid_file
+    let target_process = pid_file
         .process_opt()
-        .ok_or_else(|| errno!(ESRCH, "the target process has been reaped"))?
-        .main_thread();
-    let target_proxy = target_thread.as_posix_thread().unwrap().ns_proxy().lock();
-    let Some(target_proxy) = target_proxy.as_ref() else {
+        .ok_or_else(|| errno!(ESRCH, "the target process has been reaped"))?;
+    let target_thread = target_process.main_thread();
+    let target_thread = target_thread.as_posix_thread().unwrap();
+    target_thread
+        .check_alien_access_from(ctx.posix_thread, AlienAccessMode::READ_WITH_REAL_CREDS)?;
+    let Some(target_proxy) = target_thread.ns_proxy().lock().clone() else {
         return Err(errno!(ESRCH, "the target process has exited"));
     };
 
@@ -109,6 +114,14 @@ fn build_proxy_from_pid_file(
         set_mnt_ns(&mut builder, target_ns, ctx)?;
     }
 
+    if flags.contains(CloneFlags::CLONE_NEWNET) {
+        set_net_ns(&mut builder, target_proxy.net_ns(), ctx)?;
+    }
+
+    if flags.contains(CloneFlags::CLONE_NEWPID) {
+        set_pid_ns(&mut builder, target_process.pid_ns(), ctx)?;
+    }
+
     if flags.contains(CloneFlags::CLONE_NEWUTS) {
         let target_ns = target_proxy.uts_ns();
         set_uts_ns(&mut builder, target_ns, ctx)?;
@@ -128,7 +141,8 @@ fn build_proxy_from_ns_file(
         return Err(errno!(EINVAL, "setting a user namespace is not supported"));
     }
 
-    check_unsupported_ns_flags(flags)?;
+    // Joining existing PID namespaces is independent of creation.
+    check_unsupported_ns_flags(flags - CloneFlags::CLONE_NEWPID)?;
 
     let inode_handle = file
         .downcast_ref::<InodeHandle>()
@@ -150,6 +164,12 @@ fn build_proxy_from_ns_file(
         })?
         || try_apply_ns_from_inode::<MountNamespace>(inode_handle, flags, |ns| {
             set_mnt_ns(&mut builder, &ns, ctx)
+        })?
+        || try_apply_ns_from_inode::<NetNamespace>(inode_handle, flags, |ns| {
+            set_net_ns(&mut builder, &ns, ctx)
+        })?
+        || try_apply_ns_from_inode::<PidNamespace>(inode_handle, flags, |ns| {
+            set_pid_ns(&mut builder, &ns, ctx)
         })?
         || try_apply_ns_from_inode::<UtsNamespace>(inode_handle, flags, |ns| {
             set_uts_ns(&mut builder, &ns, ctx)
@@ -225,6 +245,32 @@ fn set_mnt_ns(
 
     builder.mnt_ns(target_ns.clone());
 
+    Ok(())
+}
+
+fn set_net_ns(
+    builder: &mut NsProxyBuilder,
+    target_ns: &Arc<NetNamespace>,
+    ctx: &Context,
+) -> Result<()> {
+    check_set_ns_perms(target_ns, ctx)?;
+    builder.net_ns(target_ns.clone());
+    Ok(())
+}
+
+fn set_pid_ns(
+    builder: &mut NsProxyBuilder,
+    target_ns: &Arc<PidNamespace>,
+    ctx: &Context,
+) -> Result<()> {
+    check_set_ns_perms(target_ns, ctx)?;
+    if !target_ns.is_same_or_descendant_of(ctx.process.pid_ns()) {
+        return Err(errno!(
+            EINVAL,
+            "the PID namespace is outside the caller's subtree"
+        ));
+    }
+    builder.pid_ns_for_children(target_ns.clone());
     Ok(())
 }
 

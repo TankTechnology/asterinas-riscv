@@ -20,6 +20,11 @@ use crate::{
 pub(super) fn exit_process(current_process: &Process) {
     current_process.status().set_vfork_child(false);
 
+    if !current_process.pid_ns().is_init() && current_process.local_pid() == 1 {
+        current_process.pid_ns().shut_down();
+        super::wait::reap_namespace_orphans(current_process);
+    }
+
     // Drop fields in `Process`.
     drop_after!(current_process.lock_vmar().set_vmar(None));
 
@@ -43,6 +48,9 @@ pub(super) fn exit_process(current_process: &Process) {
         membership.move_process_to_root(current_process);
     }
     let parent = super::wait::publish_child_exit(current_process);
+    for (namespace, _) in current_process.namespace_pids() {
+        namespace.notify_process_exit();
+    }
 
     current_process.pidfile_pollee.notify(IoEvents::IN);
 
@@ -86,6 +94,20 @@ fn move_children_to_reaper_process(current_process: &Process) -> BTreeMap<Pid, A
         }
     }
 
+    // A nested namespace init takes orphans in its own namespace. While it is
+    // exiting, children may instead be adopted by the nearest living ancestor init.
+    for (namespace, local_pid) in current_process.namespace_pids() {
+        if local_pid == 1 {
+            continue;
+        }
+        if let Some(reaper) = namespace.process_of_vpid(1)
+            && let Ok(children) = move_process_children(current_process, &reaper)
+        {
+            reaper.children_wait_queue().wake_all();
+            return children;
+        }
+    }
+
     let init_process = pid_table::pid_table_mut()
         .get_process(INIT_PROCESS_PID)
         .unwrap();
@@ -106,6 +128,9 @@ fn find_reaper_process(current_process: &Process) -> Option<Arc<Process>> {
     let mut parent = current_process.parent().lock().process().upgrade().unwrap();
 
     loop {
+        if !Arc::ptr_eq(current_process.pid_ns(), parent.pid_ns()) {
+            return None;
+        }
         if parent.is_init_process() {
             return Some(parent);
         }

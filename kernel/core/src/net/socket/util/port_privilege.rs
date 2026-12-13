@@ -15,16 +15,18 @@ const PRIVILEGED_PORTS: Range<u16> = 1..1024;
 
 /// Checks if the port is privileged and, if so, whether the thread is allowed to bind to it.
 pub(crate) fn check_port_privilege(port: u16) -> Result<()> {
+    check_port_for_owner(port, UserNamespace::get_init_singleton())
+}
+
+pub(crate) fn check_port_for_owner(port: u16, owner: &UserNamespace) -> Result<()> {
     if !PRIVILEGED_PORTS.contains(&port) {
         return Ok(());
     }
 
-    // This should be checked under the network namespace's owner user namespace, if we later
-    // support those namespaces.
     let thread = current_thread!();
     let posix_thread = thread.as_posix_thread().unwrap();
     if lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        UserNamespace::get_init_singleton().as_ref(),
+        owner,
         posix_thread,
         CapSet::NET_BIND_SERVICE,
     ))

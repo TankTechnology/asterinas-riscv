@@ -4,8 +4,7 @@ use super::sched_getattr::LinuxSchedAttr;
 use crate::{
     prelude::*,
     process::{
-        ResourceType, UserNamespace, credentials::capabilities::CapSet, pid_table,
-        posix_thread::AsPosixThread,
+        ResourceType, UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
     },
     sched::SchedPolicy,
     security::lsm::hooks as lsm_hooks,
@@ -26,8 +25,9 @@ pub(super) fn update_sched_policy(
         None
     } else {
         Some(
-            pid_table::pid_table_mut()
-                .get_thread(tid)
+            ctx.process
+                .pid_ns()
+                .thread_of_vtid(tid)
                 .ok_or_else(|| errno!(ESRCH, "the target thread does not exist"))?,
         )
     };

@@ -12,6 +12,8 @@ pub(crate) enum ProcessFilter {
     Any,
     WithPid(Pid),
     WithPgid(Pgid),
+    /// Global PGID captured at syscall entry for a zero group selector.
+    CallerGroup(Pgid),
     WithPidfd(Arc<PidFile>),
 }
 
@@ -25,10 +27,15 @@ impl ProcessFilter {
         const P_PGID: u64 = 2;
         const P_PIDFD: u64 = 3;
 
+        let signed_id = id.cast_signed();
         match which {
             P_ALL => Ok(ProcessFilter::Any),
-            P_PID => Ok(ProcessFilter::WithPid(id)),
-            P_PGID => Ok(ProcessFilter::WithPgid(id)),
+            P_PID if signed_id > 0 => Ok(ProcessFilter::WithPid(id)),
+            P_PGID if signed_id > 0 => Ok(ProcessFilter::WithPgid(id)),
+            P_PGID if signed_id == 0 => Ok(ProcessFilter::CallerGroup(ctx.process.pgid())),
+            P_PID | P_PGID => {
+                return Err(errno!(EINVAL, "the process or group ID is invalid"));
+            }
             P_PIDFD => {
                 let fd = FileDesc::try_from(id.cast_signed())
                     .map_err(|_| errno!(EINVAL, "the pidfd is invalid"))?;
@@ -63,7 +70,7 @@ impl ProcessFilter {
             // "wait for any child process whose process group ID is equal to that of the calling
             // process at the time of the call to `waitpid()`"
             let pgid = current!().pgid();
-            Ok(ProcessFilter::WithPgid(pgid))
+            Ok(ProcessFilter::CallerGroup(pgid))
         } else {
             // "wait for the child whose process ID is equal to the value of `pid`"
             Ok(ProcessFilter::WithPid(wait_pid.cast_unsigned()))

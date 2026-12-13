@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{BOOTSTRAP_SID, Pgid, Process, ProcessGroup, Sid, Terminal};
-use crate::prelude::*;
+use crate::{prelude::*, process::PidNamespace};
 
 /// A session.
 ///
@@ -16,6 +16,7 @@ use crate::prelude::*;
 /// controlling terminal is established when the session leader first opens a terminal.
 pub(crate) struct Session {
     sid: Sid,
+    local_sids: Box<[(Arc<PidNamespace>, Sid)]>,
     leader: Weak<Process>,
     inner: Mutex<Inner>,
 }
@@ -58,6 +59,10 @@ impl Session {
     fn new_empty(sid: Sid, leader: &Arc<Process>) -> Arc<Self> {
         Arc::new(Self {
             sid,
+            local_sids: leader
+                .namespace_pids()
+                .map(|(ns, id)| (ns.clone(), id))
+                .collect(),
             leader: Arc::downgrade(leader),
             inner: Mutex::new(Inner {
                 process_groups: BTreeMap::new(),
@@ -77,6 +82,15 @@ impl Session {
     }
 
     /// Returns whether the process is the session leader.
+    pub(crate) fn sid_in(&self, namespace: &Arc<PidNamespace>) -> Option<Sid> {
+        if namespace.is_init() {
+            return Some(self.sid);
+        }
+        self.local_sids
+            .iter()
+            .find_map(|(ns, sid)| Arc::ptr_eq(ns, namespace).then_some(*sid))
+    }
+
     pub(super) fn is_leader(&self, process: &Process) -> bool {
         self.sid == process.pid()
     }

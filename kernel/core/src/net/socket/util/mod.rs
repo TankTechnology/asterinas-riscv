@@ -18,7 +18,7 @@ pub(super) use message_header::CControlHeader;
 pub(crate) use message_header::{
     CTimespec, CTimeval, ControlMessage, MessageHeader, SocketControlMessage,
 };
-pub(super) use port_privilege::check_port_privilege;
+pub(super) use port_privilege::{check_port_for_owner, check_port_privilege};
 pub(crate) use recv_output::RecvOutput;
 pub(crate) use shutdown_cmd::SockShutdownCmd;
 pub(crate) use socket_addr::SocketAddr;

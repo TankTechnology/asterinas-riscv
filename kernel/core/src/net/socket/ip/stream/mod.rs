@@ -57,6 +57,7 @@ pub(crate) mod options;
 mod util;
 
 pub(crate) struct StreamSocket {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `state` first, `options` second
     // FIXME: We perform userspace reads/writes when holding the spin locks (e.g., this state lock
     // and other locks in `aster-bigtcp`), which will break the atomic mode.
@@ -116,6 +117,7 @@ impl StreamSocket {
     pub(crate) fn new(is_nonblocking: bool, family: IpAddressFamily) -> Arc<Self> {
         let init_stream = InitStream::new();
         Arc::new(Self {
+            net_ns: crate::net::net_ns::current_net_ns(),
             state: RwLock::new(Takeable::new(State::Init(init_stream))),
             family,
             options: RwLock::new(OptionSet::new()),
@@ -126,6 +128,7 @@ impl StreamSocket {
     }
 
     fn new_accepted(
+        net_ns: Arc<crate::net::net_ns::NetNamespace>,
         connected_stream: ConnectedStream,
         family: IpAddressFamily,
         listener_options: &OptionSet,
@@ -167,6 +170,7 @@ impl StreamSocket {
         connected_stream.init_observer(StreamObserver::new(pollee.clone()));
 
         Arc::new(Self {
+            net_ns,
             state: RwLock::new(Takeable::new(State::Connected(connected_stream))),
             family,
             options: RwLock::new(options),
@@ -264,6 +268,7 @@ impl StreamSocket {
             }
 
             let (target_state, iface_to_poll) = match init_stream.connect(
+                &self.net_ns,
                 remote_endpoint,
                 self.family,
                 &raw_option,
@@ -325,6 +330,7 @@ impl StreamSocket {
             let remote_endpoint = connected_stream.remote_endpoint();
             let listener_options = self.options.read();
             let accepted_socket = Self::new_accepted(
+                self.net_ns.clone(),
                 connected_stream,
                 self.family,
                 &listener_options,
@@ -448,7 +454,7 @@ impl SocketPrivate for StreamSocket {
     fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         // Handle common IPv4/IPv6 ioctl commands.
         match self.family {
-            IpAddressFamily::IPv4 => ipv4_ioctl(raw_ioctl),
+            IpAddressFamily::IPv4 => ipv4_ioctl(&self.net_ns, raw_ioctl),
             IpAddressFamily::IPv6 => {
                 // TODO: Add support for IPv6 ioctl commands.
                 Err(errno!(ENOTTY, "the socket ioctl command is unknown"))
@@ -460,6 +466,9 @@ impl SocketPrivate for StreamSocket {
 }
 
 impl Socket for StreamSocket {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
 
@@ -469,7 +478,7 @@ impl Socket for StreamSocket {
         };
 
         let can_reuse = self.options.read().socket.reuse_addr();
-        init_stream.bind(&endpoint, self.family, can_reuse)
+        init_stream.bind(&self.net_ns, &endpoint, self.family, can_reuse)
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {

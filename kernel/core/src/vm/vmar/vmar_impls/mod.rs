@@ -61,6 +61,13 @@ pub(crate) struct Vmar {
 }
 
 impl Vmar {
+    #[cfg(ktest)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        crate::util::random::init();
+        let path = crate::fs::pseudofs::AnonInodeFs::new_path(|inode| inode.ino().to_string());
+        Self::new(ProcessVm::new(path))
+    }
+
     /// Creates a new VMAR.
     ///
     /// This method should only be invoked by [`super::VmarHandle`].

@@ -15,6 +15,6 @@ pub(super) fn sys_shmget(
         .ipc_ns()
         .shared_memory()
         .clone();
-    let id = registry.get_or_create(key, size, flags, ctx.process.pid(), ctx.posix_thread)?;
+    let id = registry.get_or_create(key, size, flags, ctx.process.saved_pid(), ctx.posix_thread)?;
     Ok(SyscallReturn::Return(id as isize))
 }

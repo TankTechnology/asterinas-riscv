@@ -16,6 +16,7 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
+    process::posix_thread::AsPosixThread,
     thread::Thread,
 };
 
@@ -36,10 +37,10 @@ impl ProcDirOps for NetDirOps {
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
         let parent = this_dir.this_weak().clone();
         match name {
-            "dev" => Ok(DevFileOps::new_inode(parent)),
-            "route" => Ok(RouteFileOps::new_inode(parent)),
-            "tcp" => Ok(TcpFileOps::new_inode(parent)),
-            "udp" => Ok(UdpFileOps::new_inode(parent)),
+            "dev" => Ok(DevFileOps::new_inode(self.0.clone(), parent)),
+            "route" => Ok(RouteFileOps::new_inode(self.0.clone(), parent)),
+            "tcp" => Ok(TcpFileOps::new_inode(self.0.clone(), parent)),
+            "udp" => Ok(UdpFileOps::new_inode(self.0.clone(), parent)),
             _ => Err(errno!(ENOENT, "the file does not exist")),
         }
     }
@@ -61,16 +62,23 @@ impl ProcDirOps for NetDirOps {
     }
 }
 
-struct DevFileOps;
+fn net_ns(dir: &TidDirOps) -> Result<Arc<crate::net::net_ns::NetNamespace>> {
+    let thread = dir.thread().ok_or(Errno::ESRCH)?;
+    let proxy = thread.as_posix_thread().unwrap().ns_proxy().lock();
+    Ok(proxy.as_ref().ok_or(Errno::ESRCH)?.net_ns().clone())
+}
+
+struct DevFileOps(TidDirOps);
 
 impl DevFileOps {
-    fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcFile::new(Self, parent, mkmod!(a+r))
+    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir), parent, mkmod!(a+r))
     }
 }
 
 impl ProcFileOps for DevFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let ns = net_ns(&self.0)?;
         let mut printer = VmPrinter::new_skip(writer, offset);
         writeln!(
             printer,
@@ -81,7 +89,7 @@ impl ProcFileOps for DevFileOps {
             " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed"
         )?;
 
-        for (name, stats) in crate::net::iface_stats() {
+        for (name, stats) in crate::net::iface_stats(&ns) {
             // Only packet and byte counters are tracked today. The other Linux
             // columns remain zero until their corresponding events are tracked.
             let fields = [
@@ -113,23 +121,24 @@ impl ProcFileOps for DevFileOps {
     }
 }
 
-struct RouteFileOps;
+struct RouteFileOps(TidDirOps);
 
 impl RouteFileOps {
-    fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcFile::new(Self, parent, mkmod!(a+r))
+    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir), parent, mkmod!(a+r))
     }
 }
 
 impl ProcFileOps for RouteFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let ns = net_ns(&self.0)?;
         let mut printer = VmPrinter::new_skip(writer, offset);
         writeln!(
             printer,
             "Iface\tDestination\tGateway\t\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
         )?;
 
-        for route in crate::net::ipv4_route_snapshots() {
+        for route in crate::net::ipv4_route_snapshots(&ns) {
             if route.table != 254 {
                 continue;
             }
@@ -160,22 +169,23 @@ impl ProcFileOps for RouteFileOps {
     }
 }
 
-struct TcpFileOps;
+struct TcpFileOps(TidDirOps);
 
 impl TcpFileOps {
-    fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcFile::new(Self, parent, mkmod!(a+r))
+    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir), parent, mkmod!(a+r))
     }
 }
 
 impl ProcFileOps for TcpFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let ns = net_ns(&self.0)?;
         let mut printer = VmPrinter::new_skip(writer, offset);
         writeln!(
             printer,
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
         )?;
-        for (index, socket) in crate::net::tcp_socket_snapshots().iter().enumerate() {
+        for (index, socket) in crate::net::tcp_socket_snapshots(&ns).iter().enumerate() {
             writeln!(
                 printer,
                 "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} 00000000:00000000 00:00000000 00000000 0 0 0",
@@ -191,22 +201,23 @@ impl ProcFileOps for TcpFileOps {
     }
 }
 
-struct UdpFileOps;
+struct UdpFileOps(TidDirOps);
 
 impl UdpFileOps {
-    fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcFile::new(Self, parent, mkmod!(a+r))
+    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir), parent, mkmod!(a+r))
     }
 }
 
 impl ProcFileOps for UdpFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let ns = net_ns(&self.0)?;
         let mut printer = VmPrinter::new_skip(writer, offset);
         writeln!(
             printer,
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
         )?;
-        for (index, socket) in crate::net::udp_socket_snapshots().iter().enumerate() {
+        for (index, socket) in crate::net::udp_socket_snapshots(&ns).iter().enumerate() {
             writeln!(
                 printer,
                 "{:4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:00000000 00:00000000 00000000 0 0 0",

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::marker::PhantomData;
-
 use crate::{
     fs::{
-        cgroupfs::CgroupNamespace,
         file::{InodeType, mkmod},
         procfs::{
             pid::TidDirOps,
@@ -16,13 +13,14 @@ use crate::{
         pseudofs::NsCommonOps,
         vfs::{
             inode::{Inode, RevalidationPolicy, SymbolicLink},
-            path::{MountNamespace, Path},
+            path::Path,
         },
     },
-    ipc::IpcNamespace,
-    net::uts_ns::UtsNamespace,
     prelude::*,
-    process::{NsProxy, UserNamespace, posix_thread::AsPosixThread},
+    process::{
+        Process,
+        posix_thread::{AsPosixThread, alien_access::AlienAccessMode},
+    },
     thread::Thread,
 };
 
@@ -43,97 +41,64 @@ impl NsDirOps {
     }
 }
 
-/// Namespace entries backed by the thread's [`NsProxy`].
 #[derive(Clone, Copy)]
-enum NsProxyEntry {
-    /// The cgroup namespace.
+enum NsEntry {
     Cgroup,
-    /// The IPC namespace.
     Ipc,
-    /// The mount namespace.
     Mnt,
-    /// The UTS namespace.
+    Net,
+    Pid,
+    PidForChildren,
+    User,
     Uts,
 }
 
-impl NsProxyEntry {
-    /// All supported `NsProxy`-backed namespace entries.
-    const ALL: &[Self] = &[Self::Cgroup, Self::Ipc, Self::Mnt, Self::Uts];
+impl NsEntry {
+    const ALL: &[(&str, Self)] = &[
+        ("cgroup", Self::Cgroup),
+        ("ipc", Self::Ipc),
+        ("mnt", Self::Mnt),
+        ("net", Self::Net),
+        ("pid", Self::Pid),
+        ("pid_for_children", Self::PidForChildren),
+        ("user", Self::User),
+        ("uts", Self::Uts),
+    ];
 
-    /// Returns the filename of this namespace entry under `/proc/[pid]/ns/`.
-    fn as_str(self) -> &'static str {
+    /// Resolve against the task each time. A procfs symlink held across setns or
+    /// exit follows the task; opening the namespace itself pins that namespace.
+    fn path(self, thread: &Thread, process: &Process) -> Result<Path> {
+        let proxy = || {
+            thread
+                .as_posix_thread()
+                .unwrap()
+                .ns_proxy()
+                .lock()
+                .clone()
+                .ok_or_else(|| errno!(ENOENT, "the thread has exited"))
+        };
         match self {
-            Self::Cgroup => "cgroup",
-            Self::Ipc => "ipc",
-            Self::Mnt => "mnt",
-            Self::Uts => "uts",
+            Self::Pid => Ok(process.pid_ns().get_path()),
+            Self::User => Ok(process.user_ns().lock().get_path()),
+            Self::Cgroup => Ok(proxy()?.cgroup_ns().get_path()),
+            Self::Ipc => Ok(proxy()?.ipc_ns().get_path()),
+            Self::Mnt => Ok(proxy()?.mnt_ns().get_path()),
+            Self::Net => Ok(proxy()?.net_ns().get_path()),
+            Self::PidForChildren => {
+                let proxy = proxy()?;
+                let ns = proxy.pid_ns_for_children();
+                if !ns.has_init() {
+                    return Err(errno!(ENOENT));
+                }
+                Ok(ns.get_path())
+            }
+            Self::Uts => Ok(proxy()?.uts_ns().get_path()),
         }
     }
 
-    /// Parses a namespace entry name, returning `None` for unrecognized names.
-    fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "cgroup" => Some(Self::Cgroup),
-            "ipc" => Some(Self::Ipc),
-            "mnt" => Some(Self::Mnt),
-            "uts" => Some(Self::Uts),
-            _ => None,
-        }
+    fn available(self, has_proxy: bool) -> bool {
+        has_proxy || matches!(self, Self::User | Self::Pid)
     }
-
-    /// Creates a symlink inode for this namespace entry.
-    fn new_sym_inode(
-        self,
-        dir: &TidDirOps,
-        ns_proxy: &NsProxy,
-        parent: Weak<dyn Inode>,
-    ) -> Arc<dyn Inode> {
-        match self {
-            Self::Cgroup => NsSymOps::<CgroupNamespace>::new_inode(
-                dir.clone(),
-                ns_proxy.cgroup_ns().get_path(),
-                parent,
-            ),
-            Self::Ipc => NsSymOps::<IpcNamespace>::new_inode(
-                dir.clone(),
-                ns_proxy.ipc_ns().get_path(),
-                parent,
-            ),
-            Self::Mnt => NsSymOps::<MountNamespace>::new_inode(
-                dir.clone(),
-                ns_proxy.mnt_ns().get_path(),
-                parent,
-            ),
-            Self::Uts => NsSymOps::<UtsNamespace>::new_inode(
-                dir.clone(),
-                ns_proxy.uts_ns().get_path(),
-                parent,
-            ),
-        }
-    }
-}
-
-/// Extracts the cached namespace path from a `NsSymlink<T>` inode.
-///
-/// Returns `None` if the inode is not a known namespace symlink type.
-fn cached_ns_path(inode: &dyn Inode) -> Option<&Path> {
-    if let Some(sym) = inode.downcast_ref::<NsSymlink<CgroupNamespace>>() {
-        return Some(&sym.inner().ns_path);
-    }
-    if let Some(sym) = inode.downcast_ref::<NsSymlink<IpcNamespace>>() {
-        return Some(&sym.inner().ns_path);
-    }
-    if let Some(sym) = inode.downcast_ref::<NsSymlink<MountNamespace>>() {
-        return Some(&sym.inner().ns_path);
-    }
-    if let Some(sym) = inode.downcast_ref::<NsSymlink<UserNamespace>>() {
-        return Some(&sym.inner().ns_path);
-    }
-    if let Some(sym) = inode.downcast_ref::<NsSymlink<UtsNamespace>>() {
-        return Some(&sym.inner().ns_path);
-    }
-    // TODO: Support additional namespace types.
-    None
 }
 
 impl ProcDirOps for NsDirOps {
@@ -142,187 +107,100 @@ impl ProcDirOps for NsDirOps {
     }
 
     fn lookup_child(&self, this_dir: &ProcDir<Self>, name: &str) -> Result<Arc<dyn Inode>> {
-        if name == "net" {
-            if self.dir.thread().is_none() {
-                return Err(errno!(ESRCH, "the thread does not exist"));
-            }
-            return Ok(NetNsSymOps::new_inode(
-                self.dir.clone(),
-                this_dir.this_weak().clone(),
-            ));
-        }
-
-        if name == "user" {
-            let Some(process) = self.dir.process() else {
-                return Err(errno!(ESRCH, "the process does not exist"));
-            };
-
-            let user_ns = process.user_ns().lock();
-            return Ok(NsSymOps::<UserNamespace>::new_inode(
-                self.dir.clone(),
-                user_ns.get_path(),
-                this_dir.this_weak().clone(),
-            ));
-        }
-
-        // Validate the name and get the current namespace path.
-        let entry = NsProxyEntry::from_str(name)
+        let (_, entry) = NsEntry::ALL
+            .iter()
+            .find(|(label, _)| *label == name)
             .ok_or_else(|| errno!(ENOENT, "the file does not exist"))?;
-
-        let Some(thread) = self.dir.thread() else {
-            return Err(errno!(ESRCH, "the thread does not exist"));
-        };
-
-        let ns_proxy_guard = thread.as_posix_thread().unwrap().ns_proxy().lock();
-        let ns_proxy = ns_proxy_guard
-            .as_ref()
-            .ok_or_else(|| errno!(ENOENT, "the thread has exited"))?;
-        Ok(entry.new_sym_inode(&self.dir, ns_proxy, this_dir.this_weak().clone()))
+        let thread = self
+            .dir
+            .thread()
+            .ok_or_else(|| errno!(ESRCH, "the thread does not exist"))?;
+        if !entry.available(
+            thread
+                .as_posix_thread()
+                .unwrap()
+                .ns_proxy()
+                .lock()
+                .is_some(),
+        ) {
+            return Err(errno!(ENOENT, "the thread has exited"));
+        }
+        Ok(ProcSym::new(
+            NsSymOps {
+                dir: self.dir.clone(),
+                entry: *entry,
+            },
+            this_dir.this_weak().clone(),
+            mkmod!(a+rwx),
+        ))
     }
 
     fn visit_entries_from_offset<'a, F>(&'a self, offset: usize, visit_fn: F) -> Result<()>
     where
         F: FnMut(ReaddirEntry<'a>) -> Result<()>,
     {
-        let Some(thread) = self.dir.thread() else {
-            return Err(errno!(ENOENT, "the thread does not exist"));
-        };
-
-        let has_ns_proxy = thread
+        let thread = self
+            .dir
+            .thread()
+            .ok_or_else(|| errno!(ENOENT, "the thread does not exist"))?;
+        let has_proxy = thread
             .as_posix_thread()
             .unwrap()
             .ns_proxy()
             .lock()
-            .as_ref()
             .is_some();
-        let ns_proxy_entries = has_ns_proxy
-            .then_some(NsProxyEntry::ALL)
-            .into_iter()
-            .flat_map(|entries| {
-                entries
-                    .iter()
-                    .map(|entry| ListedEntry::new(entry.as_str(), InodeType::SymLink))
-            });
-
-        let net_entry = Some(ListedEntry::new("net", InodeType::SymLink)).into_iter();
-        let user_entry = Some(ListedEntry::new("user", InodeType::SymLink)).into_iter();
-
-        visit_listed_entries(
-            offset,
-            ns_proxy_entries.chain(net_entry).chain(user_entry),
-            visit_fn,
-        )
+        let entries = NsEntry::ALL
+            .iter()
+            .filter(|(_, entry)| entry.available(has_proxy))
+            .map(|(name, _)| ListedEntry::new(*name, InodeType::SymLink));
+        visit_listed_entries(offset, entries, visit_fn)
     }
 
     fn revalidation_policy(&self) -> RevalidationPolicy {
-        // Files in the `ns` directory will not appear implicitly. They can only disappear
-        // implicitly. Therefore, it is sufficient to revalidate only their existence.
         RevalidationPolicy::REVALIDATE_EXISTS
     }
 
     fn revalidate_exists(&self, _name: &str, child: &dyn Inode) -> bool {
-        if child.downcast_ref::<ProcSym<NetNsSymOps>>().is_some() {
-            return self.dir.thread().is_some();
-        }
-
-        let Some(cached_path) = cached_ns_path(child) else {
+        let Some(sym) = child.downcast_ref::<ProcSym<NsSymOps>>() else {
             return false;
         };
-
-        if child.downcast_ref::<NsSymlink<UserNamespace>>().is_some() {
-            let Some(process) = self.dir.process() else {
-                return false;
-            };
-            let user_ns = process.user_ns().lock();
-            return cached_path == &user_ns.get_path();
-        }
-
         let Some(thread) = self.dir.thread() else {
             return false;
         };
-        let ns_proxy = thread.as_posix_thread().unwrap().ns_proxy().lock();
-        let Some(ns_proxy) = ns_proxy.as_ref() else {
-            return false;
-        };
-
-        if child.downcast_ref::<NsSymlink<CgroupNamespace>>().is_some() {
-            return cached_path == &ns_proxy.cgroup_ns().get_path();
-        }
-
-        if child.downcast_ref::<NsSymlink<MountNamespace>>().is_some() {
-            return cached_path == &ns_proxy.mnt_ns().get_path();
-        }
-
-        if child.downcast_ref::<NsSymlink<UtsNamespace>>().is_some() {
-            return cached_path == &ns_proxy.uts_ns().get_path();
-        }
-
-        if child.downcast_ref::<NsSymlink<IpcNamespace>>().is_some() {
-            return cached_path == &ns_proxy.ipc_ns().get_path();
-        }
-
-        // TODO: Support additional namespace types.
-        false
+        let has_proxy = thread
+            .as_posix_thread()
+            .unwrap()
+            .ns_proxy()
+            .lock()
+            .is_some();
+        sym.inner().entry.available(has_proxy)
     }
 }
 
-type NsSymlink<T> = ProcSym<NsSymOps<T>>;
-
-/// Represents the inode at `/proc/[pid]/task/[tid]/ns/<type>` (and also `/proc/[pid]/ns/<type>`).
-struct NsSymOps<T: NsCommonOps> {
+/// Represents a namespace magic link under the task's procfs directory.
+struct NsSymOps {
     dir: TidDirOps,
-    ns_path: Path,
-    phantom: PhantomData<T>,
+    entry: NsEntry,
 }
 
-impl<T: NsCommonOps> NsSymOps<T> {
-    /// Creates a new symlink inode pointing to the given namespace.
-    fn new_inode(dir: TidDirOps, ns_path: Path, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcSym::new(
-            Self {
-                dir,
-                ns_path,
-                phantom: PhantomData,
-            },
-            parent,
-            // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/proc/namespaces.c#L105>
-            mkmod!(a+rwx),
-        )
-    }
-}
-
-impl<T: NsCommonOps> ProcSymOps for NsSymOps<T> {
+impl ProcSymOps for NsSymOps {
     fn owner_thread(&self) -> Option<Arc<Thread>> {
         self.dir.thread()
     }
 
     fn read_link(&self) -> Result<SymbolicLink> {
-        Ok(SymbolicLink::Path(self.ns_path.clone()))
-    }
-}
-
-/// The single kernel network namespace exposed as `/proc/[pid]/ns/net`.
-///
-/// Asterinas currently has one global network namespace. Linux represents a
-/// namespace symlink as `net:[inode]`; use a stable synthetic inode so
-/// namespace-equality checks (including the Firefox gate) can compare the
-/// readlink result while network namespaces remain unimplemented.
-struct NetNsSymOps {
-    dir: TidDirOps,
-}
-
-impl NetNsSymOps {
-    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcSym::new(Self { dir }, parent, mkmod!(a+rwx))
-    }
-}
-
-impl ProcSymOps for NetNsSymOps {
-    fn owner_thread(&self) -> Option<Arc<Thread>> {
-        self.dir.thread()
-    }
-
-    fn read_link(&self) -> Result<SymbolicLink> {
-        Ok(SymbolicLink::Plain("net:[4026532000]".into()))
+        let (thread, process) = self
+            .dir
+            .thread_and_process()
+            .ok_or_else(|| errno!(ENOENT, "the thread does not exist"))?;
+        thread
+            .as_posix_thread()
+            .unwrap()
+            .check_alien_access_from(
+                current_thread!().as_posix_thread().unwrap(),
+                AlienAccessMode::READ_WITH_FS_CREDS,
+            )
+            .map_err(|_| errno!(EACCES, "alien access is denied"))?;
+        Ok(SymbolicLink::Path(self.entry.path(&thread, &process)?))
     }
 }

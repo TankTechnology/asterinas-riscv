@@ -27,8 +27,7 @@ use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
     process::{
-        Credentials, Pid, UserNamespace, credentials::capabilities::CapSet,
-        posix_thread::PosixThread,
+        Credentials, UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread,
     },
     security::lsm::hooks as lsm_hooks,
 };
@@ -154,7 +153,13 @@ impl IpcNamespace {
         })?
     }
 
-    pub(super) fn apply_sem_undo(&self, id: IpcId, identity: &Weak<()>, owner: u64, pid: Pid) {
+    pub(super) fn apply_sem_undo(
+        &self,
+        id: IpcId,
+        identity: &Weak<()>,
+        owner: u64,
+        pid: crate::process::SavedPid,
+    ) {
         let _ = self.sem_ids.with(id, |set| {
             if Weak::ptr_eq(identity, &Arc::downgrade(&set.identity)) {
                 set.apply_undo(owner, pid);

@@ -10,7 +10,10 @@ use ostd::sync::WaitQueue;
 use super::{IPC_PRIVATE, IpcFlags, IpcKey, IpcPerm};
 use crate::{
     prelude::*,
-    process::{Pid, UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},
+    process::{
+        Pid, PidNamespace, SavedPid, UserNamespace, credentials::capabilities::CapSet,
+        posix_thread::PosixThread,
+    },
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
 };
@@ -88,12 +91,22 @@ struct MessageQueue {
 }
 
 struct QueueState {
+    sender: SavedPid,
+    receiver: SavedPid,
     status: MsqidDs,
     messages: VecDeque<Arc<Message>>,
     removed: bool,
 }
 
 impl QueueState {
+    fn descriptor(&self, ns: &Arc<PidNamespace>) -> MsqidDs {
+        MsqidDs {
+            msg_lspid: self.sender.in_namespace(ns),
+            msg_lrpid: self.receiver.in_namespace(ns),
+            ..self.status
+        }
+    }
+
     fn live(&self) -> Result<()> {
         if self.removed {
             return Err(errno!(EIDRM, "message queue was removed"));
@@ -249,6 +262,8 @@ impl MessageQueues {
         let queue = Arc::new(MessageQueue {
             id,
             state: Mutex::new(QueueState {
+                sender: SavedPid::default(),
+                receiver: SavedPid::default(),
                 status,
                 messages: VecDeque::new(),
                 removed: false,
@@ -298,7 +313,7 @@ impl MessageQueues {
             state.messages.push_back(Arc::new(message.take().unwrap()));
             state.status.msg_cbytes += payload_size;
             state.status.msg_qnum += 1;
-            state.status.msg_lspid = ctx.process.pid();
+            state.sender = ctx.process.saved_pid();
             state.status.msg_stime = now();
             drop(state);
             queue.readers.wake_all();
@@ -342,7 +357,7 @@ impl MessageQueues {
             let message = state.messages.remove(index).unwrap();
             state.status.msg_cbytes -= message.bytes.len();
             state.status.msg_qnum -= 1;
-            state.status.msg_lrpid = ctx.process.pid();
+            state.receiver = ctx.process.saved_pid();
             state.status.msg_rtime = now();
             drop(state);
             queue.writers.wake_all();
@@ -367,7 +382,7 @@ impl MessageQueues {
         if !matches!(lookup, QueueLookup::Inventory(_)) {
             self.check_access(&state.status.msg_perm, READ, thread)?;
         }
-        Ok((queue.id, state.status))
+        Ok((queue.id, state.descriptor(thread.process().pid_ns())))
     }
 
     pub(crate) fn set(&self, id: i32, input: MsqidDs, ctx: &Context) -> Result<()> {
@@ -485,7 +500,7 @@ impl MessageQueues {
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         output.push_str("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n");
         for queue in registry.slots.values() {
-            let descriptor = queue.state.lock().status;
+            let descriptor = queue.state.lock().descriptor(current!().pid_ns());
             let permission = descriptor.msg_perm;
             writeln!(
                 output,

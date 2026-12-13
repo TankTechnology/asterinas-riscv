@@ -2,43 +2,49 @@
 
 use alloc::{collections::btree_map::Entry, format};
 
-use keyable_arc::KeyableArc;
-
 use crate::prelude::*;
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct AbstractHandle(KeyableArc<[u8]>);
+#[derive(Debug)]
+pub(crate) struct AbstractHandle {
+    name: Arc<[u8]>,
+    table: Weak<AbstractNameTable>,
+}
 
 impl AbstractHandle {
-    fn new(name: Arc<[u8]>) -> Self {
-        Self(KeyableArc::from(name))
-    }
-
     pub(crate) fn name(&self) -> Arc<[u8]> {
-        self.0.clone().into()
+        self.name.clone()
     }
 }
 
 impl Drop for AbstractHandle {
     fn drop(&mut self) {
-        HANDLE_TABLE.remove(self.name());
+        if let Some(table) = self.table.upgrade() {
+            table.remove(self.name());
+        }
     }
 }
 
-static HANDLE_TABLE: HandleTable = HandleTable::new();
-
-struct HandleTable {
+/// Abstract UNIX socket addresses within one network namespace.
+pub(in crate::net) struct AbstractNameTable {
     handles: RwLock<BTreeMap<Arc<[u8]>, Weak<AbstractHandle>>>,
 }
 
-impl HandleTable {
-    const fn new() -> Self {
+impl AbstractNameTable {
+    pub(in crate::net) const fn new() -> Self {
         Self {
             handles: RwLock::new(BTreeMap::new()),
         }
     }
 
-    fn create(&self, name: Arc<[u8]>) -> Option<Arc<AbstractHandle>> {
+    pub(in crate::net::socket::unix) fn create(
+        self: &Arc<Self>,
+        name: Arc<[u8]>,
+    ) -> Result<Arc<AbstractHandle>> {
+        self.try_create(name)
+            .ok_or_else(|| errno!(EADDRINUSE, "the abstract name is already in use"))
+    }
+
+    fn try_create(self: &Arc<Self>, name: Arc<[u8]>) -> Option<Arc<AbstractHandle>> {
         let mut handles = self.handles.write();
 
         let mut entry = handles.entry(name.clone());
@@ -50,7 +56,10 @@ impl HandleTable {
             }
         }
 
-        let new_handle = Arc::new(AbstractHandle::new(name));
+        let new_handle = Arc::new(AbstractHandle {
+            name,
+            table: Arc::downgrade(self),
+        });
         let weak_handle = Arc::downgrade(&new_handle);
 
         match entry {
@@ -72,7 +81,7 @@ impl HandleTable {
             return;
         };
 
-        // Due to race conditions between `AbstractHandle::drop` and `HandleTable::create`, the
+        // Due to race conditions between `AbstractHandle::drop` and `AbstractNameTable::create`, the
         // entry may be occupied by another handle.
         //
         // Therefore, before removing the entry, we must check again if the entry should be removed.
@@ -81,13 +90,18 @@ impl HandleTable {
         }
     }
 
-    fn lookup(&self, name: &[u8]) -> Option<Arc<AbstractHandle>> {
+    pub(in crate::net::socket::unix) fn lookup(&self, name: &[u8]) -> Result<Arc<AbstractHandle>> {
         let handles = self.handles.read();
 
-        handles.get(name).and_then(Weak::upgrade)
+        handles
+            .get(name)
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| errno!(ECONNREFUSED, "the abstract name does not exist"))
     }
 
-    fn alloc_ephemeral(&self) -> Option<Arc<AbstractHandle>> {
+    pub(in crate::net::socket::unix) fn alloc_ephemeral(
+        self: &Arc<Self>,
+    ) -> Result<Arc<AbstractHandle>> {
         // See "Autobind feature" in the man pages:
         // <https://man7.org/linux/man-pages/man7/unix.7.html>.
         //
@@ -98,25 +112,7 @@ impl HandleTable {
         (0..(1 << 20))
             .map(|num| format!("{:05x}", num))
             .map(|name| Arc::from(name.as_bytes()))
-            .filter_map(|name| self.create(name))
-            .next()
+            .find_map(|name| self.try_create(name))
+            .ok_or_else(|| errno!(ENOSPC, "no ephemeral abstract name is available"))
     }
-}
-
-pub(crate) fn create_abstract_name(name: Arc<[u8]>) -> Result<Arc<AbstractHandle>> {
-    HANDLE_TABLE
-        .create(name)
-        .ok_or_else(|| errno!(EADDRINUSE, "the abstract name is already in use"))
-}
-
-pub(crate) fn alloc_ephemeral_abstract_name() -> Result<Arc<AbstractHandle>> {
-    HANDLE_TABLE
-        .alloc_ephemeral()
-        .ok_or_else(|| errno!(ENOSPC, "no ephemeral abstract name is available"))
-}
-
-pub(crate) fn lookup_abstract_name(name: &[u8]) -> Result<Arc<AbstractHandle>> {
-    HANDLE_TABLE
-        .lookup(name)
-        .ok_or_else(|| errno!(ECONNREFUSED, "the abstract name does not exist"))
 }

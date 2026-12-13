@@ -11,7 +11,7 @@ use crate::{
     },
     prelude::*,
     process::{
-        Pid, pid_table,
+        Pid,
         posix_thread::{AsPosixThread, PosixThread, alien_access::AlienAccessMode},
     },
     syscall::SyscallReturn,
@@ -42,8 +42,12 @@ pub(super) fn sys_kcmp(
     );
 
     let (task1, task2) = {
-        let table = pid_table::pid_table_mut();
-        let lookup = |tid| table.get_thread(tid).ok_or_else(|| errno!(ESRCH));
+        let namespace = ctx.process.pid_ns();
+        let lookup = |tid| {
+            namespace
+                .thread_of_vtid(tid)
+                .ok_or_else(|| Error::new(Errno::ESRCH))
+        };
         (lookup(pid1)?, lookup(pid2)?)
     };
     let thread1 = task1.as_posix_thread().unwrap();

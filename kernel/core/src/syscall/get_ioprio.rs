@@ -25,14 +25,16 @@ impl IoPrioWho {
             Self::IOPRIO_WHO_PROCESS => {
                 // In Linux, IOPRIO_WHO_PROCESS identifies a single thread by its TID
                 let target_tid = if who == 0 {
-                    ctx.posix_thread.tid()
+                    ctx.posix_thread.local_tid(&ctx.process)
                 } else {
                     who
                 };
 
-                let thread = crate::process::pid_table::pid_table_mut()
-                    .get_thread(target_tid)
-                    .ok_or_else(|| errno!(ESRCH))?;
+                let thread = ctx
+                    .process
+                    .pid_ns()
+                    .thread_of_vtid(target_tid)
+                    .ok_or_else(|| Error::new(Errno::ESRCH))?;
                 Ok(Self::Thread(thread))
             }
             Self::IOPRIO_WHO_PGRP => {

@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub(crate) struct BoundNetlink<Message: 'static> {
+    pub(in netlink) net_ns: Arc<crate::net::net_ns::NetNamespace>,
     pub(in netlink) handle: BoundHandle<Message>,
     pub(in netlink) remote_addr: NetlinkSocketAddr,
     pub(in netlink) receive_queue: Arc<Mutex<MessageQueue<Message>>>,
@@ -18,10 +19,12 @@ pub(crate) struct BoundNetlink<Message: 'static> {
 
 impl<Message: 'static> BoundNetlink<Message> {
     pub(super) fn new(
+        net_ns: Arc<crate::net::net_ns::NetNamespace>,
         handle: BoundHandle<Message>,
         message_queue: Arc<Mutex<MessageQueue<Message>>>,
     ) -> Self {
         Self {
+            net_ns,
             handle,
             remote_addr: NetlinkSocketAddr::new_unspecified(),
             receive_queue: message_queue,

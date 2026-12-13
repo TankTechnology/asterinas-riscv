@@ -32,7 +32,7 @@ pub(super) fn sys_set_priority(
         prio_target, new_nice
     );
 
-    let threads = get_threads(prio_target)?;
+    let threads = get_threads(prio_target, ctx)?;
     let mut error = None;
     for thread in &threads {
         if let Err(err) = set_priority_one(new_nice, thread, ctx) {

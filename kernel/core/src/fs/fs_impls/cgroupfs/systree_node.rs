@@ -668,10 +668,13 @@ inherit_sys_branch_node!(CgroupSystem, fields, {
                 writeln!(printer, "{}", SubCtrlSet::all())?;
             }
             "cgroup.procs" => {
-                let pid_table = pid_table::pid_table_mut();
-                for process in pid_table.iter_processes() {
-                    if process.cgroup().is_none() {
-                        writeln!(printer, "{}", process.pid())?;
+                let observer = current!();
+                let processes: Vec<_> = pid_table::pid_table_mut().iter_processes().collect();
+                for process in processes {
+                    if process.cgroup().is_none()
+                        && let Some(pid) = process.pid_in(observer.pid_ns())
+                    {
+                        writeln!(printer, "{}", pid)?;
                     }
                 }
             }
@@ -782,8 +785,11 @@ inherit_sys_branch_node!(CgroupNode, fields, {
                 .ok_or(Error::IsDead)?,
             "cgroup.procs" => self
                 .with_inner(|processes| {
-                    for pid in processes.keys() {
-                        writeln!(printer, "{}", pid)?;
+                    let observer = current!();
+                    for process in processes.values().filter_map(Weak::upgrade) {
+                        if let Some(pid) = process.pid_in(observer.pid_ns()) {
+                            writeln!(printer, "{}", pid)?;
+                        }
                     }
 
                     Ok::<usize, Error>(printer.bytes_written())
@@ -956,8 +962,9 @@ where
     let process = if pid == 0 {
         current!()
     } else {
-        pid_table::pid_table_mut()
-            .get_process(pid)
+        current!()
+            .pid_ns()
+            .process_of_vpid(pid)
             .ok_or(Error::InvalidOperation)?
     };
 

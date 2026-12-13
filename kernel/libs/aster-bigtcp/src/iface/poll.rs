@@ -630,6 +630,14 @@ impl<E: Ext> PollContext<'_, E> {
                     }
                 }
 
+                // Local UDP delivery bypasses both device accounting paths.
+                // Broadcast packets already went through the transmit path.
+                if !is_broadcast {
+                    let bytes = ip_repr.buffer_len();
+                    this.common.stats_ref().record_tx(bytes);
+                    this.common.stats_ref().record_rx(bytes);
+                }
+
                 // A local receiver may be transmitting on a different interface.
                 // Do not nest its lock inside the transmitting socket lock.
                 deferred = Some((ip_repr.clone(), *udp_repr, udp_payload.to_vec()));

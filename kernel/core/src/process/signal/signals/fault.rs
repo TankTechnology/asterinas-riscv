@@ -24,6 +24,10 @@ impl Signal for FaultSignal {
         self.num
     }
 
+    fn forces_namespace_init(&self) -> bool {
+        true
+    }
+
     fn to_info(&self) -> siginfo_t {
         let mut info = siginfo_t::new(self.num, self.code);
         info.set_si_addr(self.addr.unwrap_or_default() as Vaddr);

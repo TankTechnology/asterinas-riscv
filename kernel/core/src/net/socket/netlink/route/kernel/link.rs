@@ -7,7 +7,7 @@ use aster_bigtcp::{iface::InterfaceFlags, wire::EthernetAddress};
 use super::util::{self, ResponseMode};
 use crate::{
     net::{
-        iface::{DEFAULT_TX_QUEUE_LEN, Iface, iter_all_ifaces},
+        iface::{DEFAULT_TX_QUEUE_LEN, Iface},
         socket::netlink::{
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
             route::message::{CIfinfoMsg, LinkAttr, LinkAttrClass, LinkSegment, RtnlSegment},
@@ -21,6 +21,7 @@ use crate::{
 const UNSPECIFIED_LINK_ADDR: EthernetAddress = EthernetAddress([0; 6]);
 
 pub(super) fn do_get_link(
+    net_ns: &crate::net::net_ns::NetNamespace,
     request_segment: &LinkSegment,
     strict_check: bool,
 ) -> Result<Vec<RtnlSegment>> {
@@ -28,7 +29,9 @@ pub(super) fn do_get_link(
 
     let filter_by = FilterBy::from_request(request_segment)?;
 
-    let mut response_segments: Vec<RtnlSegment> = iter_all_ifaces()
+    let mut response_segments: Vec<RtnlSegment> = net_ns
+        .ifaces()
+        .iter()
         // Filter to include only requested links.
         .filter(|iface| match &filter_by {
             FilterBy::Index(index) => *index == iface.index(),
@@ -61,8 +64,11 @@ pub(super) fn do_get_link(
 ///
 /// `RTM_NEWLINK` and `RTM_SETLINK` only differ in that the latter cannot
 /// create interfaces, which is unsupported anyway.
-pub(super) fn do_set_link(request_segment: &LinkSegment) -> Result<Vec<RtnlSegment>> {
-    do_new_link(request_segment)
+pub(super) fn do_set_link(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request_segment: &LinkSegment,
+) -> Result<Vec<RtnlSegment>> {
+    do_new_link(net_ns, request_segment)
 }
 
 /// Handles an `RTM_NEWLINK` request that changes interface flags.
@@ -70,13 +76,18 @@ pub(super) fn do_set_link(request_segment: &LinkSegment) -> Result<Vec<RtnlSegme
 /// Only flag changes via `ifi_flags`/`ifi_change` are supported; this is what
 /// `ip link set <dev> up|down` uses. Creating, deleting, or reconfiguring an
 /// interface is not supported.
-pub(super) fn do_new_link(request_segment: &LinkSegment) -> Result<Vec<RtnlSegment>> {
+pub(super) fn do_new_link(
+    net_ns: &crate::net::net_ns::NetNamespace,
+    request_segment: &LinkSegment,
+) -> Result<Vec<RtnlSegment>> {
     let body = request_segment.body();
     if body.index == 0 {
         return Err(errno!(ENODEV, "the interface index is not specified"));
     }
 
-    let iface = iter_all_ifaces()
+    let iface = net_ns
+        .ifaces()
+        .iter()
         .find(|iface| iface.index() == body.index)
         .ok_or_else(|| errno!(ENODEV, "no link found"))?;
 

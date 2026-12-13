@@ -4,7 +4,7 @@ use super::SyscallReturn;
 use crate::prelude::*;
 
 pub(super) fn sys_setsid(ctx: &Context) -> Result<SyscallReturn> {
-    let sid = ctx.process.to_new_session()?;
+    ctx.process.to_new_session()?;
 
-    Ok(SyscallReturn::Return(sid as _))
+    Ok(SyscallReturn::Return(ctx.process.local_pid() as _))
 }

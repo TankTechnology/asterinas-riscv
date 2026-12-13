@@ -6,7 +6,7 @@ use super::sem_set::SemaphoreSet;
 use crate::{
     ipc::{IpcId, IpcNamespace},
     prelude::*,
-    process::Pid,
+    process::SavedPid,
 };
 
 /// Only attached tasks and their synchronous semops hold strong references.
@@ -87,7 +87,7 @@ impl SemUndo {
         self.list.lock().get_or_insert_with(UndoList::new).clone()
     }
 
-    pub(crate) fn detach(&self, pid: Pid) {
+    pub(crate) fn detach(&self, pid: SavedPid) {
         let list = self.list.lock().take();
         let Some(mut list) = list.and_then(Arc::into_inner) else {
             return;
@@ -95,7 +95,7 @@ impl SemUndo {
         // Release all list locks before acquiring the namespace and set locks.
         for target in core::mem::take(list.targets.get_mut()).into_values() {
             if let Some(ns) = target.namespace.upgrade() {
-                ns.apply_sem_undo(target.semid, &target.identity, list.id, pid);
+                ns.apply_sem_undo(target.semid, &target.identity, list.id, pid.clone());
             }
         }
     }

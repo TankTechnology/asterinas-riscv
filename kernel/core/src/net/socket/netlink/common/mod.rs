@@ -45,6 +45,7 @@ mod bound;
 mod unbound;
 
 pub(crate) struct NetlinkSocket<P: SupportedNetlinkProtocol> {
+    net_ns: Arc<crate::net::net_ns::NetNamespace>,
     inner: RwMutex<Inner<UnboundNetlink<P>, BoundNetlink<P::Message>>>,
     options: RwLock<OptionSet>,
     socket_type: SockType,
@@ -76,8 +77,10 @@ where
     pub(crate) fn new(is_nonblocking: bool, socket_type: SockType) -> Arc<Self> {
         debug_assert!(socket_type == SockType::SOCK_RAW || socket_type == SockType::SOCK_DGRAM);
 
-        let unbound = UnboundNetlink::new();
+        let net_ns = crate::net::net_ns::current_net_ns();
+        let unbound = UnboundNetlink::new(net_ns.clone());
         Arc::new(Self {
+            net_ns,
             inner: RwMutex::new(Inner::Unbound(unbound)),
             options: RwLock::new(OptionSet::new()),
             socket_type,
@@ -130,6 +133,9 @@ impl<P: SupportedNetlinkProtocol> Socket for NetlinkSocket<P>
 where
     BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
 {
+    fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
+        &self.net_ns
+    }
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
 

@@ -396,10 +396,14 @@ impl SocketTimeouts {
 }
 
 pub(in crate::net::socket) fn check_current_privileged() -> Result<()> {
+    check_net_admin(UserNamespace::get_init_singleton())
+}
+
+pub(in crate::net::socket) fn check_net_admin(owner: &UserNamespace) -> Result<()> {
     let current = current_thread!();
     let posix_thread = current.as_posix_thread().unwrap();
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        UserNamespace::get_init_singleton().as_ref(),
+        owner,
         posix_thread,
         CapSet::NET_ADMIN,
     ))

@@ -35,7 +35,16 @@ fn do_sys_kill(filter: ProcessFilter, sig_num: Option<SigNum>, ctx: &Context) ->
         ProcessFilter::WithPid(pid) => {
             kill(pid, signal.map(|s| Box::new(s) as Box<dyn Signal>), ctx)?
         }
-        ProcessFilter::WithPgid(pgid) => kill_group(pgid, signal, ctx)?,
+        ProcessFilter::WithPgid(pgid) => {
+            // Resolve groups by their stored identity, even after the leader exits.
+            let group = ctx
+                .process
+                .pid_ns()
+                .group_of_vpgid(pgid)
+                .ok_or_else(|| Error::new(Errno::ESRCH))?;
+            crate::process::kill_group_members(&group, signal, ctx)?;
+        }
+        ProcessFilter::CallerGroup(pgid) => kill_group(pgid, signal, ctx)?,
         ProcessFilter::WithPidfd(_) => unreachable!(),
     }
     Ok(())

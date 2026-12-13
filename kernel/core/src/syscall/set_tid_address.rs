@@ -10,6 +10,6 @@ pub(super) fn sys_set_tid_address(tidptr: Vaddr, ctx: &Context) -> Result<Syscal
     // operation will be performed at `tidptr`.
     ctx.thread_local.clear_child_tid().set(tidptr);
 
-    let tid = ctx.posix_thread.tid();
+    let tid = ctx.posix_thread.local_tid(&ctx.process);
     Ok(SyscallReturn::Return(tid as _))
 }

@@ -38,12 +38,16 @@ impl Init {
         }
     }
 
-    pub(super) fn bind(&mut self, addr_to_bind: UnixSocketAddr) -> Result<()> {
+    pub(super) fn bind(
+        &mut self,
+        net_ns: &crate::net::net_ns::NetNamespace,
+        addr_to_bind: UnixSocketAddr,
+    ) -> Result<()> {
         if self.addr.is_some() {
             return addr_to_bind.bind_unnamed();
         }
 
-        let bound_addr = addr_to_bind.bind()?;
+        let bound_addr = addr_to_bind.bind(net_ns)?;
         self.addr = Some(bound_addr);
 
         Ok(())

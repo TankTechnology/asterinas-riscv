@@ -2,8 +2,10 @@
 
 //! File-level abstractions and management.
 
+mod async_owner;
 mod file_attr;
 mod file_common;
+pub(crate) use async_owner::FileOwnerKind;
 mod file_handle;
 pub(crate) mod file_table;
 pub(crate) mod flock;

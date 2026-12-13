@@ -31,6 +31,7 @@ use crate::{
 pub(crate) struct PosixThreadBuilder {
     // The essential part
     tid: Tid,
+    local_tids: Box<[Tid]>,
     thread_name: ThreadName,
     user_ctx: Box<UserContext>,
     process: Weak<Process>,
@@ -64,6 +65,7 @@ impl PosixThreadBuilder {
     ) -> Self {
         Self {
             tid,
+            local_tids: Box::default(),
             thread_name,
             user_ctx,
             process: Weak::new(),
@@ -84,6 +86,11 @@ impl PosixThreadBuilder {
             personality: 0,
             default_timer_slack_ns: 50_000, // 50 usec default slack
         }
+    }
+
+    pub(crate) fn local_tids(mut self, local_tids: Box<[Tid]>) -> Self {
+        self.local_tids = local_tids;
+        self
     }
 
     pub(crate) fn inherit_scheduling(mut self, parent: &SchedAttr) -> Self {
@@ -177,6 +184,7 @@ impl PosixThreadBuilder {
     pub(crate) fn build(self) -> Arc<Task> {
         let Self {
             tid,
+            local_tids,
             user_ctx,
             process,
             credentials,
@@ -217,6 +225,7 @@ impl PosixThreadBuilder {
                     process,
                     task: weak_task.clone(),
                     tid: AtomicU32::new(tid),
+                    local_tids,
                     name: Mutex::new(thread_name),
                     credentials,
                     seccomp_filter: Mutex::new(None),

@@ -5,6 +5,7 @@ mod cred;
 mod ctrl_msg;
 mod datagram;
 mod ns;
+pub(in crate::net) use ns::AbstractNameTable;
 mod stream;
 
 pub(crate) use addr::UnixSocketAddr;

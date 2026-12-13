@@ -226,7 +226,10 @@ fn handle_one_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                 do_exit_group(TermStatus::Killed(SIGSEGV), ctx, user_ctx);
             }
         }
-        SigAction::Dfl { .. } if ctx.process.is_init_process() => {
+        SigAction::Dfl { .. }
+            if ctx.process.is_init_process()
+                || (ctx.process.local_pid() == 1 && !signal.forces_namespace_init()) =>
+        {
             // From Linux man pages "kill(2)":
             // "The only signals that can be sent to process ID 1, the init process, are those for
             // which init has explicitly installed signal handlers."

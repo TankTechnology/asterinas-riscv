@@ -134,9 +134,9 @@ impl VmMapping {
         self.shm_attachment = attachment;
     }
 
-    pub(super) fn set_shm_owner(&mut self, pid: crate::process::Pid) {
+    pub(super) fn set_shm_owner(&mut self, pid: &crate::process::SavedPid) {
         if let Some(attachment) = &mut self.shm_attachment {
-            attachment.set_owner(pid);
+            attachment.set_owner(pid.clone());
         }
     }
 
