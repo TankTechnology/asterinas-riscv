@@ -92,6 +92,7 @@
     "tools.riscv.tests.test_megrez_sdhci_gate",
     "tools.riscv.tests.test_megrez_xmodem",
     "tools.riscv.tests.test_nixos_riscv_preflight",
+    "tools.riscv.tests.test_observe_snapshot",
     "tools.riscv.tests.test_perf_aggregate",
     "tools.riscv.tests.test_perf_baseline_audit",
     "tools.riscv.tests.test_perf_collect",
@@ -120,7 +121,7 @@
     "tools.riscv.tests.test_wiring",
     "tools.riscv.tests.test_xhci_input_gate"
   ],
-  "modules": 118,
+  "modules": 119,
   "schema_version": 1,
   "skip_reasons": [
     "RISC-V cross compiler is only required in the development container",
@@ -2102,6 +2103,13 @@
     "tools.riscv.tests.test_nixos_riscv_preflight.RiscvNixosPreflightTests.test_qemu_machine_cpu_memory_and_smp_match_sv39_contract",
     "tools.riscv.tests.test_nixos_riscv_preflight.RiscvNixosPreflightTests.test_qemu_uses_interactive_graphics_input_user_network_and_serial",
     "tools.riscv.tests.test_nixos_riscv_preflight.RiscvNixosPreflightTests.test_qemu_uses_uboot_dtb_and_ordered_virtio_block_devices",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_blocked_task_paths_must_be_task_status",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_output_file_is_json",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_parse_sections_keeps_each_body",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_parsed_fields",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_script_has_one_marker_per_section",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_ssh_uses_known_hosts_and_rejects_options",
+    "tools.riscv.tests.test_observe_snapshot.ObserveSnapshotTest.test_summary_is_stable",
     "tools.riscv.tests.test_perf_aggregate.AggregateResultsTests.test_rejects_non_finite_values",
     "tools.riscv.tests.test_perf_aggregate.AggregateResultsTests.test_reports_statistics_and_a_ratio",
     "tools.riscv.tests.test_perf_aggregate.AggregateResultsTests.test_requires_repeated_samples",
@@ -2565,5 +2573,5 @@
     "tools.riscv.tests.test_xhci_input_gate.XhciHostGateTests.test_registered_uboot_commands_preserve_expected_output",
     "tools.riscv.tests.test_xhci_input_gate.XhciHostGateTests.test_run_gate_orders_ready_keys_cleanup_and_atomic_evidence"
   ],
-  "tests": 2434
+  "tests": 2441
 }
