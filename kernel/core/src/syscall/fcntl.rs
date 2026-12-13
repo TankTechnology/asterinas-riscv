@@ -29,6 +29,7 @@ pub(super) fn sys_fcntl(
     match fcntl_cmd {
         FcntlCmd::F_DUPFD => handle_dupfd(fd, arg, FdFlags::empty(), ctx),
         FcntlCmd::F_DUPFD_CLOEXEC => handle_dupfd(fd, arg, FdFlags::CLOEXEC, ctx),
+        FcntlCmd::F_DUPFD_QUERY => handle_dupfd_query(fd, arg as RawFileDesc, ctx),
         FcntlCmd::F_GETFD => handle_getfd(fd, ctx),
         FcntlCmd::F_SETFD => handle_setfd(fd, arg, ctx),
         FcntlCmd::F_GETFL => handle_getfl(fd, ctx),
@@ -89,6 +90,16 @@ fn handle_dupfd(fd: FileDesc, arg: u64, flags: FdFlags, ctx: &Context) -> Result
         }
     };
     Ok(SyscallReturn::Return(new_fd.into()))
+}
+
+fn handle_dupfd_query(fd: FileDesc, other_fd: RawFileDesc, ctx: &Context) -> Result<SyscallReturn> {
+    let mut table = ctx.thread_local.borrow_file_table_mut();
+    table.read_with(|table| {
+        let file = table.get_file(fd)?;
+        let other = table.get_file(FileDesc::try_from(other_fd)?)?;
+        let same = Arc::ptr_eq(file, other);
+        Ok(SyscallReturn::Return(isize::from(same)))
+    })
 }
 
 fn handle_getfd(fd: FileDesc, ctx: &Context) -> Result<SyscallReturn> {
@@ -328,6 +339,7 @@ enum FcntlCmd {
     F_GETSIG = 11,
     F_SETOWN_EX = 15,
     F_GETOWN_EX = 16,
+    F_DUPFD_QUERY = 1027,
     F_DUPFD_CLOEXEC = 1030,
     F_SETPIPE_SZ = 1031,
     F_GETPIPE_SZ = 1032,

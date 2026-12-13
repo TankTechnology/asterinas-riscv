@@ -58,9 +58,15 @@ fn send_mmsg_hdrs(
     for i in 0..count {
         let addr = CUserMmsgHdr::entry_addr(mmsghdrs_addr, i)?;
         let header = user_space.read_val::<CUserMsgHdr>(addr)?;
-        let sent_bytes = send_one_message(socket, &header, &user_space, flags)?;
+        let (sent_bytes, has_remaining_bytes) =
+            send_one_message::<true>(socket, &header, &user_space, flags)?;
         CUserMmsgHdr::write_len(&user_space, addr, sent_bytes)?;
+
         *sent_msgs += 1;
+        // Preserve stream order when the socket accepts only part of this entry.
+        if has_remaining_bytes {
+            break;
+        }
     }
 
     Ok(())

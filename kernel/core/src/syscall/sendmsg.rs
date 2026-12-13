@@ -10,7 +10,7 @@ use crate::{
         util::{MessageHeader, SendFlags},
     },
     prelude::*,
-    util::net::CUserMsgHdr,
+    util::{MultiRead, net::CUserMsgHdr},
 };
 
 pub(super) fn sys_sendmsg(
@@ -37,17 +37,17 @@ pub(super) fn sys_sendmsg(
         sockfd, c_user_msghdr, flags
     );
 
-    let total_bytes = send_one_message(socket, &c_user_msghdr, &user_space, flags)?;
+    let (total_bytes, _) = send_one_message::<false>(socket, &c_user_msghdr, &user_space, flags)?;
 
     Ok(SyscallReturn::Return(total_bytes as _))
 }
 
-pub(super) fn send_one_message(
+pub(super) fn send_one_message<const BATCH: bool>(
     socket: &dyn Socket,
     c_user_msghdr: &CUserMsgHdr,
     user_space: &CurrentUserSpace,
     flags: SendFlags,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let raw_addr = c_user_msghdr.read_raw_socket_addr_from_user()?;
     let mut io_vec_reader = c_user_msghdr.copy_reader_array_from_user(user_space)?;
     let control_messages = c_user_msghdr.read_control_messages_from_user(user_space)?;
@@ -57,5 +57,7 @@ pub(super) fn send_one_message(
     };
     let message_header = MessageHeader::new(addr, control_messages);
 
-    socket.sendmsg(&mut io_vec_reader, message_header, flags)
+    let requested = if BATCH { io_vec_reader.sum_lens() } else { 0 };
+    let sent = socket.sendmsg(&mut io_vec_reader, message_header, flags)?;
+    Ok((sent, sent < requested))
 }

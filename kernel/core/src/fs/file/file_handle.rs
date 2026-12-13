@@ -289,8 +289,11 @@ impl dyn FileLike {
     }
 
     pub(crate) fn as_socket_or_err(&self) -> Result<&dyn Socket> {
-        self.as_socket()
-            .ok_or_else(|| errno!(ENOTSOCK, "the file is not a socket"))
+        if let Some(socket) = self.as_socket() {
+            return Ok(socket);
+        }
+        self.check_not_path_only()?;
+        Err(errno!(ENOTSOCK, "the file is not a socket"))
     }
 
     pub(crate) fn as_inode_handle_or_err(&self) -> Result<&InodeHandle> {

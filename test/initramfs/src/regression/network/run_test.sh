@@ -45,6 +45,8 @@ sleep 0.2
 ./unix_stream_err
 
 ./sock_diag
+./tcp_user_buffer_prefault
+./udp_user_buffer_prefault
 ./netlink_padding
 ./netlink_route
 ./netlink_sockoption
