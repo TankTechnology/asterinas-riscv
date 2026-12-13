@@ -55,6 +55,8 @@ COMMANDS: dict[str, tuple[str, str]] = {
     # host tests and kernel tests
     "test": ("module", "tools.riscv.host_test_runner"),
     "selftest": ("module", "tools.riscv.selftests.runner"),
+    "snapshot": ("module", "tools.riscv.observe.snapshot"),
+    "bpftool-lite": ("module", "tools.riscv.bpf.bpftool_lite"),
     "dsh": ("module", "tools.riscv.deepseek.runner"),
     "apps": ("module", "tools.riscv.apps.runner"),
     "ktest": ("script", "ktest/kernel_ktest.sh"),
