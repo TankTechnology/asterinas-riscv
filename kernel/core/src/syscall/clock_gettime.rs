@@ -125,7 +125,7 @@ impl CpuClockTarget {
 }
 
 pub(super) fn flush_cpu_time(ctx: &Context) {
-    ctx.thread_local
+    ctx.posix_thread
         .cpu_time
         .flush(&ostd::irq::disable_local(), ctx.posix_thread);
 }

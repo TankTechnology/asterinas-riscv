@@ -238,6 +238,7 @@ impl PosixThreadBuilder {
                     selected_stop: Mutex::new(Default::default()),
                     group_stop_participant: Mutex::new(Default::default()),
                     signalled_waker: SpinLock::new(None),
+                    cpu_time: Default::default(),
                     prof_clock,
                     usage: Default::default(),
                     perf_counters: crate::perf::TaskCounters::new(),

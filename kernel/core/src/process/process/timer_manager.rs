@@ -64,13 +64,9 @@ fn update_cpu_time() {
     };
 
     let timer_manager = process.timer_manager();
-    if let Some(task) = ostd::task::Task::current()
-        && let Some(local) = crate::process::posix_thread::AsThreadLocal::as_thread_local(&task)
-    {
-        local
-            .cpu_time
-            .flush(&ostd::irq::disable_local(), posix_thread);
-    }
+    posix_thread
+        .cpu_time
+        .flush(&ostd::irq::disable_local(), posix_thread);
 
     // Cgroup statistics still count periodic samples. Both user and kernel
     // intervals may have accumulated since the last tick.

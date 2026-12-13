@@ -35,7 +35,7 @@ fn pre_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
     };
 
     if let Some(thread) = task.as_posix_thread() {
-        thread_local.cpu_time.flush(irq_guard, thread);
+        thread.cpu_time.flush(irq_guard, thread);
     }
     thread_local.supp_user_context().before_schedule(irq_guard);
 }
@@ -49,7 +49,9 @@ fn post_schedule_handler(irq_guard: &DisabledLocalIrqGuard) {
 
     let task = Task::current().unwrap();
     if let Some(thread_local) = task.as_thread_local() {
-        thread_local.cpu_time.resume(irq_guard);
+        if let Some(thread) = task.as_posix_thread() {
+            thread.cpu_time.resume(irq_guard);
+        }
         let vmar = thread_local.vmar().borrow();
         if let Some(vmar) = vmar.as_ref() {
             vmar.vm_space().activate(irq_guard)

@@ -37,6 +37,7 @@ use crate::{
 pub(crate) mod alien_access;
 mod builder;
 mod cpu_sync;
+mod cpu_time;
 mod exit;
 pub(crate) mod futex;
 mod io_context;
@@ -175,6 +176,7 @@ pub struct PosixThread {
     signalled_waker: SpinLock<Option<(Arc<Waker>, PauseReason)>>,
 
     // Time
+    pub(crate) cpu_time: cpu_time::CpuTime,
     /// A profiling clock measures the user CPU time and kernel CPU time in the thread.
     prof_clock: Arc<ProfClock>,
     perf_counters: crate::perf::TaskCounters,
