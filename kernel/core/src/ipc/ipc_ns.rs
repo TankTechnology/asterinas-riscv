@@ -324,10 +324,6 @@ impl IpcNamespace {
             .insert_auto(|_| SemaphoreSet::new(IPC_PRIVATE, num_sems, mode, &credentials))
     }
 
-    pub(crate) fn owner(&self) -> &Arc<UserNamespace> {
-        &self.owner
-    }
-
     pub(crate) fn shared_memory(&self) -> &Arc<ShmRegistry> {
         &self.shm_registry
     }

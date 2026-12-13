@@ -436,6 +436,26 @@ static void restore_id(void)
 	CHECK(close(fresh) == 0 && close(fd) == 0);
 }
 
+static void restore_permissions(void)
+{
+	const char *path = "/proc/sys/kernel/shm_next_id";
+	int fd = open(path, O_RDWR);
+	CHECK(fd >= 0);
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (!child) {
+		CHECK(setgroups(0, NULL) == 0 && setgid(1001) == 0 &&
+		      setuid(1001) == 0);
+		ERROR(open(path, O_WRONLY), EACCES);
+		ERROR(pwrite(fd, "123", 3, 0), EPERM);
+		_exit(0);
+	}
+	reap(child);
+	char buf[8];
+	CHECK(pread(fd, buf, sizeof(buf), 0) == 3 && !memcmp(buf, "-1\n", 3));
+	CHECK(close(fd) == 0);
+}
+
 static int racing_id;
 static void *same_segment_worker(void *argument)
 {
@@ -559,6 +579,7 @@ int main(int argc, char **argv)
 				  locked_quota,
 				  namespace_limits,
 				  restore_id,
+				  restore_permissions,
 				  remove_attach_race,
 				  shared_futex };
 	const char *names[] = { "basic",
@@ -579,6 +600,7 @@ int main(int argc, char **argv)
 				"locked_quota",
 				"namespace_limits",
 				"restore_id",
+				"restore_permissions",
 				"remove_attach_race",
 				"shared_futex" };
 	int passed = 0;
