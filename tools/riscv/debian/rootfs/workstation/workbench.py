@@ -77,9 +77,10 @@ def index() -> None:
             store_progress(directory, progress)
         if (number + 1) % 256 == 0:
             report_progress(directory, f"已处理 {number + 1}/{SAMPLE_SIZE} 份文件")
+    # The UI can read the final log as soon as it sees the completion flag.
+    report_progress(directory, f"索引完成，共 {progress['terms']} 个词")
     progress["finished"] = True
     store_progress(directory, progress)
-    report_progress(directory, f"索引完成，共 {progress['terms']} 个词")
 
 
 class Workbench:

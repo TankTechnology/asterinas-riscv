@@ -82,8 +82,10 @@
       element('pid').textContent = data.pid || '—'
       element('start').disabled = busy || running
       element('stop').disabled = busy || !running
-      if (running || lastState !== data.state) await updateLogs()
-      lastState = data.state
+      // A short job may start and finish between two polls of the user unit.
+      const state = progress?.finished && !running ? 'finished' : data.state
+      if (running || lastState !== state) await updateLogs()
+      lastState = state
     } catch (error) {
       element('state').textContent = '连接异常'
       element('message').textContent = error.message
@@ -101,6 +103,8 @@
     try {
       const reply = await fetch(`/${action}`, { method: 'POST', headers })
       if (!reply.ok) throw new Error((await reply.json()).error)
+      // Invalidate the previous run even if both runs finish in one poll.
+      lastState = ''
       await updateLogs()
     } catch (error) {
       element('message').textContent = error.message
