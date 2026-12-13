@@ -45,6 +45,7 @@ const DEFAULT_CLOCK_MODE: VdsoClockMode = VdsoClockMode::Tsc;
 static VDSO: Once<Arc<Vdso>> = Once::new();
 
 #[derive(Clone, Copy, Debug)]
+#[repr(i32)]
 enum VdsoClockMode {
     None = 0,
     Tsc = 1,
@@ -427,7 +428,10 @@ fn time_namespace_page(
     // The separate raw-clock slot remains zero, so the vDSO delegates it
     // to the system call just as it does on the host.
     let vmo = VmoOptions::new(PAGE_SIZE).alloc()?;
-    vmo.write_val(VDSO_VMO_LAYOUT.data_offset, &data)?;
+    vmo.write(
+        VDSO_VMO_LAYOUT.data_offset,
+        &mut VmReader::from(data.as_bytes()).to_fallible(),
+    )?;
     Ok(ns.vvar.call_once(|| vmo).clone())
 }
 

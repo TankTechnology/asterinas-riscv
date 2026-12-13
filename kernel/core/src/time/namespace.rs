@@ -8,7 +8,7 @@ use core::time::Duration;
 use spin::Once;
 
 use super::{
-    Clock, TimerManager,
+    TimerManager,
     clocks::{BootTimeClock, MonotonicClock},
 };
 use crate::{
