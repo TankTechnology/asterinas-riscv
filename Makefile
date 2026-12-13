@@ -618,6 +618,16 @@ test_riscv_debian_rootfs_unit:
 		tools.riscv.tests.test_debian_m7_baidu -v
 
 DEBIAN_BROWSER_WEB_NETWORK_MODE ?= direct
+DEBIAN_BROWSER_WEB_BASE_ROOTFS ?= $(CURDIR)/target/debian-riscv/browser-web/rootfs
+DEBIAN_BROWSER_WEB_DEV_ROOTFS ?= $(CURDIR)/target/dev-overlays/browser-web/rootfs
+DEBIAN_BROWSER_WEB_DEV_OVERLAY_SPEC ?= $(CURDIR)/tools/riscv/debian/rootfs/browser_web_dev_overlay.json
+
+.PHONY: build_riscv_debian_browser_web_dev_overlay
+build_riscv_debian_browser_web_dev_overlay:
+	@tools/riscv/rt image-dev-overlay materialize \
+		--base-dir "$(DEBIAN_BROWSER_WEB_BASE_ROOTFS)" \
+		--spec "$(DEBIAN_BROWSER_WEB_DEV_OVERLAY_SPEC)" \
+		--output-dir "$(DEBIAN_BROWSER_WEB_DEV_ROOTFS)"
 
 .PHONY: check_riscv_debian_artifacts
 check_riscv_debian_artifacts:
