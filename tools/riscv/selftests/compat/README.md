@@ -2,14 +2,16 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 70 regression programs and ten standalone probes in
+The default target builds 78 regression programs and ten standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
 do not count towards LTP results.
 
-The RV64 programs came from the regression tree at 583a7e228. Five also
-run in the regular regression tree and share that source. The others
+The RV64 programs came from the regression trees at 583a7e228 and
+c2f864760. Five programs share their sources with the regular regression
+tree. The two cross-hart tests have separate executable names for instruction
+cache coherence and page access. The others
 preserve historical behavior checks, including known failures. In particular
 `rseq` and `quotactl` expect ENOSYS on Asterinas. The route namespace test
 uses Linux netlink headers directly to avoid a target libnl dependency.
@@ -21,8 +23,11 @@ writable /tmp and a private ext2 disk mounted at /var/tmp with /ext2 pointing
 there. Configure eth0 as 10.0.2.15/24 with gateway 10.0.2.2 on an isolated
 user network. Copy the selected binaries to /samples and run as guest root
 from /var/tmp. For example, run `timeout -k 1 15 /samples/route_get`.
-Pass a new private scratch path to `fsync_smoke`. Record the exit status
-per case. Treat 77 as skipped, timeouts and signals as failures. Record
+Pass a new private scratch path to `fsync_smoke`. For `capacity` and
+`tmpfs_capacity_compat`, pass a fresh tmpfs mount with size=64k as the
+only argument and provide a separate tmpfs on `/dev/shm`. Record the exit status
+per case. Treat 77 or an explicit architecture skip as skipped, even if the program
+exits successfully. Count timeouts and fatal signals as failures. Record
 the kernel digest and keep the console log. Use a fresh guest for each
 group of network, signal and IPC diagnostics. Some tests change namespace,
 process, or mount state. Do not run these groups on the host or board.
