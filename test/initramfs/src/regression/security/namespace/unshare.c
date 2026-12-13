@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <sched.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <fcntl.h>
 
@@ -42,6 +43,7 @@ FN_TEST(single_thread_flags)
 	TEST_ERRNO(unshare(CLONE_VM), EINVAL);
 	TEST_ERRNO(unshare(CLONE_SIGHAND), EINVAL);
 	TEST_ERRNO(unshare(CLONE_THREAD), EINVAL);
+	TEST_ERRNO(unshare(CLONE_NEWUSER), EINVAL);
 
 	TEST_SUCC(pthread_join(thread_id, NULL));
 
@@ -127,5 +129,40 @@ FN_TEST(unshare_fs)
 
 	TEST_RES(getcwd(cwd_buf2, CWD_BUF_SIZE),
 		 strcmp(cwd_buf1, cwd_buf2) == 0);
+}
+END_TEST()
+
+// A failed namespace request must leave both forms of sharing intact.
+static int fail_unshare(void *arg)
+{
+	int fd = *(int *)arg;
+
+	if (geteuid() == 0 && setuid(65534) < 0)
+		return 1;
+	if (unshare(CLONE_NEWUTS | CLONE_FS | CLONE_FILES) != -1 ||
+	    errno != EPERM)
+		return 2;
+	return chdir("/proc") < 0 || close(fd) < 0;
+}
+
+FN_TEST(failed_unshare_preserves_shared_state)
+{
+	static unsigned char stack[65536] __attribute__((aligned(16)));
+	char cwd[CWD_BUF_SIZE];
+	int status = 0;
+	int saved_dir = CHECK(open(".", O_RDONLY | O_DIRECTORY));
+	int fd = CHECK(open("/dev/null", O_RDONLY));
+
+	CHECK(chdir("/"));
+	pid_t child = CHECK(clone(fail_unshare, stack + sizeof(stack),
+				  CLONE_FS | CLONE_FILES | SIGCHLD, &fd));
+	TEST_RES(waitpid(child, &status, 0),
+		 _ret == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	TEST_ERRNO(fcntl(fd, F_GETFD), EBADF);
+	TEST_RES(getcwd(cwd, sizeof(cwd)), _ret && strcmp(cwd, "/proc") == 0);
+	if (fcntl(fd, F_GETFD) >= 0)
+		CHECK(close(fd));
+	CHECK(fchdir(saved_dir));
+	CHECK(close(saved_dir));
 }
 END_TEST()

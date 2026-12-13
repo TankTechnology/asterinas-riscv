@@ -34,14 +34,18 @@
  * `ns_names` lists the names as they appear in readlink(2) output.
  *   - For most namespaces these are identical to `ns_files`.
  *   - For "pid_for_children" and "time_for_children", readlink(2) shows
- *     "pid" and "time" respectively (not applicable to the entries below,
- *     but noted here for future reference).
+ *     "pid" and "time" respectively.
  * `clone_flags` lists the corresponding CLONE_NEW* flag for each entry.
  */
-static const char *ns_files[] = { "cgroup", "ipc", "mnt", "user", "uts" };
-static const char *ns_names[] = { "cgroup", "ipc", "mnt", "user", "uts" };
+static const char *ns_files[] = {
+	"cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "user", "uts",
+};
+static const char *ns_names[] = {
+	"cgroup", "ipc", "mnt", "net", "pid", "pid", "user", "uts",
+};
 static const int clone_flags[] = {
-	CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS,
+	CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWNET,
+	CLONE_NEWPID, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS,
 };
 static const size_t ns_count = sizeof(ns_files) / sizeof(ns_files[0]);
 
@@ -54,6 +58,15 @@ struct linux_dirent64 {
 	unsigned char d_type;
 	char d_name[];
 };
+
+/* These tests run in the initial PID namespace of the booted guest. */
+FN_TEST(initial_pid_namespace_inode)
+{
+	struct stat st;
+	TEST_RES(stat(NS_DIR "/pid", &st),
+		 _ret == 0 && st.st_ino == 0xeffffffcUL);
+}
+END_TEST()
 
 /* -------------------------------------------------------------------------- */
 
@@ -212,9 +225,9 @@ FN_TEST(ioctl)
 		/*
 		 * NS_GET_PARENT: returns the parent namespace fd.
 		 * Non-hierarchical namespaces return EINVAL;
-		 * the initial user namespace returns EPERM.
+		 * the initial user and PID namespaces return EPERM.
 		 */
-		if (!is_user_ns) {
+		if (!is_user_ns && clone_flags[i] != CLONE_NEWPID) {
 			TEST_ERRNO(ioctl(nsfd, NS_GET_PARENT), EINVAL);
 		} else {
 			TEST_ERRNO(ioctl(nsfd, NS_GET_PARENT), EPERM);
@@ -282,6 +295,33 @@ FN_TEST(setns)
 	int status;
 	TEST_RES(waitpid(pid, &status, 0),
 		 _ret == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+END_TEST()
+
+/* setns installs only the PID namespace for future children. */
+FN_TEST(setns_pidfd)
+{
+	int pidfd = TEST_SUCC(syscall(SYS_pidfd_open, getpid(), 0));
+	int pidns = TEST_SUCC(open(NS_DIR "/pid", O_RDONLY));
+	struct stat before, after;
+	TEST_SUCC(fstat(pidns, &before));
+	TEST_ERRNO(setns(pidns, CLONE_NEWNET), EINVAL);
+	TEST_SUCC(setns(pidfd, CLONE_NEWPID));
+	TEST_SUCC(stat(NS_DIR "/pid_for_children", &after));
+	TEST_RES(after.st_ino, _ret == before.st_ino);
+	TEST_SUCC(stat(NS_DIR "/pid", &after));
+	TEST_RES(after.st_ino, _ret == before.st_ino);
+
+	pid_t child = TEST_SUCC(fork());
+	if (child == 0) {
+		CHECK(stat(NS_DIR "/pid", &after));
+		_exit(after.st_dev == before.st_dev && after.st_ino == before.st_ino ? 0 : 1);
+	}
+	int st;
+	TEST_RES(waitpid(child, &st, 0),
+			_ret == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	TEST_SUCC(close(pidns));
+	TEST_SUCC(close(pidfd));
 }
 END_TEST()
 

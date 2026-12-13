@@ -5,7 +5,10 @@ use core::ops::Range;
 use ostd::{mm::VmSpace, sync::RwMutexReadGuard, task::disable_preempt};
 
 use super::{VmMapping, Vmar, VmarInner};
-use crate::{fs::file::Permission, prelude::*, process::Uid};
+use crate::{
+    fs::file::Permission, prelude::*, process::credentials::capabilities::CapSet,
+    security::lsm::hooks as lsm_hooks,
+};
 
 impl Vmar {
     /// Finds all the mapped regions that intersect with the specified range.
@@ -53,7 +56,7 @@ impl VmarQueryGuard<'_> {
     ///
     /// The query range must be page-aligned and match the output slice exactly.
     /// Returns the mapped prefix length in pages without faulting in any pages.
-    pub(crate) fn fill_page_residency(&self, residency: &mut [u8], fsuid: Uid) -> Result<usize> {
+    pub(crate) fn fill_page_residency(&self, residency: &mut [u8], ctx: &Context) -> Result<usize> {
         debug_assert!(self.range.start.is_multiple_of(PAGE_SIZE));
         debug_assert!(self.range.end.is_multiple_of(PAGE_SIZE));
         debug_assert_eq!(self.range.len() / PAGE_SIZE, residency.len());
@@ -67,7 +70,7 @@ impl VmarQueryGuard<'_> {
             }
 
             let mapping_end = mapping.map_end().min(self.range.end);
-            let can_reveal_page_cache = can_reveal_page_cache(mapping, fsuid);
+            let can_reveal_page_cache = can_reveal_page_cache(mapping, ctx);
             while next_page_addr < mapping_end {
                 let is_present = self.vmar_is_page_present(next_page_addr)?;
                 let is_resident = is_present
@@ -93,13 +96,30 @@ impl VmarQueryGuard<'_> {
     }
 }
 
-fn can_reveal_page_cache(mapping: &VmMapping, fsuid: Uid) -> bool {
+fn can_reveal_page_cache(mapping: &VmMapping, ctx: &Context) -> bool {
     let Some(inode) = mapping.inode() else {
         return true;
     };
 
-    inode.metadata().is_ok_and(|metadata| metadata.uid == fsuid)
-        || inode.check_permission(Permission::MAY_WRITE).is_ok()
+    // CAP_FOWNER only covers files whose owner is mapped into the caller's
+    // user namespace. The file's group need not have a mapping.
+    inode.metadata().is_ok_and(|metadata| {
+        if metadata.uid == ctx.posix_thread.credentials().fsuid() {
+            return true;
+        }
+        let user_ns = ctx.thread_local.borrow_user_ns();
+        let mapped = user_ns
+            .lock_uid_map()
+            .map_down(metadata.uid.into())
+            .is_some();
+        mapped
+            && lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                &user_ns,
+                ctx.posix_thread,
+                CapSet::FOWNER,
+            ))
+            .is_ok()
+    }) || inode.check_permission(Permission::MAY_WRITE).is_ok()
 }
 
 fn backing_page_is_resident(mapping: &VmMapping, page_addr: Vaddr) -> bool {

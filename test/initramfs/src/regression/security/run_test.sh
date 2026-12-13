@@ -26,3 +26,5 @@ set -e
 ./namespace/setns
 ./namespace/time_ns
 ./namespace/unshare
+./namespace/user_ns_ids
+./namespace/ns_access

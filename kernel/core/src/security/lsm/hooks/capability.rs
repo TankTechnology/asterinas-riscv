@@ -3,7 +3,7 @@
 use super::super::modules;
 use crate::{
     prelude::*,
-    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},
+    process::{Uid, UserNamespace, credentials::capabilities::CapSet, posix_thread::PosixThread},
 };
 
 /// Runs capability hooks in module order.
@@ -41,11 +41,32 @@ pub(crate) fn check_global_capability(thread: &PosixThread, cap: CapSet) -> Resu
     ))
 }
 
+/// Credentials relevant to a capability check. An open file can retain these
+/// without retaining the opener's thread or mutable credentials.
+#[derive(Clone)]
+pub(crate) struct CapabilitySubject {
+    pub(in crate::security::lsm) user_ns: Arc<UserNamespace>,
+    pub(in crate::security::lsm) euid: Uid,
+    pub(in crate::security::lsm) effective: CapSet,
+}
+
+impl CapabilitySubject {
+    pub(crate) fn capture(thread: &PosixThread) -> Self {
+        let credentials = thread.credentials();
+        Self {
+            user_ns: thread.process().user_ns().lock().clone(),
+            euid: credentials.euid(),
+            effective: credentials.effective_capset(),
+        }
+    }
+}
+
 /// The inputs for checking whether a thread has a capability.
 pub struct CapableContext<'a> {
     target_user_ns: &'a UserNamespace,
     posix_thread: &'a PosixThread,
     required_cap: CapSet,
+    opener: Option<&'a CapabilitySubject>,
 }
 
 impl<'a> CapableContext<'a> {
@@ -59,7 +80,21 @@ impl<'a> CapableContext<'a> {
             target_user_ns,
             posix_thread,
             required_cap,
+            opener: None,
         }
+    }
+
+    /// Use the opener's credentials while attributing the operation to the
+    /// calling thread for tracing.
+    pub(crate) fn with_opener(mut self, opener: &'a CapabilitySubject) -> Self {
+        self.opener = Some(opener);
+        self
+    }
+
+    pub(in crate::security::lsm) fn subject(&self) -> CapabilitySubject {
+        self.opener
+            .cloned()
+            .unwrap_or_else(|| CapabilitySubject::capture(self.posix_thread))
     }
 
     /// Returns the user namespace against which the capability is checked.
@@ -67,7 +102,7 @@ impl<'a> CapableContext<'a> {
         self.target_user_ns
     }
 
-    /// Returns the thread whose credentials are checked.
+    /// Returns the thread performing the operation.
     pub(crate) const fn posix_thread(&self) -> &PosixThread {
         self.posix_thread
     }

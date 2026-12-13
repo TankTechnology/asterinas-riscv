@@ -4,14 +4,19 @@ use aster_util::printer::VmPrinter;
 
 use super::TidDirOps;
 use crate::{
+    events::IoEvents,
     fs::{
-        file::mkmod,
-        procfs::template::{ProcFile, ProcFileOps},
+        file::{AccessMode, PerOpenFileOps, StatusFlags, mkmod},
+        procfs::template::{ProcFile, ProcFileOpsByHandle},
         pseudofs::NsCommonOps,
-        vfs::inode::Inode,
+        vfs::inode::{FileOps, Inode},
     },
     prelude::*,
-    process::{credentials::capabilities::CapSet, posix_thread::AsPosixThread},
+    process::{
+        credentials::capabilities::CapSet,
+        posix_thread::AsPosixThread,
+        signal::{PollHandle, Pollable},
+    },
     security::lsm::hooks as lsm_hooks,
     syscall::ClockId,
     thread::Thread,
@@ -25,9 +30,37 @@ impl TimeNsOffsetsFileOps {
     pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r,u+w))
     }
+}
 
+impl ProcFileOpsByHandle for TimeNsOffsetsFileOps {
+    fn owner_thread(&self) -> Option<Arc<Thread>> {
+        self.0.thread()
+    }
+
+    fn open(
+        &self,
+        _access_mode: AccessMode,
+        _status_flags: StatusFlags,
+    ) -> Result<Box<dyn PerOpenFileOps>> {
+        let opener =
+            lsm_hooks::CapabilitySubject::capture(current_thread!().as_posix_thread().unwrap());
+        Ok(Box::new(TimeNsOffsetsHandle {
+            task: self.0.clone(),
+            opener,
+        }))
+    }
+}
+
+struct TimeNsOffsetsHandle {
+    task: TidDirOps,
+    opener: lsm_hooks::CapabilitySubject,
+}
+
+impl TimeNsOffsetsHandle {
+    // The target may unshare after open. Resolve the current namespace on
+    // each operation and check the opener against that namespace's owner.
     fn target(&self) -> Result<Arc<TimeNamespace>> {
-        let thread = self.0.thread().ok_or_else(|| errno!(ESRCH))?;
+        let thread = self.task.thread().ok_or_else(|| errno!(ESRCH))?;
         let proxy = thread.as_posix_thread().unwrap().ns_proxy().lock();
         Ok(proxy
             .as_ref()
@@ -37,12 +70,29 @@ impl TimeNsOffsetsFileOps {
     }
 }
 
-impl ProcFileOps for TimeNsOffsetsFileOps {
-    fn owner_thread(&self) -> Option<Arc<Thread>> {
-        self.0.thread()
+impl Pollable for TimeNsOffsetsHandle {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl PerOpenFileOps for TimeNsOffsetsHandle {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
     }
 
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+    fn is_offset_aware(&self) -> bool {
+        true
+    }
+}
+
+impl FileOps for TimeNsOffsetsHandle {
+    fn read_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
         let offsets = self.target()?.offsets();
         let mut printer = VmPrinter::new_skip(writer, offset);
         for (name, clock) in [
@@ -55,17 +105,25 @@ impl ProcFileOps for TimeNsOffsetsFileOps {
         Ok(printer.bytes_written())
     }
 
-    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+    fn write_at(
+        &self,
+        offset: usize,
+        reader: &mut VmReader,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
         let len = reader.remain();
         if offset != 0 || len == 0 || len >= PAGE_SIZE {
             return Err(errno!(EINVAL));
         }
         let target = self.target()?;
-        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-            target.owner_user_ns().unwrap(),
-            current_thread!().as_posix_thread().unwrap(),
-            CapSet::SYS_TIME,
-        ))?;
+        lsm_hooks::on_capable(
+            lsm_hooks::CapableContext::new(
+                target.owner_user_ns().unwrap(),
+                current_thread!().as_posix_thread().unwrap(),
+                CapSet::SYS_TIME,
+            )
+            .with_opener(&self.opener),
+        )?;
         let mut bytes = vec![0; len];
         reader
             .read_fallible(&mut VmWriter::from(bytes.as_mut_slice()))

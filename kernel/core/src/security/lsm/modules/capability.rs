@@ -40,16 +40,13 @@ impl LsmCapabilityHook for CapabilityLsm {
         // goes upwards from the target.
         //
         // Reference: <https://elixir.bootlin.com/linux/v6.18/source/kernel/capability.c#L384>.
-        let credentials = context.posix_thread().credentials();
-        let thread_user_ns = context.posix_thread().process().user_ns().lock().clone();
+        let subject = context.subject();
+        let thread_user_ns = &subject.user_ns;
 
         let mut target_ns = context.target_user_ns();
         loop {
             if core::ptr::eq(thread_user_ns.as_ref(), target_ns) {
-                if credentials
-                    .effective_capset()
-                    .contains(context.required_cap())
-                {
+                if subject.effective.contains(context.required_cap()) {
                     return Ok(());
                 }
                 break;
@@ -61,7 +58,7 @@ impl LsmCapabilityHook for CapabilityLsm {
             if core::ptr::eq(thread_user_ns.as_ref(), parent_ns.as_ref())
                 && target_ns
                     .owner_uid()
-                    .is_ok_and(|owner| owner == credentials.euid())
+                    .is_ok_and(|owner| owner == subject.euid)
             {
                 return Ok(());
             }

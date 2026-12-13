@@ -35,7 +35,6 @@ pub(super) fn sys_mincore(
         return Ok(SyscallReturn::Return(0));
     }
 
-    let fsuid = ctx.posix_thread.credentials().fsuid();
     let vmar = user_space.vmar();
     let mut residency = vec![0_u8; min(page_count, MAX_RESIDENCY_BYTES_PER_CHUNK)];
     let mut processed_pages = 0;
@@ -46,7 +45,7 @@ pub(super) fn sys_mincore(
         let chunk_end = chunk_start + chunk_pages * PAGE_SIZE;
         let mapped = {
             let query_guard = vmar.query(chunk_start..chunk_end);
-            query_guard.fill_page_residency(&mut residency[..chunk_pages], fsuid)?
+            query_guard.fill_page_residency(&mut residency[..chunk_pages], ctx)?
         };
 
         let mut reader = VmReader::from(&residency[..mapped]);
