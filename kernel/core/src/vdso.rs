@@ -34,8 +34,7 @@ use crate::{
     vm::page_cache::{Vmo, VmoMapMode, VmoOptions},
 };
 
-const CLOCK_TAI: usize = 11;
-const VDSO_BASES: usize = CLOCK_TAI + 1;
+const VDSO_BASES: usize = ClockId::CLOCK_TAI as usize + 1;
 const DEFAULT_CLOCK_MODE: VdsoClockMode = VdsoClockMode::Tsc;
 
 static VDSO: Once<Arc<Vdso>> = Once::new();
@@ -102,7 +101,8 @@ struct VdsoData {
     arch_data: ArchVdsoData,
 }
 
-const HIGH_RES_CLOCK_IDS: [ClockId; 4] = [
+const HIGH_RES_CLOCK_IDS: [ClockId; 5] = [
+    ClockId::CLOCK_TAI,
     ClockId::CLOCK_REALTIME,
     ClockId::CLOCK_MONOTONIC,
     ClockId::CLOCK_MONOTONIC_RAW,
@@ -160,12 +160,15 @@ impl VdsoData {
 
     fn update_high_res_instant(&mut self, instant: Instant, instant_cycles: u64) {
         self.last_cycles = instant_cycles;
+        let realtime = Self::realtime_duration(instant);
         for clock_id in HIGH_RES_CLOCK_IDS {
-            let (secs, nanos) = if clock_id == ClockId::CLOCK_REALTIME {
-                let base = Self::realtime_duration(instant);
-                (base.as_secs(), base.subsec_nanos() as u64)
-            } else {
-                (instant.secs(), instant.nanos() as u64)
+            let (secs, nanos) = match clock_id {
+                ClockId::CLOCK_REALTIME => (realtime.as_secs(), realtime.subsec_nanos() as u64),
+                ClockId::CLOCK_TAI => (
+                    realtime.as_secs() + u64::from(crate::time::clocks::tai_offset_seconds()),
+                    realtime.subsec_nanos() as u64,
+                ),
+                _ => (instant.secs(), instant.nanos() as u64),
             };
 
             self.update_clock_instant(clock_id as usize, secs, nanos << (self.shift as u64));

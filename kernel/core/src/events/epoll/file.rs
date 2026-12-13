@@ -20,7 +20,7 @@ use crate::{
     prelude::*,
     process::{
         posix_thread::ThreadLocal,
-        signal::{PollHandle, Pollable},
+        signal::{PollHandle, Pollable, Poller},
     },
     util::ioctl::RawIoctl,
 };
@@ -208,20 +208,15 @@ impl EpollFile {
     ) -> Result<Vec<EpollEvent>> {
         let mut ep_events = Vec::new();
 
-        self.wait_events_with_poller(
-            IoEvents::IN,
-            timeout,
-            crate::process::signal::Poller::new_monotonic,
-            || {
-                self.pop_multi_ready(max_events, &mut ep_events);
+        Poller::wait_events(self, IoEvents::IN, timeout, Poller::new_monotonic, || {
+            self.pop_multi_ready(max_events, &mut ep_events);
 
-                if ep_events.is_empty() {
-                    return Err(errno!(EAGAIN, "there are no available events"));
-                }
+            if ep_events.is_empty() {
+                return Err(errno!(EAGAIN, "there are no available events"));
+            }
 
-                Ok(())
-            },
-        )?;
+            Ok(())
+        })?;
 
         Ok(ep_events)
     }

@@ -9,10 +9,13 @@ use crate::{
     prelude::*,
     process::{
         posix_thread::{AsPosixThread, PosixThread},
-        signal::signals::fault::FaultSignal,
+        signal::{
+            constants::{BUS_ADRERR, SIGBUS},
+            signals::fault::FaultSignal,
+        },
     },
     thread::kernel_thread::AsKernelThread,
-    vm::vmar::{PageFaultInfo, Vmar},
+    vm::vmar::{PageFaultError, PageFaultInfo, Vmar},
 };
 
 pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception: CpuException) {
@@ -21,8 +24,14 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
     if let Ok(page_fault_info) = PageFaultInfo::try_from(&exception) {
         let user_space = ctx.user_space();
         let vmar = user_space.vmar();
-        if handle_page_fault_from_vmar(vmar, &page_fault_info, Some(ctx.posix_thread)).is_ok() {
-            return;
+        match handle_page_fault_from_vmar(vmar, &page_fault_info, Some(ctx.posix_thread)) {
+            Ok(()) => return,
+            Err(PageFaultError::OutsideObject(address)) => {
+                let signal = FaultSignal::new(SIGBUS, BUS_ADRERR, Some(address as u64));
+                ctx.posix_thread.enqueue_signal(Box::new(signal));
+                return;
+            }
+            Err(PageFaultError::Access(_)) => {}
         }
     }
 
@@ -36,8 +45,8 @@ fn handle_page_fault_from_vmar(
     vmar: &Vmar,
     page_fault_info: &PageFaultInfo,
     thread: Option<&PosixThread>,
-) -> Result<(), ()> {
-    let major = vmar.resolve_page_fault(page_fault_info).map_err(|e| {
+) -> Result<(), PageFaultError> {
+    let major = vmar.resolve_page_fault(page_fault_info).inspect_err(|e| {
         debug!(
             "page fault handler failed: info: {:#x?}, err: {:?}",
             page_fault_info, e
@@ -89,11 +98,12 @@ pub(super) fn page_fault_handler(info: &CpuException) -> Result<(), ()> {
 
         let user_space = CurrentUserSpace::new(thread_local);
         handle_page_fault_from_vmar(user_space.vmar(), &page_fault_info, task.as_posix_thread())
+            .map_err(|_| ())
     } else {
         let vmar = task
             .as_kernel_thread()
             .and_then(|kernel_thread| kernel_thread.vmar())
             .ok_or(())?;
-        handle_page_fault_from_vmar(vmar, &page_fault_info, None)
+        handle_page_fault_from_vmar(vmar, &page_fault_info, None).map_err(|_| ())
     }
 }

@@ -26,7 +26,7 @@ use crate::{
     },
     time::{
         Timer, clockid_t,
-        clocks::{BootTimeClock, MonotonicClock, RealTimeClock},
+        clocks::{BootTimeClock, MonotonicClock, RealTimeClock, TaiClock},
         timer::{TimerFn, TimerGuard},
         timer_t,
     },
@@ -176,6 +176,7 @@ pub(crate) fn create_timer_for_clock<F: TimerFn>(
         ClockId::CLOCK_REALTIME => RealTimeClock::timer_manager().create_timer(func),
         ClockId::CLOCK_MONOTONIC => MonotonicClock::timer_manager().create_timer(func),
         ClockId::CLOCK_BOOTTIME => BootTimeClock::timer_manager().create_timer(func),
+        ClockId::CLOCK_TAI => TaiClock::timer_manager().create_timer(func),
         _ => return Err(errno!(EINVAL, "invalid clock ID")),
     };
     Ok(timer)

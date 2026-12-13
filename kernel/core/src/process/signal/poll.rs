@@ -388,20 +388,21 @@ pub trait Pollable {
         Self: Sized,
         F: FnMut() -> Result<R>,
     {
-        self.wait_events_with_poller(mask, timeout, Poller::new, try_op)
+        Poller::wait_events(self, mask, timeout, Poller::new, try_op)
     }
+}
 
-    /// As above, with the timeout clock chosen by the caller.
+impl Poller {
+    /// Waits using the timeout clock chosen by the caller.
     #[track_caller]
-    fn wait_events_with_poller<F, R>(
-        &self,
+    pub(crate) fn wait_events<F, R>(
+        source: &impl Pollable,
         mask: IoEvents,
         timeout: Option<&Duration>,
         new_poller: fn(Option<&Duration>) -> Poller,
         mut try_op: F,
     ) -> Result<R>
     where
-        Self: Sized,
         F: FnMut() -> Result<R>,
     {
         // Fast path: Return immediately if the operation gives a result.
@@ -417,7 +418,7 @@ pub trait Pollable {
 
         // Create the poller and register to wait for the events.
         let mut poller = new_poller(timeout);
-        if self.poll(mask, Some(poller.as_handle_mut())).is_empty() {
+        if source.poll(mask, Some(poller.as_handle_mut())).is_empty() {
             poller.wait()?;
         }
 

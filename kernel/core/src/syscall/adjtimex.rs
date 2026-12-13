@@ -8,9 +8,15 @@ use super::{SyscallReturn, clock_gettime::ClockId};
 use crate::{
     prelude::*,
     process::credentials::capabilities::CapSet,
-    time::{clockid_t, clocks::RealTimeClock, timeval_t},
+    time::{
+        clockid_t,
+        clocks::{RealTimeClock, set_tai_offset_seconds, tai_offset_seconds},
+        timeval_t,
+    },
 };
 
+const ADJ_TAI: u32 = 0x0080;
+const MAX_TAI_OFFSET: i64 = 100_000;
 const ADJ_OFFSET: u32 = 0x0001;
 const ADJ_SETOFFSET: u32 = 0x0100;
 const ADJ_NANO: u32 = 0x2000;
@@ -77,6 +83,10 @@ fn adjust_timex(user_timex_ptr: Vaddr, ctx: &Context) -> Result<SyscallReturn> {
         return Err(errno!(EPERM, "adjtimex requires CAP_SYS_TIME"));
     }
 
+    if timex.modes & ADJ_TAI != 0 && (0..=MAX_TAI_OFFSET).contains(&timex.constant) {
+        set_tai_offset_seconds(timex.constant as u32);
+    }
+
     let offset_nanos = if timex.modes & ADJ_SETOFFSET != 0 {
         let sec = timex.time.sec as i128;
         let fraction = timex.time.usec as i128;
@@ -118,6 +128,7 @@ fn fill_current_time(timex: &mut timex_t) {
         sec: elapsed.as_secs() as _,
         usec: elapsed.subsec_micros() as _,
     };
+    timex.tai = tai_offset_seconds() as i32;
     timex.status = STA_PLL;
     timex.tick = 10_000;
     timex.precision = 1;

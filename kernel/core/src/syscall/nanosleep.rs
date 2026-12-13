@@ -9,7 +9,7 @@ use crate::{
     prelude::*,
     time::{
         TIMER_ABSTIME, TimerManager, clockid_t,
-        clocks::{BootTimeClock, MonotonicClock, RealTimeClock},
+        clocks::{BootTimeClock, MonotonicClock, RealTimeClock, TaiClock},
         timer::Timeout,
         timespec_t,
         wait::ManagedTimeout,
@@ -150,6 +150,7 @@ impl NanosleepRestart {
 fn sleep_timer_manager<'a>(clockid: clockid_t, ctx: &'a Context) -> Result<&'a Arc<TimerManager>> {
     Ok(match ClockId::try_from(clockid)? {
         ClockId::CLOCK_BOOTTIME => BootTimeClock::timer_manager(),
+        ClockId::CLOCK_TAI => TaiClock::timer_manager(),
         ClockId::CLOCK_MONOTONIC => MonotonicClock::timer_manager(),
         ClockId::CLOCK_REALTIME => RealTimeClock::timer_manager(),
         // FIXME: We should better not expose this prof timer manager.

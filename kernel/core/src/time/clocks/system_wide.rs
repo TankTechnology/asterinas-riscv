@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 use core::{
-    sync::atomic::{AtomicI64, Ordering},
+    sync::atomic::{AtomicI64, AtomicU32, Ordering},
     time::Duration,
 };
 
@@ -62,6 +62,47 @@ impl RealTimeClock {
             .get_on_cpu(preempt_guard.current_cpu())
             .get()
             .unwrap()
+    }
+}
+
+/// The TAI offset is supplied by userspace and starts at zero.
+static TAI_OFFSET_SECONDS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn tai_offset_seconds() -> u32 {
+    TAI_OFFSET_SECONDS.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_tai_offset_seconds(seconds: u32) {
+    if TAI_OFFSET_SECONDS.swap(seconds, Ordering::AcqRel) != seconds {
+        #[cfg(not(target_arch = "loongarch64"))]
+        crate::vdso::on_wall_clock_change();
+    }
+}
+
+/// International Atomic Time, derived from realtime and the configured TAI–UTC offset.
+pub(crate) struct TaiClock {
+    _private: (),
+}
+
+impl TaiClock {
+    pub(crate) fn get() -> &'static Arc<Self> {
+        CLOCK_TAI_INSTANCE.get().unwrap()
+    }
+
+    pub(crate) fn timer_manager() -> &'static Arc<TimerManager> {
+        let preempt_guard = disable_preempt();
+        CLOCK_TAI_MANAGER
+            .get_on_cpu(preempt_guard.current_cpu())
+            .get()
+            .unwrap()
+    }
+}
+
+impl Clock for TaiClock {
+    fn read_time(&self) -> Duration {
+        RealTimeClock::get()
+            .read_time()
+            .saturating_add(Duration::from_secs(tai_offset_seconds().into()))
     }
 }
 
@@ -276,6 +317,7 @@ macro_rules! define_timer_managers {
 
 define_system_clocks! {
     CLOCK_REALTIME          => RealTimeClock,
+    CLOCK_TAI               => TaiClock,
     CLOCK_REALTIME_COARSE   => RealTimeCoarseClock,
     CLOCK_MONOTONIC         => MonotonicClock,
     CLOCK_MONOTONIC_COARSE  => MonotonicCoarseClock,
@@ -283,7 +325,7 @@ define_system_clocks! {
     CLOCK_BOOTTIME          => BootTimeClock,
 }
 
-define_timer_managers![CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME,];
+define_timer_managers![CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI,];
 
 /// Initializes the system-wide clocks.
 fn init_system_wide_clocks() {

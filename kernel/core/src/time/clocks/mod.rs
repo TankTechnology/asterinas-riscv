@@ -5,7 +5,8 @@ pub(crate) use cpu_clock::ProfClock;
 pub(crate) use system_wide::init_for_ktest;
 pub(crate) use system_wide::{
     BootTimeClock, JIFFIES_TIMER_MANAGER, MonotonicClock, MonotonicCoarseClock, MonotonicRawClock,
-    RealTimeClock, RealTimeCoarseClock, apply_wall_clock_adjust,
+    RealTimeClock, RealTimeCoarseClock, TaiClock, apply_wall_clock_adjust, set_tai_offset_seconds,
+    tai_offset_seconds,
 };
 
 mod cpu_clock;

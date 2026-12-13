@@ -216,17 +216,17 @@ impl Credentials_ {
             return Ok(old_fsuid);
         };
 
-        if self.effective_capset().contains(CapSet::SETUID) {
-            self.set_fsuid_unchecked(fsuid);
-            return Ok(old_fsuid);
-        }
-
-        if fsuid != self.ruid() && fsuid != self.euid() && fsuid != self.suid() {
-            // The new filesystem UID is not one of the associated UIDs.
+        if !self.effective_capset().contains(CapSet::SETUID)
+            && fsuid != self.ruid()
+            && fsuid != self.euid()
+            && fsuid != self.suid()
+        {
             return Err(old_fsuid);
         }
-
-        self.set_fsuid_unchecked(fsuid);
+        self.fsuid.store(fsuid, Ordering::Relaxed);
+        if !self.securebits().no_setuid_fixup() {
+            self.adjust_fs_capabilities(old_fsuid.is_root(), fsuid.is_root());
+        }
 
         Ok(old_fsuid)
     }
@@ -306,7 +306,7 @@ impl Credentials_ {
             old_suid
         };
 
-        self.set_fsuid_unchecked(new_euid);
+        self.fsuid.store(new_euid, Ordering::Relaxed);
 
         // If the `SECBIT_NO_SETUID_FIXUP` bit is set, do not adjust capabilities.
         // Reference: The "SECBIT_NO_SETUID_FIXUP" section in
@@ -338,23 +338,24 @@ impl Credentials_ {
         }
     }
 
-    fn set_fsuid_unchecked(&self, fsuid: Uid) {
-        let old_fsuid = self.fsuid();
-        self.fsuid.store(fsuid, Ordering::Relaxed);
+    fn adjust_fs_capabilities(&self, was_root: bool, is_root: bool) {
+        // Linux applies this set on explicit filesystem UID transitions.
+        // See security/commoncap.c, cap_task_fix_setuid (LSM_SETID_FS).
+        const FS_CAPS: CapSet = CapSet::CHOWN
+            .union(CapSet::DAC_OVERRIDE)
+            .union(CapSet::DAC_READ_SEARCH)
+            .union(CapSet::FOWNER)
+            .union(CapSet::FSETID)
+            .union(CapSet::LINUX_IMMUTABLE)
+            .union(CapSet::MAC_OVERRIDE)
+            .union(CapSet::MKNOD);
 
-        if old_fsuid.is_root() && !fsuid.is_root() {
-            // Reference: The "Effect of user ID changes on capabilities" section in
-            // <https://man7.org/linux/man-pages/man7/capabilities.7.html>.
-            let cap_to_remove = CapSet::CHOWN
-                | CapSet::DAC_OVERRIDE
-                | CapSet::FOWNER
-                | CapSet::DAC_READ_SEARCH
-                | CapSet::FSETID
-                | CapSet::LINUX_IMMUTABLE
-                | CapSet::MAC_OVERRIDE
-                | CapSet::MKNOD;
-            let old_cap = self.effective_capset();
-            self.set_effective_capset(old_cap - cap_to_remove);
+        if was_root && !is_root {
+            self.set_effective_capset(self.effective_capset() - FS_CAPS);
+        } else if !was_root && is_root {
+            self.set_effective_capset(
+                self.effective_capset() | (self.permitted_capset() & FS_CAPS),
+            );
         }
     }
 

@@ -2,16 +2,34 @@
 
 #![short_vis_path::add(vmar)]
 
+use align_ext::AlignExt;
+
 use super::{Interval, RssDelta, Vmar};
 use crate::{prelude::*, vm::perms::VmPerms};
 
+#[derive(Debug)]
+pub(crate) enum PageFaultError {
+    Access(Error),
+    OutsideObject(Vaddr),
+}
+
 impl Vmar {
     pub(crate) fn handle_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {
-        self.resolve_page_fault(page_fault_info).map(|_| ())
+        self.resolve_page_fault(page_fault_info)
+            .map(|_| ())
+            .map_err(|e| match e {
+                PageFaultError::Access(error) => error,
+                PageFaultError::OutsideObject(_) => {
+                    errno!(EFAULT, "fault beyond the mapped object")
+                }
+            })
     }
 
     /// Resolves a fault and reports whether the demand page missed in the file cache.
-    pub(crate) fn resolve_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<bool> {
+    pub(crate) fn resolve_page_fault(
+        &self,
+        page_fault_info: &PageFaultInfo,
+    ) -> Result<bool, PageFaultError> {
         let inner = self.inner.read();
 
         let address = page_fault_info.address;
@@ -28,14 +46,29 @@ impl Vmar {
                         index < mapping.vmo().size() && !mapping.vmo().is_page_resident(index)
                     })
             });
-            vm_mapping.handle_page_fault(&self.vm_space, page_fault_info, &mut rss_delta)?;
+            if let Err(error) =
+                vm_mapping.handle_page_fault(&self.vm_space, page_fault_info, &mut rss_delta)
+            {
+                // Access checks take precedence. Check object bounds under the
+                // same VMAR guard, including when a file shrank during the fault.
+                if vm_mapping
+                    .check_perms_for_page_fault(page_fault_info)
+                    .is_ok()
+                    && let Some(mapping) = vm_mapping.vmo()
+                    && (address - vm_mapping.map_to_addr()).align_down(PAGE_SIZE)
+                        >= mapping.valid_size()
+                {
+                    return Err(PageFaultError::OutsideObject(address));
+                }
+                return Err(PageFaultError::Access(error));
+            }
             return Ok(major);
         }
 
-        Err(errno!(
+        Err(PageFaultError::Access(errno!(
             EACCES,
             "no VM mappings contain the page fault address"
-        ))
+        )))
     }
 }
 

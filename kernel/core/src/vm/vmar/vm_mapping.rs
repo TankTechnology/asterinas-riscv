@@ -506,7 +506,7 @@ impl VmMapping {
         Ok(())
     }
 
-    fn check_perms_for_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {
+    pub(super) fn check_perms_for_page_fault(&self, page_fault_info: &PageFaultInfo) -> Result<()> {
         debug!(
             "self.perms {:?}, page_fault_info.required_perms {:?}, self.range {:?}",
             self.perms,
@@ -1145,7 +1145,7 @@ impl MappedVmo {
     ///
     /// The **valid** size of a `MappedVmo` is the size of its accessible range
     /// that actually falls within the bounds of the underlying VMO.
-    fn valid_size(&self) -> usize {
+    pub(super) fn valid_size(&self) -> usize {
         let vmo_size = self.vmo.size();
         (self.offset..vmo_size).len()
     }
