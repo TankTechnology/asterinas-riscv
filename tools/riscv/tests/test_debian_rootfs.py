@@ -875,6 +875,7 @@ class DebianStage1Tests(unittest.TestCase):
         )
         self.assertEqual(
             bashrc.read_text(),
+            "set +m\n"
             "trap 'exit 0' TERM\n"
             "printf 'ASTERINAS_DEBUG_CONSOLE_READY uid=%s\\n' \"$(id -u)\"\n"
             "bind 'set enable-bracketed-paste off' 2>/dev/null\n"
@@ -6985,10 +6986,10 @@ class DebianDesktopM4GateTests(unittest.TestCase):
 
 
 class DebianRootfsDocumentationTests(unittest.TestCase):
-    def test_browser_network_plan_builds_the_generic_sv39_kernel(self) -> None:
+    def test_browser_network_guide_builds_the_generic_sv39_kernel(self) -> None:
         plan = (
             REPOSITORY_ROOT
-            / "docs/superpowers/plans/2026-08-27-debian-browser-ready-network.md"
+            / "tools/riscv/debian/rootfs/README.md"
         ).read_text(encoding="utf-8")
 
         self.assertIn(

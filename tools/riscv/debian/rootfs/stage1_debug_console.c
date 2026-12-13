@@ -59,6 +59,8 @@ static const char DESKTOP_READY_SERVICE[] =
     "RemainAfterExit=yes\n";
 
 static const char DEBUG_CONSOLE_BASHRC[] =
+    // Keep the isolated console shell in the foreground process group.
+    "set +m\n"
     // Interactive Bash otherwise ignores TERM. Let shutdown close the idle
     // console without SIGKILL; install this before advertising readiness.
     "trap 'exit 0' TERM\n"

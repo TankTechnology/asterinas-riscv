@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew Megrez's firmware DHCPv4 lease
+After=basic.target
+ConditionKernelCommandLine=megrez.dhcp_handoff=1
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/asterinas/dhcp-lease eth0
+
+[Install]
+WantedBy=multi-user.target asterinas-debug-console.target

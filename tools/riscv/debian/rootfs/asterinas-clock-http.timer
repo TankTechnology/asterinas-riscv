@@ -1,0 +1,18 @@
+[Unit]
+Description=Keep the clock corrected from HTTP while the portal blocks NTP
+# Same reason as the persist timer: this image never reaches timers.target, so
+# sysinit.target pulls the timer in and it must not inherit the implicit
+# After=sysinit.target that would order it behind its own parent.
+DefaultDependencies=no
+After=local-fs.target
+ConditionKernelCommandLine=megrez.clock_http=1
+
+[Timer]
+# Give the network a moment to settle. The service exits after each attempt.
+OnBootSec=5s
+OnUnitActiveSec=5min
+AccuracySec=1s
+Unit=asterinas-clock-http.service
+
+[Install]
+WantedBy=sysinit.target

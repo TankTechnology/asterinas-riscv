@@ -1,0 +1,16 @@
+[Unit]
+Description=Mount the Megrez data filesystem
+After=local-fs.target
+ConditionKernelCommandLine=asterinas.mmc_write_partition3
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutSec=20
+ExecCondition=/bin/sh -ec 'test "$(/usr/sbin/blkid -p -s UUID -o value /dev/mmcblk0p3)" = "@DATA_UUID@"'
+ExecStart=/bin/mount -t ext2 -o rw,nosuid,nodev /dev/mmcblk0p3 /data
+ExecStop=/bin/umount /data
+
+[Install]
+WantedBy=multi-user.target asterinas-debug-console.target

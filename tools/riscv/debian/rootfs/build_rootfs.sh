@@ -55,6 +55,8 @@ SUITE="$SUPPORTED_SUITE"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH-$DEFAULT_SOURCE_DATE_EPOCH}"
 WORK_DIR=""
 PROFILE="minimal-m1"
+MEGREZ_BOARD=0
+MEGREZ_DATA_UUID=""
 FIREFOX_JIT_PACKAGE_DIR=""
 ROOT_LABEL=""
 ROOT_UUID=""
@@ -155,6 +157,19 @@ parse_arguments() {
                 PROFILE="$2"
                 shift 2
                 ;;
+            --megrez)
+                ((MEGREZ_BOARD == 0)) || die "duplicate argument: $1"
+                MEGREZ_BOARD=1
+                shift
+                ;;
+            --megrez-data-uuid)
+                require_option_value "$1" "$#"
+                [[ -z "$MEGREZ_DATA_UUID" ]] || die "duplicate argument: $1"
+                [[ "$2" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] ||
+                    die "invalid Megrez data UUID"
+                MEGREZ_DATA_UUID="$2"
+                shift 2
+                ;;
             --firefox-jit-package-dir)
                 require_option_value "$1" "$#"
                 ((has_firefox_jit_package_dir == 0)) || die "duplicate argument: $1"
@@ -173,11 +188,16 @@ parse_arguments() {
         esac
     done
 
+    if ((MEGREZ_BOARD)); then
+        [[ "$PROFILE" == browser-web ]] || die "--megrez requires --profile browser-web"
+    elif [[ -n "$MEGREZ_DATA_UUID" ]]; then
+        die "--megrez-data-uuid requires --megrez"
+    fi
     configure_profile "$has_output_dir"
 
     if [[ -n "$print_mode" ]]; then
         ((has_output_dir == 0 && has_cache_dir == 0 && has_mirror == 0 &&
-            has_suite == 0 && has_firefox_jit_package_dir == 0)) ||
+            has_suite == 0 && has_firefox_jit_package_dir == 0 && MEGREZ_BOARD == 0)) ||
             die "$print_mode does not accept build options"
         if [[ "$print_mode" == "--print-tools" ]]; then
             printf '%s\n' "${REQUIRED_TOOLS[@]}"
@@ -1251,6 +1271,9 @@ EOF
     elif [[ "$PROFILE" == browser-web ]]; then
         configure_desktop "$stage" "m5" online
         configure_desktop_m5_network "$stage" m5 false lightweight
+        if ((MEGREZ_BOARD)); then
+            configure_megrez_services "$stage"
+        fi
     elif [[ "$PROFILE" == desktop-drm ]]; then
         configure_desktop "$stage" drm "offline" drm
     fi
@@ -1774,6 +1797,58 @@ install_online_desktop_shell() {
     ln -sf /usr/lib/openssh/sftp-server "$stage/usr/libexec/sftp-server"
 }
 
+# Install only in board images. Stage1 generates the debug-console target in /run.
+configure_megrez_services() {
+    local stage="$1" source_directory system unit target
+    source_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    system="$stage/etc/systemd/system"
+
+    install -D -m 0755 -- "$source_directory/asterinas_dhcp_lease.py" \
+        "$stage/usr/lib/asterinas/dhcp-lease"
+    install -D -m 0755 -- "$source_directory/asterinas_console_watchdog.sh" \
+        "$stage/usr/lib/asterinas/console-watchdog"
+    install -D -m 0755 -- "$source_directory/asterinas_clock_http.sh" \
+        "$stage/usr/lib/asterinas/asterinas-clock-http"
+    install -D -m 0644 -- "$source_directory/systemd-console-budget.conf" \
+        "$stage/etc/systemd/system.conf.d/10-console-budget.conf"
+    install -d -m 0755 -- "$stage/var/lib/asterinas" "$system"
+    for unit in asterinas-{dhcp-lease,console-watchdog}.service \
+        asterinas-clock-{http,persist}.{service,timer}; do
+        install -m 0644 -- "$source_directory/$unit" "$system/$unit"
+    done
+
+    # The desktop already runs device access and DNS setup without waiting for
+    # an HTTP request. Pull it in even if graphical.target is never reached.
+    for target in asterinas-debug-console multi-user sysinit; do
+        install -d -m 0755 -- "$system/$target.target.wants"
+    done
+    for unit in asterinas-{console-watchdog,desktop-m5}.service; do
+        ln -sfn "../$unit" "$system/asterinas-debug-console.target.wants/$unit"
+    done
+    for unit in asterinas-clock-{bootstrap.service,http.timer,persist.timer}; do
+        ln -sfn "../$unit" "$system/sysinit.target.wants/$unit"
+    done
+    # An explicit HTTP fallback must not compete with timesyncd.
+    install -d -m 0755 -- "$system/systemd-timesyncd.service.d"
+    cat >"$system/systemd-timesyncd.service.d/clock-source.conf" <<'UNIT'
+[Unit]
+ConditionKernelCommandLine=!megrez.clock_http=1
+UNIT
+    chmod 0644 "$system/systemd-timesyncd.service.d/clock-source.conf"
+    if [[ -n "$MEGREZ_DATA_UUID" ]]; then
+        install -d -m 0755 -- "$stage/data"
+        sed "s/@DATA_UUID@/$MEGREZ_DATA_UUID/g" "$source_directory/asterinas-data.service.in" \
+            >"$system/asterinas-data.service"
+        chmod 0644 "$system/asterinas-data.service"
+    fi
+    for target in asterinas-debug-console multi-user; do
+        ln -sfn ../asterinas-dhcp-lease.service "$system/$target.target.wants/asterinas-dhcp-lease.service"
+        if [[ -n "$MEGREZ_DATA_UUID" ]]; then
+            ln -sfn ../asterinas-data.service "$system/$target.target.wants/asterinas-data.service"
+        fi
+    done
+}
+
 configure_desktop() {
     local stage="$1"
     local generation="$2"
@@ -1822,15 +1897,7 @@ configure_desktop() {
         # only this narrow Xorg owner runs as root.
         desktop_user=root
     fi
-    # Every desktop profile needs the clock fixed before anything validates a
-    # certificate. The board powers up at 2026-04-13 every time, so Firefox
-    # reports "Your Computer Clock is Wrong" and curl rejects every HTTPS site
-    # until someone sets the date by hand.
-    # The clock has to be right before anything validates a certificate, and
-    # the desktop service is where it gets set: a unit pulled in by
-    # basic.target with DefaultDependencies=no does not run in this image
-    # (every such unit on the board stayed inactive), while a pre-start on the
-    # desktop service always does.
+    # Common boot services are installed before the optional board units.
     install -d -m 0755 -- "$stage/etc/systemd/system/basic.target.wants"
     # An ext2 root that was being written when the board died keeps names whose
     # inodes are gone, and nothing repairs that until an offline fsck. At least
@@ -2418,12 +2485,7 @@ Environment=HOME=/home/asterinas
 Environment=ASTERINAS_DISPLAY_PROVIDER=$display_provider
 $(if [[ "$generation" == m5 && "$browser_mode" == online ]]; then printf '%s\n' 'Environment=ASTERINAS_BROWSER_WEB_SESSION=1'; fi)
 ExecStartPre=+/usr/lib/asterinas/desktop-$generation-device-access
-# The board has no RTC: every boot starts with a clock that is months wrong and
-# TLS then rejects every certificate. The gate reads /proc/cmdline in a shell
-# first because this systemd port does not reliably export manager setenv
-# values to a privileged pre-start process; offline profiles must not enter the
-# network stack just to set a clock, and the leading '-' keeps a sync failure
-# from stopping the desktop.
+# Refresh DNS without waiting for an external time server.
 ExecStartPre=-/bin/sh /usr/lib/asterinas/asterinas-resolv
 ExecStart=/usr/lib/asterinas/desktop-$generation-session
 Restart=on-failure
@@ -2797,11 +2859,25 @@ browser_web_runtime_digest() {
         desktop_m3_device_access.sh
     )
 
+    if ((MEGREZ_BOARD)); then
+        inputs+=(
+            build_rootfs.sh
+            asterinas_dhcp_lease.py asterinas-dhcp-lease.service
+            asterinas_console_watchdog.sh asterinas-console-watchdog.service
+            systemd-console-budget.conf asterinas-data.service.in
+            megrez_clock_bootstrap.sh asterinas_clock_http.sh
+            asterinas-clock-{http,persist}.{service,timer}
+            asterinas_boot_state.sh megrez_safe_reboot.sh
+        )
+    fi
     for input in "${inputs[@]}"; do
         [[ -f "$source_directory/$input" ]] ||
             die "missing browser-web runtime input: $input"
     done
     {
+        if ((MEGREZ_BOARD)); then
+            printf 'megrez-data-uuid=%s\n' "$MEGREZ_DATA_UUID"
+        fi
         for input in "${inputs[@]}"; do
             printf '%s\n' "$input"
             sha256sum -- "$source_directory/$input" | cut -d' ' -f1

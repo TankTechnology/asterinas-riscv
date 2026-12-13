@@ -609,13 +609,18 @@ test_riscv_ltp_unit:
 test_riscv_debian_rootfs_unit:
 	@python3 -W error::ResourceWarning -m unittest \
 		tools.riscv.tests.test_debian_dev_overlay \
+		tools.riscv.tests.test_megrez_board_services \
+		tools.riscv.tests.test_megrez_clock_bootstrap \
+		tools.riscv.tests.test_megrez_clock_http \
 		tools.riscv.tests.test_debian_rootfs \
 		tools.riscv.tests.test_debian_m5_network \
 		tools.riscv.tests.test_debian_m6_browser \
 		tools.riscv.tests.test_debian_m7_baidu -v
 
-.PHONY: test_riscv_debian_desktop_m5_qemu_gate
-test_riscv_debian_desktop_m5_qemu_gate:
+DEBIAN_BROWSER_WEB_NETWORK_MODE ?= direct
+
+.PHONY: check_riscv_debian_artifacts
+check_riscv_debian_artifacts:
 	@test -n "$(DEBIAN_KERNEL)" || \
 		{ echo "DEBIAN_KERNEL is required" >&2; exit 2; }
 	@test -n "$(DEBIAN_UBOOT)" || \
@@ -632,6 +637,35 @@ test_riscv_debian_desktop_m5_qemu_gate:
 		{ echo "DEBIAN_PACKAGES_LOCK is required" >&2; exit 2; }
 	@test -n "$(DEBIAN_PACKAGE_CHECKSUMS)" || \
 		{ echo "DEBIAN_PACKAGE_CHECKSUMS is required" >&2; exit 2; }
+
+.PHONY: test_riscv_debian_rootfs_gate
+test_riscv_debian_rootfs_gate: check_riscv_debian_artifacts
+	@test -n "$(DEBIAN_GATE_OUTPUT)" || \
+		{ echo "DEBIAN_GATE_OUTPUT is required" >&2; exit 2; }
+	@tools/riscv/rt gate rootfs \
+		--kernel "$(DEBIAN_KERNEL)" \
+		--uboot "$(DEBIAN_UBOOT)" \
+		--dtb "$(DEBIAN_DTB)" \
+		--stage1-initramfs "$(DEBIAN_STAGE1_INITRAMFS)" \
+		--root-image "$(DEBIAN_ROOT_IMAGE)" \
+		--root-manifest "$(DEBIAN_ROOT_MANIFEST)" \
+		--packages-lock "$(DEBIAN_PACKAGES_LOCK)" \
+		--package-checksums "$(DEBIAN_PACKAGE_CHECKSUMS)" \
+		--output-directory "$(DEBIAN_GATE_OUTPUT)" --smp 4
+
+.PHONY: test_riscv_debian_browser_web_qemu_gate
+test_riscv_debian_browser_web_qemu_gate: check_riscv_debian_artifacts
+	@test -n "$(DEBIAN_BROWSER_WEB_QEMU_GATE_OUTPUT)" || { echo "DEBIAN_BROWSER_WEB_QEMU_GATE_OUTPUT is required" >&2; exit 2; }
+	@tools/riscv/rt gate browser-web \
+		--network-mode "$(DEBIAN_BROWSER_WEB_NETWORK_MODE)" \
+		--kernel "$(DEBIAN_KERNEL)" --uboot "$(DEBIAN_UBOOT)" --dtb "$(DEBIAN_DTB)" \
+		--stage1-initramfs "$(DEBIAN_STAGE1_INITRAMFS)" \
+		--root-image "$(DEBIAN_ROOT_IMAGE)" --root-manifest "$(DEBIAN_ROOT_MANIFEST)" \
+		--packages-lock "$(DEBIAN_PACKAGES_LOCK)" --package-checksums "$(DEBIAN_PACKAGE_CHECKSUMS)" \
+		--output-directory "$(DEBIAN_BROWSER_WEB_QEMU_GATE_OUTPUT)" --smp 4 --boot-timeout 900
+
+.PHONY: test_riscv_debian_desktop_m5_qemu_gate
+test_riscv_debian_desktop_m5_qemu_gate: check_riscv_debian_artifacts
 	@test -n "$(DEBIAN_DESKTOP_M5_QEMU_GATE_OUTPUT)" || \
 		{ echo "DEBIAN_DESKTOP_M5_QEMU_GATE_OUTPUT is required" >&2; exit 2; }
 	@tools/riscv/rt gate desktop \

@@ -1,0 +1,21 @@
+[Unit]
+Description=Correct the guest clock from an HTTP Date header
+# This board's systemd never reaches basic.target/timers.target, so every unit
+# here is pulled in by sysinit.target (see the systemd-basic-target note).
+DefaultDependencies=no
+After=local-fs.target asterinas-clock-bootstrap.service
+ConditionKernelCommandLine=megrez.clock_http=1
+
+[Service]
+Type=oneshot
+# A network that is not up yet must not fail the boot: every request is
+# bounded, and a sync that fails leaves the clock exactly as the bootstrap
+# seeded it. The board's NIC is configured by the kernel from the command
+# line, so this usually succeeds within the first second.
+ExecStart=-/usr/lib/asterinas/asterinas-clock-http
+TimeoutStartSec=45s
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target

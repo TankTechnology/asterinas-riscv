@@ -13,6 +13,9 @@ readonly UNIT_KILL_TIMEOUT_SECONDS=15
 readonly TERM_WAIT_SECONDS="${ASTERINAS_SAFE_REBOOT_TERM_WAIT_SECONDS:-30}"
 readonly KILL_WAIT_SECONDS="${ASTERINAS_SAFE_REBOOT_KILL_WAIT_SECONDS:-15}"
 readonly SYNC_TIMEOUT_SECONDS=45
+readonly JOURNAL_TIMEOUT_SECONDS=8
+readonly JOURNAL_SOCKET="${ASTERINAS_SAFE_REBOOT_JOURNAL_SOCKET:-/run/systemd/journal/socket}"
+readonly BOOT_STATE_SCRIPT="${ASTERINAS_SAFE_REBOOT_BOOT_STATE_SCRIPT:-/usr/lib/asterinas/boot-state}"
 readonly KERNEL_DEADLINE_RESERVE_SECONDS=15
 readonly SYNC_RESERVE_SECONDS=20
 readonly USER_ID=1000
@@ -224,7 +227,23 @@ fi
 ((process_count == 0)) || fail "writers-remain-$process_count"
 
 emit "ASTERINAS_USERSPACE_REBOOT_QUIESCE_DONE processes=0"
+# Close the persistent journal before the platform restart bypasses the
+# normal systemd shutdown. The remaining reboot path still syncs the disks.
+if command -v journalctl >/dev/null && [[ -S "$JOURNAL_SOCKET" ]]; then
+    if (bounded_timeout "$JOURNAL_TIMEOUT_SECONDS" "$SYNC_RESERVE_SECONDS" journalctl --sync &&
+        bounded_timeout "$JOURNAL_TIMEOUT_SECONDS" "$SYNC_RESERVE_SECONDS" journalctl --relinquish-var); then
+        emit "ASTERINAS_USERSPACE_REBOOT_JOURNAL_DONE"
+    else
+        emit "ASTERINAS_USERSPACE_REBOOT_JOURNAL_INCOMPLETE"
+    fi
+fi
 emit "ASTERINAS_USERSPACE_REBOOT_SYNC_START deadline=$DEADLINE"
+# Keep the last orderly reboot request attached to its boot ID. The following
+# sync includes this record; it remains an intent if writeback is interrupted.
+if [[ -x "$BOOT_STATE_SCRIPT" ]]; then
+    bounded_timeout 3 0 "$BOOT_STATE_SCRIPT" prepare-reboot ||
+        emit "ASTERINAS_USERSPACE_REBOOT_EVIDENCE_INCOMPLETE"
+fi
 bounded_timeout "$SYNC_TIMEOUT_SECONDS" 0 sync || fail sync
 emit "ASTERINAS_USERSPACE_REBOOT_SYNC_DONE deadline=$DEADLINE"
 reboot -f || fail reboot

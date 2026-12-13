@@ -1152,3 +1152,38 @@ picocom --baud 115200 --flow n --parity n --databits 8 /dev/ttyUSB0
 
 This stage proves an interactive persistent shell only. The next scope is
 systemd, network, and desktop; none is claimed by this milestone.
+
+## Rebuilding the Megrez desktop services
+
+Use the browser-web profile with the board option in the rootfs builder:
+
+```bash
+tools/riscv/debian/rootfs/build_rootfs.sh --profile browser-web --megrez
+```
+
+The board variant also starts the desktop from the isolated debug-console
+target. It installs a console monitor, boot clock seed, persistent clock
+timer, and the firmware DHCP lease client. Systemd starts the client only
+when the firmware supplies `megrez.dhcp_handoff=1`. The boot script template
+sets this flag after a successful DHCP exchange with an address, netmask and
+gateway. The lease client renews the existing configuration and rejects
+changes to the address or default route.
+
+The console monitor restarts a stopped console. Automatic machine reboot
+defaults to off. On an unattended machine, setting
+`ASTERINAS_CONSOLE_WATCHDOG_REBOOT=1` in
+`/etc/asterinas/console-watchdog.conf` requests the synchronized reboot helper
+after repeated failures. This can close the desktop session.
+
+The clock seed uses the last persisted timestamp when it is newer than the
+image. For networks without NTP, `megrez.clock_http=1` on the kernel command
+line selects HTTP Date in place of timesyncd. HTTP timestamps are unauthenticated.
+Enable this only on a trusted network. The timer retries every five minutes
+and runs independently of the desktop.
+
+For a board with an existing ext2 data partition, append
+`--megrez-data-uuid UUID` to the build command using its lowercase UUID.
+The resulting unit checks the UUID of `/dev/mmcblk0p3` and requires the
+kernel flag `asterinas.mmc_write_partition3` before mounting it on `/data`
+with `nosuid,nodev`. Omitting the UUID leaves data mounting unconfigured.
+The builder does not format the partition or install boot files on the board.
