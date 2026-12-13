@@ -49,6 +49,39 @@ pub(crate) enum IpAddressFamily {
 }
 
 impl IpAddressFamily {
+    /// Convert a socket address to the address family used by the transport.
+    pub(super) fn transport_endpoint(
+        self,
+        mut endpoint: IpEndpoint,
+        v6only: bool,
+    ) -> Result<IpEndpoint> {
+        if Self::from(endpoint.addr) != self {
+            return Err(errno!(
+                EAFNOSUPPORT,
+                "the address family does not match the socket"
+            ));
+        }
+        if let IpAddress::Ipv6(addr) = endpoint.addr
+            && let Some(ipv4) = addr.to_ipv4_mapped()
+        {
+            if v6only {
+                return Err(errno!(EAFNOSUPPORT, "IPv4 is disabled on this socket"));
+            }
+            endpoint.addr = IpAddress::Ipv4(ipv4);
+        }
+        Ok(endpoint)
+    }
+
+    /// Present IPv4 peers of an AF_INET6 socket as IPv4-mapped addresses.
+    pub(super) fn socket_addr(self, endpoint: IpEndpoint) -> SocketAddr {
+        match (self, endpoint.addr) {
+            (Self::IPv6, IpAddress::Ipv4(addr)) => {
+                SocketAddr::IPv6(addr.to_ipv6_mapped(), endpoint.port)
+            }
+            _ => endpoint.into(),
+        }
+    }
+
     /// Returns the unspecified endpoint for this address family.
     pub(super) const fn unspecified_endpoint(&self) -> IpEndpoint {
         match self {
@@ -68,8 +101,4 @@ impl From<IpAddress> for IpAddressFamily {
             IpAddress::Ipv6(_) => IpAddressFamily::IPv6,
         }
     }
-}
-
-pub(super) fn is_ipv4_mapped(addr: IpAddress) -> bool {
-    matches!(addr, IpAddress::Ipv6(addr) if addr.to_bits() >> 32 == 0xffff)
 }

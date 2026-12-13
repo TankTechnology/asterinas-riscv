@@ -6,6 +6,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 pub struct BindPortConfig {
     addr: IpAddress,
     kind: PortKind,
+    dual_stack: bool,
 }
 
 enum PortKind {
@@ -30,6 +31,7 @@ impl BindPortConfig {
         };
         Self {
             addr: endpoint.addr,
+            dual_stack: false,
             kind,
         }
     }
@@ -38,8 +40,20 @@ impl BindPortConfig {
     pub fn new_backlog(endpoint: IpEndpoint) -> Self {
         Self {
             addr: endpoint.addr,
+            dual_stack: false,
             kind: PortKind::Backlog(endpoint.port),
         }
+    }
+
+    /// Allow an IPv6 wildcard to reserve and receive on both IP families.
+    pub fn with_dual_stack(mut self, enabled: bool) -> Self {
+        self.dual_stack =
+            enabled && matches!(self.addr, IpAddress::Ipv6(addr) if addr.is_unspecified());
+        self
+    }
+
+    pub(super) fn is_dual_stack(&self) -> bool {
+        self.dual_stack
     }
 
     pub(super) fn is_backlog(&self) -> bool {

@@ -5,6 +5,7 @@ use aster_bigtcp::{
     wire::IpEndpoint,
 };
 
+use super::IpAddressFamily;
 use crate::{
     events::IoEvents,
     net::{
@@ -26,6 +27,19 @@ impl BoundDatagram {
             bound_socket,
             remote_endpoint: None,
         }
+    }
+
+    pub(super) fn check_destination(&self, peer: &IpEndpoint) -> Result<()> {
+        let port = self.bound_port();
+        if !port.is_dual_stack()
+            && IpAddressFamily::from(*port.addr()) != IpAddressFamily::from(peer.addr)
+        {
+            return Err(errno!(
+                ENETUNREACH,
+                "incompatible local and remote addresses"
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn iface(&self) -> &Arc<Iface> {

@@ -267,10 +267,16 @@ impl StreamSocket {
                 return (State::Init(init_stream), (Some(Err(err)), None));
             }
 
+            let endpoint = match self
+                .family
+                .transport_endpoint(*remote_endpoint, options.ipv6.v6only())
+            {
+                Ok(endpoint) => endpoint,
+                Err(err) => return (State::Init(init_stream), (Some(Err(err)), None)),
+            };
             let (target_state, iface_to_poll) = match init_stream.connect(
                 &self.net_ns,
-                remote_endpoint,
-                self.family,
+                &endpoint,
                 &raw_option,
                 options.socket.reuse_addr(),
                 StreamObserver::new(self.pollee.clone()),
@@ -337,7 +343,10 @@ impl StreamSocket {
                 &self.timeouts,
                 is_nonblocking,
             );
-            (accepted_socket as _, remote_endpoint.into())
+            (
+                accepted_socket as _,
+                self.family.socket_addr(remote_endpoint),
+            )
         });
         let iface_to_poll = listen_stream.iface().clone();
 
@@ -378,7 +387,7 @@ impl StreamSocket {
             iface.poll();
         }
 
-        Ok((recv_bytes, remote_endpoint.into()))
+        Ok((recv_bytes, self.family.socket_addr(remote_endpoint)))
     }
 
     fn try_send(&self, reader: &mut dyn MultiRead, flags: SendFlags) -> Result<usize> {
@@ -477,8 +486,15 @@ impl Socket for StreamSocket {
             return Err(errno!(EINVAL, "the socket is already bound to an address"));
         };
 
-        let can_reuse = self.options.read().socket.reuse_addr();
-        init_stream.bind(&self.net_ns, &endpoint, self.family, can_reuse)
+        let options = self.options.read();
+        let v6only = options.ipv6.v6only();
+        let endpoint = self.family.transport_endpoint(endpoint, v6only)?;
+        init_stream.bind(
+            &self.net_ns,
+            &endpoint,
+            options.socket.reuse_addr(),
+            !v6only,
+        )
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
@@ -573,7 +589,7 @@ impl Socket for StreamSocket {
             State::Listen(listen_stream) => listen_stream.local_endpoint(),
             State::Connected(connected_stream) => connected_stream.local_endpoint(),
         };
-        Ok(local_endpoint.into())
+        Ok(self.family.socket_addr(local_endpoint))
     }
 
     fn peer_addr(&self) -> Result<SocketAddr> {
@@ -597,7 +613,7 @@ impl Socket for StreamSocket {
                 connected_stream.remote_endpoint()
             }
         };
-        Ok(remote_endpoint.into())
+        Ok(self.family.socket_addr(remote_endpoint))
     }
 
     fn parse_send_addr(

@@ -208,6 +208,10 @@ impl<E: Ext> RawTcpSetOption for TcpListener<E> {
 }
 
 impl<E: Ext> TcpListenerBg<E> {
+    pub(crate) fn is_dual_stack(&self) -> bool {
+        self.bound.is_dual_stack()
+    }
+
     pub(crate) const fn listener_key(&self) -> &ListenerKey {
         &self.inner.listener_key
     }

@@ -66,7 +66,18 @@ impl<E: Ext> SocketBindings<E> {
             IpAddress::Ipv4(_) => IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED),
             IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
         };
-        self.wildcards.lock().get(&(any.into(), port)).cloned()
+        let listeners = self.wildcards.lock();
+        let native = listeners.get(&(any.into(), port));
+        native
+            .or_else(|| {
+                if !matches!(addr, IpAddress::Ipv4(_)) {
+                    return None;
+                }
+                listeners
+                    .get(&(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED).into(), port))
+                    .filter(|socket| socket.is_dual_stack())
+            })
+            .cloned()
     }
 
     pub(super) fn receivers(&self, port: u16) -> Option<Arc<Vec<Arc<UdpSocketBg<E>>>>> {
@@ -124,20 +135,33 @@ pub(super) trait PollPhy {
 /// IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) should be treated as equivalent
 /// to their IPv4 counterparts for binding purposes. This ensures that binding
 /// to `192.0.2.1:80` and `::ffff:192.0.2.1:80` are treated as the same.
-//
-// TODO: This type currently only handles port binding conflict detection. Full
-// dual-stack support is not yet implemented, including:
-// - Accepting IPv4 connections on IPv6 wildcard socket (binding to `::`).
-// - Returning IPv4-mapped addresses in `accept()` for IPv4 clients.
-// - Proper handling of `IPV6_V6ONLY` socket option.
+///
+/// The dual-stack wildcard is a distinct owner, even when a reusable
+/// IPv6-only socket is bound to the same port.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct NormalizedAddress(Ipv6Address);
+struct NormalizedAddress {
+    addr: Ipv6Address,
+    dual_stack: bool,
+}
+
+impl NormalizedAddress {
+    fn new(addr: IpAddress, dual_stack: bool) -> Self {
+        Self {
+            dual_stack,
+            ..addr.into()
+        }
+    }
+}
 
 impl From<IpAddress> for NormalizedAddress {
     fn from(value: IpAddress) -> Self {
-        match value {
-            IpAddress::Ipv4(ipv4) => Self(ipv4.to_ipv6_mapped()),
-            IpAddress::Ipv6(ipv6) => Self(ipv6),
+        let addr = match value {
+            IpAddress::Ipv4(ipv4) => ipv4.to_ipv6_mapped(),
+            IpAddress::Ipv6(ipv6) => ipv6,
+        };
+        Self {
+            addr,
+            dual_stack: false,
         }
     }
 }
@@ -268,8 +292,10 @@ impl<E: Ext> IfaceCommon<E> {
         protocol: PortProtocol,
     ) -> Result<BoundPort<E>, BindError> {
         let addr = config.addr();
+        let dual_stack = config.is_dual_stack();
         let (port, can_reuse) = self.bindings.used_ports.lock().bind(config, protocol)?;
         Ok(BoundPort {
+            dual_stack,
             iface,
             addr,
             port,
@@ -279,7 +305,13 @@ impl<E: Ext> IfaceCommon<E> {
     }
 
     /// Releases the port so that it can be used again.
-    fn release_port(&self, addr: IpAddress, port: u16, can_reuse: bool, protocol: PortProtocol) {
+    fn release_port(
+        &self,
+        addr: NormalizedAddress,
+        port: u16,
+        can_reuse: bool,
+        protocol: PortProtocol,
+    ) {
         self.bindings
             .used_ports
             .lock()
@@ -387,12 +419,22 @@ impl<E: Ext> IfaceCommon<E> {
 pub struct BoundPort<E: Ext> {
     iface: Arc<dyn Iface<E>>,
     addr: IpAddress,
+    dual_stack: bool,
     port: u16,
     protocol: PortProtocol,
     can_reuse: AtomicBool,
 }
 
 impl<E: Ext> BoundPort<E> {
+    /// Whether this IPv6 wildcard also owns the IPv4 wildcard.
+    pub fn is_dual_stack(&self) -> bool {
+        self.dual_stack
+    }
+
+    fn binding_address(&self) -> NormalizedAddress {
+        NormalizedAddress::new(self.addr, self.dual_stack)
+    }
+
     /// Returns a reference to the iface.
     pub fn iface(&self) -> &Arc<dyn Iface<E>> {
         &self.iface
@@ -424,7 +466,7 @@ impl<E: Ext> BoundPort<E> {
         }
 
         let key = PortKey {
-            addr: NormalizedAddress::from(self.addr),
+            addr: self.binding_address(),
             port: self.port,
             protocol: self.protocol,
         };
@@ -440,7 +482,7 @@ impl<E: Ext> BoundTcpPort<E> {
     pub(crate) fn set_listening(&self, listening: bool) -> Result<(), BindError> {
         let mut ports = self.iface().common().bindings.used_ports.lock();
         let key = PortKey {
-            addr: NormalizedAddress::from(*self.addr()),
+            addr: self.binding_address(),
             port: self.port(),
             protocol: PortProtocol::Tcp,
         };
@@ -481,15 +523,16 @@ impl<E: Ext> BoundTcpPort<E> {
         let can_reuse = self.can_reuse.load(Ordering::Relaxed);
 
         used_ports.acquire(new_addr, self.port, can_reuse, self.protocol);
-        used_ports.release(self.addr, self.port, can_reuse, self.protocol);
+        used_ports.release(self.binding_address(), self.port, can_reuse, self.protocol);
         self.0.addr = new_addr;
+        self.0.dual_stack = false;
     }
 }
 
 impl<E: Ext> Drop for BoundPort<E> {
     fn drop(&mut self) {
         self.iface.common().release_port(
-            self.addr,
+            self.binding_address(),
             self.port,
             *self.can_reuse.get_mut(),
             self.protocol,
@@ -575,7 +618,7 @@ impl PortTable {
         protocol: PortProtocol,
     ) -> Result<(u16, bool), BindError> {
         let config_can_reuse = config.can_reuse();
-        let addr = NormalizedAddress::from(config.addr());
+        let addr = NormalizedAddress::new(config.addr(), config.is_dual_stack());
 
         let port = if let Some(port) = config.port() {
             port
@@ -717,9 +760,15 @@ impl PortTable {
         }
     }
 
-    fn release(&mut self, addr: IpAddress, port: u16, can_reuse: bool, protocol: PortProtocol) {
+    fn release(
+        &mut self,
+        addr: NormalizedAddress,
+        port: u16,
+        can_reuse: bool,
+        protocol: PortProtocol,
+    ) {
         let key = PortKey {
-            addr: NormalizedAddress::from(addr),
+            addr,
             port,
             protocol,
         };
@@ -762,10 +811,13 @@ impl PortTable {
 /// Returns whether two normalized addresses share the same bind namespace.
 ///
 /// IPv4 addresses are stored as IPv4-mapped IPv6 values, so the mapped family
-/// must be kept separate from native IPv6 when applying wildcard rules.
+/// and IPv6-only wildcards occupy disjoint address spaces.
 fn port_addresses_conflict(left: NormalizedAddress, right: NormalizedAddress) -> bool {
-    let left_bits = left.0.to_bits();
-    let right_bits = right.0.to_bits();
+    if left.dual_stack || right.dual_stack {
+        return true;
+    }
+    let left_bits = left.addr.to_bits();
+    let right_bits = right.addr.to_bits();
     let left_is_v4 = left_bits >> 32 == 0xffff;
     let right_is_v4 = right_bits >> 32 == 0xffff;
     if left_is_v4 != right_is_v4 {
@@ -793,6 +845,35 @@ mod port_table_tests {
 
     fn bind_config(address: IpAddress, port: u16, can_reuse: bool) -> BindPortConfig {
         BindPortConfig::new(IpEndpoint::new(address, port), can_reuse)
+    }
+
+    #[ktest]
+    fn dual_wildcard_blocks_both_families_until_release() {
+        let wildcard = IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED);
+        for protocol in [PortProtocol::Tcp, PortProtocol::Udp] {
+            let mut table = PortTable::new();
+            table
+                .bind(
+                    bind_config(wildcard, PORT, true).with_dual_stack(true),
+                    protocol,
+                )
+                .unwrap();
+            table
+                .bind(bind_config(wildcard, PORT, true), protocol)
+                .unwrap();
+            assert_eq!(
+                table.bind(bind_config(ipv4(1), PORT, false), protocol),
+                Err(BindError::InUse)
+            );
+            table.release(NormalizedAddress::new(wildcard, true), PORT, true, protocol);
+            table
+                .bind(bind_config(ipv4(1), PORT, false), protocol)
+                .unwrap();
+            assert_eq!(
+                table.bind(bind_config(wildcard, PORT, false), protocol),
+                Err(BindError::InUse)
+            );
+        }
     }
 
     #[ktest]
@@ -832,13 +913,13 @@ mod port_table_tests {
             Some(&[normalized].into_iter().collect()),
         );
 
-        table.release(address, PORT, true, PortProtocol::Udp);
+        table.release(normalized, PORT, true, PortProtocol::Udp);
         assert!(
             table
                 .port_addresses
                 .contains_key(&(PORT, PortProtocol::Udp))
         );
-        table.release(address, PORT, true, PortProtocol::Udp);
+        table.release(normalized, PORT, true, PortProtocol::Udp);
         assert!(
             !table
                 .port_addresses

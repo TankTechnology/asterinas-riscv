@@ -4,10 +4,7 @@ use aster_bigtcp::{socket::NeedIfacePoll, wire::IpEndpoint};
 use bound::BoundDatagram;
 use unbound::{BindOptions, UnboundDatagram};
 
-use super::{
-    addr::{IpAddressFamily, is_ipv4_mapped},
-    ioctl::ipv4_ioctl,
-};
+use super::{addr::IpAddressFamily, ioctl::ipv4_ioctl};
 use crate::{
     events::IoEvents,
     fs::file::FileCommon,
@@ -86,20 +83,6 @@ impl DatagramSocket {
         })
     }
 
-    fn check_endpoint_family(&self, endpoint: &IpEndpoint) -> Result<()> {
-        let is_family_mismatch = IpAddressFamily::from(endpoint.addr) != self.family;
-        let is_disallowed_mapped_address = self.family == IpAddressFamily::IPv6
-            && self.options.read().ipv6.v6only()
-            && is_ipv4_mapped(endpoint.addr);
-        if is_family_mismatch || is_disallowed_mapped_address {
-            return Err(errno!(
-                EAFNOSUPPORT,
-                "the protocol family does not match the address family"
-            ));
-        }
-        Ok(())
-    }
-
     fn try_recv(
         &self,
         writer: &mut dyn MultiWrite,
@@ -109,7 +92,7 @@ impl DatagramSocket {
             .inner
             .read()
             .try_recv(writer, flags)
-            .map(|(output, remote_endpoint)| (output, remote_endpoint.into()))?;
+            .map(|(output, remote_endpoint)| (output, self.family.socket_addr(remote_endpoint)))?;
         self.pollee.invalidate();
 
         Ok(result)
@@ -128,11 +111,19 @@ impl DatagramSocket {
                 let remote_endpoint = remote.ok_or_else(|| {
                     errno!(EDESTADDRREQ, "the destination address is not specified",)
                 })?;
-                self.inner
-                    .write()
-                    .bind_ephemeral(remote_endpoint, &self.pollee)
+                let mut inner = self.inner.write();
+                // Recheck under the binding lock, since setsockopt may have
+                // enabled V6ONLY since sendmsg resolved the destination.
+                if self.family == IpAddressFamily::IPv6
+                    && IpAddressFamily::from(remote_endpoint.addr) == IpAddressFamily::IPv4
+                    && self.options.read().ipv6.v6only()
+                {
+                    return Err(errno!(EAFNOSUPPORT, "IPv4 is disabled on this socket"));
+                }
+                inner.bind_ephemeral(remote_endpoint, &self.pollee)
             },
             |bound_datagram, remote_endpoint| {
+                bound_datagram.check_destination(remote_endpoint)?;
                 let sent_bytes = bound_datagram.try_send(reader, remote_endpoint, flags, ())?;
                 let iface_to_poll = bound_datagram.iface().clone();
                 Ok((sent_bytes, iface_to_poll))
@@ -173,17 +164,26 @@ impl Socket for DatagramSocket {
     }
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
-        self.check_endpoint_family(&endpoint)?;
-        let can_reuse = self.options.read().socket.reuse_addr();
-
-        self.inner
-            .write()
-            .bind(&endpoint, &self.pollee, BindOptions { can_reuse })
+        let mut inner = self.inner.write();
+        let options = self.options.read();
+        let v6only = options.ipv6.v6only();
+        let endpoint = self.family.transport_endpoint(endpoint, v6only)?;
+        inner.bind(
+            &endpoint,
+            &self.pollee,
+            BindOptions {
+                can_reuse: options.socket.reuse_addr(),
+                dual_stack: !v6only,
+            },
+        )
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
         let raw_endpoint = socket_addr.try_into()?;
-        self.check_endpoint_family(&raw_endpoint)?;
+        let mut inner = self.inner.write();
+        let raw_endpoint = self
+            .family
+            .transport_endpoint(raw_endpoint, self.options.read().ipv6.v6only())?;
         let endpoint = map_unspecified_to_localhost(raw_endpoint);
         let can_broadcast = self.options.read().socket.broadcast();
         if !can_broadcast && is_broadcast_endpoint(&self.net_ns, &endpoint) {
@@ -194,7 +194,10 @@ impl Socket for DatagramSocket {
         }
 
         crate::net::route::lookup_iface(&self.net_ns, endpoint.addr)?;
-        self.inner.write().connect(&endpoint, &self.pollee)
+        if let Inner::Bound(bound) = &*inner {
+            bound.check_destination(&endpoint)?;
+        }
+        inner.connect(&endpoint, &self.pollee)
     }
 
     fn addr(&self) -> Result<SocketAddr> {
@@ -204,7 +207,7 @@ impl Socket for DatagramSocket {
             .addr()
             .unwrap_or_else(|| self.family.unspecified_endpoint());
 
-        Ok(endpoint.into())
+        Ok(self.family.socket_addr(endpoint))
     }
 
     fn peer_addr(&self) -> Result<SocketAddr> {
@@ -214,7 +217,7 @@ impl Socket for DatagramSocket {
             .peer_addr()
             .ok_or_else(|| errno!(ENOTCONN, "the socket is not connected"))?;
 
-        Ok(endpoint.into())
+        Ok(self.family.socket_addr(endpoint))
     }
 
     fn sendmsg(
@@ -240,12 +243,14 @@ impl Socket for DatagramSocket {
         } = message_header;
 
         let endpoint = match addr {
-            Some(addr) => Some(addr.try_into()?),
+            Some(addr) => Some(
+                self.family
+                    .transport_endpoint(addr.try_into()?, self.options.read().ipv6.v6only())?,
+            ),
             None => None,
         };
 
         if let Some(endpoint) = endpoint.as_ref() {
-            self.check_endpoint_family(endpoint)?;
             crate::net::route::lookup_iface(
                 &self.net_ns,
                 map_unspecified_to_localhost(*endpoint).addr,

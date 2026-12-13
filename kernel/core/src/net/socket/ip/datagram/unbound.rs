@@ -30,6 +30,7 @@ impl UnboundDatagram {
 
 pub(super) struct BindOptions {
     pub(super) can_reuse: bool,
+    pub(super) dual_stack: bool,
 }
 
 impl datagram_common::Unbound for UnboundDatagram {
@@ -44,7 +45,7 @@ impl datagram_common::Unbound for UnboundDatagram {
         pollee: &Pollee,
         options: BindOptions,
     ) -> Result<Self::Bound> {
-        let bound_port = bind_port(&self.net_ns, endpoint, options.can_reuse)?;
+        let bound_port = bind_port(&self.net_ns, endpoint, options)?;
 
         let bound_socket =
             match UdpSocket::new_bind(bound_port, DatagramObserver::new(pollee.clone())) {
@@ -66,7 +67,14 @@ impl datagram_common::Unbound for UnboundDatagram {
             let remote_endpoint = map_unspecified_to_localhost(*remote_endpoint);
             get_ephemeral_endpoint(&self.net_ns, &remote_endpoint)?
         };
-        self.bind(&endpoint, pollee, BindOptions { can_reuse: false })
+        self.bind(
+            &endpoint,
+            pollee,
+            BindOptions {
+                can_reuse: false,
+                dual_stack: false,
+            },
+        )
     }
 
     fn check_io_events(&self) -> IoEvents {
@@ -77,8 +85,8 @@ impl datagram_common::Unbound for UnboundDatagram {
 fn bind_port(
     net_ns: &crate::net::net_ns::NetNamespace,
     endpoint: &IpEndpoint,
-    can_reuse: bool,
+    options: BindOptions,
 ) -> Result<BoundUdpPort> {
-    let (iface, config) = resolve_bind_iface_and_config(net_ns, endpoint, can_reuse)?;
-    Ok(iface.bind_udp(config)?)
+    let (iface, config) = resolve_bind_iface_and_config(net_ns, endpoint, options.can_reuse)?;
+    Ok(iface.bind_udp(config.with_dual_stack(options.dual_stack))?)
 }

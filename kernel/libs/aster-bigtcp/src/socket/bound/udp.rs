@@ -83,7 +83,9 @@ impl<E: Ext> UdpSocketBg<E> {
             return false;
         }
         let bound_addr = *self.bound.addr();
-        if bound_addr.is_unspecified() {
+        if self.bound.is_dual_stack() {
+            true
+        } else if bound_addr.is_unspecified() {
             matches!(
                 (bound_addr, ip_repr.dst_addr()),
                 (

@@ -5,10 +5,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use aster_bigtcp::{
-    socket::RawTcpOption,
-    wire::{IpAddress, IpEndpoint, Ipv6Address},
-};
+use aster_bigtcp::{socket::RawTcpOption, wire::IpEndpoint};
 
 use super::{connecting::ConnectingStream, listen::ListenStream, observer::StreamObserver};
 use crate::{
@@ -83,23 +80,14 @@ impl InitStream {
         &mut self,
         net_ns: &crate::net::net_ns::NetNamespace,
         endpoint: &IpEndpoint,
-        family: IpAddressFamily,
         can_reuse: bool,
+        dual_stack: bool,
     ) -> Result<()> {
         if self.bound_port.is_some() {
             return Err(errno!(EINVAL, "the socket is already bound to an address"));
         }
 
-        // When we support `IPV6_V6ONLY` and if it is set, we should also reject IPv4-mapped
-        // IPv6 addresses.
-        if IpAddressFamily::from(endpoint.addr) != family {
-            return Err(errno!(
-                EAFNOSUPPORT,
-                "the protocol family does not match the address family"
-            ));
-        }
-
-        self.bound_port = Some(bind_port(net_ns, endpoint, can_reuse)?);
+        self.bound_port = Some(bind_port(net_ns, endpoint, can_reuse, dual_stack)?);
 
         Ok(())
     }
@@ -112,7 +100,6 @@ impl InitStream {
         self,
         net_ns: &crate::net::net_ns::NetNamespace,
         remote_endpoint: &IpEndpoint,
-        family: IpAddressFamily,
         option: &RawTcpOption,
         can_reuse: bool,
         observer: StreamObserver,
@@ -120,32 +107,6 @@ impl InitStream {
         debug_assert!(
             self.is_connect_done,
             "`finish_last_connect()` should be called before calling `connect()`"
-        );
-
-        // When we support `IPV6_V6ONLY` and if it is set, we should also reject IPv4-mapped
-        // IPv6 addresses.
-        if IpAddressFamily::from(remote_endpoint.addr) != family {
-            return Err((
-                errno!(
-                    EAFNOSUPPORT,
-                    "the protocol family does not match the address family",
-                ),
-                self,
-            ));
-        }
-
-        // FIXME: This is a temporary compatibility workaround for some gVisor test cases.
-        // Remove it once IPv4-mapped IPv6 TCP is supported.
-        // gVisor expects that connecting to `::ffff:0.0.0.0` returns `ECONNREFUSED`
-        // when there's no listener on that address.
-        // Linux handles `::ffff:0.0.0.0` via the IPv4 TCP path and routes it to `127.0.0.1`.
-        // IPv4-mapped loopback addresses also use the IPv4 TCP path.
-        let is_ipv4_mapped_localhost = matches!(
-            remote_endpoint.addr,
-            IpAddress::Ipv6(address)
-                if address
-                    .to_ipv4_mapped()
-                    .is_some_and(|address| address.is_unspecified() || address.is_loopback())
         );
 
         let remote_endpoint = map_unspecified_to_localhost(*remote_endpoint);
@@ -158,37 +119,29 @@ impl InitStream {
                 self,
             ));
         }
-        let route_endpoint = if is_ipv4_mapped_localhost {
-            IpEndpoint::new(Ipv6Address::LOCALHOST.into(), remote_endpoint.port)
-        } else {
-            remote_endpoint
-        };
-
         let bound_port = if let Some(bound_port) = self.bound_port {
-            if let Err(error) = crate::net::route::lookup_iface(net_ns, route_endpoint.addr) {
+            if IpAddressFamily::from(*bound_port.addr())
+                != IpAddressFamily::from(remote_endpoint.addr)
+            {
+                return Err((
+                    errno!(ENETUNREACH, "incompatible local and remote addresses"),
+                    InitStream::new_bound(bound_port),
+                ));
+            }
+            if let Err(error) = crate::net::route::lookup_iface(net_ns, remote_endpoint.addr) {
                 return Err((error, InitStream::new_refused(bound_port)));
             }
             bound_port
         } else {
-            let endpoint = match get_ephemeral_endpoint(net_ns, &route_endpoint) {
+            let endpoint = match get_ephemeral_endpoint(net_ns, &remote_endpoint) {
                 Ok(endpoint) => endpoint,
                 Err(err) => return Err((err, self)),
             };
-            match bind_port(net_ns, &endpoint, can_reuse) {
+            match bind_port(net_ns, &endpoint, can_reuse, false) {
                 Ok(bound_port) => bound_port,
                 Err(err) => return Err((err, self)),
             }
         };
-
-        if is_ipv4_mapped_localhost {
-            return Err((
-                errno!(
-                    ECONNREFUSED,
-                    "IPv4-mapped IPv6 connections are not supported",
-                ),
-                InitStream::new_refused(bound_port),
-            ));
-        }
 
         ConnectingStream::new(bound_port, remote_endpoint, option, observer).map_err(
             |(err, bound_port)| {
@@ -311,7 +264,8 @@ fn bind_port(
     net_ns: &crate::net::net_ns::NetNamespace,
     endpoint: &IpEndpoint,
     can_reuse: bool,
+    dual_stack: bool,
 ) -> Result<BoundTcpPort> {
     let (iface, config) = resolve_bind_iface_and_config(net_ns, endpoint, can_reuse)?;
-    Ok(iface.bind_tcp(config)?)
+    Ok(iface.bind_tcp(config.with_dual_stack(dual_stack))?)
 }
