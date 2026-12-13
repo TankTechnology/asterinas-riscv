@@ -2,7 +2,7 @@
 
 //! Form file paths within and across FSes with dentries and mount points.
 
-use core::time::Duration;
+use core::{sync::atomic::Ordering, time::Duration};
 
 pub(crate) use dentry::Dentry;
 use inherit_methods_macro::inherit_methods;
@@ -665,6 +665,31 @@ impl Path {
         source: Option<String>,
         ctx: &Context,
     ) -> Result<Arc<Mount>> {
+        self.mount_impl(fs_and_root, flags, source, ctx, false)
+    }
+
+    /// Attach a fresh procfs without granting authority over inherited mounts.
+    pub(crate) fn mount_private_proc(
+        &self,
+        fs: FsAndRoot,
+        flags: PerMountFlags,
+        ctx: &Context,
+    ) -> Result<Arc<Mount>> {
+        if fs.fs().name() != "proc" {
+            return Err(errno!(EPERM));
+        }
+        let flags = flags | PerMountFlags::NOSUID | PerMountFlags::NODEV | PerMountFlags::NOEXEC;
+        self.mount_impl(fs, flags, Some("proc".into()), ctx, true)
+    }
+
+    fn mount_impl(
+        &self,
+        fs_and_root: FsAndRoot,
+        mut flags: PerMountFlags,
+        source: Option<String>,
+        ctx: &Context,
+        private_proc: bool,
+    ) -> Result<Arc<Mount>> {
         if self.type_() != InodeType::Dir {
             return Err(errno!(ENOTDIR, "the path is not a directory"));
         }
@@ -682,7 +707,41 @@ impl Path {
             return Err(errno!(EINVAL, "the path is not in this mount namespace"));
         }
 
+        let visible_proc = if private_proc {
+            Some(
+                path_resolver
+                    .lookup(&FsPath::try_from("/proc")?)
+                    .map_err(|_| errno!(EPERM))?,
+            )
+        } else {
+            None
+        };
         let mut topology_guard = MountTopology::write_lock();
+        if let Some(view) = visible_proc {
+            // A second view must not uncover masked entries or propagate out
+            // of this namespace. Recheck the tree after resolving both paths.
+            if !self.mount.is_private()
+                || self.mount.get(&self.dentry).is_some()
+                || !Arc::ptr_eq(
+                    &mount_tree_root(&self.mount, &topology_guard),
+                    current_mnt_ns.root(),
+                )
+                || !Arc::ptr_eq(
+                    &mount_tree_root(&view.mount, &topology_guard),
+                    current_mnt_ns.root(),
+                )
+                || view.mount.fs().name() != "proc"
+                || !view.is_mount_root()
+                || !Arc::ptr_eq(view.inode(), &view.mount.fs().root_inode())
+                || view.mount.has_children()
+            {
+                return Err(errno!(
+                    EPERM,
+                    "a private target and an unmasked procfs are required"
+                ));
+            }
+            flags |= view.mount.flags() & PerMountFlags::RDONLY;
+        }
         let child_mount = self.mount.do_mount(
             fs_and_root,
             flags,
@@ -690,6 +749,9 @@ impl Path {
             source,
             &mut topology_guard,
         )?;
+        child_mount
+            .private_proc
+            .store(private_proc, Ordering::Relaxed);
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
         Ok(child_mount)
@@ -705,7 +767,10 @@ impl Path {
     /// - The current path is not a mount root.
     /// - The mount of the current path is the root mount.
     /// - The current path is not in the current mount namespace.
-    pub(crate) fn unmount(&self, ctx: &Context) -> Result<Arc<Mount>> {
+    pub(crate) fn unmount(&self, ctx: &Context, private_proc_only: bool) -> Result<Arc<Mount>> {
+        if private_proc_only && !self.mount.private_proc.load(Ordering::Relaxed) {
+            return Err(errno!(EPERM, "cannot detach inherited mounts"));
+        }
         if !self.is_mount_root() {
             return Err(errno!(EINVAL, "the path is not a mount root"));
         }
@@ -726,7 +791,25 @@ impl Path {
         let Some(mountpoint) = self.mount.mountpoint() else {
             return Err(errno!(EINVAL, "the mount has been detached"));
         };
-        let parent_mount = self.mount.parent().unwrap().upgrade().unwrap();
+        let parent_mount = self
+            .mount
+            .parent()
+            .and_then(|p| p.upgrade())
+            .ok_or_else(|| errno!(EINVAL))?;
+        if private_proc_only
+            && (!parent_mount.is_private()
+                || !self.mount.is_private()
+                || self.mount.has_children()
+                || !parent_mount
+                    .get(&mountpoint)
+                    .is_some_and(|m| Arc::ptr_eq(&m, &self.mount))
+                || !Arc::ptr_eq(
+                    &mount_tree_root(&parent_mount, &topology_guard),
+                    current_mnt_ns.root(),
+                ))
+        {
+            return Err(errno!(EPERM));
+        }
         let child_mount = parent_mount.do_unmount(&mountpoint, &mut topology_guard)?;
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();

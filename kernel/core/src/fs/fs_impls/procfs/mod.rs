@@ -102,22 +102,23 @@ struct ProcFs {
 }
 
 impl ProcFs {
-    pub(self) fn new() -> Arc<Self> {
-        let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for procfs");
+    pub(self) fn new() -> Result<Arc<Self>> {
+        let anon_device_id = AnonDeviceId::acquire()
+            .ok_or_else(|| errno!(ENOSPC, "no device ID is available for procfs"))?;
         let sb = SuperBlock::new(PROC_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
         // A procfs mount keeps the view of its creator, including when inherited.
         let pid_ns = Process::current().map_or_else(
             || PidNamespace::get_init_singleton().clone(),
             |process| process.pid_ns().clone(),
         );
-        Arc::new_cyclic(|weak_fs| Self {
+        Ok(Arc::new_cyclic(|weak_fs| Self {
             _anon_device_id: anon_device_id,
             sb: sb.clone(),
             root: RootDirOps::new_inode(weak_fs.clone(), &sb, pid_ns.clone()),
             pid_ns,
             inode_allocator: AtomicU64::new(PROC_ROOT_INO + 1),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
-        })
+        }))
     }
 
     pub(self) fn alloc_id(&self) -> u64 {
@@ -165,7 +166,7 @@ impl FsType for ProcFsType {
     }
 
     fn create(&self, _fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
-        Ok(ProcFs::new())
+        Ok(ProcFs::new()?)
     }
 
     fn sysnode(&self) -> Option<Arc<dyn aster_systree::SysNode>> {

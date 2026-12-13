@@ -46,7 +46,27 @@ pub(super) fn sys_mount(
             .get_top_path()
     };
 
-    check_mount_api_capability(ctx)?;
+    if let Err(err) = check_mount_api_capability(ctx) {
+        let allowed = MountFlags::MS_RDONLY
+            | MountFlags::MS_NODEV
+            | MountFlags::MS_NOEXEC
+            | MountFlags::MS_NOSUID;
+        if flags & !u64::from(allowed.bits()) != 0 || data_addr != 0 {
+            return Err(err);
+        }
+        check_proc_mount_capability(ctx)?;
+        let name = ctx
+            .user_space()
+            .read_cstring(fs_type_addr, MAX_FILENAME_LEN)?;
+        if name.to_bytes() != b"proc" {
+            return Err(err);
+        }
+        // Pin the type before opening the FS. Never re-read a checked user string.
+        let proc_type = crate::fs::vfs::registry::look_up("proc").ok_or_else(|| errno!(ENODEV))?;
+        let fs = open_fs(Some("proc"), mount_flags, proc_type, 0, ctx)?;
+        dst_path.mount_private_proc(fs, mount_flags.into(), ctx)?;
+        return Ok(SyscallReturn::Return(0));
+    }
 
     if mount_flags.contains(MountFlags::MS_REMOUNT) && mount_flags.contains(MountFlags::MS_BIND) {
         // If `MS_BIND` is specified, only the mount flags are changed.
@@ -83,6 +103,36 @@ pub(super) fn check_mount_api_capability(ctx: &Context) -> Result<()> {
 
     lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
         crate::process::UserNamespace::get_init_singleton().as_ref(),
+        ctx.posix_thread,
+        CapSet::SYS_ADMIN,
+    ))
+}
+
+/// Only a nested mount namespace and a PID namespace administered by the
+/// caller can use the restricted procfs path.
+pub(super) fn check_proc_mount_capability(ctx: &Context) -> Result<()> {
+    use crate::{
+        fs::pseudofs::NsCommonOps,
+        process::{UserNamespace, credentials::capabilities::CapSet},
+        security::lsm::hooks as lsm_hooks,
+    };
+
+    let proxy = ctx.thread_local.borrow_ns_proxy();
+    let ns = proxy.mnt_ns();
+    if ns
+        .owner_user_ns()
+        .is_none_or(|owner| Arc::ptr_eq(owner, UserNamespace::get_init_singleton()))
+    {
+        return Err(errno!(EPERM));
+    }
+    ns.check_admin(ctx.posix_thread)?;
+    let owner = ctx
+        .process
+        .pid_ns()
+        .owner_user_ns()
+        .ok_or_else(|| errno!(EPERM))?;
+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+        owner,
         ctx.posix_thread,
         CapSet::SYS_ADMIN,
     ))

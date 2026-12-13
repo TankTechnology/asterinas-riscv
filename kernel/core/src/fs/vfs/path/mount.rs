@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use hashbrown::{HashMap, HashSet};
@@ -63,6 +63,8 @@ pub(crate) struct Mount {
     propagation: RwLock<MountPropagation>,
     /// The flags of this mount.
     flags: AtomicPerMountFlags,
+    /// Permission to detach a private proc mount never follows a clone or bind.
+    pub(super) private_proc: AtomicBool,
     /// Reference to self.
     this: Weak<Self>,
 }
@@ -165,6 +167,7 @@ impl Mount {
             mnt_ns,
             propagation: RwLock::new(MountPropagation::default()),
             flags: AtomicPerMountFlags::new(flags),
+            private_proc: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         // `upgrade` returns `None` for pseudo mounts (no namespace) and for
@@ -289,6 +292,7 @@ impl Mount {
             mnt_ns: new_ns.clone(),
             propagation: RwLock::new(propagation),
             flags: AtomicPerMountFlags::new(self.flags.load(Ordering::Relaxed)),
+            private_proc: AtomicBool::new(false),
             this: weak_self.clone(),
         });
         if let Some(ns) = mount.mnt_ns.upgrade() {
@@ -483,6 +487,17 @@ impl Mount {
     /// Returns whether this mount belongs to a peer group.
     pub(super) fn is_shared(&self) -> bool {
         self.propagation.read().is_shared()
+    }
+
+    pub(super) fn has_children(&self) -> bool {
+        !self.children.read().is_empty()
+    }
+
+    pub(super) fn is_private(&self) -> bool {
+        let propagation = self.propagation();
+        !propagation.is_shared()
+            && propagation.master_id().is_none()
+            && !propagation.is_unbindable()
     }
 
     /// Returns a snapshot of this mount's propagation state.
