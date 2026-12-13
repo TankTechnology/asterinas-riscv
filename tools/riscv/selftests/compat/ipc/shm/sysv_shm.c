@@ -185,11 +185,16 @@ FN_TEST(marked_segment_releases_its_key)
 	int *data = TEST_SUCC(shmat(old_shmid, NULL, 0));
 
 	TEST_SUCC(remove_segment(old_shmid));
-	TEST_ERRNO(shmctl(old_shmid, IPC_RMID, NULL), EINVAL);
+	// Linux permits another IPC_RMID while the old segment is attached.
+	TEST_SUCC(remove_segment(old_shmid));
+	TEST_ERRNO(shmget(PERMISSION_KEY, SEG_SIZE, 0), ENOENT);
 	int new_shmid = TEST_SUCC(
 		shmget(PERMISSION_KEY, SEG_SIZE, IPC_CREAT | IPC_EXCL | 0600));
 	TEST_RES(new_shmid, _ret != old_shmid);
 	TEST_SUCC(shmdt(data));
+	TEST_ERRNO(shmctl(old_shmid, IPC_RMID, NULL), EINVAL);
+	// Final reclamation must leave the replacement segment reachable.
+	TEST_RES(shmget(PERMISSION_KEY, SEG_SIZE, 0), _ret == new_shmid);
 	TEST_SUCC(remove_segment(new_shmid));
 }
 END_TEST()

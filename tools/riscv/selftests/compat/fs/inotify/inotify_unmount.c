@@ -10,7 +10,7 @@
 #include <sys/mount.h>
 #include <unistd.h>
 
-int main(void)
+static void check_unmount(uint32_t flags)
 {
 	char mountpoint[] = "/tmp/inotify-unmount-XXXXXX";
 	assert(mkdtemp(mountpoint));
@@ -18,8 +18,13 @@ int main(void)
 
 	int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	assert(fd >= 0);
-	int watch = inotify_add_watch(fd, mountpoint, IN_ATTRIB | IN_ONESHOT);
+	int watch = inotify_add_watch(fd, mountpoint, IN_ATTRIB | flags);
 	assert(watch >= 0);
+	// A separate descriptor removed before teardown must see only IGNORED.
+	int other = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	assert(other >= 0);
+	int retired = inotify_add_watch(other, mountpoint, IN_ATTRIB);
+	assert(retired >= 0 && inotify_rm_watch(other, retired) == 0);
 	assert(umount(mountpoint) == 0);
 
 	struct inotify_event events[2];
@@ -31,8 +36,18 @@ int main(void)
 	assert(inotify_rm_watch(fd, watch) == -1 && errno == EINVAL);
 	assert(read(fd, events, sizeof(events)) == -1 && errno == EAGAIN);
 
+	assert(read(other, events, sizeof(events)) == (ssize_t)sizeof(events[0]));
+	assert(events[0].wd == retired && events[0].mask == IN_IGNORED);
+	assert(read(other, events, sizeof(events)) == -1 && errno == EAGAIN);
+	assert(close(other) == 0);
 	assert(close(fd) == 0);
 	assert(rmdir(mountpoint) == 0);
+}
+
+int main(void)
+{
+	check_unmount(IN_ONESHOT);
+	check_unmount(0);
 	puts("INOTIFY_UNMOUNT_PASS");
 	return 0;
 }
