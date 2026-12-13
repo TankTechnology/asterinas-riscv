@@ -141,6 +141,8 @@ mod test {
 
     use super::*;
 
+    // Check permissions independently of accessed and dirty bits, which RISC-V
+    // may set when constructing the PTE even before the first access.
     #[ktest]
     fn cow_copy_pt_basic() {
         let vm_space = VmSpace::new();
@@ -162,7 +164,7 @@ mod test {
         // Confirms the initial mapping.
         assert!(matches!(
             vm_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Creates a child page table with copy-on-write protection.
@@ -178,18 +180,20 @@ mod test {
         {
             let child_map_frame_addr = {
                 let mut cursor = child_space.cursor(&preempt_guard, &map_range).unwrap();
-                let (_, Some(VmQueriedItem::MappedRam { frame, .. })) = cursor.query().unwrap()
+                let (_, Some(VmQueriedItem::MappedRam { frame, prop })) = cursor.query().unwrap()
                 else {
                     panic!("Child mapping query failed");
                 };
+                assert_eq!(prop.flags & PageFlags::RWX, PageFlags::R);
                 frame.paddr()
             };
             let parent_map_frame_addr = {
                 let mut cursor = vm_space.cursor(&preempt_guard, &map_range).unwrap();
-                let (_, Some(VmQueriedItem::MappedRam { frame, .. })) = cursor.query().unwrap()
+                let (_, Some(VmQueriedItem::MappedRam { frame, prop })) = cursor.query().unwrap()
                 else {
                     panic!("Parent mapping query failed");
                 };
+                assert_eq!(prop.flags & PageFlags::RWX, PageFlags::R);
                 frame.paddr()
             };
             assert_eq!(child_map_frame_addr, parent_map_frame_addr);
@@ -205,7 +209,7 @@ mod test {
         // Confirms that the child VA remains mapped.
         assert!(matches!(
             child_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags == PageFlags::R
+            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags & PageFlags::RWX == PageFlags::R
         ));
 
         // Creates a sibling page table (from the now-modified parent).
@@ -235,7 +239,7 @@ mod test {
         // Confirms that the child VA remains mapped after the parent is dropped.
         assert!(matches!(
             child_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags == PageFlags::R
+            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags & PageFlags::RWX == PageFlags::R
         ));
 
         // Unmaps the range from the child.
@@ -253,7 +257,7 @@ mod test {
         // Confirms that the sibling mapping points back to the original frame's physical address.
         assert!(matches!(
             sibling_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedRam { frame, prop }))  if va.start == map_range.start && frame.paddr() == paddr && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Confirms that the child remains unmapped.
@@ -291,7 +295,7 @@ mod test {
         // Confirms the initial mapping.
         assert!(matches!(
             vm_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Creates a child page table with copy-on-write protection.
@@ -340,7 +344,7 @@ mod test {
         // Confirms that the child VA remains mapped.
         assert!(matches!(
             child_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Creates a sibling page table (from the now-modified parent).
@@ -370,7 +374,7 @@ mod test {
         // Confirms that the child VA remains mapped after the parent is dropped.
         assert!(matches!(
             child_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Unmaps the range from the child.
@@ -388,7 +392,7 @@ mod test {
         // Confirms that the sibling mapping points back to the original `IoMem`'s physical address.
         assert!(matches!(
             sibling_space.cursor(&preempt_guard, &map_range).unwrap().query().unwrap(),
-            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags == PageFlags::RW
+            (va, Some(VmQueriedItem::MappedIoMem { paddr, prop }))  if va.start == map_range.start && paddr == IOMEM_PADDR && prop.flags & PageFlags::RWX == PageFlags::RW
         ));
 
         // Confirms that the child remains unmapped.

@@ -41,6 +41,17 @@ fn time_init() -> Result<(), ComponentInitError> {
     Ok(())
 }
 
+/// Initializes the monotonic clock for kernel tests without an RTC or timer interrupts.
+#[cfg(ktest)]
+pub fn init_for_ktest() {
+    static INIT: Once<()> = Once::new();
+    INIT.call_once(|| {
+        tsc::init_clock();
+        let clock = tsc::CLOCK.get().unwrap();
+        clock.calibrate(clock.read_cycles());
+    });
+}
+
 static START_TIME: Once<SystemTime> = Once::new();
 
 /// Returns the start time, which is the system time when calibrating.

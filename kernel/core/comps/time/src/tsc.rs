@@ -28,7 +28,7 @@ pub(super) fn init() {
     init_timer();
 }
 
-fn init_clock() {
+pub(super) fn init_clock() {
     CLOCK.call_once(|| {
         Arc::new(ClockSource::new(
             tsc_freq(),

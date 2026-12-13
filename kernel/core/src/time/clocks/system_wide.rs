@@ -396,6 +396,7 @@ pub(super) fn init() {
 // TODO: Enhance `ktest` to allow the registration of initialization functions.
 #[cfg(ktest)]
 pub(crate) fn init_for_ktest() {
+    aster_time::init_for_ktest();
     for cpu in ostd::cpu::all_cpus() {
         CLOCK_REALTIME_MANAGER.get_on_cpu(cpu).call_once(|| {
             let clock = RealTimeClock { _private: () };
