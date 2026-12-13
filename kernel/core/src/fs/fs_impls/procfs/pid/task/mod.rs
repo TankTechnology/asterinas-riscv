@@ -52,6 +52,7 @@ mod setgroups;
 mod smaps;
 pub(super) mod stat;
 mod status;
+mod timens_offsets;
 
 /// Represents the inode at `/proc/[pid]/task`.
 pub(super) struct TaskDirOps(TidDirOps);
@@ -141,6 +142,11 @@ impl TidDirOps {
         ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
+        (
+            "timens_offsets",
+            InodeType::File,
+            timens_offsets::TimeNsOffsetsFileOps::new_inode,
+        ),
         ("uid_map", InodeType::File, IdMapFileOps::new_uid_inode),
         ("maps", InodeType::File, MapsFileOps::new_inode),
         ("mounts", InodeType::File, MountsFileOps::new_inode),

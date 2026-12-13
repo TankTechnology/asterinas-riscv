@@ -12,6 +12,7 @@ use crate::prelude::*;
 pub(crate) mod clocks;
 mod core;
 pub(crate) mod cpu_time_stats;
+pub(crate) mod namespace;
 mod softirq;
 pub(crate) mod timerfd;
 pub(crate) mod wait;

@@ -12,6 +12,7 @@ use crate::{
         posix_thread::PosixThread,
     },
     security::lsm::hooks as lsm_hooks,
+    time::namespace::TimeNamespace,
 };
 
 /// A struct that acts as a per-thread proxy to give access to most namespaces.
@@ -28,6 +29,8 @@ pub(crate) struct NsProxy {
     mnt_ns: Arc<MountNamespace>,
     net_ns: Arc<NetNamespace>,
     pid_ns_for_children: Arc<PidNamespace>,
+    time_ns: Arc<TimeNamespace>,
+    time_ns_for_children: Arc<TimeNamespace>,
     uts_ns: Arc<UtsNamespace>,
 }
 
@@ -42,6 +45,8 @@ impl NsProxy {
                 mnt_ns: MountNamespace::get_init_singleton().clone(),
                 net_ns: NetNamespace::get_init_singleton().clone(),
                 pid_ns_for_children: PidNamespace::get_init_singleton().clone(),
+                time_ns: TimeNamespace::initial().clone(),
+                time_ns_for_children: TimeNamespace::initial().clone(),
                 uts_ns: UtsNamespace::get_init_singleton().clone(),
             })
         })
@@ -52,10 +57,8 @@ impl NsProxy {
     /// If no namespaces need to be cloned, this method simply clones `self` and returns.
     /// Otherwise, a new `NsProxy` will be created
     /// by selectively cloning fields from the proxy and newly created namespaces.
-    //
-    // FIXME: This method is currently used by both `unshare()` and `clone()`.
-    // Once we support PID and time namespaces, their semantics diverge.
-    // We will need to refactor (or split) this method accordingly.
+    /// A new time namespace is staged for children. Only processes with a new
+    /// address space enter it, at fork or exec.
     pub(in crate::process) fn new_clone(
         self: &Arc<Self>,
         user_ns: &Arc<UserNamespace>,
@@ -127,7 +130,15 @@ impl NsProxy {
             builder.uts_ns(new_uts_ns);
         }
 
-        // TODO: Support other namespaces.
+        if clone_ns_flags.contains(CloneFlags::CLONE_NEWTIME) {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                user_ns,
+                posix_thread,
+                CapSet::SYS_ADMIN,
+            ))?;
+            builder.time_ns_for_children =
+                Some(TimeNamespace::new(user_ns.clone(), self.time_ns.offsets()));
+        }
 
         Ok(Arc::new(builder.build()))
     }
@@ -157,6 +168,24 @@ impl NsProxy {
         &self.pid_ns_for_children
     }
 
+    pub(crate) fn time_ns(&self) -> &Arc<TimeNamespace> {
+        &self.time_ns
+    }
+
+    pub(crate) fn time_ns_for_children(&self) -> &Arc<TimeNamespace> {
+        &self.time_ns_for_children
+    }
+
+    /// Select the child namespace only after the caller has a private VMAR.
+    pub(crate) fn for_new_vm(self: &Arc<Self>) -> Arc<Self> {
+        if Arc::ptr_eq(&self.time_ns, &self.time_ns_for_children) {
+            return self.clone();
+        }
+        let mut builder = NsProxyBuilder::new(self);
+        builder.time_ns(self.time_ns_for_children.clone());
+        Arc::new(builder.build())
+    }
+
     /// Returns the associated UTS namespace.
     pub(crate) fn uts_ns(&self) -> &Arc<UtsNamespace> {
         &self.uts_ns
@@ -174,6 +203,8 @@ pub(crate) struct NsProxyBuilder<'a> {
     mnt_ns: Option<Arc<MountNamespace>>,
     net_ns: Option<Arc<NetNamespace>>,
     pid_ns_for_children: Option<Arc<PidNamespace>>,
+    time_ns: Option<Arc<TimeNamespace>>,
+    time_ns_for_children: Option<Arc<TimeNamespace>>,
     uts_ns: Option<Arc<UtsNamespace>>,
 }
 
@@ -187,6 +218,8 @@ impl<'a> NsProxyBuilder<'a> {
             mnt_ns: None,
             net_ns: None,
             pid_ns_for_children: None,
+            time_ns: None,
+            time_ns_for_children: None,
             uts_ns: None,
         }
     }
@@ -220,6 +253,11 @@ impl<'a> NsProxyBuilder<'a> {
         self
     }
 
+    pub(crate) fn time_ns(&mut self, ns: Arc<TimeNamespace>) {
+        self.time_ns_for_children = Some(ns.clone());
+        self.time_ns = Some(ns);
+    }
+
     /// Sets the new UTS namespace for the context being built.
     pub(crate) fn uts_ns(&mut self, uts_ns: Arc<UtsNamespace>) -> &mut Self {
         self.uts_ns = Some(uts_ns);
@@ -235,6 +273,8 @@ impl<'a> NsProxyBuilder<'a> {
             mnt_ns: new_mnt,
             net_ns: new_net,
             pid_ns_for_children,
+            time_ns,
+            time_ns_for_children,
             uts_ns: new_uts,
         } = self;
 
@@ -250,6 +290,9 @@ impl<'a> NsProxyBuilder<'a> {
             net_ns: new_net.unwrap_or_else(|| old_proxy.net_ns.clone()),
             pid_ns_for_children: pid_ns_for_children
                 .unwrap_or_else(|| old_proxy.pid_ns_for_children.clone()),
+            time_ns: time_ns.unwrap_or_else(|| old_proxy.time_ns.clone()),
+            time_ns_for_children: time_ns_for_children
+                .unwrap_or_else(|| old_proxy.time_ns_for_children.clone()),
             uts_ns: new_uts,
         }
     }
@@ -264,6 +307,7 @@ pub(crate) fn check_unsupported_ns_flags(flags: CloneFlags) -> Result<()> {
         .union(CloneFlags::CLONE_NEWPID)
         .union(CloneFlags::CLONE_NEWNS)
         .union(CloneFlags::CLONE_NEWNET)
+        .union(CloneFlags::CLONE_NEWTIME)
         .union(CloneFlags::CLONE_NEWUTS);
 
     let unsupported_flags =

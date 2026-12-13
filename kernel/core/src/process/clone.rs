@@ -291,6 +291,7 @@ impl CloneFlags {
             | CloneFlags::CLONE_NEWIPC
             | CloneFlags::CLONE_NEWNS
             | CloneFlags::CLONE_NEWUTS
+            | CloneFlags::CLONE_NEWTIME
             | CloneFlags::CLONE_PARENT;
         let unsupported_flags = *self - supported_flags;
         if !unsupported_flags.is_empty() {
@@ -674,6 +675,14 @@ fn clone_child_process(
         reservation.saved_pid(child_tid),
     );
 
+    let parent_ns = thread_local.borrow_ns_proxy();
+    if !Arc::ptr_eq(parent_ns.time_ns(), child_ns_proxy.time_ns()) {
+        child_ns_proxy
+            .time_ns()
+            .install(parent_ns.time_ns(), &child_vmar)?;
+    }
+    drop(parent_ns);
+
     let child = {
         let child_vmar_arc = child_vmar.clone_arc();
 
@@ -951,7 +960,18 @@ fn clone_ns_proxy(
     posix_thread: &PosixThread,
     clone_flags: CloneFlags,
 ) -> Result<Arc<NsProxy>> {
-    parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)
+    if clone_flags.contains(CloneFlags::CLONE_NEWTIME | CloneFlags::CLONE_VM) {
+        return Err(errno!(
+            EINVAL,
+            "a shared VM cannot enter a new time namespace"
+        ));
+    }
+    let proxy = parent_ns_proxy.new_clone(user_ns, process, posix_thread, clone_flags)?;
+    if clone_flags.contains(CloneFlags::CLONE_VM) {
+        Ok(proxy)
+    } else {
+        Ok(proxy.for_new_vm())
+    }
 }
 
 fn set_parent_and_group(

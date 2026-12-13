@@ -49,7 +49,16 @@ pub(super) fn sys_futex(
                 u32::MAX,
             )
         } else {
-            (duration, bitset)
+            let deadline = if is_real_time {
+                duration
+            } else {
+                ctx.thread_local
+                    .borrow_ns_proxy()
+                    .time_ns()
+                    .offsets()
+                    .host_deadline(crate::syscall::ClockId::CLOCK_MONOTONIC, duration)
+            };
+            (deadline, bitset)
         };
         return FutexRestart {
             futex_addr,
@@ -172,7 +181,15 @@ pub(super) fn sys_futex_waitv(
             _ => return Err(errno!(EINVAL, "unsupported clockid in futex_waitv")),
         };
         let ts: timespec_t = user_space.read_val(timeout_addr)?;
-        let abs = Duration::try_from(ts)?;
+        let abs = ctx
+            .thread_local
+            .borrow_ns_proxy()
+            .time_ns()
+            .offsets()
+            .host_deadline(
+                crate::syscall::ClockId::try_from(clockid)?,
+                Duration::try_from(ts)?,
+            );
         Some(ManagedTimeout::new_with_manager(
             Timeout::When(abs),
             timer_manager,

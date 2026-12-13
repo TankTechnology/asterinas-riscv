@@ -49,6 +49,8 @@ enum NsEntry {
     Net,
     Pid,
     PidForChildren,
+    Time,
+    TimeForChildren,
     User,
     Uts,
 }
@@ -61,6 +63,8 @@ impl NsEntry {
         ("net", Self::Net),
         ("pid", Self::Pid),
         ("pid_for_children", Self::PidForChildren),
+        ("time", Self::Time),
+        ("time_for_children", Self::TimeForChildren),
         ("user", Self::User),
         ("uts", Self::Uts),
     ];
@@ -92,6 +96,8 @@ impl NsEntry {
                 }
                 Ok(ns.get_path())
             }
+            Self::Time => Ok(proxy()?.time_ns().get_path()),
+            Self::TimeForChildren => Ok(proxy()?.time_ns_for_children().get_path()),
             Self::Uts => Ok(proxy()?.uts_ns().get_path()),
         }
     }

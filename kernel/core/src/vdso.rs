@@ -29,9 +29,14 @@ use crate::{
     syscall::ClockId,
     time::{
         clocks::MonotonicClock,
+        namespace::TimeNamespace,
         timer::{Timeout, TimerGuard},
     },
-    vm::page_cache::{Vmo, VmoMapMode, VmoOptions},
+    vm::{
+        page_cache::{Vmo, VmoMapMode, VmoOptions},
+        perms::VmPerms,
+        vmar::{Vmar, VmarMapOffset},
+    },
 };
 
 const VDSO_BASES: usize = ClockId::CLOCK_TAI as usize + 1;
@@ -43,6 +48,7 @@ static VDSO: Once<Arc<Vdso>> = Once::new();
 enum VdsoClockMode {
     None = 0,
     Tsc = 1,
+    Timens = i32::MAX,
 }
 
 /// An instant used in [`VdsoData`]
@@ -390,6 +396,83 @@ fn update_vdso_coarse_res_instant(_guard: TimerGuard) {
 }
 
 /// Initializes the vDSO singleton.
+/// The Linux vDSO interprets an odd sequence and VDSO_CLOCKMODE_TIMENS
+/// as immutable offsets, with the live host data one page before the text.
+/// The initial namespace keeps the original mapping and update path.
+fn time_namespace_page(
+    ns: &Arc<TimeNamespace>,
+    host: &Arc<Vmo>,
+) -> crate::prelude::Result<Arc<Vmo>> {
+    if Arc::ptr_eq(ns, TimeNamespace::initial()) {
+        return Ok(host.clone());
+    }
+    if let Some(vmo) = ns.vvar.get() {
+        return Ok(vmo.clone());
+    }
+    let offsets = ns.offsets();
+    let mut data = VdsoData::empty();
+    data.seq = 1;
+    data.clock_mode = VdsoClockMode::Timens as i32;
+    for clock in [
+        ClockId::CLOCK_MONOTONIC,
+        ClockId::CLOCK_MONOTONIC_COARSE,
+        ClockId::CLOCK_BOOTTIME,
+    ] {
+        let (s, n) = offsets.parts(clock);
+        data.basetime[clock as usize] = VdsoInstant {
+            secs: s as u64,
+            nanos_info: u64::from(n),
+        };
+    }
+    // The separate raw-clock slot remains zero, so the vDSO delegates it
+    // to the system call just as it does on the host.
+    let vmo = VmoOptions::new(PAGE_SIZE).alloc()?;
+    vmo.write_val(VDSO_VMO_LAYOUT.data_offset, &data)?;
+    Ok(ns.vvar.call_once(|| vmo).clone())
+}
+
+pub(crate) fn install_time_namespace(
+    vmar: &Vmar,
+    old: &Arc<TimeNamespace>,
+    new: &Arc<TimeNamespace>,
+) -> crate::prelude::Result<()> {
+    use crate::prelude::*;
+    let Some(host) = vdso_vmo() else {
+        return Ok(());
+    };
+    let text = vmar.process_vm().vdso_base();
+    if text == 0 {
+        return Ok(());
+    }
+    let base = text - VDSO_VMO_LAYOUT.text_segment_offset;
+    let live = text - PAGE_SIZE;
+    let previous = time_namespace_page(old, &host)?;
+    let page = time_namespace_page(new, &host)?;
+    let matches = |addr, vmo: &Arc<Vmo>, offset| {
+        vmar.query(addr..addr + PAGE_SIZE)
+            .iter()
+            .any(|m| m.maps_vmo_at(addr, vmo, offset))
+    };
+    if !matches(base, &previous, 0) || !matches(text, &host, VDSO_VMO_LAYOUT.text_segment_offset) {
+        return Err(errno!(EINVAL, "vDSO mapping was replaced"));
+    }
+    let map = |addr, vmo| {
+        vmar.new_map(PAGE_SIZE, VmPerms::READ)
+            .may_perms(VmPerms::READ)
+            .offset(VmarMapOffset::FixedReplace(addr))
+            .vmo(vmo)
+            .build()
+    };
+    if !matches(live, &host, 0) {
+        if !matches(live, &host, live - base) {
+            return Err(errno!(EINVAL, "time namespace data page was replaced"));
+        }
+        map(live, host)?;
+    }
+    map(base, page)?;
+    Ok(())
+}
+
 fn init_vdso() {
     let vdso = Vdso::new();
     VDSO.call_once(|| Arc::new(vdso));

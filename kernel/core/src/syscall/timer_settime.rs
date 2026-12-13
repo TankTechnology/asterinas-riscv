@@ -43,7 +43,13 @@ pub(super) fn sys_timer_settime(
         let timeout = if (flags & TIMER_ABSTIME) == 0 {
             Timeout::After(expire_time)
         } else {
-            Timeout::When(expire_time)
+            Timeout::When(
+                ctx.thread_local
+                    .borrow_ns_proxy()
+                    .time_ns()
+                    .offsets()
+                    .for_timer(timer.timer_manager(), expire_time),
+            )
         };
         timer_guard.set_timeout(timeout);
     }

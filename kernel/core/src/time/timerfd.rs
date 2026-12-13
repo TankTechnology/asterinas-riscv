@@ -141,6 +141,7 @@ impl TimerfdFile {
         expire_time: Duration,
         interval: Duration,
         flags: TFDSetTimeFlags,
+        ctx: &Context,
     ) -> (Duration, Duration) {
         let mut timer_guard = self.timer.lock();
 
@@ -162,7 +163,13 @@ impl TimerfdFile {
             }
 
             let timeout = if flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME) {
-                Timeout::When(expire_time)
+                Timeout::When(
+                    ctx.thread_local
+                        .borrow_ns_proxy()
+                        .time_ns()
+                        .offsets()
+                        .for_timer(self.timer.timer_manager(), expire_time),
+                )
             } else {
                 Timeout::After(expire_time)
             };

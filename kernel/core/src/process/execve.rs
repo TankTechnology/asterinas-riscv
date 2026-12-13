@@ -15,7 +15,7 @@ use crate::{
     fs::vfs::path::{Path, PerMountFlags},
     prelude::*,
     process::{
-        ContextUnshareAdminApi, Credentials, Process,
+        ContextSetNsAdminApi, ContextUnshareAdminApi, Credentials, Process,
         credentials::{ExecCred, FileCapabilities},
         pid_table,
         posix_thread::{
@@ -220,6 +220,17 @@ fn do_execve_no_return(
     // Wait for all other threads to terminate,
     // then promote the current thread to be the process's main thread if necessary.
     wait_other_threads_exit(ctx)?;
+    // The new ELF starts with the initial vvar mapping, even when the
+    // caller already belongs to a time namespace.
+    let proxy = ctx.thread_local.borrow_ns_proxy().for_new_vm();
+    let initial = crate::time::namespace::TimeNamespace::initial();
+    if !Arc::ptr_eq(initial, proxy.time_ns()) {
+        proxy.time_ns().install(initial, &new_vmar)?;
+    }
+    if !Arc::ptr_eq(&*ctx.thread_local.borrow_ns_proxy(), &proxy) {
+        ctx.set_ns_proxy(proxy);
+    }
+
     // Walk the old userspace list before changing the TID or address space.
     posix_thread.exit_robust_list();
     make_current_main_thread(ctx);

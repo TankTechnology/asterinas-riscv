@@ -28,6 +28,7 @@ use crate::{
     },
     security::lsm::hooks as lsm_hooks,
     syscall::SyscallReturn,
+    time::namespace::TimeNamespace,
 };
 
 pub(super) fn sys_setns(fd: RawFileDesc, flags: u32, ctx: &Context) -> Result<SyscallReturn> {
@@ -49,6 +50,15 @@ pub(super) fn sys_setns(fd: RawFileDesc, flags: u32, ctx: &Context) -> Result<Sy
     } else {
         build_proxy_from_ns_file(file.as_ref(), ns_type_flags, ctx)?
     };
+
+    {
+        let proxy = ctx.thread_local.borrow_ns_proxy();
+        if !Arc::ptr_eq(proxy.time_ns(), new_ns_proxy.time_ns()) {
+            new_ns_proxy
+                .time_ns()
+                .install(proxy.time_ns(), ctx.user_space().vmar())?;
+        }
+    }
 
     // Detach only after every requested namespace has been validated. Even
     // reinstalling the current IPC namespace detaches the task's undo list.
@@ -127,7 +137,9 @@ fn build_proxy_from_pid_file(
         set_uts_ns(&mut builder, target_ns, ctx)?;
     }
 
-    // TODO: Support setting other namespaces from the target process.
+    if flags.contains(CloneFlags::CLONE_NEWTIME) {
+        set_time_ns(&mut builder, target_proxy.time_ns(), ctx)?;
+    }
 
     Ok(builder.build())
 }
@@ -171,6 +183,9 @@ fn build_proxy_from_ns_file(
         || try_apply_ns_from_inode::<PidNamespace>(inode_handle, flags, |ns| {
             set_pid_ns(&mut builder, &ns, ctx)
         })?
+        || try_apply_ns_from_inode::<TimeNamespace>(inode_handle, flags, |ns| {
+            set_time_ns(&mut builder, &ns, ctx)
+        })?
         || try_apply_ns_from_inode::<UtsNamespace>(inode_handle, flags, |ns| {
             set_uts_ns(&mut builder, &ns, ctx)
         })?;
@@ -201,6 +216,24 @@ fn try_apply_ns_from_inode<T: NsCommonOps>(
 
     apply(ns_file.ns().clone())?;
     Ok(true)
+}
+
+fn set_time_ns(
+    builder: &mut NsProxyBuilder,
+    target: &Arc<TimeNamespace>,
+    ctx: &Context,
+) -> Result<()> {
+    check_set_ns_perms(target, ctx)?;
+    if ctx.process.tasks().lock().as_slice().len() != 1
+        || ctx.user_space().vmar().has_multiple_handles()
+    {
+        return Err(errno!(
+            EINVAL,
+            "time namespace changes require an unshared address space"
+        ));
+    }
+    builder.time_ns(target.clone());
+    Ok(())
 }
 
 fn set_cgroup_ns(

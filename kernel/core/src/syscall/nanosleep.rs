@@ -79,7 +79,11 @@ fn do_clock_nanosleep(
     };
     let timer_manager = sleep_timer_manager(clockid, ctx)?;
     let deadline = if is_abs_time {
-        request_time
+        ctx.thread_local
+            .borrow_ns_proxy()
+            .time_ns()
+            .offsets()
+            .host_deadline(ClockId::try_from(clockid)?, request_time)
     } else {
         timer_manager
             .clock()

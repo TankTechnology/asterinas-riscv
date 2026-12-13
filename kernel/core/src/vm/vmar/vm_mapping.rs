@@ -257,6 +257,16 @@ impl VmMapping {
         matches!(&self.mapped_mem, MappedMemory::Anonymous) && !self.map_mode.is_shared()
     }
 
+    /// Check the backing object before replacing a vvar page. Userspace may
+    /// have unmapped and reused the original address.
+    #[cfg(not(target_arch = "loongarch64"))]
+    pub(crate) fn maps_vmo_at(&self, addr: Vaddr, vmo: &Arc<Vmo>, offset: usize) -> bool {
+        self.vmo().is_some_and(|mapped| {
+            Arc::ptr_eq(mapped.vmo(), vmo)
+                && mapped.offset().checked_add(addr - self.map_to_addr()) == Some(offset)
+        })
+    }
+
     /// Returns a reference to the VMO if this mapping is VMO-backed.
     pub(super) fn vmo(&self) -> Option<&MappedVmo> {
         match &self.mapped_mem {
