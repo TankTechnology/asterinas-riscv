@@ -342,6 +342,7 @@ mod test {
         vmo.read(
             super::map::RINGBUF_PRODUCER_OFFSET,
             &mut VmWriter::from(published.as_mut_slice()).to_fallible(),
+            None,
         )
         .unwrap();
         assert_eq!(u64::from_le_bytes(published), PAGE_SIZE as u64 + 32);
@@ -383,8 +384,12 @@ mod test {
 
         let vmo = map.mappable().expect("a ring buffer is mappable");
         let mut header = [0u8; 24];
-        vmo.read(0, &mut VmWriter::from(header.as_mut_slice()).to_fallible())
-            .unwrap();
+        vmo.read(
+            0,
+            &mut VmWriter::from(header.as_mut_slice()).to_fallible(),
+            None,
+        )
+        .unwrap();
         let consumer = u64::from_le_bytes(header[0..8].try_into().unwrap());
         let producer = u64::from_le_bytes(header[8..16].try_into().unwrap());
         let capacity = u64::from_le_bytes(header[16..24].try_into().unwrap());
@@ -396,6 +401,7 @@ mod test {
         vmo.read(
             super::map::RINGBUF_DATA_OFFSET,
             &mut VmWriter::from(record.as_mut_slice()).to_fallible(),
+            None,
         )
         .unwrap();
         assert_eq!(u32::from_le_bytes(record[0..4].try_into().unwrap()), 8);

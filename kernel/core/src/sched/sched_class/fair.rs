@@ -406,7 +406,7 @@ mod tests {
     #[ktest]
     fn fair_yield_handoff() {
         let mut rq = FairClassRq::new(CpuId::bsp());
-        let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()));
+        let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()), Nice::default());
         let runtime = CurrentRuntime {
             start: 0,
             delta: 17,
@@ -442,7 +442,7 @@ mod tests {
 
         // Yield must still apply pending nice changes before charging runtime.
         for nice in [Nice::MIN, Nice::MAX] {
-            let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()));
+            let attr = SchedAttr::new(SchedPolicy::Fair(Nice::default()), Nice::default());
             attr.fair.update(nice);
             assert!(rq.update_current(&runtime, &attr, UpdateFlags::Yield));
             assert_eq!(

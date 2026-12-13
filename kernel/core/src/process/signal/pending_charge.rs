@@ -101,7 +101,7 @@ mod tests {
                 .unwrap(),
         );
         let preempt_guard = ostd::task::disable_preempt();
-        peer.run();
+        peer.start();
         let current_cpu = CpuId::current_racy();
         let remote_cpu = all_cpus().find(|cpu| *cpu != current_cpu).unwrap();
         let pending = ostd::smp::inter_processor_call(&remote_cpu.into(), hold_account_for_cleanup);

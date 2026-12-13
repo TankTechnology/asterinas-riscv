@@ -271,13 +271,16 @@ mod tests {
     fn link_flag_update_honors_the_change_mask() {
         let old = InterfaceFlags::UP | InterfaceFlags::RUNNING;
         let new = updated_link_flags(old, InterfaceFlags::empty(), InterfaceFlags::UP);
-        assert_eq!(new, InterfaceFlags::RUNNING);
+        assert_eq!(new.bits(), InterfaceFlags::RUNNING.bits());
     }
 
     #[ktest]
     fn link_flag_update_with_empty_change_uses_administrative_bits() {
         let old = InterfaceFlags::BROADCAST;
         let new = updated_link_flags(old, InterfaceFlags::UP, InterfaceFlags::empty());
-        assert_eq!(new, InterfaceFlags::BROADCAST | InterfaceFlags::UP);
+        assert_eq!(
+            new.bits(),
+            (InterfaceFlags::BROADCAST | InterfaceFlags::UP).bits()
+        );
     }
 }
