@@ -12,7 +12,12 @@
 //!   register aperture so pointer motion updates a single MMIO register without
 //!   touching framebuffer memory or L3 cache lines.
 
-use core::{hint::spin_loop, ops::Range, time::Duration};
+use core::{
+    hint::spin_loop,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use aster_framebuffer::framebuffer::FrameBuffer;
 use ostd::{
@@ -32,9 +37,15 @@ use super::{
         ScanoutBuffer, phase_profile_enabled, visit_damage_union,
     },
     cursor::MAX_CURSOR_SIZE,
-    eic7700_contract::{checked_scanout_span, encode_dc_cursor_registers},
+    eic7700_contract::{
+        checked_scanout_span, damage_columns, encode_dc_cursor_registers, is_wide_damage,
+    },
 };
 use crate::{prelude::*, vm::page_cache::Vmo};
+
+// Keep the existing wide-row policy until native timing and pixel checks pass.
+static EXACT_DAMAGE: AtomicBool = AtomicBool::new(false);
+aster_cmdline::define_flag_param!("asterinas.dc_exact_damage", EXACT_DAMAGE);
 
 const DC_REG_START: usize = 0x502c_1400;
 const DC_REG_SIZE: usize = 0x1400;
@@ -97,7 +108,7 @@ pub(super) fn native_snapshot_line() -> Option<String> {
     let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos()).unwrap_or(u64::MAX);
     let successes = state.full_count.saturating_add(state.dirty_count);
     Some(alloc::format!(
-        "at_ns={} phase_profile={} backend=eic7700_dc successes={} full_count={} full_bytes={} full_total_ns={} dirty_count={} dirty_bytes={} dirty_total_ns={} cursor_updates={} cursor_moves={} cursor_hides={} underflow={} full_timed={} dirty_timed={}\n",
+        "at_ns={} phase_profile={} backend=eic7700_dc successes={} full_count={} full_bytes={} full_total_ns={} dirty_count={} dirty_bytes={} dirty_total_ns={} cursor_updates={} cursor_moves={} cursor_hides={} underflow={} full_timed={} dirty_timed={} exact_damage={}\n",
         now_ns,
         u8::from(phase_profile_enabled()),
         successes,
@@ -113,6 +124,7 @@ pub(super) fn native_snapshot_line() -> Option<String> {
         underflow,
         state.full_timed,
         state.dirty_timed,
+        u8::from(EXACT_DAMAGE.load(Ordering::Relaxed)),
     ))
 }
 
@@ -297,25 +309,32 @@ impl Eic7700Scanout {
             return Self::clean_range(frame);
         }
         let mut total_bytes = 0u64;
+        let exact = EXACT_DAMAGE.load(Ordering::Relaxed);
         visit_damage_union(damage, |rect| {
             let (x1, y1, x2, y2) = rect.bounds();
-            let x_start = (x1 as usize)
+            let columns = damage_columns(x1..x2, self.mode_width, exact);
+            let x_start = (columns.start as usize)
                 .checked_mul(4)
                 .ok_or_else(|| errno!(EINVAL, "damage X offset overflows"))?;
-            let x_end = (x2 as usize)
+            let x_end = (columns.end as usize)
                 .checked_mul(4)
                 .ok_or_else(|| errno!(EINVAL, "damage X end overflows"))?;
-            if (x1 == 0 && x2 == self.mode_width)
-                || (x2.saturating_sub(x1) >= (self.mode_width * 7) / 8)
-            {
+            if columns == (0..self.mode_width) {
                 let start = frame.start + y1 as usize * self.mode_pitch;
                 let end = frame.start + y2 as usize * self.mode_pitch;
                 total_bytes = total_bytes.saturating_add(Self::clean_range(start..end)?);
             } else {
                 let row_bytes = x_end - x_start;
+                // Wide damage used to go through clean_range. Bound the
+                // amount of work under the L3 lock for this path as well.
+                let max_rows = if exact && is_wide_damage(x2 - x1, self.mode_width) {
+                    (DMA_CLEAN_CHUNK_BYTES / self.mode_pitch).max(1) as u32
+                } else {
+                    DMA_CLEAN_RECT_MAX_ROWS
+                };
                 let mut y = y1;
                 while y < y2 {
-                    let rows = (y2 - y).min(DMA_CLEAN_RECT_MAX_ROWS);
+                    let rows = (y2 - y).min(max_rows);
                     let first_row = frame.start + y as usize * self.mode_pitch + x_start;
                     sync_eic7700_dram_rect_to_device(
                         first_row,
