@@ -274,3 +274,57 @@ sample directories under the retained artifact directory. The audit now passes
 all four LMBench cases; the overall goal remains incomplete solely because the
 ext4/fio/SQLite/network/concurrency controls are still stacked on PR #179 rather
 than measured from a merged main baseline.
+
+## Paired Megrez measurements
+
+Use a four-core release build. Record the kernel and initramfs digests, guest
+userland, screen size and window manager with the results. Keep RAM, storage
+and desktop runs separate. Every scene has three pairs of observations, in
+off/on, on/off, off/on order. The observer reads up to 4096 bytes from
+`/proc/stat` every 100 ms. This measures the cost of that observer only.
+Use `observe.py calibrate` with the compiled `observe_workload.c` fixtures
+for software perf sampling.
+
+### Disposable RAM guest
+
+Run `build_fio.sh` and `build_lmbench_subset.sh` in a build environment
+with the RV64 musl cross compiler and GNU binutils. They check the pinned
+source revisions. Existing binaries from the same revisions can be reused.
+Run `stage_ram_bench.sh ROOT` in the RV64 cross-build container with
+`ROOT` pointing to a fresh, unpacked test initramfs. It also needs the
+GNU cross compiler. Keep the printed hashes with the packed image.
+
+Run `/samples/ram_bench` under the RAM closeout init after mounting procfs
+and private tmpfs at `/tmp`. Keep the guest watchdog and the outer test
+timeout. The fixture needs BusyBox sh, grep, timeout, mkdir, cp and awk.
+It runs three 4 KiB psync fio jobs on one 8 MiB file and four LMBench
+latency cases. The exec target is a static program returning zero.
+The fio summary is reduced in the guest so the write fields survive a
+short UART line buffer. Require the successful guest exit and boot markers
+in addition to a complete sample report.
+
+### Desktop
+
+Run `python3 desktop_scenes.py >desktop.jsonl` as the desktop account in
+its existing X11 session with Python Xlib, xterm, PCManFM, D-Bus, and a
+private temporary directory on tmpfs at `/dev/shm`. Use an idle desktop.
+The script creates a directory with 1024 entries. Launch times end when a
+matching new window becomes viewable. Directory enumeration may continue.
+The default movement test requests frame positions from the window manager.
+Use `--drag` only on an idle XTEST display with window decorations and live
+window movement enabled. Both measure geometry acknowledgements. Physical
+display latency requires separate instrumentation.
+
+### Analysis
+
+```sh
+python3 scene_report.py ram serial.log
+python3 scene_report.py desktop desktop.jsonl
+python3 -m unittest test_scene_report
+```
+
+Each report retains raw samples, medians and ranges. Positive cost means
+lower throughput or higher latency with observation enabled. A range over
+10% of the median in either arm marks the result noisy. Retain the log and
+investigate such cases before drawing speedup conclusions. Do not merge
+measurements across kernel builds or desktop environments.

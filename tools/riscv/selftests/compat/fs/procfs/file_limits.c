@@ -114,6 +114,15 @@ static void crash(int enabled, int limit, int expect)
 
 int main(void)
 {
+	// Do not lower a live system's global file limit by accident.
+	char cmdline[4096];
+	FILE *cmd = fopen("/proc/cmdline", "r");
+	if (!cmd || !fgets(cmdline, sizeof(cmdline), cmd) ||
+	    !strstr(cmdline, "megrez.ram_closeout=") || strstr(cmdline, "mmc_write")) {
+		fputs("requires a disposable RAM closeout guest\n", stderr);
+		return 77;
+	}
+	fclose(cmd);
 	struct rlimit off = { 0, RLIM_INFINITY };
 	assert(!setrlimit(RLIMIT_CORE, &off));
 	accounting();
@@ -151,7 +160,8 @@ int main(void)
 	assert(!memcmp(eh.e_ident, ELFMAG, SELFMAG) && eh.e_type == ET_CORE);
 	assert(eh.e_machine == EM_RISCV && eh.e_phnum == 1);
 	assert(pread(fd, &ph, sizeof(ph), eh.e_phoff) == sizeof(ph));
-	assert(ph.p_type == PT_NOTE && ph.p_offset + ph.p_filesz == st.st_size);
+	assert(ph.p_type == PT_NOTE && st.st_size >= 0);
+	assert(ph.p_offset + ph.p_filesz == (Elf64_Xword)st.st_size);
 	crash(1, 4096, 0);
 	assert(!close(fd) && !unlink("dump"));
 	assert(pwrite(ctl, orig, n, 0) == n && !close(ctl));

@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Measure application mapping and acknowledged window moves on an idle X11 screen.
+
+Run as the desktop user. The optional drag uses XTEST on the new terminal. Never close
+a window without matching both its new XID and unique fixture title.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+
+from Xlib import X, display, protocol
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drag", action="store_true", help="use XTEST on an idle, supervised display")
+    args = parser.parse_args()
+    if not os.getuid():
+        raise SystemExit("run as desktop user")
+    d = display.Display()
+    root = d.screen().root
+    atom = d.intern_atom
+    clients = atom("_NET_CLIENT_LIST")
+    title = atom("_NET_WM_NAME")
+    active = atom("_NET_ACTIVE_WINDOW")
+
+    def windows():
+        return set(root.get_full_property(clients, X.AnyPropertyType).value)
+
+    def window(xid):
+        return d.create_resource_object("window", int(xid))
+
+    def wm(w, action, fields):
+        event = protocol.event.ClientMessage(
+            window=w, client_type=atom(action), data=(32, fields))
+        root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.flush()
+
+    initial = windows()
+    focus = root.get_full_property(active, X.AnyPropertyType).value[0]
+    print(json.dumps(dict(display=[d.screen().width_in_pixels, d.screen().height_in_pixels],
+                          entries=1024, drag=args.drag, moves=40, pid=os.getpid())), flush=True)
+
+    def launch(argv, tag, expected):
+        if windows() != initial:
+            raise RuntimeError("desktop changed")
+        start = time.monotonic_ns()
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=None)
+        try:
+            while time.monotonic_ns() - start < 8_000_000_000:
+                for xid in windows() - initial:
+                    w = window(xid)
+                    name = w.get_full_property(title, X.AnyPropertyType)
+                    if ((name and tag.encode() in name.value) or tag in (w.get_wm_name() or "")) and w.get_attributes().map_state == X.IsViewable:
+                        if (w.get_wm_class() or ('', ''))[-1].lower() == expected:
+                            return w, proc, (time.monotonic_ns() - start) / 1e6
+                time.sleep(.005)
+            raise TimeoutError((expected,proc.poll(),[window(i).get_wm_class() for i in windows()-initial]))
+        except Exception:
+            if expected == "xterm" and proc.poll() is None:
+                proc.terminate()
+            raise
+
+    def close(w, proc):
+        wm(w, "_NET_CLOSE_WINDOW", [X.CurrentTime, 2, 0, 0, 0])
+        for _ in range(150):
+            if w.id not in windows():
+                proc.wait(timeout=3)
+                return
+            time.sleep(.02)
+        raise TimeoutError("close")
+
+    def move(w):
+        frame = w.query_tree().parent
+        x, y = frame.get_geometry().x, frame.get_geometry().y
+        span = 4 if x < d.screen().width_in_pixels // 2 else -4
+        # Request frame positions in both directions. Measure X11 geometry
+        # acknowledgements, not physical scanout or pointer-to-photon time.
+        samples = []
+        for i in [*range(1, 21), *range(19, -1, -1)]:
+            target = x + span * i
+            start = time.monotonic_ns()
+            wm(w, "_NET_MOVERESIZE_WINDOW", [1 | (3 << 8) | (2 << 12), target, y, 0, 0])
+            while frame.get_geometry().x != target:
+                if time.monotonic_ns() - start > 500_000_000:
+                    raise TimeoutError("window manager did not acknowledge move")
+                time.sleep(.001)
+            samples.append((time.monotonic_ns() - start) / 1e6)
+        return samples
+
+    def drag(w):
+        from Xlib.ext import xtest
+
+        if not d.has_extension("XTEST"):
+            raise RuntimeError("XTEST required for title-bar drag")
+        frame = w.query_tree().parent
+        g = frame.get_geometry()
+        client = w.get_geometry()
+        pointer = root.query_pointer()
+        if frame.id == root.id or client.y < 10 or pointer.mask or windows() != initial | {w.id}:
+            raise RuntimeError("no idle, decorated test window")
+        start_x = g.x + g.width // 2
+        start_y = g.y + client.y // 2
+        if start_x + 200 >= d.screen().width_in_pixels:
+            raise RuntimeError("insufficient space for drag")
+        pressed = False
+        samples = []
+        try:
+            xtest.fake_input(d, X.MotionNotify, x=start_x, y=start_y)
+            d.sync()
+            if getattr(root.query_pointer().child, 'id', None) != frame.id:
+                raise RuntimeError("drag would target a different frame")
+            xtest.fake_input(d, X.ButtonPress, 1)
+            pressed = True
+            d.sync()
+            # Openbox consumes the first motion to enter the move mode.
+            # Establish the actual frame offset after crossing that threshold.
+            for delta in (8, 16, 24):
+                xtest.fake_input(d, X.MotionNotify, x=start_x + delta, y=start_y)
+                d.sync()
+                time.sleep(.05)
+            start_x += 24
+            base = frame.get_geometry().x
+            if not g.x < base <= g.x + 24:
+                raise RuntimeError(f"no live frame movement ({g.x}, {base})")
+            prev = base
+            for i in [*range(1, 21), *range(19, -1, -1)]:
+                cursor = root.query_pointer()
+                if cursor.root_y != start_y or cursor.root_x != start_x + prev - base:
+                    raise RuntimeError("pointer moved outside drag")
+                target = base + 8 * i
+                start = time.monotonic_ns()
+                xtest.fake_input(d, X.MotionNotify, x=start_x + 8 * i, y=start_y)
+                d.flush()
+                while frame.get_geometry().x != target:
+                    if time.monotonic_ns() - start > 500_000_000:
+                        raise TimeoutError((i, target, frame.get_geometry().x))
+                    time.sleep(.001)
+                samples.append((time.monotonic_ns() - start) / 1e6)
+                prev = target
+        finally:
+            if pressed:
+                xtest.fake_input(d, X.ButtonRelease, 1)
+            xtest.fake_input(d, X.MotionNotify, x=pointer.root_x, y=pointer.root_y)
+            d.sync()
+        return samples
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="scene-") as tmp:
+        folder = Path(tmp)
+        for i in range(1024):
+            (folder / f"sample-{i:04d}.txt").touch()
+        try:
+            for r in (1, 2, 3):
+                for mode in (("on", "off") if r == 2 else ("off", "on")):
+                    done = threading.Event()
+                    ticks = []
+
+                    def observe():
+                        while not done.is_set():
+                            with open("/proc/stat", "rb", buffering=0) as stats:
+                                ticks.append(len(stats.read(4096)))
+                            done.wait(.1)
+
+                    thread = threading.Thread(target=observe)
+                    if mode == "on":
+                        thread.start()
+                    try:
+                        w, p, term = launch(["xterm", "-title", folder.name, "-geometry",
+                                             "80x24+250+200", "-e", "sleep", "20"], folder.name, "xterm")
+                        try:
+                            time.sleep(.1)
+                            times = drag(w) if args.drag else move(w)
+                        finally:
+                            close(w, p)
+                        w, p, files = launch(["pcmanfm", "--no-desktop", "-n", tmp], folder.name, "pcmanfm")
+                        time.sleep(.7)
+                        close(w, p)
+                    finally:
+                        done.set()
+                        if mode == "on":
+                            thread.join()
+                    if mode == "on" and (not ticks or not all(ticks)):
+                        raise RuntimeError("sampling failed")
+                    print(json.dumps(dict(round=r, mode=mode, xterm=term, pcmanfm=files,
+                                          moves=times, samples=len(ticks))), flush=True)
+                    time.sleep(.25)
+        finally:
+            if focus in initial and windows() == initial:
+                wm(window(focus), "_NET_ACTIVE_WINDOW", [2, X.CurrentTime, 0, 0, 0])
+    d.close()
+
+
+if __name__ == "__main__":
+    main()
