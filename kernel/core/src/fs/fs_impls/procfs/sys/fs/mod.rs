@@ -16,6 +16,7 @@ use crate::{
     prelude::*,
 };
 
+mod inotify;
 mod mqueue;
 mod nr_open;
 mod pipe_max_size;
@@ -32,6 +33,7 @@ impl FsDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        ("inotify", InodeType::Dir, inotify::InotifyDirOps::new_inode),
         ("mqueue", InodeType::Dir, mqueue::QueueLimitsDir::new_inode),
         ("nr_open", InodeType::File, NrOpenFileOps::new_inode),
         (

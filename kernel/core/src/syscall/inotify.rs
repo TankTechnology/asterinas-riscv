@@ -30,7 +30,11 @@ fn do_inotify_init(flags: u32, ctx: &Context) -> Result<SyscallReturn> {
         InotifyFileFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL, "invalid flags"))?;
 
     let is_nonblocking = flags.contains(InotifyFileFlags::NONBLOCK);
-    let file = InotifyFile::new(is_nonblocking)?;
+    let file = InotifyFile::new(
+        is_nonblocking,
+        ctx.thread_local.borrow_user_ns().clone(),
+        ctx.posix_thread.credentials().euid(),
+    )?;
 
     let fd_flags = if flags.contains(InotifyFileFlags::CLOEXEC) {
         FdFlags::CLOEXEC

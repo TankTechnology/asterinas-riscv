@@ -9,6 +9,11 @@ use align_ext::AlignExt;
 use bitflags::bitflags;
 use hashbrown::HashMap;
 
+mod limits;
+
+use limits::InotifyCharge;
+pub(crate) use limits::InotifyLimit;
+
 use crate::{
     dispatch_ioctl,
     events::IoEvents,
@@ -27,7 +32,10 @@ use crate::{
         },
     },
     prelude::*,
-    process::signal::{PollHandle, Pollable, Pollee},
+    process::{
+        Uid, UserNamespace,
+        signal::{PollHandle, Pollable, Pollee},
+    },
     util::ioctl::RawIoctl,
 };
 
@@ -96,6 +104,7 @@ pub(crate) struct InotifyFile {
     watch_map: SpinLock<HashMap<u32, SubscriberEntry>>,
     queue: Arc<InotifyQueue>,
     common: FileCommon,
+    charge: InotifyCharge,
 }
 
 // A publisher may enqueue while holding its subscriber lock. Holding the
@@ -104,11 +113,18 @@ struct InotifyQueue {
     // A mutex to synchronize `read()` operations.
     read_mutex: Mutex<()>,
     // A bounded queue of inotify events.
-    event_queue: SpinLock<VecDeque<InotifyEvent>>,
+    state: SpinLock<InotifyQueueState>,
     // The maximum capacity of the event queue.
     queue_capacity: usize,
     // A pollable object for this inotify file.
     pollee: Pollee,
+}
+
+#[derive(Default)]
+struct InotifyQueueState {
+    events: VecDeque<InotifyEvent>,
+    // Remains set during a userspace copy, which may fail and restore the event.
+    overflow_queued: bool,
 }
 
 impl Drop for InotifyFile {
@@ -124,14 +140,14 @@ impl Drop for InotifyFile {
     }
 }
 
-/// The default maximum capacity of the event queue.
-///
-/// Reference: <https://elixir.bootlin.com/linux/v6.14/source/fs/notify/inotify/inotify_user.c#L853>
-const DEFAULT_MAX_QUEUED_EVENTS: usize = 16384;
-
 impl InotifyFile {
     /// Creates a new inotify file.
-    pub(crate) fn new(is_nonblocking: bool) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        is_nonblocking: bool,
+        user_ns: Arc<UserNamespace>,
+        uid: Uid,
+    ) -> Result<Arc<Self>> {
+        let charge = InotifyCharge::instance(user_ns, uid)?;
         let pseudo_path = AnonInodeFs::new_path(|_| "anon_inode:inotify".to_string());
         let status_flags = if is_nonblocking {
             StatusFlags::O_NONBLOCK
@@ -146,10 +162,11 @@ impl InotifyFile {
             watch_map: SpinLock::new(HashMap::new()),
             queue: Arc::new(InotifyQueue {
                 read_mutex: Mutex::new(()),
-                event_queue: SpinLock::new(VecDeque::new()),
-                queue_capacity: DEFAULT_MAX_QUEUED_EVENTS,
+                state: SpinLock::new(InotifyQueueState::default()),
+                queue_capacity: InotifyLimit::QueuedEvents.get() as usize,
                 pollee: Pollee::new(),
             }),
+            charge,
             common: FileCommon::new(pseudo_path, AccessMode::O_RDONLY, status_flags),
         }))
     }
@@ -259,50 +276,56 @@ impl InotifyQueue {
     fn receive_event(&self, wd: u32, event: FsEvents, cookie: u32, name: Option<String>) {
         let new_event = InotifyEvent::new(wd, event, cookie, name);
 
-        'notify: {
-            let mut event_queue = self.event_queue.lock();
-            if let Some(last_event) = event_queue.back()
-                && can_merge_events(last_event, &new_event)
-            {
-                event_queue.pop_back();
-                event_queue.push_back(new_event);
-                break 'notify;
+        {
+            let mut state = self.state.lock();
+            if state.events.len() >= self.queue_capacity {
+                if state.overflow_queued {
+                    return;
+                }
+                // The overflow marker occupies an extra slot, even for capacity zero.
+                state
+                    .events
+                    .push_back(InotifyEvent::new(u32::MAX, FsEvents::Q_OVERFLOW, 0, None));
+                state.overflow_queued = true;
+            } else {
+                if state
+                    .events
+                    .back()
+                    .is_some_and(|last| can_merge_events(last, &new_event))
+                {
+                    return;
+                }
+                state.events.push_back(new_event);
             }
-
-            // If the queue is full, drop the event.
-            // Try to queue an overflow event in advance to alert the user.
-            if event_queue.len() == self.queue_capacity - 1 {
-                let overflow_event = InotifyEvent::new(u32::MAX, FsEvents::Q_OVERFLOW, 0, None);
-                event_queue.push_back(overflow_event);
-                return;
-            } else if event_queue.len() >= self.queue_capacity {
-                return;
-            }
-
-            event_queue.push_back(new_event);
         }
-        // The new event or the merged event makes the file readable.
         self.pollee.notify(IoEvents::IN);
     }
 
-    /// Pops an event from the notification queue.
-    fn pop_event(&self) -> Option<InotifyEvent> {
-        let mut event_queue = self.event_queue.lock();
-
-        let event = event_queue.pop_front();
-        // Invalidate when the queue is empty.
-        if event_queue.is_empty() {
+    /// Leave an oversized record in place, without opening a slot for a concurrent writer.
+    fn pop_event(&self, available: usize) -> Result<Option<InotifyEvent>> {
+        let mut state = self.state.lock();
+        if state
+            .events
+            .front()
+            .is_some_and(|e| e.total_size() > available)
+        {
+            return Err(errno!(EINVAL, "the buffer is too small"));
+        }
+        let event = state.events.pop_front();
+        if state.events.is_empty() {
             self.pollee.invalidate();
         }
-
-        event
+        Ok(event)
     }
 
     /// Gets the total size of all events in the notification queue.
     fn get_all_event_size(&self) -> usize {
-        let event_queue = self.event_queue.lock();
-
-        event_queue.iter().map(|event| event.total_size()).sum()
+        self.state
+            .lock()
+            .events
+            .iter()
+            .map(|event| event.total_size())
+            .sum()
     }
 
     /// Tries to read events from the notification queue.
@@ -314,15 +337,25 @@ impl InotifyQueue {
         let mut size = 0;
         let mut consumed_events = 0;
 
-        while let Some(event) = self.pop_event() {
+        loop {
+            let event = match self.pop_event(writer.avail()) {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(err) if consumed_events == 0 => return Err(err),
+                Err(_) => break,
+            };
             match event.copy_to_user(writer) {
                 Ok(event_size) => {
+                    if event.header.event == FsEvents::Q_OVERFLOW.bits() {
+                        self.state.lock().overflow_queued = false;
+                    }
                     size += event_size;
                     consumed_events += 1;
                 }
                 Err(err) => {
                     // This won't reorder events due to `_guard`.
-                    self.event_queue.lock().push_front(event);
+                    self.state.lock().events.push_front(event);
+                    self.pollee.notify(IoEvents::IN);
                     if consumed_events == 0 {
                         return Err(err);
                     }
@@ -339,7 +372,7 @@ impl InotifyQueue {
     }
 
     fn check_io_events(&self) -> IoEvents {
-        if self.event_queue.lock().is_empty() {
+        if self.state.lock().events.is_empty() {
             IoEvents::empty()
         } else {
             IoEvents::IN
@@ -475,6 +508,7 @@ pub(crate) struct InotifySubscriber {
     // Watch descriptor.
     wd: u32,
     queue: Arc<InotifyQueue>,
+    _charge: InotifyCharge,
     inode: Weak<dyn Inode>,
     registry: Weak<InotifyWatchRegistry>,
     fs: Weak<dyn FileSystem>,
@@ -489,12 +523,14 @@ impl InotifySubscriber {
         inode: &Arc<dyn Inode>,
         registry: &Arc<InotifyWatchRegistry>,
     ) -> Result<Arc<Self>> {
+        let charge = inotify_file.charge.watch()?;
         let wd = inotify_file.alloc_wd()?;
         let this = Arc::new(Self {
             interesting_and_controls: AtomicU64::new(0),
             is_dead: AtomicBool::new(false),
             wd,
             queue: inotify_file.queue.clone(),
+            _charge: charge,
             inode: Arc::downgrade(inode),
             registry: Arc::downgrade(registry),
             fs: Arc::downgrade(&inode.fs()),
