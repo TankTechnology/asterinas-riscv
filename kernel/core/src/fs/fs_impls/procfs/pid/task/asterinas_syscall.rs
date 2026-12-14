@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::format;
+use core::fmt::Write;
 
 use super::TidDirOps;
 use crate::{
@@ -12,15 +13,18 @@ use crate::{
     },
     prelude::*,
     process::{
-        VmarSnapshot,
+        UserNamespace, VmarSnapshot,
+        credentials::capabilities::CapSet,
         posix_thread::{AsPosixThread, SleepingState, alien_access::AlienAccessMode},
         signal::{PollHandle, Pollable},
     },
+    security::lsm::hooks as lsm_hooks,
     syscall::{diagnostics, syscall_name},
     thread::Thread,
+    trace::kallsyms,
 };
 
-/// All three views are bound to a particular thread and executable.
+/// All views are bound to a particular thread and executable.
 pub(super) struct SyscallFileOps(TidDirOps, View<()>);
 
 #[derive(Clone, Copy)]
@@ -29,12 +33,21 @@ enum View<T> {
     History(T),
     Registers,
     WaitChannel,
+    Stack,
 }
 
 impl<T> View<T> {
     fn check_access(&self, thread: &Thread) -> Result<()> {
         let mode = match self {
             Self::WaitChannel => AlienAccessMode::READ_WITH_FS_CREDS,
+            Self::Stack => {
+                lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                    UserNamespace::get_init_singleton().as_ref(),
+                    current_thread!().as_posix_thread().unwrap(),
+                    CapSet::SYS_ADMIN,
+                ))?;
+                AlienAccessMode::ATTACH_WITH_FS_CREDS
+            }
             Self::Registers | Self::History(_) => AlienAccessMode::ATTACH_WITH_FS_CREDS,
         };
         thread
@@ -52,6 +65,10 @@ impl SyscallFileOps {
 
     pub(super) fn new_syscall_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         ProcFile::new(Self(dir.clone(), View::Registers), parent, mkmod!(u+r))
+    }
+
+    pub(super) fn new_stack_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir.clone(), View::Stack), parent, mkmod!(u+r))
     }
 
     pub(super) fn new_wchan_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
@@ -100,6 +117,7 @@ impl ProcFileOpsByHandle for SyscallFileOps {
             }
             View::Registers => View::Registers,
             View::WaitChannel => View::WaitChannel,
+            View::Stack => View::Stack,
         };
 
         Ok(Box::new(SyscallFileHandle {
@@ -152,6 +170,23 @@ impl FileOps for SyscallFileHandle {
                     }
                     None => "running\n".to_string(),
                 };
+                &live
+            }
+            View::Stack => {
+                // Resolve symbols from a local copy, never under the thread lock.
+                // Unknown frames must not leak addresses, even on unpatched images.
+                let frames = task
+                    .blocked_stack()
+                    .ok_or_else(|| errno!(EOPNOTSUPP, "boot with asterinas.stack_capture=1"))?;
+                let mut stack = String::new();
+                for pc in frames.into_iter().take_while(|pc| *pc != 0) {
+                    if let Some((name, offset)) = kallsyms::lookup_with_offset((pc - 1) as u64) {
+                        let _ = writeln!(stack, "[<0>] {name}+{offset:#x}");
+                    } else {
+                        stack.push_str("[<0>] unknown\n");
+                    }
+                }
+                live = stack;
                 &live
             }
             View::WaitChannel => {

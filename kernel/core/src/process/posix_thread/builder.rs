@@ -27,6 +27,9 @@ use crate::{
     vm::vmar::VmarHandle,
 };
 
+static STACK_CAPTURE: Once<String> = Once::new();
+aster_cmdline::define_kv_param!("asterinas.stack_capture", STACK_CAPTURE);
+
 /// The builder to build a POSIX thread
 pub(crate) struct PosixThreadBuilder {
     // The essential part
@@ -246,6 +249,10 @@ impl PosixThreadBuilder {
                     prof_timer_manager,
                     robust_list_head: AtomicUsize::new(0),
                     syscall_diagnostics: Default::default(),
+                    blocked_stack: STACK_CAPTURE
+                        .get()
+                        .is_some_and(|value| value == "1")
+                        .then(|| Box::new(SpinLock::new([0; 16]))),
                     io_context,
                     sem_undo,
                     ns_proxy: Mutex::new(Some(ns_proxy.clone())),

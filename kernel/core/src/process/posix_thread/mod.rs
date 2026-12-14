@@ -188,6 +188,8 @@ pub struct PosixThread {
 
     robust_list_head: AtomicUsize,
     syscall_diagnostics: crate::syscall::diagnostics::ThreadDiagnostics,
+    // Allocate the optional diagnostic buffer only on explicit request.
+    blocked_stack: Option<Box<SpinLock<[usize; 16]>>>,
     io_context: IoContext,
     sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
 
@@ -390,6 +392,12 @@ impl PosixThread {
     /// If setting a new waker before clearing the current thread's signalled waker
     /// this method will panic.
     pub(crate) fn set_signalled_waker(&self, waker: Arc<Waker>, reason: PauseReason) {
+        if let Some(stack) = &self.blocked_stack {
+            // Unwind before taking either spinlock.
+            let mut frames = [0; 16];
+            ostd::util::capture_stack(&mut frames);
+            *stack.lock() = frames;
+        }
         let mut signalled_waker = self.signalled_waker.lock();
         assert!(signalled_waker.is_none());
         *signalled_waker = Some((waker, reason));
@@ -398,6 +406,15 @@ impl PosixThread {
     /// Clears the signalled waker of this thread.
     pub(crate) fn clear_signalled_waker(&self) {
         *self.signalled_waker.lock() = None;
+        if let Some(stack) = &self.blocked_stack {
+            *stack.lock() = [0; 16];
+        }
+    }
+
+    /// Snapshot of a signal-interruptible wait. A missing buffer means
+    /// capture was disabled at boot.
+    pub(crate) fn blocked_stack(&self) -> Option<[usize; 16]> {
+        self.blocked_stack.as_ref().map(|stack| *stack.lock())
     }
 
     /// Returns the sleeping state of this thread.

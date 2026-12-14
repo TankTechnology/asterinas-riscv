@@ -162,6 +162,7 @@ impl TidDirOps {
             InodeType::File,
             SyscallFileOps::new_syscall_inode,
         ),
+        ("stack", InodeType::File, SyscallFileOps::new_stack_inode),
         ("wchan", InodeType::File, SyscallFileOps::new_wchan_inode),
         (
             "timens_offsets",
