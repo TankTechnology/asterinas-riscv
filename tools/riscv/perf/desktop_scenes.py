@@ -25,12 +25,17 @@ def main():
                         help="measure drag, switching and directory navigation on an idle desktop")
     scenes.add_argument("--windows-only", action="store_true",
                         help="run S02, S04 and S05 without touching the desktop file manager")
+    scenes.add_argument("--interleave", choices=("drag", "directory"),
+                        help="one checked desktop action during S10")
     scenes.add_argument("--directory-pid", type=int,
                         help="only test directory navigation using this private PCManFM daemon")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=4,
                         help="workstation rounds including warmup")
     args = parser.parse_args()
-    if args.windows_only:
+    if args.interleave:
+        args.windows_only = args.interleave == "drag"
+        args.rounds = 1
+    if args.windows_only or args.interleave:
         args.workstation = True
     if args.directory_pid is not None:
         if args.directory_pid <= 1:
@@ -242,10 +247,12 @@ def main():
                     time.sleep(.01)
                 return False
 
+            attempts = 0
             for _ in range(8):
                 if wait_for("000-inside", 5):
                     break
                 key("Home", "Return")
+                attempts += 1
                 if wait_for("000-inside", 35):
                     break
             else:
@@ -255,7 +262,7 @@ def main():
             key("alt+Left")
             if not wait_for(folder.name, 200):
                 raise TimeoutError("back to fixture directory")
-            return dict(mapped_ms=mapped, open_enter_ms=opened,
+            return dict(mapped_ms=mapped, open_enter_ms=opened, retries=max(0, attempts - 1),
                         back_ms=(time.monotonic_ns() - back) / 1e6)
         finally:
             directory_owner(w)
@@ -270,6 +277,12 @@ def main():
                 (folder / "000-inside").mkdir()
             try:
                 for r in range(args.rounds):
+                    if args.interleave == "directory":
+                        start = snapshot()
+                        emit("S03", start, **listing(folder))
+                        if windows() != initial:
+                            raise RuntimeError("directory window not restored")
+                        break
                     if args.directory_pid:
                         start = snapshot()
                         emit("S03-private", start, **listing(folder))
@@ -295,6 +308,8 @@ def main():
                         start = snapshot()
                         moves, commits = drag(first)
                         emit("S04", start, ack_ms=moves, submit_ms=commits)
+                        if args.interleave == "drag":
+                            break
                         time.sleep(.3)
                         second, q, _ = launch(["xterm", "-bg", "white", "-title", folder.name + "2",
                                                "-geometry", "80x24+250+200", "-e", "sleep", "30"],
@@ -317,6 +332,8 @@ def main():
             finally:
                 if focus in initial and windows() == initial:
                     wm(window(focus), "_NET_ACTIVE_WINDOW", [2, X.CurrentTime, 0, 0, 0])
+            if args.interleave and windows() != initial:
+                raise RuntimeError("unexpected windows after S10 action")
         d.close()
         return
 

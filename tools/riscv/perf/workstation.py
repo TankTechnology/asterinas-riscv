@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess as sp
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -87,7 +88,20 @@ def build(folder, jobs, count):
     return proc, finish
 
 
-def browser(case, folder, count):
+def interleave(action):
+    """Use the S03/S04 fixtures and keep their individual timings."""
+    script = Path(__file__).with_name("desktop_scenes.py")
+    result = sp.run([sys.executable, "-B", str(script), "--interleave", action],
+                    stdout=sp.PIPE, check=True, timeout=30)
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    expected = ["S02", "S04"] if action == "drag" else ["S03"]
+    if ([row["case"] for row in rows if "case" in row] != expected
+            or any(row["boot_id"] != boot_id() for row in rows if "case" in row)):
+        raise RuntimeError("interleaved desktop action incomplete")
+    return rows[-1]
+
+
+def browser(case, folder, count, mixed=False):
     def service(key):
         return int(sp.check_output(["systemctl", "show", "--value", "-p", key,
                                     "asterinas-browser-web.service"]))
@@ -161,8 +175,13 @@ def browser(case, folder, count):
                     time.sleep(.3)
                 samples = []
                 starts = []
+                desktop = []
                 try:
                     for i in range(40):
+                        if mixed and i in (10, 20):
+                            desktop.append(interleave("drag" if i == 10 else "directory"))
+                            if proc.poll() is not None:
+                                raise RuntimeError("build finished during desktop action")
                         if i in (10, 20, 30):
                             for h in created:
                                 cmd("SwitchToWindow", handle=h)
@@ -177,7 +196,8 @@ def browser(case, folder, count):
                             raise RuntimeError("build finished during input")
                 finally:
                     result = finish() if proc else None
-                emit(case, start, input_ms=samples, actions_ns=starts, build=result)
+                emit(case, start, input_ms=samples, actions_ns=starts, build=result,
+                     desktop=desktop)
         finally:
             for h in reversed(created):
                 if h in cmd("GetWindowHandles"):
@@ -199,7 +219,11 @@ def main():
     parser.add_argument("scenes", nargs="+", choices=("S01", "S06", "S07", "S08", "S09", "S10"))
     parser.add_argument("--objects", type=int, choices=range(1, 129), default=20)
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--mixed-desktop", action="store_true",
+                        help="interleave drag and directory navigation during S10")
     args = parser.parse_args()
+    if args.mixed_desktop and "S10" not in args.scenes:
+        parser.error("--mixed-desktop requires S10")
     if os.getuid() != 1000 or os.stat("/tmp").st_dev == os.stat("/").st_dev:
         raise SystemExit("requires desktop uid and separate scratch space")
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mg-work-") as tmp:
@@ -211,7 +235,7 @@ def main():
                     time.sleep(60)
                     emit(case, start)
                 elif case in ("S06", "S07", "S10"):
-                    browser(case, folder, args.objects)
+                    browser(case, folder, args.objects, args.mixed_desktop and case == "S10")
                 elif case == "S08":
                     result = sp.run(["x11perf", "-repeat", "1", "-time", "1", "-rect100",
                                      "-copywinwin500", "-scroll500", "-ftext"], timeout=45,

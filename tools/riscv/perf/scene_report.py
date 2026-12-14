@@ -97,6 +97,7 @@ def workstation(text):
     """Reduce one complete four-round capture, dropping the first warmup only."""
     samples = {}
     boots = set()
+    mixed = set()
     products = set()
     configs = set()
     scanout = {}
@@ -121,6 +122,29 @@ def workstation(text):
         boots.add(str(UUID(str(row["boot_id"]))) if "boot_id" in row else None)
         if len(boots) > 1:
             raise ValueError("mixed or partially labelled boots")
+        if case == "S10":
+            actions = row.get("desktop", [])
+            mixed.add(bool(actions))
+            if len(mixed) > 1:
+                raise ValueError("mixed S10 workloads")
+            if actions:
+                if [a["case"] for a in actions] != ["S04", "S03"]:
+                    raise ValueError("incomplete S10 desktop sequence")
+                times = row.get("actions_ns", [])
+                if len(times) != 40 or any(a >= b for a, b in zip(times, times[1:])):
+                    raise ValueError("expected 40 ordered input timestamps")
+                for index, action in zip((10, 20), actions):
+                    start = action["start_ns"]
+                    duration = action["delta"]["mono_ns"]
+                    if (not row.get("boot_id") or action.get("boot_id") != row["boot_id"]
+                            or action.get("scanout") != row.get("scanout")
+                            or duration <= 0 or not times[index - 1] < start
+                            or start + duration > times[index]):
+                        raise ValueError("invalid S10 desktop interval")
+                drag = actions[0]["submit_ms"]
+                if (len(drag) != 40 or not all(math.isfinite(t) and t > 0 for t in drag)
+                        or not actions[1]["open_enter_ms"] > 0 or not actions[1]["back_ms"] > 0):
+                    raise ValueError("invalid S10 desktop results")
         if case not in {f"S{i:02d}" for i in range(1, 11)}:
             raise ValueError(case)
         if case != "S02":
@@ -178,7 +202,7 @@ def workstation(text):
         raise ValueError("build order or object mismatch")
     if len(samples) != 15 or any(len(v) != 4 for v in samples.values()):
         raise ValueError("expected warmup and three rounds of all ten scenes")
-    report = {"boot_id": boots.pop()}
+    report = {"boot_id": boots.pop(), "mixed_desktop": mixed.pop()}
     for name, (_, *values) in sorted(samples.items()):
         mid = median(values)
         spread = max(values) - min(values)

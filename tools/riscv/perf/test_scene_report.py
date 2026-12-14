@@ -141,6 +141,32 @@ class WorkstationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "partially labelled"):
             workstation("\n".join(map(json.dumps, rows)))
 
+    def test_interleaved_workload_requires_same_boot_and_order(self):
+        rows = self.fixture()
+        boot = "b75418a6-84c4-491e-a80b-860076fab9ae"
+        for row in rows:
+            row["boot_id"] = boot
+            if row["case"] == "S10":
+                row["actions_ns"] = list(range(0, 400, 10))
+                row["desktop"] = [
+                    dict(case="S04", boot_id=boot, start_ns=92, delta=dict(mono_ns=5),
+                         submit_ms=[1] * 40),
+                    dict(case="S03", boot_id=boot, start_ns=192, delta=dict(mono_ns=5),
+                         open_enter_ms=2, back_ms=1),
+                ]
+
+        def reduce():
+            return workstation("\n".join(map(json.dumps, rows)))
+
+        self.assertTrue(reduce()["mixed_desktop"])
+        pair = rows[-1]["desktop"]
+        for bad in ([], pair[:1], pair[::-1], [dict(pair[0], boot_id="wrong"), pair[1]],
+                    [pair[0], dict(pair[1], start_ns=201)],
+                    [dict(pair[0], submit_ms=[1] * 39), pair[1]]):
+            rows[-1]["desktop"] = bad
+            with self.assertRaises(ValueError):
+                reduce()
+
     def test_reject_short_capture_and_mismatched_objects(self):
         rows = self.fixture()
         for bad in (rows[:-1], rows * 2):
