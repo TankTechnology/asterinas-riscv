@@ -47,6 +47,10 @@ const MAX_PHASE_SAMPLES_PER_PRESENT: u64 = 4;
 static PHASE_PROFILE: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("asterinas.drm_phase_profile", PHASE_PROFILE);
 
+pub(super) fn phase_profile_enabled() -> bool {
+    PHASE_PROFILE.load(Ordering::Relaxed)
+}
+
 /// Copy directly from committed GEM pages to the firmware framebuffer.
 ///
 /// The earlier row-staging path remains available with
@@ -517,7 +521,7 @@ pub(super) fn firmware_snapshot_line() -> Option<String> {
     let stats = backend.stats.lock();
     let snapshot = stats.snapshot(aster_time::read_monotonic_time());
     drop(stats);
-    Some(snapshot.to_proc_line(PHASE_PROFILE.load(Ordering::Relaxed)))
+    Some(snapshot.to_proc_line(phase_profile_enabled()))
 }
 
 impl FirmwareFramebufferBackend {
@@ -692,7 +696,11 @@ impl FirmwareFramebufferBackend {
         phase: Option<&mut PhaseStats>,
     ) -> Result<usize> {
         let before = phase.is_some().then(aster_time::read_monotonic_time);
-        source.read(source_offset, &mut VmWriter::from(&mut *row).to_fallible(), None)?;
+        source.read(
+            source_offset,
+            &mut VmWriter::from(&mut *row).to_fallible(),
+            None,
+        )?;
         let after_read = before.map(|_| aster_time::read_monotonic_time());
         let mut copied = 0;
         let mut changed_start = None;
@@ -853,7 +861,7 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
         let scanout_generation = self.framebuffer.scanout_generation();
         let history_size = self.row_bytes * height as usize;
         let capture = scanout_generation.is_some() && prepare_history(history, history_size);
-        let profile = PHASE_PROFILE.load(Ordering::Relaxed);
+        let profile = phase_profile_enabled();
         let mut phase = PhaseStats::default();
         for row in 0..height as usize {
             let source_offset = row
@@ -950,7 +958,7 @@ impl ScanoutBackend for FirmwareFramebufferBackend {
             && prepare_history(history, self.row_bytes * buffer.height as usize)
             && new_damage.try_reserve_exact(damage.len()).is_ok();
 
-        let profile = PHASE_PROFILE.load(Ordering::Relaxed);
+        let profile = phase_profile_enabled();
         let (mut copied_bytes, mut phase) = self.copy_damage(
             &buffer,
             damage,

@@ -29,7 +29,7 @@ use spin::Once;
 use super::{
     backend::{
         CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend, ScanoutBackend,
-        ScanoutBuffer, visit_damage_union,
+        ScanoutBuffer, phase_profile_enabled, visit_damage_union,
     },
     cursor::MAX_CURSOR_SIZE,
     eic7700_contract::{checked_scanout_span, encode_dc_cursor_registers},
@@ -85,7 +85,6 @@ pub(super) fn native_backend(framebuffer: &FrameBuffer) -> Result<Arc<Eic7700Sca
 
 pub(super) fn native_snapshot_line() -> Option<String> {
     let backend = NATIVE_BACKEND.get()?;
-    let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos()).unwrap_or(u64::MAX);
     let underflow = u8::from(
         backend
             .registers
@@ -95,10 +94,12 @@ pub(super) fn native_snapshot_line() -> Option<String> {
             != 0,
     );
     let state = backend.state.lock();
+    let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos()).unwrap_or(u64::MAX);
     let successes = state.full_count.saturating_add(state.dirty_count);
     Some(alloc::format!(
-        "at_ns={} phase_profile=0 backend=eic7700_dc successes={} full_count={} full_bytes={} full_total_ns={} dirty_count={} dirty_bytes={} dirty_total_ns={} cursor_updates={} cursor_moves={} cursor_hides={} underflow={}\n",
+        "at_ns={} phase_profile={} backend=eic7700_dc successes={} full_count={} full_bytes={} full_total_ns={} dirty_count={} dirty_bytes={} dirty_total_ns={} cursor_updates={} cursor_moves={} cursor_hides={} underflow={} full_timed={} dirty_timed={}\n",
         now_ns,
+        u8::from(phase_profile_enabled()),
         successes,
         state.full_count,
         state.full_bytes,
@@ -110,6 +111,8 @@ pub(super) fn native_snapshot_line() -> Option<String> {
         state.cursor_moves,
         state.cursor_hides,
         underflow,
+        state.full_timed,
+        state.dirty_timed,
     ))
 }
 
@@ -124,9 +127,11 @@ struct NativeState {
     full_count: u64,
     full_bytes: u64,
     full_total_ns: u64,
+    full_timed: u64,
     dirty_count: u64,
     dirty_bytes: u64,
     dirty_total_ns: u64,
+    dirty_timed: u64,
     next_cursor_id: u32,
     cursor: Option<ActiveCursor>,
     last_cursor_config: u32,
@@ -218,9 +223,11 @@ impl Eic7700Scanout {
                 full_count: 0,
                 full_bytes: 0,
                 full_total_ns: 0,
+                full_timed: 0,
                 dirty_count: 0,
                 dirty_bytes: 0,
                 dirty_total_ns: 0,
+                dirty_timed: 0,
                 next_cursor_id: 1,
                 cursor: None,
                 last_cursor_config: 0,
@@ -363,7 +370,10 @@ impl Eic7700Scanout {
             .full_count
             .saturating_add(state.dirty_count)
             .saturating_add(1);
-        let sample_timing = next_count <= 64;
+        // Keep the boot sample cheap by default. In profiling mode, account
+        // for cache maintenance on every successful submission, including
+        // steady-state desktop updates long after the initial 64 frames.
+        let sample_timing = next_count <= 64 || phase_profile_enabled();
         let started = sample_timing.then(aster_time::read_monotonic_time);
         let was_displayed = state
             .displayed
@@ -393,10 +403,12 @@ impl Eic7700Scanout {
             state.dirty_count = state.dirty_count.saturating_add(1);
             state.dirty_bytes = state.dirty_bytes.saturating_add(cleaned_bytes);
             state.dirty_total_ns = state.dirty_total_ns.saturating_add(elapsed_ns);
+            state.dirty_timed = state.dirty_timed.saturating_add(u64::from(sample_timing));
         } else {
             state.full_count = state.full_count.saturating_add(1);
             state.full_bytes = state.full_bytes.saturating_add(cleaned_bytes);
             state.full_total_ns = state.full_total_ns.saturating_add(elapsed_ns);
+            state.full_timed = state.full_timed.saturating_add(u64::from(sample_timing));
         }
         let count = state.full_count.saturating_add(state.dirty_count);
         if count.is_power_of_two() && count <= 64 {
