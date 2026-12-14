@@ -403,3 +403,23 @@ exit status of 139, one new PCManFM PID, three directory round trips,
 unchanged peers and exit status zero. Require clean timed shutdown and a
 read-only filesystem check of the detached write layer.
 Keep this run separate from performance results.
+
+### Isolated PCManFM navigation
+
+For CRASH-002 use a private daemon even on a supervised desktop. Set HOME,
+TMPDIR, XDG_RUNTIME_DIR and the XDG config, cache and data homes to fresh
+per-run directories on tmpfs. Run both commands in the same private
+`dbus-run-session` as the desktop user. Start `pcmanfm --daemon-mode --profile Asterinas`,
+wait for its socket in the private runtime directory and run
+`python3 -Bu desktop_scenes.py --directory-pid "$pid" --rounds 4`.
+The program checks the daemon command line, the new window's owner and
+the active window before sending keys. Check the daemon PID again after
+the last window closes, then stop and reap only that daemon. Keep
+`S03-private` results separate from the normal S03 series.
+
+The [experimental libfm patch](../debian/rootfs/libfm-defer-icon-scroll.patch)
+targets Debian libfm 1.4.0-2. Apply with `patch -p1 --fuzz=0` in an unpacked
+source tree and build with GTK 3. Scope LD_LIBRARY_PATH to the test daemon
+and verify its mapping of libfm-gtk3.so.4 in /proc before testing.
+This patch is not installed by the image builder. A separate list-view
+control uses `view_mode=list` in the private profile's [ui] section.

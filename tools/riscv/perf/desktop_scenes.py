@@ -20,15 +20,24 @@ from Xlib import X, display, protocol
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drag", action="store_true", help="use XTEST on an idle, supervised display")
-    parser.add_argument("--workstation", action="store_true",
+    scenes = parser.add_mutually_exclusive_group()
+    scenes.add_argument("--workstation", action="store_true",
                         help="measure drag, switching and directory navigation on an idle desktop")
+    scenes.add_argument("--directory-pid", type=int,
+                        help="only test directory navigation using this private PCManFM daemon")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=4,
                         help="workstation rounds including warmup")
     args = parser.parse_args()
-    if args.workstation:
+    if args.directory_pid is not None:
+        if args.directory_pid <= 1:
+            parser.error("expected a private PCManFM process ID")
+        cmd = Path(f"/proc/{args.directory_pid}/cmdline").read_bytes().split(b"\0")
+        if Path(os.fsdecode(cmd[0])).name != "pcmanfm" or b"--daemon-mode" not in cmd:
+            parser.error("expected pcmanfm --daemon-mode")
+    if args.workstation or args.directory_pid:
         from workstation import emit, snapshot
 
-        args.drag = True
+        args.drag = args.workstation
     if not os.getuid():
         raise SystemExit("run as desktop user")
     d = display.Display()
@@ -59,7 +68,7 @@ def main():
     initial = windows()
     focus = root.get_full_property(active, X.AnyPropertyType).value[0]
     print(json.dumps(dict(display=[d.screen().width_in_pixels, d.screen().height_in_pixels],
-                          entries=1024, drag=args.drag, moves=40, pid=os.getpid())), flush=True)
+                          entries=1024, drag=args.drag, moves=40 if args.drag else 0, pid=os.getpid())), flush=True)
 
     def launch(argv, tag, expected, known=frozenset()):
         if windows() != initial | known:
@@ -202,12 +211,19 @@ def main():
             samples.append((time.monotonic_ns() - start) / 1e6)
         return samples
 
+    def directory_owner(w):
+        if args.directory_pid:
+            pid = w.get_full_property(atom("_NET_WM_PID"), X.AnyPropertyType)
+            if not pid or list(pid.value) != [args.directory_pid]:
+                raise RuntimeError("unexpected file manager window owner")
+
     def listing(folder):
         start = time.monotonic_ns()
         w, p, mapped = launch(["pcmanfm", "--new-win", str(folder)],
                               folder.name, "pcmanfm")
         try:
             def key(*keys):
+                directory_owner(w)
                 if windows() != initial | {w.id} or root.get_full_property(
                         active, X.AnyPropertyType).value[0] != w.id:
                     raise RuntimeError("focus changed")
@@ -233,13 +249,14 @@ def main():
             back = time.monotonic_ns()
             key("alt+Left")
             if not wait_for(folder.name, 200):
-                raise TimeoutError("back")
+                raise TimeoutError("back to fixture directory")
             return dict(mapped_ms=mapped, open_enter_ms=opened,
                         back_ms=(time.monotonic_ns() - back) / 1e6)
         finally:
+            directory_owner(w)
             close(w, p)
 
-    if args.workstation:
+    if args.workstation or args.directory_pid:
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="scene-") as tmp:
             folder = Path(tmp)
             for i in range(1023):
@@ -247,6 +264,14 @@ def main():
             (folder / "000-inside").mkdir()
             try:
                 for r in range(args.rounds):
+                    if args.directory_pid:
+                        start = snapshot()
+                        emit("S03-private", start, **listing(folder))
+                        time.sleep(.5)
+                        if windows() != initial:
+                            raise RuntimeError("desktop was not restored after navigation")
+                        os.kill(args.directory_pid, 0)
+                        continue
                     first, p, mapped = launch(["xterm", "-bg", "black", "-title", folder.name,
                                                "-geometry", "80x24+250+200", "-e", "sh", "-c",
                                                'printf "ready"; touch "$1"; sleep 30', "sh",

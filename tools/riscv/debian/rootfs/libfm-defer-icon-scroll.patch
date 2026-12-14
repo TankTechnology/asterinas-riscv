@@ -1,0 +1,22 @@
+--- a/src/gtk/exo/exo-icon-view.c
++++ b/src/gtk/exo/exo-icon-view.c
+@@ -5248,4 +5248,19 @@
+   GdkRectangle rect;
+
++  /* Keyboard navigation can select a newly inserted row before the layout
++   * idle callback allocates its cell rectangles. Let the existing deferred
++   * scroll path track row changes until layout completes. Only delegate
++   * while a layout is pending: otherwise scroll_to_path calls us directly. */
++  if (G_UNLIKELY (item->box == NULL || item->n_cells != icon_view->priv->n_cells))
++    {
++      if (icon_view->priv->layout_idle_id != 0)
++        {
++          GtkTreePath *path = gtk_tree_path_new_from_indices (item->index, -1);
++          exo_icon_view_scroll_to_path (icon_view, path, FALSE, 0.0f, 0.0f);
++          gtk_tree_path_free (path);
++        }
++      return;
++    }
++
+   gtk_widget_style_get (GTK_WIDGET (icon_view),
+                         "focus-line-width", &focus_width,
