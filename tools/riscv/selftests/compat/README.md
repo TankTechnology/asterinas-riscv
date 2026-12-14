@@ -2,11 +2,16 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 78 regression programs and thirteen standalone probes in
+The default target builds 78 regression programs and fourteen standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
 do not count towards LTP results.
+
+Run `device_stats` to compare per-CPU IRQ activity with `/proc/stat`.
+Pass `linux` for the Linux control. In the disposable Asterinas RAM guest
+described below, `device_stats ram` also verifies the diskstats and sysfs
+views after 32 reads by four workers. It does not write to any device.
 
 Run `io_stats` as root in a disposable guest with procfs and a private tmpfs
 at `/tmp`. Use `linux` for the Linux reference, or no arguments on Asterinas.

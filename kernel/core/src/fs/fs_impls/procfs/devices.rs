@@ -4,6 +4,7 @@
 
 use aster_softirq::iter_irq_counts_on_cpu;
 use aster_util::printer::VmPrinter;
+use ostd::util::id_set::Id;
 
 use crate::{
     fs::{
