@@ -45,7 +45,9 @@ retain the unbindable flag and distinguish locked descendants from ordinary
 ones. Keep results for the original executables separate when comparing
 branches. The standard network regression `scm_rights_close` checks that
 an unread descriptor is released on the last receiver close, including
-pre-accept connections and concurrent sends.
+pre-accept connections and concurrent sends. `rights_probe` checks the
+lifetime of unread self-references and cycles across multiple sockets,
+including fork, exec, MSG_PEEK and listener handoff.
 
 ## Disposable QEMU guests
 
