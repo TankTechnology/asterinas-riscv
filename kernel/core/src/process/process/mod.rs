@@ -269,8 +269,8 @@ impl Process {
                 cgroup: RcuOption::new(None),
                 oom_score_adj: AtomicI16::new(oom_score_adj),
                 is_child_subreaper: AtomicBool::new(false),
-                cpu_signal_second:AtomicU64::new(0),
-                dumpable:AtomicBool::new(true),
+                cpu_signal_second: AtomicU64::new(0),
+                dumpable: AtomicBool::new(true),
                 has_child_subreaper: AtomicBool::new(false),
                 sig_dispositions: Mutex::new(sig_dispositions),
                 sig_queues: SigQueues::new(),
@@ -1250,6 +1250,10 @@ mod namespace_pid_tests {
 }
 
 impl Process {
-    pub(crate) fn dumpable(&self)->bool{self.dumpable.load(Ordering::Acquire)}
-    pub(crate) fn set_dumpable(&self,value:bool){self.dumpable.store(value,Ordering::Release);}
+    pub(crate) fn dumpable(&self) -> bool {
+        self.dumpable.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_dumpable(&self, value: bool) {
+        self.dumpable.store(value, Ordering::Release);
+    }
 }

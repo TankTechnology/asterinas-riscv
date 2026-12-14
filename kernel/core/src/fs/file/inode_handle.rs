@@ -445,23 +445,40 @@ impl Pollable for InodeHandle {
 
 impl InodeHandle {
     /// Restrict user writes to regular files, leaving pipes and device I/O alone.
-    fn write_limited(&self,ops:&dyn FileOps,offset:usize,reader:&mut VmReader,flags:StatusFlags)->Result<usize>{
-        use crate::process::{ResourceType,posix_thread::AsPosixThread,signal::{constants::SIGXFSZ,signals::kernel::KernelSignal}};
-        if self.path().type_()!=InodeType::File || reader.remain()==0{
-            return ops.write_at(offset,reader,flags);
+    fn write_limited(
+        &self,
+        ops: &dyn FileOps,
+        offset: usize,
+        reader: &mut VmReader,
+        flags: StatusFlags,
+    ) -> Result<usize> {
+        use crate::process::{
+            ResourceType,
+            posix_thread::AsPosixThread,
+            signal::{constants::SIGXFSZ, signals::kernel::KernelSignal},
+        };
+        if self.path().type_() != InodeType::File || reader.remain() == 0 {
+            return ops.write_at(offset, reader, flags);
         }
-        let Some(process) = crate::process::Process::current() else {return ops.write_at(offset,reader,flags);};
-        let max=process.resource_limits().get_rlimit(ResourceType::RLIMIT_FSIZE).get_cur() as usize;
-        if offset>=max{
-            if let Some(thread)=current_thread!().as_posix_thread(){
+        let Some(process) = crate::process::Process::current() else {
+            return ops.write_at(offset, reader, flags);
+        };
+        let max = process
+            .resource_limits()
+            .get_rlimit(ResourceType::RLIMIT_FSIZE)
+            .get_cur() as usize;
+        if offset >= max {
+            if let Some(thread) = current_thread!().as_posix_thread() {
                 thread.enqueue_signal(Box::new(KernelSignal::new(SIGXFSZ)));
             }
             return Err(Error::new(Errno::EFBIG));
         }
-        if reader.remain()<=max-offset{return ops.write_at(offset,reader,flags);}
-        let mut limited=reader.clone();
-        limited.limit(max-offset);
-        let n=ops.write_at(offset,&mut limited,flags)?;
+        if reader.remain() <= max - offset {
+            return ops.write_at(offset, reader, flags);
+        }
+        let mut limited = reader.clone();
+        limited.limit(max - offset);
+        let n = ops.write_at(offset, &mut limited, flags)?;
         reader.skip(n);
         Ok(n)
     }
@@ -520,8 +537,11 @@ impl InodeHandle {
             offset = self.path().size();
         }
 
-        if backing_direct.is_some(){file_ops.write_at(offset,reader,status_flags)}
-        else{self.write_limited(file_ops,offset,reader,status_flags)}
+        if backing_direct.is_some() {
+            file_ops.write_at(offset, reader, status_flags)
+        } else {
+            self.write_limited(file_ops, offset, reader, status_flags)
+        }
     }
 }
 
@@ -579,7 +599,7 @@ impl FileLike for InodeHandle {
             write_offset = self.path().size();
         }
 
-        let len = self.write_limited(file_ops,write_offset, reader, status_flags)?;
+        let len = self.write_limited(file_ops, write_offset, reader, status_flags)?;
         if len > 0 {
             *offset = write_offset + len;
         }

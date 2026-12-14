@@ -8,7 +8,8 @@
 //! against it, and additionally accepts raw PCM `write()`s (the original
 //! direct-node path kept for the AUDIO-M1 smoke test).
 
-use core::sync::atomic::{AtomicBool,Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use aster_virtio::device::sound::{self, device::SoundDevice};
 use device_id::{DeviceId, MinorId};
 use ostd::mm::VmIo;
@@ -38,7 +39,7 @@ use crate::{
     util::ioctl::RawIoctl,
 };
 
-static IN_USE:AtomicBool=AtomicBool::new(false);
+static IN_USE: AtomicBool = AtomicBool::new(false);
 const PCM_PLAYBACK_MINOR: u32 = 116;
 const CONTROL_MINOR: u32 = 0;
 
@@ -75,10 +76,12 @@ impl Device for SoundPcmDevice {
             Some(device) => device,
             None => return Err(errno!(ENODEV, "no virtio-sound device")),
         };
-        if IN_USE.swap(true,Ordering::AcqRel) {return Err(Error::new(Errno::EBUSY));}
+        if IN_USE.swap(true, Ordering::AcqRel) {
+            return Err(Error::new(Errno::EBUSY));
+        }
         Ok(Box::new(SoundPcmFile {
-            io:Mutex::new(()),
-            configured:AtomicBool::new(false),
+            io: Mutex::new(()),
+            configured: AtomicBool::new(false),
             device,
             pcm: Mutex::new(PcmStream::new()),
         }))
@@ -89,20 +92,20 @@ impl Device for SoundPcmDevice {
 struct SoundPcmFile {
     device: Arc<SoundDevice>,
     pcm: Mutex<PcmStream>,
-    io:Mutex<()>,
-    configured:AtomicBool,
+    io: Mutex<()>,
+    configured: AtomicBool,
 }
 
 impl Drop for SoundPcmFile {
-    fn drop(&mut self){
-        let _=self.release();
-        IN_USE.store(false,Ordering::Release);
+    fn drop(&mut self) {
+        let _ = self.release();
+        IN_USE.store(false, Ordering::Release);
     }
 }
 impl SoundPcmFile {
-    fn release(&self)->Result<()> {
-        if self.configured.swap(false,Ordering::AcqRel){
-            let _=self.stop_device();
+    fn release(&self) -> Result<()> {
+        if self.configured.swap(false, Ordering::AcqRel) {
+            let _ = self.stop_device();
             self.device.release()?;
         }
         Ok(())
@@ -117,7 +120,7 @@ impl SoundPcmFile {
             DEV_BUFFER_BYTES,
             DEV_PERIOD_BYTES,
         )?;
-        self.configured.store(true,Ordering::Release);
+        self.configured.store(true, Ordering::Release);
         self.device.prepare()?;
         self.pcm.lock().on_prepare();
         Ok(())
@@ -125,7 +128,9 @@ impl SoundPcmFile {
 
     /// Runs the `START` handshake (idempotent).
     fn start_device(&self) -> Result<()> {
-        if !self.configured.load(Ordering::Acquire){return Err(Error::new(Errno::EBADFD));}
+        if !self.configured.load(Ordering::Acquire) {
+            return Err(Error::new(Errno::EBADFD));
+        }
         let mut pcm = self.pcm.lock();
         if pcm.is_started() {
             return Ok(());
@@ -155,7 +160,9 @@ impl SoundPcmFile {
         // kernel's `snd_pcm_lib_write1`. `aplay` calls `snd_pcm_prepare` then
         // `snd_pcm_writei` without an explicit START, so without this the TX
         // frames would go to a prepared-but-not-started stream.
-        if !self.configured.load(Ordering::Acquire){return Err(Error::new(Errno::EBADFD));}
+        if !self.configured.load(Ordering::Acquire) {
+            return Err(Error::new(Errno::EBADFD));
+        }
         self.start_device()?;
         let (frame_bytes, buffer_frames) = {
             let pcm = self.pcm.lock();
@@ -224,10 +231,16 @@ impl FileOps for SoundPcmFile {
         reader: &mut VmReader,
         _status_flags: StatusFlags,
     ) -> Result<usize> {
-        let _guard=self.io.lock();
-        if reader.remain()==0{return Ok(0);}
-        if reader.remain()%4!=0{return Err(Error::new(Errno::EINVAL));}
-        if !self.configured.load(Ordering::Acquire) { self.prepare_device()?; }
+        let _guard = self.io.lock();
+        if reader.remain() == 0 {
+            return Ok(0);
+        }
+        if reader.remain() % 4 != 0 {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        if !self.configured.load(Ordering::Acquire) {
+            self.prepare_device()?;
+        }
         self.start_device()?;
         let mut total: usize = 0;
         while reader.has_remain() {
@@ -253,7 +266,7 @@ impl PerOpenFileOps for SoundPcmFile {
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
         use ioctl_defs::*;
 
-        let _guard=self.io.lock();
+        let _guard = self.io.lock();
         dispatch_ioctl!(match raw_ioctl {
             cmd @ Pversion => {
                 cmd.write(&SNDRV_PCM_VERSION)?;
@@ -421,7 +434,6 @@ impl PerOpenFileOps for SoundControlFile {
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
         use control::ioctl_defs::*;
 
-
         dispatch_ioctl!(match raw_ioctl {
             cmd @ Pversion => {
                 cmd.write(&control::SNDRV_CTL_VERSION)?;
@@ -445,7 +457,10 @@ fn current_device() -> Option<Arc<SoundDevice>> {
 }
 
 pub(super) fn init_in_first_kthread() {
-    if sound::first_device().and_then(|d| d.playback_stream()).is_some() {
+    if sound::first_device()
+        .and_then(|d| d.playback_stream())
+        .is_some()
+    {
         char::register(SoundPcmDevice::new()).unwrap();
         char::register(SoundControlDevice::new()).unwrap();
     }

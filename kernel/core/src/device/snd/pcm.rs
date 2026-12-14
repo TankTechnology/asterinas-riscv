@@ -362,16 +362,27 @@ impl PcmStream {
         out.cmask = u32::MAX;
         out.rmask = 0;
 
-        for (mask,required) in p.masks.iter().zip(out.masks.iter()) {
-            if !mask.0.iter().zip(required.0.iter()).any(|(m,r)| m&r!=0) {
+        for (mask, required) in p.masks.iter().zip(out.masks.iter()) {
+            if !mask
+                .0
+                .iter()
+                .zip(required.0.iter())
+                .any(|(m, r)| m & r != 0)
+            {
                 return Err(Error::new(Errno::EINVAL));
             }
         }
-        for (range,required) in p.intervals.iter().zip(out.intervals.iter()) {
-            if required.min!=required.max || required.min==0 {continue;}
-            let value=required.min;
-            if range.flags&8!=0 || value<range.min || value>range.max ||
-               (value==range.min && range.flags&1!=0) || (value==range.max && range.flags&2!=0) {
+        for (range, required) in p.intervals.iter().zip(out.intervals.iter()) {
+            if required.min != required.max || required.min == 0 {
+                continue;
+            }
+            let value = required.min;
+            if range.flags & 8 != 0
+                || value < range.min
+                || value > range.max
+                || (value == range.min && range.flags & 1 != 0)
+                || (value == range.max && range.flags & 2 != 0)
+            {
                 return Err(Error::new(Errno::EINVAL));
             }
         }

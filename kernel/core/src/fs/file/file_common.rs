@@ -2,22 +2,28 @@
 
 //! State shared by all references to a file description.
 
-use core::sync::atomic::{AtomicBool,Ordering};
-use crate::prelude::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     AccessMode, AtomicStatusFlags, FileLike, StatusFlags, async_owner::FileOwner,
     file_handle::StatusFlagsUpdate,
 };
-use crate::fs::vfs::{inode_ext::InodeExt, notify, path::Path};
+use crate::{
+    fs::vfs::{inode_ext::InodeExt, notify, path::Path},
+    prelude::*,
+};
 
 /// System-wide count of file descriptions admitted to a file table.
 /// A description stays charged until its last reference (including SCM_RIGHTS
 /// and loop backing files) goes away. No table or file lock is taken here.
-static FILES: SpinLock<(u64,u64)>=SpinLock::new((0,1<<20));
+static FILES: SpinLock<(u64, u64)> = SpinLock::new((0, 1 << 20));
 
-pub(crate) fn file_usage()->(u64,u64) { *FILES.lock() }
-pub(crate) fn set_file_max(max:u64) { FILES.lock().1=max; }
+pub(crate) fn file_usage() -> (u64, u64) {
+    *FILES.lock()
+}
+pub(crate) fn set_file_max(max: u64) {
+    FILES.lock().1 = max;
+}
 
 /// Common fields for a file description.
 ///
@@ -28,7 +34,7 @@ pub(crate) struct FileCommon {
     access_mode: AccessMode,
     status_flags: AtomicStatusFlags,
     owner: FileOwner,
-    charged:AtomicBool,
+    charged: AtomicBool,
 }
 
 impl FileCommon {
@@ -42,19 +48,23 @@ impl FileCommon {
             access_mode,
             status_flags: AtomicStatusFlags::new(status_flags),
             owner: FileOwner::new(),
-            charged:AtomicBool::new(false),
+            charged: AtomicBool::new(false),
         }
     }
 
     /// First installation charges one slot. Shared and duplicated handles
     /// use the fast path, including when the limit has since been lowered.
-    pub(super) fn try_charge(&self)->Result<()>{
-        if self.charged.load(Ordering::Acquire){return Ok(());}
-        let mut files=FILES.lock();
-        if !self.charged.load(Ordering::Relaxed){
-            if files.0>=files.1{return Err(Error::new(Errno::ENFILE));}
-            files.0+=1;
-            self.charged.store(true,Ordering::Release);
+    pub(super) fn try_charge(&self) -> Result<()> {
+        if self.charged.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut files = FILES.lock();
+        if !self.charged.load(Ordering::Relaxed) {
+            if files.0 >= files.1 {
+                return Err(Error::new(Errno::ENFILE));
+            }
+            files.0 += 1;
+            self.charged.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -114,7 +124,9 @@ impl FileCommon {
 
 impl Drop for FileCommon {
     fn drop(&mut self) {
-        if *self.charged.get_mut(){FILES.lock().0-=1;}
+        if *self.charged.get_mut() {
+            FILES.lock().0 -= 1;
+        }
         notify::on_close(self);
         let inode = self.path.inode();
         if inode.type_().is_regular_file() && inode.fs_lock_context_or_init().close_description() {

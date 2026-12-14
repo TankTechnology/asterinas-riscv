@@ -17,6 +17,8 @@ pub(super) fn sys_setgid(gid: i32, ctx: &Context) -> Result<SyscallReturn> {
     let before = (credentials.egid(), credentials.fsgid());
     credentials.set_gid(gid)?;
 
-    if before != (credentials.egid(), credentials.fsgid()) {ctx.process.set_dumpable(false);}
+    if before != (credentials.egid(), credentials.fsgid()) {
+        ctx.process.set_dumpable(false);
+    }
     Ok(SyscallReturn::Return(0))
 }

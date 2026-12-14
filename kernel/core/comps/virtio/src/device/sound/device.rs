@@ -24,9 +24,9 @@ use ostd::{
 };
 
 use super::{
-    D_OUTPUT, R_PCM_INFO, R_PCM_PREPARE, R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP,
-    S_OK, VQ_CONTROL, VQ_TX, VirtioSndHdr, VirtioSndPcmHdr, VirtioSndPcmInfo,
-    VirtioSndPcmSetParams, VirtioSndPcmStatus, VirtioSndPcmXfer, VirtioSndQueryInfo,
+    D_OUTPUT, R_PCM_INFO, R_PCM_PREPARE, R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP, S_OK,
+    VQ_CONTROL, VQ_TX, VirtioSndHdr, VirtioSndPcmHdr, VirtioSndPcmInfo, VirtioSndPcmSetParams,
+    VirtioSndPcmStatus, VirtioSndPcmXfer, VirtioSndQueryInfo,
     config::{SoundFeatures, VirtioSoundConfig},
 };
 use crate::{
@@ -76,7 +76,6 @@ pub struct SoundDevice {
     streams: Vec<StreamInfo>,
     /// The stream id used for playback (`u32::MAX` when no output stream exists).
     playback_stream: u32,
-
 }
 
 impl SoundDevice {
@@ -108,13 +107,25 @@ impl SoundDevice {
             Err(err) => {
                 // DRIVER_OK was set. Do not return pages to the allocator while
                 // the transport may still reference them.
-                core::mem::forget((device_transport, control_queue, tx_queue, control_buf, tx_buf));
+                core::mem::forget((
+                    device_transport,
+                    control_queue,
+                    tx_queue,
+                    control_buf,
+                    tx_buf,
+                ));
                 return Err(err);
             }
         };
         let playback_stream = streams
             .iter()
-            .position(|s| s.direction == D_OUTPUT && s.channels_min <= 2 && s.channels_max >=2 && s.formats & (1<<super::FMT_S16)!=0 && s.rates & (1<<super::RATE_48000)!=0)
+            .position(|s| {
+                s.direction == D_OUTPUT
+                    && s.channels_min <= 2
+                    && s.channels_max >= 2
+                    && s.formats & (1 << super::FMT_S16) != 0
+                    && s.rates & (1 << super::RATE_48000) != 0
+            })
             .map(|i| i as u32)
             .unwrap_or(u32::MAX);
         ostd::debug!(
@@ -135,7 +146,6 @@ impl SoundDevice {
             tx_buf,
             streams,
             playback_stream,
-
         });
 
         register_device(
@@ -162,13 +172,6 @@ impl SoundDevice {
         } else {
             Some(self.playback_stream)
         }
-    }
-
-    /// Writes up to one TX message worth of PCM frames and waits for the device
-    /// to consume them (raw-PCM path: auto-negotiates then streams).
-    pub fn play(&self, reader: &mut VmReader<'_, Fallible>) -> Result<usize, Error> {
-        self.prepare_playback()?;
-        self.write_frames(reader)
     }
 
     /// Writes up to one TX message worth of PCM frames and waits for the device
@@ -254,10 +257,15 @@ impl SoundDevice {
 
         // Wait for the device to report the message as consumed.
         for _ in 0..POLL_BUDGET {
-            if self.tx_queue.lock().can_pop() { break; }
+            if self.tx_queue.lock().can_pop() {
+                break;
+            }
             spin_loop();
         }
-        self.tx_queue.lock().pop_used_with_min_bytes(size_of::<VirtioSndPcmStatus>()).map_err(|_|Error::IoError)?;
+        self.tx_queue
+            .lock()
+            .pop_used_with_min_bytes(size_of::<VirtioSndPcmStatus>())
+            .map_err(|_| Error::IoError)?;
 
         let status_slice = Slice::new(
             self.tx_buf.clone(),
@@ -343,9 +351,10 @@ impl SoundDevice {
         let code = control_cmd(&mut queue, &self.control_buf, &req, size_of::<u32>())
             .map_err(virtio_err)?;
         check_ok(code).map_err(virtio_err)
-    }    /// Releases the playback stream (`VIRTIO_SND_R_PCM_RELEASE`).
+    }
+
+    /// Releases the playback stream (`VIRTIO_SND_R_PCM_RELEASE`).
     pub fn release(&self) -> Result<(), Error> {
-        self.playback_started.store(false, Ordering::Release);
         let stream_id = match self.playback_stream() {
             Some(id) => id,
             None => return Err(Error::IoError),
@@ -407,10 +416,14 @@ fn control_cmd<T: ostd_pod::Pod>(
     }
 
     for _ in 0..POLL_BUDGET {
-        if queue.can_pop() {break;}
+        if queue.can_pop() {
+            break;
+        }
         spin_loop();
     }
-    queue.pop_used_with_min_bytes(resp_len).map_err(|_|VirtioDeviceError::UnsupportedConfig)?;
+    queue
+        .pop_used_with_min_bytes(resp_len)
+        .map_err(|_| VirtioDeviceError::UnsupportedConfig)?;
     resp_slice.sync_from_device().unwrap();
     Ok(resp_slice.read_val::<u32>(0).unwrap())
 }

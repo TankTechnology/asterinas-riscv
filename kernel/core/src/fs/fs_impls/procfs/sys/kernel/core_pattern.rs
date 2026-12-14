@@ -11,9 +11,12 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
+    process::{
+        UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
+        signal::core_dump::CORE_PATTERN,
+    },
+    security::lsm::hooks as lsm_hooks,
 };
-
-use crate::{process::{UserNamespace,credentials::capabilities::CapSet,posix_thread::AsPosixThread,signal::core_dump::CORE_PATTERN},security::lsm::hooks as lsm_hooks};
 
 pub(super) struct CorePatternFileOps;
 
@@ -30,7 +33,11 @@ impl ProcFileOps for CorePatternFileOps {
         writeln!(
             printer,
             "{}",
-            if pattern.is_empty() { "core.%p" } else { &pattern }
+            if pattern.is_empty() {
+                "core.%p"
+            } else {
+                &pattern
+            }
         )?;
         Ok(printer.bytes_written())
     }
@@ -39,14 +46,30 @@ impl ProcFileOps for CorePatternFileOps {
         if offset != 0 {
             return Err(Error::new(Errno::EINVAL));
         }
-        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(UserNamespace::get_init_singleton().as_ref(),current_thread!().as_posix_thread().unwrap(),CapSet::SYS_ADMIN))?;
-        let count=reader.remain();
-        if count==0||count>128{return Err(Error::new(Errno::EINVAL));}
-        let mut buf=[0;128];
-        reader.read_fallible(&mut VmWriter::from(&mut buf[..count])).map_err(|(e,_)|e)?;
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            UserNamespace::get_init_singleton().as_ref(),
+            current_thread!().as_posix_thread().unwrap(),
+            CapSet::SYS_ADMIN,
+        ))?;
+        let count = reader.remain();
+        if count == 0 || count > 128 {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        let mut buf = [0; 128];
+        reader
+            .read_fallible(&mut VmWriter::from(&mut buf[..count]))
+            .map_err(|(e, _)| e)?;
 
-        let value=core::str::from_utf8(&buf[..count]).map_err(|_|Error::new(Errno::EINVAL))?.trim_end_matches('\n');
-        if value.is_empty() || matches!(value,"."|"..") || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b".%_-".contains(&b)) || value.replace("%p","").contains('%'){
+        let value = core::str::from_utf8(&buf[..count])
+            .map_err(|_| Error::new(Errno::EINVAL))?
+            .trim_end_matches('\n');
+        if value.is_empty()
+            || matches!(value, "." | "..")
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".%_-".contains(&b))
+            || value.replace("%p", "").contains('%')
+        {
             return Err(Error::new(Errno::EINVAL));
         }
         *CORE_PATTERN.lock() = value.to_owned();

@@ -48,7 +48,8 @@ pub struct SocketBindings<E: Ext> {
     used_ports: SpinLock<PortTable, BottomHalfDisabled>,
     wildcards:
         SpinLock<BTreeMap<(NormalizedAddress, u16), Arc<TcpListenerBg<E>>>, BottomHalfDisabled>,
-    pub(crate) pings: SpinLock<BTreeMap<u16, Arc<crate::socket::icmp::Receiver<E>>>, BottomHalfDisabled>,
+    pub(crate) pings:
+        SpinLock<BTreeMap<u16, Arc<crate::socket::icmp::Receiver<E>>>, BottomHalfDisabled>,
     datagrams: SpinLock<BTreeMap<u16, Arc<Vec<Arc<UdpSocketBg<E>>>>>, BottomHalfDisabled>,
 }
 
@@ -99,7 +100,8 @@ pub struct IfaceCommon<E: Ext> {
 
     interface: SpinLock<PollableIface<E>, BottomHalfDisabled>,
     pub(crate) bindings: Arc<SocketBindings<E>>,
-    pub(crate) echo_tx: SpinLock<alloc::collections::VecDeque<crate::socket::icmp::Echo>, BottomHalfDisabled>,
+    pub(crate) echo_tx:
+        SpinLock<alloc::collections::VecDeque<crate::socket::icmp::Echo>, BottomHalfDisabled>,
     pub(super) owner: Weak<dyn Iface<E>>,
     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,
     sched_poll: E::ScheduleNextPoll,

@@ -31,6 +31,8 @@ pub(super) fn sys_setresgid(
     let before = (credentials.egid(), credentials.fsgid());
     credentials.set_resgid(rgid, egid, sgid)?;
 
-    if before != (credentials.egid(), credentials.fsgid()) {ctx.process.set_dumpable(false);}
+    if before != (credentials.egid(), credentials.fsgid()) {
+        ctx.process.set_dumpable(false);
+    }
     Ok(SyscallReturn::Return(0))
 }

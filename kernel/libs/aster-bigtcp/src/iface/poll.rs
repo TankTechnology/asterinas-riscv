@@ -133,11 +133,19 @@ impl<E: Ext> PollContext<'_, E> {
 
         match ip_repr.inner.next_header() {
             IpProtocol::Icmp => {
-                let IpRepr::Ipv4(repr)=ip_repr.inner else {return None;};
-                if !(8..=1480).contains(&repr.payload_len) {return None;}
-                let mut bytes=alloc::vec![0;repr.payload_len];
-                if ostd::mm::VmWriter::from(bytes.as_mut_slice()).write(&mut packet.reader())!=bytes.len() {return None;}
-                self.process_echo(phy,repr.src_addr,repr.dst_addr,bytes)
+                let IpRepr::Ipv4(repr) = ip_repr.inner else {
+                    return None;
+                };
+                if !(8..=1480).contains(&repr.payload_len) {
+                    return None;
+                }
+                let mut bytes = alloc::vec![0;repr.payload_len];
+                if ostd::mm::VmWriter::from(bytes.as_mut_slice()).write(&mut packet.reader())
+                    != bytes.len()
+                {
+                    return None;
+                }
+                self.process_echo(phy, repr.src_addr, repr.dst_addr, bytes)
             }
             IpProtocol::Tcp => {
                 self.parse_and_process_tcp(phy, &ip_repr.inner, packet, checksum_caps.tcp.rx())
@@ -149,35 +157,68 @@ impl<E: Ext> PollContext<'_, E> {
         }
     }
 
-    fn emit_echo(&self, phy:&dyn PollPhy,src_addr:Ipv4Address,dst_addr:Ipv4Address,data:&[u8])->Option<TxPacketWithDst>{
-        let repr=IpRepr::Ipv4(Ipv4Repr{src_addr,dst_addr,next_header:IpProtocol::Icmp,payload_len:data.len(),hop_limit:64});
-        let packet=Self::copy_payload(phy,data)?.pack(0);
-        let packet=ip::emit(packet,&repr,self.iface.context().checksum_caps().ipv4.tx());
-        Some(TxPacketWithDst{packet,dst_addr:repr.dst_addr()})
+    fn emit_echo(
+        &self,
+        phy: &dyn PollPhy,
+        src_addr: Ipv4Address,
+        dst_addr: Ipv4Address,
+        data: &[u8],
+    ) -> Option<TxPacketWithDst> {
+        let repr = IpRepr::Ipv4(Ipv4Repr {
+            src_addr,
+            dst_addr,
+            next_header: IpProtocol::Icmp,
+            payload_len: data.len(),
+            hop_limit: 64,
+        });
+        let packet = Self::copy_payload(phy, data)?.pack(0);
+        let packet = ip::emit(
+            packet,
+            &repr,
+            self.iface.context().checksum_caps().ipv4.tx(),
+        );
+        Some(TxPacketWithDst {
+            packet,
+            dst_addr: repr.dst_addr(),
+        })
     }
 
-    fn process_echo(&self,phy:&dyn PollPhy,src:Ipv4Address,dst:Ipv4Address,mut data:Vec<u8>)->Option<TxPacketWithDst>{
-        use smoltcp::wire::{Icmpv4Message,Icmpv4Packet};
-        let cx=self.iface.context();
-        if !cx.is_unicast(src.into()) || !cx.is_unicast_local(dst.into()) {return None;}
-        let mut packet=Icmpv4Packet::new_checked(&mut data[..]).ok()?;
-        if packet.msg_code()!=0 || !packet.verify_checksum(){return None;}
-        match packet.msg_type(){
-            Icmpv4Message::EchoRequest=>{
+    fn process_echo(
+        &self,
+        phy: &dyn PollPhy,
+        src: Ipv4Address,
+        dst: Ipv4Address,
+        mut data: Vec<u8>,
+    ) -> Option<TxPacketWithDst> {
+        use smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
+        let cx = self.iface.context();
+        if !cx.is_unicast(src.into()) || !cx.is_unicast_local(dst.into()) {
+            return None;
+        }
+        let mut packet = Icmpv4Packet::new_checked(&mut data[..]).ok()?;
+        if packet.msg_code() != 0 || !packet.verify_checksum() {
+            return None;
+        }
+        match packet.msg_type() {
+            Icmpv4Message::EchoRequest => {
                 packet.set_msg_type(Icmpv4Message::EchoReply);
                 packet.fill_checksum();
-                if !cx.is_unicast_local(src.into()) {return self.emit_echo(phy,dst,src,&data);}
-                self.deliver_echo(packet.echo_ident(),dst,data);
+                if !cx.is_unicast_local(src.into()) {
+                    return self.emit_echo(phy, dst, src, &data);
+                }
+                self.deliver_echo(packet.echo_ident(), dst, data);
             }
-            Icmpv4Message::EchoReply=>self.deliver_echo(packet.echo_ident(),src,data),
-            _=>()
+            Icmpv4Message::EchoReply => self.deliver_echo(packet.echo_ident(), src, data),
+            _ => (),
         }
         None
     }
 
-    fn deliver_echo(&self,id:u16,src:Ipv4Address,data:Vec<u8>){
-        let socket=self.common.bindings.pings.lock().get(&id).cloned();
-        if let Some(socket)=socket {socket.deliver((src,data));}
+    fn deliver_echo(&self, id: u16, src: Ipv4Address, data: Vec<u8>) {
+        let socket = self.common.bindings.pings.lock().get(&id).cloned();
+        if let Some(socket) = socket {
+            socket.deliver((src, data));
+        }
     }
 
     fn parse_and_process_tcp(
@@ -537,13 +578,19 @@ impl<E: Ext> PollContext<'_, E> {
     }
 
     fn dispatch_ip(&mut self, phy: &dyn PollPhy) -> (bool, Option<TxPacketWithDst>) {
-        let echo=self.common.echo_tx.lock().pop_front();
-        if let Some((dst,data))=echo {
-            let cx=self.iface.context();
-            if self.common.loopback_down() { return (true,None); }
-            if cx.is_unicast_local(dst.into()) {return (true,self.process_echo(phy,dst,dst,data));}
-            let Some(src)=cx.ipv4_addr() else {return (true,None);};
-            return (true,self.emit_echo(phy,src,dst,&data));
+        let echo = self.common.echo_tx.lock().pop_front();
+        if let Some((dst, data)) = echo {
+            let cx = self.iface.context();
+            if self.common.loopback_down() {
+                return (true, None);
+            }
+            if cx.is_unicast_local(dst.into()) {
+                return (true, self.process_echo(phy, dst, dst, data));
+            }
+            let Some(src) = cx.ipv4_addr() else {
+                return (true, None);
+            };
+            return (true, self.emit_echo(phy, src, dst, &data));
         }
         let (did_something_tcp, tx_packet) = self.dispatch_tcp(phy);
 

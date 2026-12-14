@@ -25,6 +25,8 @@ pub(super) fn sys_setregid(rgid: i32, egid: i32, ctx: &Context) -> Result<Syscal
     let before = (credentials.egid(), credentials.fsgid());
     credentials.set_regid(rgid, egid)?;
 
-    if before != (credentials.egid(), credentials.fsgid()) {ctx.process.set_dumpable(false);}
+    if before != (credentials.egid(), credentials.fsgid()) {
+        ctx.process.set_dumpable(false);
+    }
     Ok(SyscallReturn::Return(0))
 }

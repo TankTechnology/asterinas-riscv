@@ -15,9 +15,9 @@ use crate::{
     prelude::*,
 };
 
+mod file_limits;
 mod inotify;
 mod mqueue;
-mod file_limits;
 mod pipe_max_size;
 mod protected_links;
 

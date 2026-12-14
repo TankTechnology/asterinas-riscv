@@ -90,18 +90,36 @@ fn update_cpu_time() {
 
 // Queue at most one notification per consumed CPU second across all CPUs.
 // Signal delivery itself must run outside interrupt context.
-fn check_cpu_limit(process:&Arc<Process>){
+fn check_cpu_limit(process: &Arc<Process>) {
     use core::sync::atomic::Ordering;
-    use crate::{process::{ResourceType,signal::constants::{SIGXCPU,SIGKILL}},time::Clock};
-    let limit=process.resource_limits().get_rlimit(ResourceType::RLIMIT_CPU);
-    if limit.get_cur()==u64::MAX{return;}
-    let Some(limits)=limit.try_snapshot() else{return;};
-    let secs=process.prof_clock().read_time().as_secs();
-    if secs < limits.cur.max(1){return;}
-    let hard=secs>=limits.max;
-    let next=if hard{u64::MAX}else{secs};
-    if process.cpu_signal_second.fetch_max(next,Ordering::Relaxed)<next{
-       super::enqueue_signal_async(Arc::downgrade(process),if hard {SIGKILL}else{SIGXCPU});
+
+    use crate::{
+        process::{
+            ResourceType,
+            signal::constants::{SIGKILL, SIGXCPU},
+        },
+        time::Clock,
+    };
+    let limit = process
+        .resource_limits()
+        .get_rlimit(ResourceType::RLIMIT_CPU);
+    if limit.get_cur() == u64::MAX {
+        return;
+    }
+    let Some(limits) = limit.try_snapshot() else {
+        return;
+    };
+    let secs = process.prof_clock().read_time().as_secs();
+    if secs < limits.cur.max(1) {
+        return;
+    }
+    let hard = secs >= limits.max;
+    let next = if hard { u64::MAX } else { secs };
+    if process.cpu_signal_second.fetch_max(next, Ordering::Relaxed) < next {
+        super::enqueue_signal_async(
+            Arc::downgrade(process),
+            if hard { SIGKILL } else { SIGXCPU },
+        );
     }
 }
 

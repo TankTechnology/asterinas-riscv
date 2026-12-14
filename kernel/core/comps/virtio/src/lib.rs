@@ -18,7 +18,8 @@ use component::{ComponentInitError, init_component};
 use device::{
     VirtioDeviceType, block::device::BlockDevice, console::device::ConsoleDevice,
     entropy::device::EntropyDevice, filesystem::device::FileSystemDevice,
-    input::device::InputDevice, network::device::NetworkDevice, socket::device::SocketDevice, sound::device::SoundDevice,
+    input::device::InputDevice, network::device::NetworkDevice, socket::device::SocketDevice,
+    sound::device::SoundDevice,
 };
 use ostd::{error, warn};
 use spin::Once;
@@ -104,7 +105,7 @@ fn virtio_component_init() -> Result<(), ComponentInitError> {
         let res = match device_type {
             VirtioDeviceType::Block => BlockDevice::init(device_transport),
             VirtioDeviceType::Console => ConsoleDevice::init(device_transport),
-        VirtioDeviceType::Sound => SoundDevice::init(device_transport),
+            VirtioDeviceType::Sound => SoundDevice::init(device_transport),
             VirtioDeviceType::Entropy => EntropyDevice::init(device_transport),
             VirtioDeviceType::Input => InputDevice::init(device_transport),
             VirtioDeviceType::Network => NetworkDevice::init(device_transport),

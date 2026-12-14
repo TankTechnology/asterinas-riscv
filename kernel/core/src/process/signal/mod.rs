@@ -167,10 +167,13 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                             sig_num.sig_name()
                         );
                         // The signal terminates the current process. Therefore, we should exit here.
-                        let status=if sig_default_action==SigDefaultAction::Core &&
-                            core_dump::write_core(ctx,user_ctx,sig_num).is_ok(){
+                        let status = if sig_default_action == SigDefaultAction::Core
+                            && core_dump::write_core(ctx, user_ctx, sig_num).is_ok()
+                        {
                             TermStatus::Dumped(sig_num)
-                        }else{TermStatus::Killed(sig_num)};
+                        } else {
+                            TermStatus::Killed(sig_num)
+                        };
                         do_exit_group(status, ctx, user_ctx);
                         return;
                     }

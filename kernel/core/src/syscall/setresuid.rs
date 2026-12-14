@@ -31,6 +31,8 @@ pub(super) fn sys_setresuid(
     let before = (credentials.euid(), credentials.fsuid());
     credentials.set_resuid(ruid, euid, suid)?;
 
-    if before != (credentials.euid(), credentials.fsuid()) {ctx.process.set_dumpable(false);}
+    if before != (credentials.euid(), credentials.fsuid()) {
+        ctx.process.set_dumpable(false);
+    }
     Ok(SyscallReturn::Return(0))
 }

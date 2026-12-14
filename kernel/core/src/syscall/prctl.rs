@@ -60,7 +60,7 @@ pub(super) fn sys_prctl(
             if dumpable != Dumpable::Disable && dumpable != Dumpable::User {
                 return Err(errno!(EINVAL, "invalid dumpable attribute"));
             }
-            ctx.process.set_dumpable(dumpable==Dumpable::User);
+            ctx.process.set_dumpable(dumpable == Dumpable::User);
         }
         PrctlCmd::PR_GET_KEEPCAPS => {
             let keep_cap = {

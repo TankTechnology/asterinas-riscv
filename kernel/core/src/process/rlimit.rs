@@ -137,9 +137,12 @@ impl RLimit64 {
 
     // A timer interrupt can preempt a limit update on this CPU. Skip that
     // tick instead of spinning on the interrupted task's lock.
-    pub(crate) fn try_snapshot(&self)->Option<RawRLimit64>{
-        let _guard=self.lock.try_lock()?;
-        Some(RawRLimit64{cur:self.get_cur(),max:self.get_max()})
+    pub(crate) fn try_snapshot(&self) -> Option<RawRLimit64> {
+        let _guard = self.lock.try_lock()?;
+        Some(RawRLimit64 {
+            cur: self.get_cur(),
+            max: self.get_max(),
+        })
     }
 
     /// Gets the rlimit with synchronization.

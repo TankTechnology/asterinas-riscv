@@ -12,9 +12,9 @@ pub(crate) mod misc;
 mod model;
 pub(crate) mod pty;
 mod ramdisk;
-mod snd;
 pub mod registry;
 pub(crate) mod shm;
+mod snd;
 pub(crate) mod tty;
 
 use device_id::DeviceId;
