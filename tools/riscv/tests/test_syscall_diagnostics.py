@@ -13,7 +13,46 @@ ROOT = Path(__file__).resolve().parents[3]
 STATE = ROOT / "kernel/core/src/syscall/diagnostics/state.rs"
 
 RUST_TESTS = r"""
-use state::{COMPLETION_HISTORY_LEN, ExitObservation, LifecycleBudget, LifecycleEvent, Outcome, State, Snapshot, snapshot_slice};
+use state::{LiveCall, Registers, COMPLETION_HISTORY_LEN, ExitObservation, LifecycleBudget, LifecycleEvent, Outcome, State, Snapshot, snapshot_slice};
+
+fn sample(n: u64) -> Registers {
+    Registers { number: n, args: [n; 6], sp: n as usize, pc: !n as usize }
+}
+
+#[test]
+fn live_call_can_be_cleared_twice_on_exec() {
+    let live = LiveCall::default();
+    assert_eq!(live.read(), None);
+    live.publish(sample(1));
+    assert_eq!(live.read(), Some(sample(1)));
+    live.clear();
+    live.clear();
+    assert_eq!(live.read(), None);
+    live.publish(sample(2));
+    assert_eq!(live.read(), Some(sample(2)));
+}
+
+#[test]
+fn live_reads_do_not_mix_calls() {
+    let live = LiveCall::default();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for n in 1..100000 {
+                live.publish(sample(n));
+                live.clear();
+            }
+        });
+        barrier.wait();
+        for _ in 0..100000 {
+            if let Some(call) = live.read() {
+                assert_eq!(call, sample(call.number));
+            }
+        }
+    });
+    assert_eq!(live.read(), None);
+}
 
 #[test]
 fn exit_observations_report_final_normal_and_signal_status() {

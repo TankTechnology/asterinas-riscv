@@ -4,8 +4,70 @@
 
 use core::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
 };
+
+/// User registers while a thread is inside a system call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Registers {
+    pub number: u64,
+    pub args: [u64; 6],
+    pub sp: usize,
+    pub pc: usize,
+}
+
+/// The thread itself is the sole writer, including during exec and exit.
+/// Odd generations publish an active call. Even generations are idle or
+/// being filled. Readers may report a running thread on a concurrent change.
+#[derive(Default)]
+pub(super) struct LiveCall {
+    generation: AtomicU64,
+    number: AtomicU64,
+    args: [AtomicU64; 6],
+    sp: AtomicUsize,
+    pc: AtomicUsize,
+}
+
+impl LiveCall {
+    pub(super) fn publish(&self, call: Registers) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        debug_assert_eq!(generation & 1, 0);
+        // Pair with the reader's acquire fence. If it sees a field from
+        // this call, its final generation check must see at least the
+        // preceding clear, even when it started on the previous call.
+        fence(Ordering::Release);
+        self.number.store(call.number, Ordering::Relaxed);
+        for (dst, src) in self.args.iter().zip(call.args) {
+            dst.store(src, Ordering::Relaxed);
+        }
+        self.sp.store(call.sp, Ordering::Relaxed);
+        self.pc.store(call.pc, Ordering::Relaxed);
+        self.generation
+            .store(generation.wrapping_add(1), Ordering::Release);
+    }
+
+    pub(super) fn clear(&self) {
+        // An exec or exit can clear the same call before dispatch returns.
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.generation
+            .store(generation.wrapping_add(generation & 1), Ordering::Relaxed);
+    }
+
+    pub(super) fn read(&self) -> Option<Registers> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation & 1 == 0 {
+            return None;
+        }
+        let call = Registers {
+            number: self.number.load(Ordering::Relaxed),
+            args: self.args.each_ref().map(|arg| arg.load(Ordering::Relaxed)),
+            sp: self.sp.load(Ordering::Relaxed),
+            pc: self.pc.load(Ordering::Relaxed),
+        };
+        fence(Ordering::Acquire);
+        (self.generation.load(Ordering::Relaxed) == generation).then_some(call)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Call {

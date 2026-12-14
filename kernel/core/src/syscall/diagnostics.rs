@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ostd::{arch::cpu::context::UserContext, timer::Jiffies, user::UserContextApi};
 use spin::Once;
 
-use self::state::{ExitObservation, LifecycleBudget, LifecycleEvent, State};
-pub(crate) use self::state::{Outcome, Snapshot, snapshot_slice};
+use self::state::{ExitObservation, LifecycleBudget, LifecycleEvent, LiveCall, State};
+pub(crate) use self::state::{Outcome, Registers, Snapshot, snapshot_slice};
 use super::arch;
 use crate::{
     prelude::*,
@@ -30,22 +30,14 @@ pub(crate) struct ThreadDiagnostics {
     full: Once<Box<SpinLock<ThreadState>>>,
     // Per-thread register access never takes the process VM lock on the
     // syscall fast path. VM replacement clears this under the VM lock.
-    current: SpinLock<Option<Registers>>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Registers {
-    pub number: u64,
-    pub args: [u64; 6],
-    pub sp: usize,
-    pub pc: usize,
+    current: LiveCall,
 }
 
 impl Default for ThreadDiagnostics {
     fn default() -> Self {
         Self {
             full: Once::new(),
-            current: SpinLock::new(None),
+            current: LiveCall::default(),
         }
     }
 }
@@ -58,12 +50,12 @@ struct ThreadState {
 
 impl ThreadDiagnostics {
     pub(crate) fn clear_current(&self) {
-        *self.current.lock() = None;
+        self.current.clear();
     }
 
     /// Returns a copy of the active syscall registers, if any.
     pub(crate) fn current_call(&self) -> Option<Registers> {
-        *self.current.lock()
+        self.current.read()
     }
 
     /// Copies only records belonging to the caller's locked VM identity.
@@ -90,12 +82,15 @@ impl ThreadDiagnostics {
 
 /// Records entry before seccomp or dispatch, without touching user memory.
 pub(super) fn enter(ctx: &Context, number: u64, args: [u64; 6], user_ctx: &UserContext) {
-    *ctx.posix_thread.syscall_diagnostics().current.lock() = Some(Registers {
-        number,
-        args,
-        sp: user_ctx.stack_pointer(),
-        pc: user_ctx.instruction_pointer(),
-    });
+    ctx.posix_thread
+        .syscall_diagnostics()
+        .current
+        .publish(Registers {
+            number,
+            args,
+            sp: user_ctx.stack_pointer(),
+            pc: user_ctx.instruction_pointer(),
+        });
 
     if ENABLED.load(Ordering::Relaxed) {
         record_history(ctx, number, args);
