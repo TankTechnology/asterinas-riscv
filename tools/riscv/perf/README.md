@@ -5,6 +5,10 @@ Linux. It is intentionally separate from the existing x86 benchmark publisher:
 the RISC-V baseline must keep the guest, QEMU, rootfs, and kernel provenance
 alongside every measurement.
 
+The [Megrez workstation plan (Chinese)](../../../docs/performance/2026-12-14-megrez-workstation.md)
+defines the desktop workloads, display measurement limits, and weekly hardware
+acceptance criteria for the first four weeks.
+
 ## Measurement contract
 
 Run both systems with the same QEMU machine, CPU model, memory, SMP count,
