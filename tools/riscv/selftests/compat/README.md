@@ -68,7 +68,10 @@ The file-only cut checks a stronger condition than file fsync guarantees.
 Report it separately from the rename followed by directory fsync.
 The exFAT verification boot reuses the clean boot's image.
 
-Use the separate `tcp-retry` target to build `tcp_bound_retry`.
+Use the separate `tcp-retry` target to build `tcp_bound_retry` and `ifflags`.
+The latter verifies loopback flags, UDP route availability, privilege checks
+and namespace isolation using a private interface. Run it as guest root.
+For `tcp_bound_retry`, choose one of the following modes.
 With no arguments it checks eight loopback connections, active closes and
 listener port reuse. The `netns` argument repeats this in eight private
 network namespaces with their own loopback interfaces. Run as guest root.

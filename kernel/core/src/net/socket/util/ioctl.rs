@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use aster_bigtcp::{
-    iface::{InterfaceName, InterfaceType},
+    iface::{InterfaceFlags, InterfaceName, InterfaceType},
     wire::{EthernetAddress, Ipv4Address},
 };
 use ostd::task::Task;
@@ -19,12 +19,16 @@ use crate::{
 
 mod ioctl_defs {
     use super::{CIfConf, CIfReq};
-    use crate::{ioc, util::ioctl::InOutData};
+    use crate::{
+        ioc,
+        util::ioctl::{InData, InOutData},
+    };
 
     // Reference: <https://elixir.bootlin.com/linux/v7.1/source/include/uapi/linux/sockios.h#L56>.
     pub(super) type GetIfName       = ioc!(SIOCGIFNAME,     0x8910, InOutData<CIfReq>);
     pub(super) type GetIfConf       = ioc!(SIOCGIFCONF,     0x8912, InOutData<CIfConf>);
     pub(super) type GetIfFlags      = ioc!(SIOCGIFFLAGS,    0x8913, InOutData<CIfReq>);
+    pub(super) type SetIfFlags      = ioc!(SIOCSIFFLAGS,    0x8914, InData<CIfReq>);
     pub(super) type GetIfMetric     = ioc!(SIOCGIFMETRIC,   0x891D, InOutData<CIfReq>);
     pub(super) type GetIfMtu        = ioc!(SIOCGIFMTU,      0x8921, InOutData<CIfReq>);
     pub(super) type GetIfHwAddr     = ioc!(SIOCGIFHWADDR,   0x8927, InOutData<CIfReq>);
@@ -79,6 +83,25 @@ fn network_device_ioctl(net_ns: &NetNamespace, raw_ioctl: RawIoctl) -> Result<i3
             let iface = ifreq.get_iface_by_name(net_ns)?;
             ifreq.data = CIfReqData::new_flags(iface.flags().bits() as i16);
             cmd.write(&ifreq)?;
+            Ok(0)
+        }
+        cmd @ SetIfFlags => {
+            let ifreq = cmd.read()?;
+            super::options::check_net_admin(net_ns.owner())
+                .map_err(|_| errno!(EPERM, "changing link flags requires CAP_NET_ADMIN"))?;
+            let iface = ifreq.get_iface_by_name(net_ns)?;
+            // Physical links require driver callbacks to start and stop the device.
+            if iface.type_() != InterfaceType::LOOPBACK {
+                return Err(errno!(
+                    EOPNOTSUPP,
+                    "only loopback link changes are supported"
+                ));
+            }
+            let requested =
+                InterfaceFlags::from_bits_truncate(ifreq.data.flags().cast_unsigned().into());
+            let mut flags = iface.flags();
+            flags.set(InterfaceFlags::UP, requested.contains(InterfaceFlags::UP));
+            iface.set_flags(flags);
             Ok(0)
         }
         cmd @ GetIfMetric => {

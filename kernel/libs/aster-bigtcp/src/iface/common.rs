@@ -216,7 +216,16 @@ impl<E: Ext> IfaceCommon<E> {
         InterfaceFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed))
     }
 
-    pub(super) fn set_flags(&self, flags: InterfaceFlags) {
+    pub(super) fn set_flags(&self, mut flags: InterfaceFlags) {
+        // Loopback has no separate carrier. Keep ioctl and rtnetlink updates
+        // consistent, including when the caller changes only IFF_UP.
+        if self.type_ == InterfaceType::LOOPBACK {
+            flags.insert(InterfaceFlags::LOOPBACK);
+            flags.set(
+                InterfaceFlags::RUNNING | InterfaceFlags::LOWER_UP,
+                flags.contains(InterfaceFlags::UP),
+            );
+        }
         self.flags.store(flags.bits(), Ordering::Relaxed);
     }
 

@@ -7,7 +7,7 @@
 //! or select an output interface when connecting an unbound socket.
 
 use aster_bigtcp::{
-    iface::InterfaceType,
+    iface::{InterfaceFlags, InterfaceType},
     wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr},
 };
 use spin::RwLock;
@@ -277,6 +277,9 @@ pub(super) fn lookup_iface(net_ns: &NetNamespace, dst: IpAddress) -> Result<Arc<
             .output_iface()
             .clone(),
     };
+    if iface.type_() == InterfaceType::LOOPBACK && !iface.flags().contains(InterfaceFlags::UP) {
+        return Err(errno!(ENETUNREACH, "the loopback interface is down"));
+    }
     Ok(iface)
 }
 
