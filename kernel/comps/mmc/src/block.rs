@@ -100,6 +100,7 @@ pub(super) fn register(host: MmioHost, card: Card) -> Result<(), ()> {
             chunks: Vec::with_capacity(32),
         }),
         id,
+        stats: aster_block::IoStats::default(),
         partition_manager: PartitionManager::new(),
         partition2_write_armed,
         partition3_write_armed,
@@ -124,6 +125,7 @@ pub(super) fn register(host: MmioHost, card: Card) -> Result<(), ()> {
 struct MegrezMmcBlock {
     state: Mutex<MmcBlockState>,
     id: DeviceId,
+    stats: aster_block::IoStats,
     partition_manager: PartitionManager,
     partition2_write_armed: bool,
     partition3_write_armed: bool,
@@ -162,6 +164,10 @@ impl aster_block::BlockDevice for MegrezMmcBlock {
 
     fn name(&self) -> &str {
         "mmcblk0"
+    }
+
+    fn io_stats(&self) -> Option<&aster_block::IoStats> {
+        Some(&self.stats)
     }
 
     fn id(&self) -> DeviceId {

@@ -45,6 +45,7 @@ use crate::{
 mod buddyinfo;
 mod cmdline;
 mod cpuinfo;
+mod devices;
 mod drm_scanout;
 mod filesystems;
 mod kallsyms;
@@ -227,6 +228,16 @@ impl RootDirOps {
             "filesystems",
             InodeType::File,
             FileSystemsFileOps::new_inode,
+        ),
+        (
+            "diskstats",
+            InodeType::File,
+            devices::DiskStatsFileOps::new_inode,
+        ),
+        (
+            "interrupts",
+            InodeType::File,
+            devices::InterruptsFileOps::new_inode,
         ),
         ("loadavg", InodeType::File, LoadAvgFileOps::new_inode),
         (

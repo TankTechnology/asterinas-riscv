@@ -43,6 +43,7 @@ pub struct BlockDevice {
     queue: BioRequestSingleQueue,
     id: DeviceId,
     name: String,
+    stats: aster_block::IoStats,
     partition_manager: PartitionManager,
 }
 
@@ -89,6 +90,7 @@ impl BlockDevice {
             ),
             id,
             name,
+            stats: aster_block::IoStats::default(),
             partition_manager: PartitionManager::new(),
         });
 
@@ -130,6 +132,10 @@ impl aster_block::BlockDevice for BlockDevice {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn io_stats(&self) -> Option<&aster_block::IoStats> {
+        Some(&self.stats)
     }
 
     fn id(&self) -> DeviceId {

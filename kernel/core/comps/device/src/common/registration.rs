@@ -17,7 +17,7 @@ use crate::{
     common::{
         Error, Result, Subsystem, SubsystemKind, SysStr,
         attr::{Attr, TyErasedAttr},
-        devnum::DevNum,
+        devnum::{DevKind, DevNum},
         node::{SysTreeEdit, add_link, remove_link},
         registry,
     },
@@ -219,6 +219,17 @@ fn add_steps(this: &Arc<dyn AnyDevice>) -> Result<()> {
         let index = registry::get().dev_index(devnum.kind());
         add_link(index.as_ref(), &devnum.to_string(), &path)?;
         base.links().lock().dev_index = true;
+        // /sys/block lists whole disks. Partitions already appear below
+        // their disk and in /sys/class/block and /sys/dev/block.
+        if devnum.kind() == DevKind::Block
+            && !base
+                .parent()
+                .and_then(|p| p.base().devnum())
+                .is_some_and(|n| n.kind() == DevKind::Block)
+        {
+            add_link(registry::get().block_root().as_ref(), base.name(), &path)?;
+            base.links().lock().block_index = true;
+        }
         let request = devnode_request(this.as_ref(), devnum);
         hooks::create_devnode(request.clone())?;
         *base.devnode().lock() = Some(request);
@@ -282,6 +293,9 @@ fn teardown(this: &Arc<dyn AnyDevice>, remove_uevent: RemoveUevent) {
         let request = base.devnode().lock().take();
         if let Some(request) = request {
             let _ = hooks::delete_devnode(&request);
+        }
+        if links.block_index {
+            remove_link(registry::get().block_root().as_ref(), base.name());
         }
         if links.dev_index {
             remove_link(

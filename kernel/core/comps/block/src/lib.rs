@@ -44,6 +44,7 @@ mod completion;
 mod device_id;
 pub mod id;
 mod impl_block_device;
+mod iostats;
 mod partition;
 mod prelude;
 pub mod request_queue;
@@ -58,6 +59,7 @@ use self::{
 };
 pub use self::{
     device_id::{MAX_MAJOR, MajorIdOwner, acquire_major, allocate_major},
+    iostats::IoStats,
     partition::{PartitionInfo, PartitionManager},
 };
 
@@ -83,6 +85,16 @@ pub trait BlockDevice: Send + Sync + Any + Debug {
 
     /// Returns the device ID of the block device.
     fn id(&self) -> DeviceId;
+
+    /// Returns the statistics of this device, if it exposes counters.
+    fn io_stats(&self) -> Option<&IoStats> {
+        None
+    }
+
+    /// Returns the backing whole disk for a partition.
+    fn whole_disk(&self) -> Option<&dyn BlockDevice> {
+        None
+    }
 
     /// Returns whether the block device is a partition.
     fn is_partition(&self) -> bool {

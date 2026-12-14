@@ -41,6 +41,7 @@ pub(super) fn init_in_first_kthread() {
 }
 
 struct RamDisk {
+    stats: aster_block::IoStats,
     major: MajorIdOwner,
     size: usize,
     blocks: Mutex<Vec<Vec<u8>>>,
@@ -59,6 +60,7 @@ impl RamDisk {
             blocks.push(block);
         }
         Some(Self {
+            stats: aster_block::IoStats::default(),
             major,
             size,
             blocks: Mutex::new(blocks),
@@ -136,6 +138,10 @@ impl BlockDevice for RamDisk {
 
     fn name(&self) -> &str {
         "ram0"
+    }
+
+    fn io_stats(&self) -> Option<&aster_block::IoStats> {
+        Some(&self.stats)
     }
 
     fn id(&self) -> DeviceId {

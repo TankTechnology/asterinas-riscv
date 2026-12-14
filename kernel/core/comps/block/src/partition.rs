@@ -258,6 +258,7 @@ struct PartitionNode {
     id: DeviceId,
     name: String,
     device: Arc<dyn BlockDevice>,
+    stats: crate::IoStats,
     info: PartitionInfo,
 }
 
@@ -277,6 +278,14 @@ impl BlockDevice for PartitionNode {
         &self.name
     }
 
+    fn io_stats(&self) -> Option<&crate::IoStats> {
+        Some(&self.stats)
+    }
+
+    fn whole_disk(&self) -> Option<&dyn BlockDevice> {
+        Some(self.device.as_ref())
+    }
+
     fn id(&self) -> DeviceId {
         self.id
     }
@@ -292,6 +301,7 @@ impl PartitionNode {
             id,
             name,
             device,
+            stats: crate::IoStats::default(),
             info,
         }
     }

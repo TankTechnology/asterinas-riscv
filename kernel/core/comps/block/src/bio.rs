@@ -143,6 +143,7 @@ impl Bio {
                 sid_offset: 0,
                 complete_fn,
                 segments,
+                accounting: crate::iostats::InFlight::begin(block_device),
                 completion_link: LinkedListLink::new(),
                 completion_status: BioStatus::Submit,
             }),
@@ -228,6 +229,7 @@ pub(super) struct SubmittedBioInner {
     sid_offset: u64,
     complete_fn: Option<BioCompleteFn>,
     segments: Vec<BioSegment>,
+    accounting: crate::iostats::InFlight,
     completion_link: LinkedListLink,
     /// The driver-reported status, kept separate from the published status
     /// until the completion callback has returned.
@@ -305,10 +307,17 @@ impl SubmittedBioInner {
             metadata,
             complete_fn,
             segments,
+            mut accounting,
             completion_status: status,
             ..
         } = self;
 
+        if status == BioStatus::Complete {
+            let range = metadata.sid_range();
+            accounting.finish(metadata.type_(), range.end.to_raw() - range.start.to_raw());
+        }
+        // Publish completion (including errors) before waking waiters.
+        drop(accounting);
         call_bio_hook(&BioHookEvent {
             submitted: false,
             sid_range: metadata.sid_range(),

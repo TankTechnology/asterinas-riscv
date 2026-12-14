@@ -35,6 +35,7 @@ pub(crate) struct Registry {
     class: Arc<Dir>,
     dev_char: Arc<Dir>,
     dev_block: Arc<Dir>,
+    block: Arc<Dir>,
     virtual_glue_dirs: GlueDirs,
     /// The registered buses and classes, kept alive for the life of the kernel.
     subsystems: Mutex<Vec<Arc<dyn SubsystemOps>>>,
@@ -51,6 +52,10 @@ impl Registry {
 
     pub(crate) fn class_root(&self) -> &Arc<Dir> {
         &self.class
+    }
+
+    pub(crate) fn block_root(&self) -> &Arc<Dir> {
+        &self.block
     }
 
     pub(crate) fn dev_index(&self, kind: DevKind) -> &Arc<Dir> {
@@ -92,6 +97,7 @@ impl Registry {
         let class = Dir::new(SysStr::from("class"));
         let dev = Dir::new(SysStr::from("dev"));
         let dev_char = Dir::new(SysStr::from("char"));
+        let block = Dir::new(SysStr::from("block"));
         let dev_block = Dir::new(SysStr::from("block"));
 
         devices.attach_child(virtual_dir.clone())?;
@@ -102,6 +108,7 @@ impl Registry {
         root.add_child(bus.clone())?;
         root.add_child(class.clone())?;
         root.add_child(dev)?;
+        root.add_child(block.clone())?;
 
         Ok(Self {
             devices,
@@ -110,6 +117,7 @@ impl Registry {
             class,
             dev_char,
             dev_block,
+            block,
             virtual_glue_dirs: GlueDirs::new(),
             subsystems: Mutex::new(Vec::new()),
         })

@@ -66,6 +66,7 @@ pub struct NvmeBlockDevice {
     queue: BioRequestSingleQueue,
     name: String,
     id: DeviceId,
+    stats: aster_block::IoStats,
     partition_manager: PartitionManager,
 }
 
@@ -88,6 +89,7 @@ impl NvmeBlockDevice {
             queue: BioRequestSingleQueue::new(),
             name,
             id,
+            stats: aster_block::IoStats::default(),
             partition_manager: PartitionManager::new(),
         });
 
@@ -132,6 +134,10 @@ impl aster_block::BlockDevice for NvmeBlockDevice {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn io_stats(&self) -> Option<&aster_block::IoStats> {
+        Some(&self.stats)
     }
 
     fn id(&self) -> DeviceId {

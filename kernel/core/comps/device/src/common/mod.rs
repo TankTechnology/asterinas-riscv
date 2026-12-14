@@ -216,6 +216,7 @@ struct Links {
     device: bool,
     index: bool,
     dev_index: bool,
+    block_index: bool,
 }
 
 /// Where a device's directory was placed:

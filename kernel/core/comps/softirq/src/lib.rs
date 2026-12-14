@@ -42,8 +42,8 @@ mod taskless;
 pub use self::{
     lock::{BottomHalfDisabled, DisableLocalBottomHalfGuard},
     stats::{
-        iter_irq_counts_across_all_cpus, iter_softirq_counts_across_all_cpus,
-        iter_softirq_counts_on_cpu,
+        iter_irq_counts_across_all_cpus, iter_irq_counts_on_cpu,
+        iter_softirq_counts_across_all_cpus, iter_softirq_counts_on_cpu,
     },
     taskless::Taskless,
 };

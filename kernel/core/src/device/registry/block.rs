@@ -68,6 +68,12 @@ pub(super) fn init_in_first_kthread() {
 struct BlockSysClass;
 
 const BLOCK_SYS_ATTRS: &[Attr<ClassDevice<BlockSysClass>>] = &[
+    Attr::ro("stat", |dev, w| {
+        if let Some(stats) = dev.payload().io_stats() {
+            writeln!(w, "{stats}")?;
+        }
+        Ok(())
+    }),
     Attr::ro("size", |dev, w| {
         writeln!(w, "{}", dev.payload().metadata().nr_sectors)?;
         Ok(())
@@ -142,7 +148,9 @@ pub(super) fn init_in_first_process() -> Result<()> {
         let parent_sys = disks
             .iter()
             .find(|(disk, _)| {
-                disk.id().major() == device.id().major() && device.name().starts_with(disk.name())
+                device
+                    .whole_disk()
+                    .is_some_and(|parent| parent.id() == disk.id())
             })
             .map(|(_, sys_dev)| sys_dev.clone());
         let mut builder =
@@ -407,3 +415,6 @@ pub(super) fn lookup(id: DeviceId) -> Option<Arc<dyn Device>> {
 // TODO: Merge the two mapping tables, one is here and the other is in the block component.
 // Maintaining two mapping tables is undesirable due to duplication and (potential) inconsistency.
 static DEVICE_REGISTRY: Mutex<BTreeMap<u32, Arc<dyn Device>>> = Mutex::new(BTreeMap::new());
+
+#[cfg(ktest)]
+mod tests;
