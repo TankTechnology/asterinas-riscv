@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -59,8 +60,7 @@ static void child(struct shared *s, int index, int copies, int pinned, int test)
 	cpu_set_t affinity;
 	CPU_ZERO(&affinity);
 	for (int cpu = 0; cpu < WORKERS; ++cpu)
-		if ((copies == 1 && cpu == 0) ||
-		    (copies == WORKERS && (!pinned || cpu == index)))
+		if (pinned ? cpu == index : cpu < copies)
 			CPU_SET(cpu, &affinity);
 	assert(sched_setaffinity(0, sizeof(affinity), &affinity) == 0);
 	int pipefd[2];
@@ -157,12 +157,32 @@ static int sample(int test, int copies, int pinned, int repeat)
 	assert(munmap(s, sizeof(*s)) == 0);
 	return passed;
 }
-int main(void)
+// Keep the original 36-sample campaign as the default. The short scaling
+// run pins one child per CPU and rotates the order across measured rounds.
+static int scaling(void)
 {
+	const int widths[] = { 1, 2, 4 };
+	for (int repeat = 0; repeat <= REPEATS; ++repeat) {
+		for (int i = 0; i < 3; ++i) {
+			int copies = widths[(i + repeat) % 3];
+			if (!sample(0, copies, 1, repeat))
+				return 1;
+		}
+	}
+	printf("SCALING_DONE warmup=3 samples=%d passed=1\n", REPEATS * 3);
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 2 || (argc == 2 && strcmp(argv[1], "--scaling")))
+		return 2;
 	assert(setvbuf(stdout, NULL, _IOLBF, 0) == 0);
 	cpu_set_t allowed;
 	assert(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
 	for (int cpu = 0; cpu < WORKERS; ++cpu) assert(CPU_ISSET(cpu, &allowed));
+	if (argc == 2)
+		return scaling();
 	for (int test = 0; test < 5; ++test)
 		for (int mode = 0; mode < 3; ++mode) {
 			if (mode == 2 && test != 0 && test != 4) continue;
