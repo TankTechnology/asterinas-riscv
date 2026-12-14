@@ -74,6 +74,20 @@ def summarize(records):
     return result
 
 
+def check_desktop_serial(serial):
+    """Check the post-ready interval only, excluding normal firmware startup."""
+    if not serial.strip():
+        raise ValueError("missing post-ready UART evidence")
+    failure = re.search(
+        r"terminating on signal SIG(?:SEGV|BUS|ILL|ABRT)|Uncaught panic|Kernel panic|"
+        r"Fatal exception|I/O error|failed to sync filesystem|orphan reclaim failed|"
+        r"OpenSBI v|U-Boot |MEGREZ_DISPATCH_STABLE_START|ASTERINAS_DESKTOP_BOOT_READY",
+        serial,
+    )
+    if failure:
+        raise ValueError(f"desktop run invalidated by UART: {failure.group()}")
+
+
 def workstation(text):
     """Reduce one complete four-round capture, dropping the first warmup only."""
     samples = {}
@@ -109,7 +123,8 @@ def workstation(text):
                 value = sorted(value)[37]
             add(f"{case}.{key}", value)
         if case == "S01":
-            if delta["mono_ns"] < 60_000_000_000 or not 0 <= delta["idle"] <= delta["ticks"]:
+            if (delta["mono_ns"] < 60_000_000_000 or delta["ticks"] <= 0
+                    or not 0 <= delta["idle"] <= delta["ticks"]):
                 raise ValueError("bad idle sample")
             add("S01.busy_pct", 100 * (1 - delta["idle"] / delta["ticks"]))
         if case == "S08":
@@ -141,9 +156,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=["desktop", "ram", "workstation"])
     parser.add_argument("log", type=Path)
+    parser.add_argument("--serial", type=Path, help="UART capture from after desktop readiness")
     args = parser.parse_args()
     text = args.log.read_text(errors="replace")
     if args.kind == "workstation":
+        if args.serial is None:
+            parser.error("workstation requires --serial")
+        check_desktop_serial(args.serial.read_text(errors="replace"))
         report = workstation(text)
     else:
         decode = desktop if args.kind == "desktop" else ram

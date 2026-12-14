@@ -2098,6 +2098,10 @@ class DesktopWatchTests(unittest.TestCase):
             self.observe([255], [b"", b"U-Boot 2024"])
         self.assertIn(b"U-Boot", self.log.getvalue())
 
+    def test_desktop_process_crash_invalidates_successful_window_probe(self):
+        with self.assertRaisesRegex(RuntimeError, "SIGSEGV"):
+            self.observe([0] * 4, [b"PID 427: terminating on signal SIG", b"SEGV"])
+
     def test_timeout_drains_failure_tail(self):
         with self.assertRaisesRegex(RuntimeError, "timeout"):
             self.observe([], [b""] * 4 + [b"panic details"])

@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from scene_report import desktop, pairs, ram, summarize, workstation
+from scene_report import check_desktop_serial, desktop, pairs, ram, summarize, workstation
 
 
 def ram_trace():
@@ -49,6 +49,12 @@ class TestScenes(unittest.TestCase):
 
 
 class WorkstationTests(unittest.TestCase):
+    def test_reject_crashed_desktop_even_with_complete_action_log(self):
+        for bad in ("", "PID 427: terminating on signal SIGSEGV", "OpenSBI v1.0"):
+            with self.assertRaises(ValueError):
+                check_desktop_serial(bad)
+        check_desktop_serial("PID 123: terminating on signal SIGHUP")
+
     def fixture(self):
         rows = []
         for r in (100, 1, 3, 2):

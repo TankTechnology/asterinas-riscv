@@ -41,6 +41,12 @@ def main():
     def windows():
         return set(root.get_full_property(clients, X.AnyPropertyType).value)
 
+    def checked_windows():
+        current = windows()
+        if not initial.issubset(current):
+            raise RuntimeError("an original desktop window disappeared")
+        return current
+
     def window(xid):
         return d.create_resource_object("window", int(xid))
 
@@ -62,7 +68,7 @@ def main():
         proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=None)
         try:
             while time.monotonic_ns() - start < 8_000_000_000:
-                for xid in windows() - initial - known:
+                for xid in checked_windows() - initial - known:
                     w = window(xid)
                     name = w.get_full_property(title, X.AnyPropertyType)
                     if ((name and tag.encode() in name.value) or tag in (w.get_wm_name() or "")) and w.get_attributes().map_state == X.IsViewable:
@@ -198,7 +204,7 @@ def main():
 
     def listing(folder):
         start = time.monotonic_ns()
-        w, p, mapped = launch(["pcmanfm", "--no-desktop", "-n", str(folder)],
+        w, p, mapped = launch(["pcmanfm", "--new-win", str(folder)],
                               folder.name, "pcmanfm")
         try:
             def key(*keys):
@@ -273,6 +279,8 @@ def main():
                     start = snapshot()
                     emit("S03", start, **listing(folder))
                     time.sleep(.5)
+                    if windows() != initial:
+                        raise RuntimeError("desktop was not restored after navigation")
             finally:
                 if focus in initial and windows() == initial:
                     wm(window(focus), "_NET_ACTIVE_WINDOW", [2, X.CurrentTime, 0, 0, 0])

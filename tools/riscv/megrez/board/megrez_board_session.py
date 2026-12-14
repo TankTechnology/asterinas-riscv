@@ -351,6 +351,8 @@ def watch_desktop_probe(
     fatal = (
         b"Uncaught panic", b"Kernel panic", b"Fatal exception",
         b"failed to sync filesystem", b"orphan reclaim failed", b"I/O error",
+        b"terminating on signal SIGSEGV", b"terminating on signal SIGBUS",
+        b"terminating on signal SIGABRT", b"terminating on signal SIGILL",
         b"OpenSBI v", b"U-Boot ", b"MEGREZ_DISPATCH_STABLE_START",
         b"ASTERINAS_DESKTOP_BOOT_READY",
     )

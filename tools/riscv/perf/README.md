@@ -332,3 +332,48 @@ lower throughput or higher latency with observation enabled. A range over
 10% of the median in either arm marks the result noisy. Retain the log and
 investigate such cases before drawing speedup conclusions. Do not merge
 measurements across kernel builds or desktop environments.
+
+## Megrez workstation diagnostics
+
+Use an idle, supervised desktop and a disposable test session. Keep the existing
+serial owner reading from desktop readiness through the final SSH checks.
+`megrez_board_session.watch_desktop_probe` accepts a UART reader and a process
+poll callback. The caller owns the subprocess timeout and cleanup. It must
+check that the boot ID and desktop service PIDs stayed unchanged. Archive the
+post-ready serial log even on failure.
+
+Run the following as the Debian desktop user in a directory containing both
+scripts, on an Asterinas desktop with XTEST and native scanout counters. Use
+an empty output file for each capture and stop on the first error. The X11
+test injects input. The browser probe creates temporary tabs on the managed
+Firefox instance and restores the prior tab. Do not run on a busy display.
+The 1024-entry PCManFM exercise saw a desktop process crash on b594c0488.
+Keep that step in an isolated guest until the failure is understood.
+
+```sh
+set -eu
+python3 -Bu workstation.py --rounds 4 S01 >idle.jsonl
+python3 -Bu desktop_scenes.py --workstation --rounds 4 >windows.jsonl
+python3 -Bu workstation.py --objects 20 --rounds 4 S06 S07 S10 >browser.jsonl
+python3 -Bu workstation.py --rounds 4 S08 >x11perf.jsonl
+python3 -Bu workstation.py --objects 20 --rounds 4 S09 >build.jsonl
+cat idle.jsonl windows.jsonl browser.jsonl x11perf.jsonl build.jsonl >ten.jsonl
+python3 scene_report.py workstation ten.jsonl --serial post-ready.log
+```
+
+The report excludes the warmup and uses the 38th of 40 sorted action times
+per round. S03 includes the first successful directory navigation. S04 waits
+for a geometry acknowledgement and an increase in the global submit counter.
+S05 checks an interior X11 pixel, focus and a submit. Unrelated updates can
+advance that counter. S06 times application callbacks. S07 and S10 include a
+WebDriver request and a DOM title check. None measures physical display latency.
+S10 currently interleaves tab switches with input during a four-job C build.
+It does not yet interleave directory navigation and dragging. Reject samples
+from different boot IDs and keep unavailable or failed cases visible.
+
+The EIC7700 counters describe cache maintenance on the native scanout buffer.
+With `asterinas.drm_phase_profile`, timing continues after the first 64
+submissions. Divide changes in `full_total_ns` and `dirty_total_ns` by changes
+in `full_timed` and `dirty_timed`, respectively. A zero denominator means there
+is no timing sample. A missing denominator on an older kernel also leaves
+steady-state timing unverified.
