@@ -423,3 +423,25 @@ source tree and build with GTK 3. Scope LD_LIBRARY_PATH to the test daemon
 and verify its mapping of libfm-gtk3.so.4 in /proc before testing.
 This patch is not installed by the image builder. A separate list-view
 control uses `view_mode=list` in the private profile's [ui] section.
+
+### Native damage and timing comparison
+
+On a supervised idle display, `desktop_scenes.py --windows-only --rounds 4`
+runs just S02, S04 and S05. It never starts PCManFM. Its output is a
+diagnostic subset and cannot pass the complete workstation gate.
+
+For EIC7700, compare the same release kernel with
+`asterinas.dc_exact_damage=0` and `asterinas.dc_exact_damage=1`.
+Use `asterinas.drm_phase_profile=1` for timing both runs, then repeat with
+timing disabled to measure application latency. The default policy cleans
+entire rows for damage at least seven eighths of the display width.
+The experimental policy limits those wide clips to intersecting cache
+lines and keeps full-frame cleaning for initial display and buffer changes.
+
+Capture `/proc/asterinas_drm_scanout` before and after each scene.
+Keep configuration values separate from counter deltas. The report
+rejects configuration changes, observed underflow and incomplete native
+timing when profiling is enabled. A null `clean_ns` indicates no timed
+measurement, even if the kernel timed a few early submissions. Reported
+bytes describe requested cache maintenance ranges, not copied pixels.
+Use the same physical display, resolution and workload for comparisons.

@@ -21,10 +21,15 @@ def snapshot():
     values.update(ticks=sum(cpu), idle=cpu[3])
     drm = Path("/proc/asterinas_drm_scanout")
     if drm.exists():
-        for field in drm.read_text().split():
-            key, _, value = field.partition("=")
-            if value.isdecimal():
-                values[key] = int(value)
+        fields = dict(item.split("=", 1) for item in drm.read_text().split() if "=" in item)
+        # Configuration is a gauge. Subtracting two enabled flags yields zero.
+        if "successes" in fields:
+            values["scanout"] = {
+                "backend": fields.pop("backend", "unspecified"),
+                "phase_profile": fields.pop("phase_profile", None),
+                "exact_damage": fields.pop("exact_damage", None),
+            }
+            values.update({k: int(v) for k, v in fields.items() if v.isdecimal()})
     for kind in ("cpu", "memory", "io"):
         path = Path("/proc/pressure") / kind
         if path.exists():
@@ -33,10 +38,20 @@ def snapshot():
     return values
 
 
+def measurement(case, start, end, **fields):
+    if start.get("scanout") != end.get("scanout") or start.keys() != end.keys():
+        raise RuntimeError("counter set or display configuration changed")
+    if start.get("underflow") or end.get("underflow"):
+        raise RuntimeError("scanout underflow")
+    delta = {k: end[k] - v for k, v in start.items() if k not in ("scanout", "underflow")}
+    if any(value < 0 for value in delta.values()):
+        raise RuntimeError("counter reset")
+    return dict(case=case, start_ns=start["mono_ns"], delta=delta,
+                scanout=start.get("scanout"), **fields)
+
+
 def emit(case, start, **fields):
-    end = snapshot()
-    delta = {k: end[k] - v for k, v in start.items() if k in end}
-    print(json.dumps(dict(case=case, start_ns=start["mono_ns"], delta=delta, **fields)), flush=True)
+    print(json.dumps(measurement(case, start, snapshot(), **fields)), flush=True)
 
 
 def build(folder, jobs, count):

@@ -92,6 +92,8 @@ def workstation(text):
     """Reduce one complete four-round capture, dropping the first warmup only."""
     samples = {}
     products = set()
+    configs = set()
+    scanout = {}
     order = {}
     fields = {"S02": "mapped_ms", "S03": "open_enter_ms", "S04": "submit_ms",
               "S05": "switch_ms", "S06": "raf_ms", "S07": "input_ms", "S10": "input_ms"}
@@ -111,7 +113,25 @@ def workstation(text):
         if case not in {f"S{i:02d}" for i in range(1, 11)}:
             raise ValueError(case)
         if case != "S02":
+            config = row.get("scanout")
+            configs.add(json.dumps(config, sort_keys=True))
             delta = row["delta"]
+            if config and config["backend"] == "eic7700_dc":
+                if any(value < 0 for value in delta.values()):
+                    raise ValueError("native counter reset")
+                count = delta["full_count"] + delta["dirty_count"]
+                if delta["successes"] != count:
+                    raise ValueError("inconsistent native submission counters")
+                timed = config["phase_profile"] == "1"
+                if timed and any(delta.get(k + "_timed") != delta[k + "_count"]
+                                 for k in ("full", "dirty")):
+                    raise ValueError("incomplete scanout timing")
+                key = case if case != "S09" else f"S09.j{row['build']['jobs']}"
+                scanout.setdefault(key, []).append(dict(
+                    submissions=count,
+                    bytes=delta["full_bytes"] + delta["dirty_bytes"],
+                    clean_ns=(delta["full_total_ns"] + delta["dirty_total_ns"])
+                    if timed and count else None))
             if delta["mono_ns"] <= 0 or delta.get("underflow", 0):
                 raise ValueError("clock or scanout failure")
         if case in fields:
@@ -141,6 +161,8 @@ def workstation(text):
             products.add((build["objects"], build["sha256"]))
             order.setdefault(case, []).append(jobs)
             add(f"{case}.j{jobs}_ms", build["elapsed_ms"])
+    if len(configs) != 1:
+        raise ValueError("mixed display configurations")
     if order != {"S09": [1, 4] * 4, "S10": [4] * 4} or len(products) != 1:
         raise ValueError("build order or object mismatch")
     if len(samples) != 15 or any(len(v) != 4 for v in samples.values()):
@@ -149,6 +171,10 @@ def workstation(text):
     for name, (_, *values) in sorted(samples.items()):
         mid = median(values)
         report[name] = dict(rounds=values, median=mid, noisy=max(values) - min(values) > .1 * mid)
+    config = json.loads(configs.pop())
+    if config:
+        report["scanout"] = dict(config=config,
+                                 rounds={k: rows[1:] for k, rows in scanout.items()})
     return report
 
 

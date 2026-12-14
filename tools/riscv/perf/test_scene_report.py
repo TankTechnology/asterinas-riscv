@@ -74,6 +74,44 @@ class WorkstationTests(unittest.TestCase):
                     rows.append(row)
         return rows
 
+    def test_scanout_settings_are_not_counters(self):
+        from workstation import measurement
+
+        config = dict(backend="eic7700_dc", phase_profile="1", exact_damage="1")
+        start = dict(mono_ns=1, scanout=config, successes=2, underflow=0)
+        end = dict(start, mono_ns=2, successes=3)
+        row = measurement("S04", start, end)
+        self.assertEqual(row["delta"], {"mono_ns": 1, "successes": 1})
+        self.assertEqual(row["scanout"], config)
+        for change in (dict(underflow=1), dict(successes=1), dict(scanout=None)):
+            with self.assertRaises(RuntimeError):
+                measurement("S04", start, dict(end, **change))
+        with self.assertRaises(RuntimeError):
+            measurement("S04", dict(start, underflow=1), dict(end, underflow=1))
+
+    def test_reject_partial_or_mixed_scanout_timings(self):
+        rows = self.fixture()
+        for row in rows:
+            row["scanout"] = dict(backend="eic7700_dc", phase_profile="1", exact_damage="0")
+            row["delta"].update(successes=3, full_count=1, full_timed=1, dirty_count=2,
+                                dirty_timed=2, full_bytes=8, dirty_bytes=4,
+                                full_total_ns=7, dirty_total_ns=6)
+
+        def summarize_rows():
+            return workstation("\n".join(map(json.dumps, rows)))["scanout"]["rounds"]
+
+        self.assertEqual(summarize_rows()["S04"],
+                         [dict(submissions=3, bytes=12, clean_ns=13)] * 3)
+        rows[0]["delta"]["dirty_timed"] = 0
+        with self.assertRaises(ValueError):
+            summarize_rows()
+        for row in rows:
+            row["scanout"]["phase_profile"] = "0"
+        self.assertIsNone(summarize_rows()["S04"][0]["clean_ns"])
+        rows[0]["scanout"]["exact_damage"] = "1"
+        with self.assertRaises(ValueError):
+            summarize_rows()
+
     def test_drop_warmup_and_use_nearest_rank(self):
         result = workstation("\n".join(map(json.dumps, self.fixture())))
         self.assertEqual(result["S10.input_ms"]["rounds"], [2, 4, 3])

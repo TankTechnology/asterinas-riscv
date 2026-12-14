@@ -23,11 +23,15 @@ def main():
     scenes = parser.add_mutually_exclusive_group()
     scenes.add_argument("--workstation", action="store_true",
                         help="measure drag, switching and directory navigation on an idle desktop")
+    scenes.add_argument("--windows-only", action="store_true",
+                        help="run S02, S04 and S05 without touching the desktop file manager")
     scenes.add_argument("--directory-pid", type=int,
                         help="only test directory navigation using this private PCManFM daemon")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=4,
                         help="workstation rounds including warmup")
     args = parser.parse_args()
+    if args.windows_only:
+        args.workstation = True
     if args.directory_pid is not None:
         if args.directory_pid <= 1:
             parser.error("expected a private PCManFM process ID")
@@ -68,7 +72,8 @@ def main():
     initial = windows()
     focus = root.get_full_property(active, X.AnyPropertyType).value[0]
     print(json.dumps(dict(display=[d.screen().width_in_pixels, d.screen().height_in_pixels],
-                          entries=1024, drag=args.drag, moves=40 if args.drag else 0, pid=os.getpid())), flush=True)
+                          entries=0 if args.windows_only else 1024, drag=args.drag,
+                          moves=40 if args.drag else 0, pid=os.getpid())), flush=True)
 
     def launch(argv, tag, expected, known=frozenset()):
         if windows() != initial | known:
@@ -259,9 +264,10 @@ def main():
     if args.workstation or args.directory_pid:
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="scene-") as tmp:
             folder = Path(tmp)
-            for i in range(1023):
-                (folder / f"sample-{i:04d}.txt").touch()
-            (folder / "000-inside").mkdir()
+            if not args.windows_only:
+                for i in range(1023):
+                    (folder / f"sample-{i:04d}.txt").touch()
+                (folder / "000-inside").mkdir()
             try:
                 for r in range(args.rounds):
                     if args.directory_pid:
@@ -301,9 +307,10 @@ def main():
                     finally:
                         close(first, p)
                     time.sleep(.4)
-                    start = snapshot()
-                    emit("S03", start, **listing(folder))
-                    time.sleep(.5)
+                    if not args.windows_only:
+                        start = snapshot()
+                        emit("S03", start, **listing(folder))
+                        time.sleep(.5)
                     if windows() != initial:
                         raise RuntimeError("desktop was not restored after navigation")
             finally:
