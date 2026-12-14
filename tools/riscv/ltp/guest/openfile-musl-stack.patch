@@ -1,0 +1,11 @@
+--- a/testcases/kernel/fs/openfile/openfile.c
++++ b/testcases/kernel/fs/openfile/openfile.c
+@@ -43 +43,7 @@
+-#define MAXFILES        32768
++/*
++ * Each thread keeps a `FILE *fd_list[MAXFILES]` array on its stack. musl's
++ * default thread stack is 128 KiB, so 32768 entries (256 KiB) overflow it and
++ * the test dies with SIGSEGV before it measures anything. The bound only caps
++ * the -f option; the reviewed run uses -f10 and is unaffected.
++ */
++#define MAXFILES        8192

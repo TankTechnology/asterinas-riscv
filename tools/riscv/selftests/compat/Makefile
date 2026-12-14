@@ -49,3 +49,25 @@ $(OUT)/faults.cpio.gz: $(OUT)/fault-init $(call bins,$(FAULT))
 	(cd "$$dir/root" && find . -print0 > ../files && LC_ALL=C sort -z ../files > ../sorted && \
 	    cpio --null -o -H newc --owner=0:0 --quiet < ../sorted > ../initrd); \
 	gzip -n -5 -c "$$dir/initrd" > "$$dir/archive"; mv "$$dir/archive" "$@"
+
+# Keep the modified LTP sources away from the frozen syscall suites.
+LTP_SRC ?= $(ROOT)/target/ltp/src
+LTP_TAG := 20260529
+OPENFILE := testcases/kernel/fs/openfile/openfile.c
+SHM_TEST := testcases/kernel/mem/mtest07/shm_test.c
+MUSL_CC ?= riscv64-linux-musl-gcc
+MUSL_FLAGS := -O2 -static -s -pthread -I$(LTP_SRC)/include -I$(LTP_SRC)/include/old \
+              -idirafter /usr/riscv64-linux-gnu/include \
+              -L/usr/riscv64-linux-musl/lib/musl/lib -L/usr/riscv64-linux-gnu/lib
+
+.PHONY: ltp-extras
+ltp-extras: | $(OUT)
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	git -C "$(LTP_SRC)" archive $(LTP_TAG) $(OPENFILE) $(SHM_TEST) > "$$dir/src.tar"; \
+	tar -xf "$$dir/src.tar" -C "$$dir"; \
+	for name in openfile-musl-stack openfile-exit-flush shm-test-tcg-size; do \
+	    (cd "$$dir" && git apply --unidiff-zero "$(abspath $(GUEST))/$$name.patch"); \
+	done; \
+	$(MUSL_CC) $(MUSL_FLAGS) -fmacro-prefix-map="$$dir/=" "$$dir/$(OPENFILE)" "$(LTP_SRC)/lib/libltp.a" -lm -o "$$dir/openfile"; \
+	$(MUSL_CC) $(MUSL_FLAGS) -fmacro-prefix-map="$$dir/=" "$$dir/$(SHM_TEST)" -o "$$dir/shm_test_tcg16"; \
+	install -m755 "$$dir/openfile" "$$dir/shm_test_tcg16" "$(OUT)/"

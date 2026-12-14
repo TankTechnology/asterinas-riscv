@@ -77,3 +77,19 @@ Fail TCP buffer reservations 1, 5 and 8 in an otherwise idle guest, counting
 both receive and transmit buffers. This checks ENOBUFS and reuse of the same
 descriptor after failed listen and connect, then the recovery of the
 listener after an incoming connection runs out of buffers.
+
+### Optional LTP filesystem and memory probes
+
+After building the pinned musl LTP library as described in
+[the LTP guide](../../ltp/README.md), use the same cross-build environment
+and run `make -C tools/riscv/selftests/compat ltp-extras`. The target uses
+a temporary copy of two files from the LTP 20260529 tag and leaves the
+source checkout and frozen syscall packages untouched.
+
+Run `openfile -f10 -t10` in a private temporary directory. The musl build
+caps the on-stack array at 8192 files per thread and flushes the result
+on normal exit. Require both exit status zero and the TPASS line.
+Run `shm_test_tcg16 -l 10 -t 2` in a disposable guest with a time limit.
+It chooses 1 to 16 pages per segment instead of 1 to 1000. Check for 20
+successful attaches and exit status zero. Report both builds separately
+from the standard LTP matrix.
