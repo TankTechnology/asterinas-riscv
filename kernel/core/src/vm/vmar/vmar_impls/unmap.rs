@@ -7,7 +7,9 @@ use ostd::task::disable_preempt;
 use super::{RssDelta, Vmar};
 use crate::{
     prelude::*,
-    vm::vmar::{VMAR_CAP_ADDR, interval_set::Interval, util::get_intersected_range},
+    vm::vmar::{
+        VMAR_CAP_ADDR, flush_stats::Site, interval_set::Interval, util::get_intersected_range,
+    },
 };
 
 impl Vmar {
@@ -126,6 +128,7 @@ impl Vmar {
                 -(cursor.unmap(intersected_range.len()) as isize),
             );
             cursor.flusher().dispatch_tlb_flush();
+            Site::Unmap.record();
             cursor.flusher().sync_tlb_flush();
         }
 

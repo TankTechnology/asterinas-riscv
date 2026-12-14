@@ -10,7 +10,11 @@ use ostd::{
 };
 
 use super::{RssDelta, Vmar};
-use crate::{prelude::*, process::ProcessVm, vm::vmar::VmarHandle};
+use crate::{
+    prelude::*,
+    process::ProcessVm,
+    vm::vmar::{VmarHandle, flush_stats::Site},
+};
 
 impl Vmar {
     /// Creates a new VMAR whose content is inherited from another
@@ -61,6 +65,7 @@ impl Vmar {
                 if remaining == 0 {
                     cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
                     cur_cursor.flusher().dispatch_tlb_flush();
+                    Site::Fork.record();
                     cur_cursor.flusher().sync_tlb_flush();
                 }
 

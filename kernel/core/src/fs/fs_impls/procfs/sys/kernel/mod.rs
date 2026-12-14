@@ -32,6 +32,7 @@ use crate::{
 
 mod asterinas_rcu;
 mod asterinas_reboot_watchdog;
+mod asterinas_tlb_flush_stats;
 mod cap_last_cap;
 mod dmesg_restrict;
 mod msg;
@@ -57,6 +58,11 @@ impl KernelDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
+        (
+            "asterinas_tlb_flush_stats",
+            InodeType::File,
+            asterinas_tlb_flush_stats::FlushStatsFileOps::new_inode,
+        ),
         (
             "asterinas_rcu",
             InodeType::File,

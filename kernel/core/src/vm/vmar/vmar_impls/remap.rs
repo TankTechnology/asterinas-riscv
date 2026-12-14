@@ -5,7 +5,10 @@ use core::ops::Range;
 use ostd::{mm::vm_space::VmQueriedItem, task::disable_preempt};
 
 use super::{RssDelta, Vmar, util::is_intersected};
-use crate::{prelude::*, vm::vmar::is_userspace_vaddr_range};
+use crate::{
+    prelude::*,
+    vm::vmar::{flush_stats::Site, is_userspace_vaddr_range},
+};
 
 /// Controls how the old mapping is handled during a `remap` operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +284,7 @@ impl Vmar {
         }
 
         cursor.flusher().dispatch_tlb_flush();
+        Site::Remap.record();
         cursor.flusher().sync_tlb_flush();
     }
 }

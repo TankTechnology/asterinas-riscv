@@ -9,7 +9,7 @@ use ostd::{
     task::disable_preempt,
 };
 
-use crate::vm::vmar::{RssType, Vmar, vmar_impls::RssDelta};
+use crate::vm::vmar::{RssType, Vmar, flush_stats::Site, vmar_impls::RssDelta};
 
 /// Reverse mappings from a [`Vmo`] to [`Vmar`]s.
 ///
@@ -140,6 +140,7 @@ impl Rmap {
                 if unmapped != 0 {
                     rss_delta.add(RssType::File, -(unmapped as isize));
                     cursor.flusher().dispatch_tlb_flush();
+                    Site::Unmap.record();
                     cursor.flusher().sync_tlb_flush();
                 }
             }
@@ -183,6 +184,7 @@ impl Rmap {
                     -(cursor_mut.unmap(addr_range.len()) as isize),
                 );
                 cursor_mut.flusher().dispatch_tlb_flush();
+                Site::Unmap.record();
                 cursor_mut.flusher().sync_tlb_flush();
             }
 
@@ -240,6 +242,7 @@ impl Rmap {
                     }
                 }
                 cursor_mut.flusher().dispatch_tlb_flush();
+                Site::Freeze.record();
                 cursor_mut.flusher().sync_tlb_flush();
             }
 

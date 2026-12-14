@@ -32,6 +32,7 @@ use crate::{
     vm::{
         page_cache::{CachePage, CachePageExt, Vmo, VmoCommitError, VmoMapMode},
         perms::VmPerms,
+        vmar::flush_stats::Site,
     },
 };
 
@@ -730,6 +731,7 @@ impl VmMapping {
                         });
                         cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
                         cursor.flusher().dispatch_tlb_flush();
+                        Site::CowShared.record();
                     } else {
                         // Perform COW if it is a write access to a private mapping.
                         let new_frame = duplicate_frame(&frame)?;
@@ -737,6 +739,7 @@ impl VmMapping {
                         cursor.unmap(PAGE_SIZE);
                         cursor.jump(va.start).unwrap();
                         cursor.map(new_frame, prop);
+                        Site::CowCopy.record();
                         // FIXME: Linux re-classifies the page from `File` to `Anon` in RSS,
                         // when a COW on a file-backed mapping happens.
                         // We currently do not support this re-classification,
@@ -785,6 +788,7 @@ impl VmMapping {
                     let map_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
 
                     cursor.map(frame, map_prop);
+                    Site::Fresh.record();
                     rss_delta.add(self.rss_type(), 1);
                 }
             }
@@ -1183,6 +1187,7 @@ impl VmMapping {
 
         let num_unmapped = cursor.unmap(range.len());
         cursor.flusher().dispatch_tlb_flush();
+        Site::Unmap.record();
         cursor.flusher().sync_tlb_flush();
 
         num_unmapped
@@ -1219,6 +1224,7 @@ impl VmMapping {
             }
         }
         cursor.flusher().dispatch_tlb_flush();
+        Site::Protect.record();
         cursor.flusher().sync_tlb_flush();
 
         Self { perms, ..self }
