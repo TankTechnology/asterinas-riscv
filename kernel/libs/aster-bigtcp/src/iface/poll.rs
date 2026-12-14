@@ -529,6 +529,9 @@ impl<E: Ext> PollContext<'_, E> {
                 TcpConnectionBg::dispatch(&socket, &mut self.iface, |iface, ip_repr, tcp_repr| {
                     let mut this = PollContext::new(iface, self.sockets, self.common, self.actions);
 
+                    if this.common.loopback_down() {
+                        return None;
+                    }
                     if !this.iface.context().is_unicast_local(ip_repr.dst_addr()) {
                         tx_packet = this.emit_tcp(phy, ip_repr, tcp_repr);
                         return None;
@@ -616,6 +619,9 @@ impl<E: Ext> PollContext<'_, E> {
                 let iface = PollableIfaceMut::new(cx, pending);
                 let this = PollContext::new(iface, self.sockets, self.common, &mut actions);
 
+                if this.common.loopback_down() {
+                    return;
+                }
                 let is_broadcast = this.iface.context().is_broadcast(&ip_repr.dst_addr());
                 let loopback = match ip_repr.dst_addr() {
                     IpAddress::Ipv4(addr) => addr.is_loopback(),

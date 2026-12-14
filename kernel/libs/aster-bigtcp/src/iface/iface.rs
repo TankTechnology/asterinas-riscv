@@ -108,6 +108,16 @@ impl<E: Ext> dyn Iface<E> {
 
     /// Gets the IPv4 CIDR of the iface, if any.
     pub fn ipv4_cidr(&self) -> Option<Ipv4Cidr> {
+        if !self.common().ipv4_activated() {
+            return None;
+        }
+        self.common().ipv4_cidr()
+    }
+
+    /// Gets the configured IPv4 CIDR, including a pending loopback address.
+    ///
+    /// Static routing tables use it even before the first link activation.
+    pub fn configured_ipv4_cidr(&self) -> Option<Ipv4Cidr> {
         self.common().ipv4_cidr()
     }
 

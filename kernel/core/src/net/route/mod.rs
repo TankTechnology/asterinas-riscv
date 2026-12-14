@@ -155,7 +155,7 @@ fn iface_ipv4_routes(iface: &Arc<Iface>) -> Vec<RouteEntry<Ipv4Address>> {
 
     // Derive up to three routes from the interface's IPv4 configuration.
     // They cover its own address, connected network, and broadcast address.
-    if let Some(iface_cidr) = iface.ipv4_cidr() {
+    if let Some(iface_cidr) = iface.configured_ipv4_cidr() {
         let iface_addr = iface_cidr.address();
 
         // Add a local-table route for the interface's own address.
@@ -277,8 +277,14 @@ pub(super) fn lookup_iface(net_ns: &NetNamespace, dst: IpAddress) -> Result<Arc<
             .output_iface()
             .clone(),
     };
-    if iface.type_() == InterfaceType::LOOPBACK && !iface.flags().contains(InterfaceFlags::UP) {
-        return Err(errno!(ENETUNREACH, "the loopback interface is down"));
+    if iface.type_() == InterfaceType::LOOPBACK {
+        let active = match dst {
+            IpAddress::Ipv4(_) => iface.ipv4_cidr().is_some(),
+            IpAddress::Ipv6(_) => iface.flags().contains(InterfaceFlags::UP),
+        };
+        if !active {
+            return Err(errno!(ENETUNREACH, "the loopback route is not active"));
+        }
     }
     Ok(iface)
 }
@@ -293,7 +299,7 @@ pub(in crate::net) fn lookup_wildcard_ipv4_iface(net_ns: &NetNamespace) -> Optio
             net_ns
                 .ifaces()
                 .iter()
-                .find(|iface| iface.ipv4_cidr().is_some())
+                .find(|iface| iface.configured_ipv4_cidr().is_some())
         })
         .cloned()
 }

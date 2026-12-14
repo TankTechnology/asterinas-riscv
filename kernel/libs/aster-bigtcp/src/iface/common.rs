@@ -90,6 +90,9 @@ pub struct IfaceCommon<E: Ext> {
     name: InterfaceName,
     type_: InterfaceType,
     flags: AtomicU32,
+    // Linux assigns 127.0.0.1 when lo first comes up and keeps the address
+    // when it goes down. The underlying stack has the CIDR from creation.
+    ipv4_activated: AtomicBool,
     stats: IfaceStats,
 
     interface: SpinLock<PollableIface<E>, BottomHalfDisabled>,
@@ -183,6 +186,9 @@ impl<E: Ext> IfaceCommon<E> {
             name,
             type_,
             flags: AtomicU32::new(flags.bits()),
+            ipv4_activated: AtomicBool::new(
+                type_ != InterfaceType::LOOPBACK || flags.contains(InterfaceFlags::UP),
+            ),
             stats: IfaceStats::default(),
             interface: SpinLock::new(PollableIface::new(interface)),
             bindings,
@@ -213,20 +219,31 @@ impl<E: Ext> IfaceCommon<E> {
     }
 
     pub(super) fn flags(&self) -> InterfaceFlags {
-        InterfaceFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed))
+        InterfaceFlags::from_bits_truncate(self.flags.load(Ordering::Acquire))
     }
 
     pub(super) fn set_flags(&self, mut flags: InterfaceFlags) {
         // Loopback has no separate carrier. Keep ioctl and rtnetlink updates
         // consistent, including when the caller changes only IFF_UP.
         if self.type_ == InterfaceType::LOOPBACK {
+            if flags.contains(InterfaceFlags::UP) {
+                self.ipv4_activated.store(true, Ordering::Relaxed);
+            }
             flags.insert(InterfaceFlags::LOOPBACK);
             flags.set(
                 InterfaceFlags::RUNNING | InterfaceFlags::LOWER_UP,
                 flags.contains(InterfaceFlags::UP),
             );
         }
-        self.flags.store(flags.bits(), Ordering::Relaxed);
+        self.flags.store(flags.bits(), Ordering::Release);
+    }
+
+    pub(super) fn loopback_down(&self) -> bool {
+        self.type_ == InterfaceType::LOOPBACK && !self.flags().contains(InterfaceFlags::UP)
+    }
+
+    pub(super) fn ipv4_activated(&self) -> bool {
+        self.ipv4_activated.load(Ordering::Relaxed)
     }
 
     pub(super) fn ipv4_cidr(&self) -> Option<Ipv4Cidr> {
