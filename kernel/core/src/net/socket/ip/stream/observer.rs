@@ -8,7 +8,7 @@ use crate::{events::IoEvents, process::signal::Pollee};
 pub(crate) struct StreamObserver(Pollee);
 
 impl StreamObserver {
-    pub(super) fn new(pollee: Pollee) -> Self {
+    pub(in crate::net) fn new(pollee: Pollee) -> Self {
         Self(pollee)
     }
 }

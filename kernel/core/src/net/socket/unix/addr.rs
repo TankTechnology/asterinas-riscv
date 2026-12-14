@@ -128,3 +128,65 @@ impl<T: Into<UnixSocketAddr>> From<T> for SocketAddr {
         SocketAddr::Unix(value.into())
     }
 }
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::{net::net_ns::NetNamespace, process::UserNamespace};
+
+    fn child() -> Arc<NetNamespace> {
+        crate::time::clocks::init_for_ktest();
+        NetNamespace::new_child(UserNamespace::get_init_singleton().clone())
+    }
+
+    #[ktest]
+    fn abstract_addresses_are_local_to_the_network_namespace() {
+        let first = child();
+        let second = child();
+        let addr = UnixSocketAddr::Abstract(Arc::from(&b"editor\0test"[..]));
+        let bound = addr.clone().bind(&first).unwrap();
+        assert_eq!(
+            addr.connect(&second).unwrap_err().error(),
+            Errno::ECONNREFUSED
+        );
+        assert_eq!(
+            addr.clone().bind(&first).unwrap_err().error(),
+            Errno::EADDRINUSE
+        );
+        let other = addr.clone().bind(&second).unwrap();
+
+        assert_eq!(addr.connect(&first).unwrap(), bound.to_key());
+        assert_eq!(addr.connect(&second).unwrap(), other.to_key());
+        assert_ne!(bound.to_key(), other.to_key());
+
+        drop(bound);
+        assert_eq!(
+            addr.connect(&first).unwrap_err().error(),
+            Errno::ECONNREFUSED
+        );
+        let rebound = addr.clone().bind(&first).unwrap();
+        assert_ne!(rebound.to_key(), other.to_key());
+        assert_eq!(addr.connect(&second).unwrap(), other.to_key());
+    }
+
+    #[ktest]
+    fn autobound_addresses_do_not_keep_the_name_table_alive() {
+        let first = child();
+        let second = child();
+        let weak_first = Arc::downgrade(&first.unix_abstract_names);
+        let bound = UnixSocketAddr::Unnamed.bind(&first).unwrap();
+        let address = UnixSocketAddr::from(bound.clone());
+        assert_eq!(address.connect(&first).unwrap(), bound.to_key());
+        assert_eq!(
+            address.connect(&second).unwrap_err().error(),
+            Errno::ECONNREFUSED
+        );
+        let other = address.clone().bind(&second).unwrap();
+        drop(first);
+        assert!(weak_first.upgrade().is_none());
+        drop(bound);
+        assert_eq!(address.connect(&second).unwrap(), other.to_key());
+    }
+}

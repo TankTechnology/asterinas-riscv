@@ -48,3 +48,49 @@ impl QueueableMessage for UeventMessage {
 }
 
 impl MulticastMessage for UeventMessage {}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::{
+        net::{
+            net_ns::NetNamespace,
+            socket::netlink::{
+                GroupIdSet,
+                receiver::MessageQueue,
+                table::{NetlinkUeventProtocol, SupportedNetlinkProtocol},
+            },
+        },
+        process::{UserNamespace, signal::Pollee},
+    };
+
+    #[ktest]
+    fn multicast_uevent_stays_in_its_network_namespace() {
+        crate::time::clocks::init_for_ktest();
+        let owner = UserNamespace::get_init_singleton();
+        let one = NetNamespace::new_child(owner.clone());
+        let two = NetNamespace::new_child(owner.clone());
+        let (queue, receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
+        let (other, receiver2) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
+        let groups = GroupIdSet::from_group_id(1).unwrap();
+        let addr = NetlinkSocketAddr::new(100, groups);
+        let _bound = NetlinkUeventProtocol::bind(&one, &addr, receiver).unwrap();
+        let _second = NetlinkUeventProtocol::bind(&two, &addr, receiver2).unwrap();
+        let payload = b"add@/devices/virtual/net/lo\0ACTION=add\0DEVPATH=/devices/virtual/net/lo\0SUBSYSTEM=net\0SYNTH_UUID=0\0INTERFACE=lo\0IFINDEX=1\0SEQNUM=1\0";
+        let msg = UeventMessage::new(payload.to_vec(), NetlinkSocketAddr::new(0, groups));
+        NetlinkUeventProtocol::multicast(&one, groups, msg).unwrap();
+        let actual = queue
+            .lock()
+            .dequeue_if(|msg, _| Ok((true, msg.raw.clone())))
+            .unwrap();
+        assert_eq!(actual.as_ref(), payload);
+        assert!(
+            other
+                .lock()
+                .dequeue_if(|_, _| Ok((false, ())))
+                .is_err_and(|err| err.error() == Errno::EAGAIN)
+        );
+    }
+}

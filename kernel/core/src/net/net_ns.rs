@@ -159,3 +159,103 @@ impl NsCommonOps for NetNamespace {
         &self.stashed_dentry
     }
 }
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+    use crate::thread::Thread;
+
+    #[ktest]
+    fn child_netns_releases_loopback_after_tcp_close() {
+        use aster_bigtcp::{
+            iface::{BindPortConfig, InterfaceFlags},
+            socket::RawTcpOption,
+            wire::{IpEndpoint, Ipv4Address},
+        };
+
+        use crate::{
+            net::{
+                iface::{TcpConnection, TcpListener},
+                socket::ip::StreamObserver,
+            },
+            process::signal::Pollee,
+        };
+
+        crate::time::clocks::init_for_ktest();
+        let owner = UserNamespace::get_init_singleton();
+        let net_ns = NetNamespace::new_child(owner.clone());
+        let sibling = NetNamespace::new_child(owner.clone());
+        let iface = net_ns.loopback();
+        assert_eq!(iface.index(), 1);
+        assert_eq!(sibling.loopback().index(), 1);
+        assert!(!Arc::ptr_eq(iface, sibling.loopback()));
+        drop(sibling);
+
+        iface.set_flags(iface.flags() | InterfaceFlags::UP | InterfaceFlags::RUNNING);
+        let server = IpEndpoint::new(Ipv4Address::LOCALHOST.into(), 30000);
+        let client = IpEndpoint::new(Ipv4Address::LOCALHOST.into(), 30001);
+        let observer = || StreamObserver::new(Pollee::new());
+        let options = RawTcpOption {
+            keep_alive: None,
+            is_nagle_enabled: false,
+        };
+        let listener_port = iface.bind_tcp(BindPortConfig::new(server, false)).unwrap();
+        let listener = TcpListener::new_listen(listener_port, 1, &options, observer())
+            .map_err(|(_, error)| error)
+            .unwrap();
+        let client_port = iface.bind_tcp(BindPortConfig::new(client, false)).unwrap();
+        let connection = TcpConnection::new_connect(client_port, server, &options, observer())
+            .map_err(|(_, error)| error)
+            .unwrap();
+
+        for _ in 0..100 {
+            iface.poll();
+            if listener.can_accept() {
+                break;
+            }
+            Thread::yield_now();
+        }
+        let (peer, _) = listener
+            .accept()
+            .expect("loopback handshake did not complete");
+        peer.init_observer(observer());
+        connection.close();
+        iface.poll();
+        peer.close();
+        iface.poll();
+        listener.close();
+        drop((connection, peer, listener));
+
+        let released = Arc::downgrade(iface);
+        drop(net_ns);
+        for _ in 0..1000 {
+            if released.strong_count() == 0 {
+                break;
+            }
+            Thread::yield_now();
+        }
+        assert!(
+            released.upgrade().is_none(),
+            "TCP state retained the retired loopback"
+        );
+    }
+
+    #[ktest]
+    fn child_netns_poll_thread_releases_loopback() {
+        crate::time::clocks::init_for_ktest();
+        let net_ns = NetNamespace::new_child(UserNamespace::get_init_singleton().clone());
+        let loopback = Arc::downgrade(net_ns.loopback());
+        drop(net_ns);
+
+        for _ in 0..1000 {
+            if loopback.strong_count() == 0 {
+                break;
+            }
+            Thread::yield_now();
+        }
+
+        assert!(loopback.upgrade().is_none(), "loopback interface leaked");
+    }
+}
