@@ -4,6 +4,7 @@ use aster_rights::ReadDupOp;
 use takeable::Takeable;
 
 use super::{
+    super::scm_graph::SocketId,
     connected::Connected,
     init::Init,
     listener::{Backlog, Listener, get_backlog},
@@ -38,6 +39,7 @@ use crate::{
 };
 
 pub(crate) struct UnixStreamSocket {
+    pub(in crate::net::socket::unix) id: SocketId,
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `state` first, `options` second
     state: RwMutex<Takeable<State>>,
@@ -175,6 +177,7 @@ impl UnixStreamSocket {
 
     fn new_init(init: Init, is_nonblocking: bool, socket_type: SockType) -> Arc<Self> {
         Arc::new(Self {
+            id: init.id,
             net_ns: crate::net::net_ns::current_net_ns(),
             state: RwMutex::new(Takeable::new(State::Init(init))),
             options: RwLock::new(OptionSet::new()),
@@ -227,6 +230,7 @@ impl UnixStreamSocket {
     ) -> Arc<Self> {
         let cloned_pollee = connected.cloned_pollee();
         Arc::new(Self {
+            id: connected.accept_receiver(),
             net_ns,
             state: RwMutex::new(Takeable::new(State::Connected(connected))),
             options: RwLock::new(options),

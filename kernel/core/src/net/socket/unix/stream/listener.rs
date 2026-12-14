@@ -9,6 +9,7 @@ use aster_rights::ReadDupOp;
 use ostd::sync::WaitQueue;
 
 use super::{
+    super::scm_graph::SocketId,
     UnixStreamSocket,
     connected::Connected,
     init::Init,
@@ -38,6 +39,7 @@ pub(super) struct Listener {
 
 impl Listener {
     pub(super) fn new(
+        id: SocketId,
         addr: UnixSocketAddrBound,
         backlog: usize,
         is_read_shutdown: bool,
@@ -46,7 +48,7 @@ impl Listener {
         is_seqpacket: bool,
     ) -> Self {
         let backlog = BACKLOG_TABLE
-            .add_backlog(addr, pollee, backlog, is_read_shutdown, is_seqpacket)
+            .add_backlog(id, addr, pollee, backlog, is_read_shutdown, is_seqpacket)
             .unwrap();
 
         Self {
@@ -145,6 +147,7 @@ impl BacklogTable {
 
     fn add_backlog(
         &self,
+        id: SocketId,
         addr: UnixSocketAddrBound,
         pollee: Pollee,
         backlog: usize,
@@ -160,6 +163,7 @@ impl BacklogTable {
         }
 
         let new_backlog = Arc::new(Backlog::new(
+            id,
             addr,
             pollee,
             backlog,
@@ -183,6 +187,7 @@ impl BacklogTable {
 }
 
 pub(super) struct Backlog {
+    id: SocketId,
     addr: UnixSocketAddrBound,
     pollee: Pollee,
     backlog: AtomicUsize,
@@ -195,6 +200,7 @@ pub(super) struct Backlog {
 
 impl Backlog {
     fn new(
+        id: SocketId,
         addr: UnixSocketAddrBound,
         pollee: Pollee,
         backlog: usize,
@@ -208,6 +214,7 @@ impl Backlog {
         };
 
         Self {
+            id,
             addr,
             pollee,
             backlog: AtomicUsize::new(backlog),
@@ -326,6 +333,7 @@ impl Backlog {
             pollee,
             self.listener_cred.dup().restrict(),
         );
+        server_conn.set_receiver(self.id);
         options.apply_to_connected(&client_conn);
         if self.is_pass_cred.load(Ordering::Relaxed) {
             server_conn.set_pass_cred(true);

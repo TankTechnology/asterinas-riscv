@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use aster_rights::ReadOp;
 
 use super::{
+    super::scm_graph::SocketId,
     connected::Connected,
     listener::Listener,
     socket::{SHUT_READ_EVENTS, SHUT_WRITE_EVENTS},
@@ -24,6 +25,7 @@ use crate::{
 };
 
 pub(super) struct Init {
+    pub(super) id: SocketId,
     addr: Option<UnixSocketAddrBound>,
     is_read_shutdown: AtomicBool,
     is_write_shutdown: AtomicBool,
@@ -32,6 +34,7 @@ pub(super) struct Init {
 impl Init {
     pub(super) fn new() -> Self {
         Self {
+            id: SocketId::new(),
             addr: None,
             is_read_shutdown: AtomicBool::new(false),
             is_write_shutdown: AtomicBool::new(false),
@@ -60,6 +63,7 @@ impl Init {
         peer_cred: SocketCred,
     ) -> (Connected, Connected) {
         let Init {
+            id,
             addr,
             is_read_shutdown,
             is_write_shutdown,
@@ -77,6 +81,7 @@ impl Init {
             peer_cred,
         );
 
+        this_conn.set_receiver(id);
         (this_conn, peer_conn)
     }
 
@@ -93,6 +98,7 @@ impl Init {
         pollee.invalidate();
 
         Ok(Listener::new(
+            self.id,
             addr,
             backlog,
             self.is_read_shutdown.into_inner(),

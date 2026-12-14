@@ -5,7 +5,11 @@ use core::{fmt, mem};
 use aster_bigtcp::socket::ReceiveBehavior;
 use ostd::task::Task;
 
-use super::{CUserCred, cred::SocketIdentity};
+use super::{
+    CUserCred,
+    cred::SocketIdentity,
+    scm_graph::{InFlight, Receiver},
+};
 use crate::{
     fs::file::{
         FileLike,
@@ -220,6 +224,7 @@ enum CControlType {
 /// option settings.
 #[derive(Default)]
 pub(super) struct AuxiliaryData {
+    queued: Option<InFlight>,
     files: Vec<Arc<dyn FileLike>>,
     cred: Option<SocketIdentity>,
 }
@@ -258,10 +263,16 @@ impl AuxiliaryData {
 
         // Passing UNIX sockets over UNIX sockets is allowed without CAP_SYS_ADMIN, as on Linux.
         // Firefox's content-process launch relies on this to hand its IPC sockets to the child.
-        // Asterinas does not yet implement Linux's UNIX-socket garbage collector, so a cyclic
-        // SCM_RIGHTS graph can retain sockets until the cycle is broken; that remains a known
-        // limitation of the current file-table lifetime model.
-        Ok(Self { files, cred })
+        Ok(Self {
+            files,
+            cred,
+            queued: None,
+        })
+    }
+
+    /// Called after a successful send, before publishing the message.
+    pub(super) fn enqueue(&mut self, receiver: &Receiver) {
+        self.queued = InFlight::enqueue(receiver, &mut self.files);
     }
 
     /// Fills the current credentials if there are no credentials.
@@ -279,7 +290,11 @@ impl AuxiliaryData {
     ) -> Vec<ControlMessage> {
         let mut ctrl_msgs = Vec::new();
 
-        let Self { files, cred } = self;
+        let Self {
+            files,
+            cred,
+            queued,
+        } = self;
 
         if is_pass_cred {
             let unix_ctrl_msg = UnixControlMessage(Message::Cred(CredMessage {
@@ -291,11 +306,17 @@ impl AuxiliaryData {
             ctrl_msgs.push(ControlMessage::Unix(unix_ctrl_msg));
         }
 
+        let files = match behavior {
+            ReceiveBehavior::Recv => queued
+                .take()
+                .map(InFlight::take)
+                .unwrap_or_else(|| mem::take(files)),
+            ReceiveBehavior::Peek => queued
+                .as_ref()
+                .map(InFlight::peek)
+                .unwrap_or_else(|| files.clone()),
+        };
         if !files.is_empty() {
-            let files = match behavior {
-                ReceiveBehavior::Recv => mem::take(files),
-                ReceiveBehavior::Peek => files.clone(),
-            };
             let unix_ctrl_msg = UnixControlMessage(Message::Files(FileMessage { files }));
             ctrl_msgs.push(ControlMessage::Unix(unix_ctrl_msg));
         }
@@ -305,7 +326,7 @@ impl AuxiliaryData {
 
     /// Returns whether the auxiliary data contains nothing.
     pub(super) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.cred.is_none()
+        self.queued.is_none() && self.files.is_empty() && self.cred.is_none()
     }
 
     /// Returns whether the auxiliary data can be treated as a subset of the other one.
@@ -313,7 +334,7 @@ impl AuxiliaryData {
     /// In stream sockets, we can receive more bytes at once if the current auxiliary data is a
     /// subset of the subsequent auxiliary data.
     pub(super) fn is_subset_of(&self, other: &Self, is_pass_cred: bool) -> bool {
-        if !self.files.is_empty() {
+        if self.queued.is_some() || !self.files.is_empty() {
             return false;
         }
 

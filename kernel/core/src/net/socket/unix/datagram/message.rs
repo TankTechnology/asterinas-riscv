@@ -8,6 +8,7 @@ use core::{
 use ostd::sync::WaitQueue;
 use spin::Once;
 
+use super::super::scm_graph::Receiver;
 use crate::{
     events::IoEvents,
     net::socket::{
@@ -24,6 +25,7 @@ use crate::{
 };
 
 pub(super) struct MessageQueue {
+    pub(super) receiver: Receiver,
     addr: Once<UnixSocketAddr>,
     inner: Mutex<Option<Inner>>,
     is_pass_cred: AtomicBool,
@@ -88,6 +90,7 @@ impl MessageQueue {
             }
 
             let src = source.queue.addr();
+            aux.enqueue(&self.receiver);
 
             Message { bytes, aux, src }
         };
@@ -148,6 +151,7 @@ impl MessageReceiver {
         };
 
         let queue = MessageQueue {
+            receiver: Receiver::new(),
             addr: Once::new(),
             inner: Mutex::new(Some(inner)),
             is_pass_cred: AtomicBool::new(false),
@@ -274,8 +278,9 @@ impl Drop for MessageReceiver {
             QUEUE_TABLE.remove_queue(&addr.to_key());
         }
 
-        *self.queue.inner.lock() = None;
+        let messages = self.queue.inner.lock().take();
         self.queue.send_wait_queue.wake_all();
+        drop(messages);
     }
 }
 

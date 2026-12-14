@@ -7,7 +7,10 @@ use core::{
 
 use aster_rights::ReadDupOp;
 
-use super::message::{MessageQueue, MessageReceiver};
+use super::{
+    super::scm_graph::SocketId,
+    message::{MessageQueue, MessageReceiver},
+};
 use crate::{
     events::IoEvents,
     fs::file::FileCommon,
@@ -57,6 +60,10 @@ impl OptionSet {
 }
 
 impl UnixDatagramSocket {
+    pub(in crate::net::socket::unix) fn id(&self) -> SocketId {
+        self.local_receiver.queue().receiver.id()
+    }
+
     pub(crate) fn new(is_nonblocking: bool) -> Arc<Self> {
         Arc::new(Self::new_raw(is_nonblocking))
     }

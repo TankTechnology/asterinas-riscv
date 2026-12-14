@@ -7,6 +7,7 @@ use core::{
 
 use spin::Once;
 
+use super::super::scm_graph::{Receiver, SocketId};
 use crate::{
     events::IoEvents,
     fs::utils::{Endpoint, EndpointState},
@@ -37,6 +38,14 @@ pub(super) struct Connected {
 }
 
 impl Connected {
+    pub(super) fn set_receiver(&self, id: SocketId) {
+        self.incoming.receiver.initialize(id);
+    }
+
+    pub(super) fn accept_receiver(&self) -> SocketId {
+        self.incoming.receiver.accept()
+    }
+
     pub(super) fn new_pair(
         addr: Option<UnixSocketAddrBound>,
         peer_addr: Option<UnixSocketAddrBound>,
@@ -363,6 +372,7 @@ impl Connected {
         }
 
         // Store the auxiliary data.
+        aux_data.enqueue(&outgoing.receiver);
         let aux_range = RangedAuxiliaryData {
             data: core::mem::take(aux_data),
             start: write_start,
@@ -452,6 +462,7 @@ impl AsRef<EndpointState> for Inner {
 }
 
 struct AuxQueue {
+    receiver: Receiver,
     messages: Mutex<VecDeque<RangedAuxiliaryData>>,
     has_aux: AtomicBool,
 }
@@ -459,6 +470,7 @@ struct AuxQueue {
 impl AuxQueue {
     fn new() -> Self {
         Self {
+            receiver: Receiver::new(),
             messages: Mutex::new(VecDeque::new()),
             has_aux: AtomicBool::new(false),
         }
