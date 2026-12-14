@@ -2,9 +2,15 @@
 
 //! A fixed-size local cache for frame allocation.
 
-use core::{alloc::Layout, cell::RefCell, ops::Range};
+use core::{
+    alloc::Layout,
+    cell::RefCell,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use ostd::{
+    cpu::all_cpus,
     cpu_local,
     irq::DisabledLocalIrqGuard,
     mm::{PAGE_SIZE, Paddr},
@@ -12,6 +18,23 @@ use ostd::{
 
 cpu_local! {
     static CACHE: RefCell<CacheOfSizes> = RefCell::new(CacheOfSizes::new());
+    // Readers on another CPU cannot borrow the local cache. Publish only
+    // occupancy, after each operation, without exposing cached addresses.
+    static SIZES: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+}
+
+/// Adds the free segments outside the buddy pools to the allocator histogram.
+/// A three-page segment contributes one pair and one single page. Counts are
+/// a sample of free capacity, not a guarantee of alignment or availability.
+pub(super) fn add_free_chunks(counts: &mut [usize; super::pools::MAX_BUDDY_ORDER]) {
+    for cpu in all_cpus() {
+        let [one, two, three, four, sixteen] = SIZES.get_on_cpu(cpu);
+        let triples = three.load(Ordering::Relaxed);
+        counts[0] += one.load(Ordering::Relaxed) + triples;
+        counts[1] += two.load(Ordering::Relaxed) + triples;
+        counts[2] += four.load(Ordering::Relaxed);
+        counts[4] += sixteen.load(Ordering::Relaxed);
+    }
 }
 
 struct CacheOfSizes {
@@ -163,6 +186,18 @@ impl<const NR_CONT_FRAMES: usize, const COUNT: usize, const BASE: usize>
 }
 
 impl CacheOfSizes {
+    fn publish(&self, guard: &DisabledLocalIrqGuard, nr_frames: usize) {
+        let (index, len) = match nr_frames {
+            1 => (0, self.cache1.size),
+            2 => (1, self.cache2.size),
+            3 => (2, self.cache3.size),
+            4 => (3, self.cache4.size),
+            16 => (4, self.cache16.size),
+            _ => return,
+        };
+        SIZES.get_with(guard)[index].store(len, Ordering::Relaxed);
+    }
+
     const fn new() -> Self {
         Self {
             cache1: CacheArray::new(),
@@ -183,14 +218,16 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     let cache_cell = CACHE.get_with(guard);
     let mut cache = cache_cell.borrow_mut();
 
-    match nr_frames {
+    let result = match nr_frames {
         1 => cache.cache1.alloc(guard),
         2 => cache.cache2.alloc(guard),
         3 => cache.cache3.alloc(guard),
         4 => cache.cache4.alloc(guard),
         16 => cache.cache16.alloc(guard),
-        _ => super::pools::alloc(guard, layout),
-    }
+        _ => return super::pools::alloc(guard, layout),
+    };
+    cache.publish(guard, nr_frames);
+    result
 }
 
 pub(super) fn alloc_in(
@@ -207,6 +244,9 @@ pub(super) fn alloc_in(
     cache.cache2.flush(guard);
     cache.cache3.flush(guard);
     cache.cache4.flush(guard);
+    for size in 1..=4 {
+        cache.publish(guard, size);
+    }
     drop(cache);
 
     super::pools::alloc_in(guard, layout, paddr_range)
@@ -230,4 +270,5 @@ pub(super) fn dealloc(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
         16 => cache.cache16.dealloc(guard, addr),
         _ => super::pools::dealloc(guard, [(addr, size)].into_iter()),
     }
+    cache.publish(guard, nr_frames);
 }

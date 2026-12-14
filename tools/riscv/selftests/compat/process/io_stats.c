@@ -107,18 +107,30 @@ static unsigned long long vmstat(const char *field)
 
 static void check_faults(void)
 {
-	const size_t length = 128 * 4096;
+	// Consecutive writes can fault in eight pages at once. A stride of 16
+	// leaves the preceding page untouched, forcing independent faults.
+	const size_t length = 128 * 16 * 4096;
 	volatile char *pages = mmap(NULL, length, PROT_READ | PROT_WRITE,
 				    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(pages != MAP_FAILED);
 	unsigned long long before = vmstat("pgfault");
-	for (size_t offset = 0; offset < length; offset += 4096)
-		pages[offset] = 1;
+	for (size_t i = 0; i < 128; i++)
+		pages[i * 16 * 4096] = 1;
 	unsigned long long after = vmstat("pgfault");
 	CHECK(after >= before + 128 &&
 	      vmstat("pgmajfault") <= vmstat("pgfault"));
 	CHECK(munmap((void *)pages, length) == 0);
-	puts("IO_FAULTS_PASS pages=128");
+	pages = mmap(NULL, 128 * 4096, PROT_READ | PROT_WRITE,
+		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(pages != MAP_FAILED);
+	before = vmstat("pgfault");
+	for (size_t i = 0; i < 128; i++)
+		pages[i * 4096] = 1;
+	after = vmstat("pgfault");
+	CHECK(after >= before + 16);
+	CHECK(munmap((void *)pages, 128 * 4096) == 0);
+	printf("IO_FAULTS_PASS strided=128 sequential=128 events=%llu\n",
+	       after - before);
 }
 
 // Only on a fresh, unmounted, explicitly configured Asterinas test RAM disk.

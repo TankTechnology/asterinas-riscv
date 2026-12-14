@@ -55,9 +55,12 @@ pub fn load_total_free_size() -> usize {
     TOTAL_FREE_SIZE.get()
 }
 
-/// Counts free chunks per order in the CPU-local and global pools.
+/// Counts free chunks per order, including the per-CPU segment caches.
+/// Concurrent transfers between pools and caches can affect the snapshot.
 pub fn load_free_chunks_by_order() -> [usize; pools::MAX_BUDDY_ORDER] {
-    pools::count_free_chunks_by_order()
+    let mut counts = pools::count_free_chunks_by_order();
+    cache::add_free_chunks(&mut counts);
+    counts
 }
 
 /// The global frame allocator provided by OSDK.
