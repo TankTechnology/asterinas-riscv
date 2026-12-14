@@ -347,16 +347,17 @@ scripts, on an Asterinas desktop with XTEST and native scanout counters. Use
 an empty output file for each capture and stop on the first error. The X11
 test injects input. The browser probe creates temporary tabs on the managed
 Firefox instance and restores the prior tab. Do not run on a busy display.
-The 1024-entry PCManFM exercise saw a desktop process crash on b594c0488.
-Keep that step in an isolated guest until the failure is understood.
+The 1024-entry PCManFM exercise triggered a crash on b594c0488.
+Verify the fixed libfm package and the running desktop's library mapping
+before testing the active instance. Use a disposable guest for older builds.
 
 ```sh
 set -eu
 python3 -Bu workstation.py --rounds 4 S01 >idle.jsonl
 python3 -Bu desktop_scenes.py --workstation --rounds 4 >windows.jsonl
-python3 -Bu workstation.py --objects 20 --rounds 4 S06 S07 S10 >browser.jsonl
+python3 -Bu workstation.py --objects 40 --rounds 4 --mixed-desktop S06 S07 S10 >browser.jsonl
 python3 -Bu workstation.py --rounds 4 S08 >x11perf.jsonl
-python3 -Bu workstation.py --objects 20 --rounds 4 S09 >build.jsonl
+python3 -Bu workstation.py --objects 40 --rounds 4 S09 >build.jsonl
 cat idle.jsonl windows.jsonl browser.jsonl x11perf.jsonl build.jsonl >ten.jsonl
 python3 scene_report.py workstation ten.jsonl --serial post-ready.log
 ```
@@ -367,9 +368,17 @@ for a geometry acknowledgement and an increase in the global submit counter.
 S05 checks an interior X11 pixel, focus and a submit. Unrelated updates can
 advance that counter. S06 times application callbacks. S07 and S10 include a
 WebDriver request and a DOM title check. None measures physical display latency.
-S10 currently interleaves tab switches with input during a four-job C build.
-It does not yet interleave directory navigation and dragging. Reject samples
-from different boot IDs and keep unavailable or failed cases visible.
+With `--mixed-desktop`, S10 also runs the S04 drag after the tenth input
+and S03 navigation after the twentieth. All 40 inputs must finish while
+the build is still running. The reducer checks nested boot IDs, display
+settings, timestamps and action counts. Report older tab-only data
+separately. Keep the object count identical across S09 and S10.
+
+`python3 -IBu workstation_io.py` runs one warmup and three rounds of Git
+restore, Python execution and SQLite readback in disposable directories.
+It uses tmpfs on the board and a private ext2 overlay on the marked QEMU
+guest. Report the storage type alongside the timings. The tmpfs path
+cannot validate durability or estimate SD card throughput.
 
 The EIC7700 counters describe cache maintenance on the native scanout buffer.
 With `asterinas.drm_phase_profile`, timing continues after the first 64
