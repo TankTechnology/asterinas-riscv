@@ -113,6 +113,9 @@ static void check_faults(void)
 	volatile char *pages = mmap(NULL, length, PROT_READ | PROT_WRITE,
 				    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(pages != MAP_FAILED);
+	// A large Linux mapping can otherwise be backed by 2 MiB pages.
+	if (linux_mode)
+		CHECK(madvise((void *)pages, length, MADV_NOHUGEPAGE) == 0);
 	unsigned long long before = vmstat("pgfault");
 	for (size_t i = 0; i < 128; i++)
 		pages[i * 16 * 4096] = 1;
@@ -123,6 +126,8 @@ static void check_faults(void)
 	pages = mmap(NULL, 128 * 4096, PROT_READ | PROT_WRITE,
 		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(pages != MAP_FAILED);
+	if (linux_mode)
+		CHECK(madvise((void *)pages, 128 * 4096, MADV_NOHUGEPAGE) == 0);
 	before = vmstat("pgfault");
 	for (size_t i = 0; i < 128; i++)
 		pages[i * 4096] = 1;
