@@ -5,7 +5,6 @@ use crate::{
         file::{InodeType, mkmod},
         procfs::{
             ProcDir, StaticEntry,
-            sys::fs::nr_open::NrOpenFileOps,
             template::{
                 ProcDirOps, ReaddirEntry, listed_entries_from_table, lookup_child_from_table,
                 visit_listed_entries,
@@ -18,7 +17,7 @@ use crate::{
 
 mod inotify;
 mod mqueue;
-mod nr_open;
+mod file_limits;
 mod pipe_max_size;
 mod protected_links;
 
@@ -36,7 +35,9 @@ impl FsDirOps {
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
         ("inotify", InodeType::Dir, inotify::InotifyDirOps::new_inode),
         ("mqueue", InodeType::Dir, mqueue::QueueLimitsDir::new_inode),
-        ("nr_open", InodeType::File, NrOpenFileOps::new_inode),
+        ("nr_open", InodeType::File, file_limits::nr_open),
+        ("file-max", InodeType::File, file_limits::file_max),
+        ("file-nr", InodeType::File, file_limits::file_nr),
         (
             "pipe-max-size",
             InodeType::File,

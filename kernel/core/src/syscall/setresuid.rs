@@ -28,7 +28,9 @@ pub(super) fn sys_setresuid(
     let suid = map_uid(suid)?;
 
     let credentials = ctx.credentials_mut();
+    let before = (credentials.euid(), credentials.fsuid());
     credentials.set_resuid(ruid, euid, suid)?;
 
+    if before != (credentials.euid(), credentials.fsuid()) {ctx.process.set_dumpable(false);}
     Ok(SyscallReturn::Return(0))
 }

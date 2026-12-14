@@ -22,7 +22,9 @@ pub(super) fn sys_setreuid(ruid: i32, euid: i32, ctx: &Context) -> Result<Syscal
     let euid = map_uid(euid)?;
 
     let credentials = ctx.credentials_mut();
+    let before = (credentials.euid(), credentials.fsuid());
     credentials.set_reuid(ruid, euid)?;
 
+    if before != (credentials.euid(), credentials.fsuid()) {ctx.process.set_dumpable(false);}
     Ok(SyscallReturn::Return(0))
 }

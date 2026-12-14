@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::{
-    sync::atomic::{AtomicBool, AtomicI16, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -131,6 +131,9 @@ pub struct Process {
     /// Instead of letting the init process to reap all orphan zombie processes,
     /// a subreaper can reap orphan zombie processes among its descendants.
     is_child_subreaper: AtomicBool,
+    // Highest process CPU second for which an RLIMIT_CPU signal was queued.
+    cpu_signal_second: AtomicU64,
+    dumpable: AtomicBool,
     /// Whether the process has a subreaper that will reap it when the
     /// process becomes orphaned.
     ///
@@ -266,6 +269,8 @@ impl Process {
                 cgroup: RcuOption::new(None),
                 oom_score_adj: AtomicI16::new(oom_score_adj),
                 is_child_subreaper: AtomicBool::new(false),
+                cpu_signal_second:AtomicU64::new(0),
+                dumpable:AtomicBool::new(true),
                 has_child_subreaper: AtomicBool::new(false),
                 sig_dispositions: Mutex::new(sig_dispositions),
                 sig_queues: SigQueues::new(),
@@ -1242,4 +1247,9 @@ mod namespace_pid_tests {
         assert!(outer.process_of_vpid(3).is_none());
         assert!(Arc::ptr_eq(&outer.process_of_vpid(2).unwrap(), &inner_init));
     }
+}
+
+impl Process {
+    pub(crate) fn dumpable(&self)->bool{self.dumpable.load(Ordering::Acquire)}
+    pub(crate) fn set_dumpable(&self,value:bool){self.dumpable.store(value,Ordering::Release);}
 }

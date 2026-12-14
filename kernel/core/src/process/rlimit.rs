@@ -28,7 +28,7 @@ const INIT_RLIMIT_MEMLOCK: u64 = 8 * 1024 * 1024;
 // https://github.com/torvalds/linux/blob/fac04efc5c793dccbd07e2d59af9f90b7fc0dca4/include/uapi/linux/mqueue.h#L26
 const INIT_RLIMIT_MSGQUEUE: u64 = 819200;
 // https://github.com/torvalds/linux/blob/fac04efc5c793dccbd07e2d59af9f90b7fc0dca4/fs/file.c#L90
-pub(crate) const SYSCTL_NR_OPEN: u64 = 1024 * 1024;
+pub(crate) static SYSCTL_NR_OPEN: AtomicU64 = AtomicU64::new(1024 * 1024);
 
 #[derive(Clone)]
 pub(crate) struct ResourceLimits {
@@ -133,6 +133,13 @@ impl RLimit64 {
     /// Returns the max rlimit without synchronization.
     fn get_max(&self) -> u64 {
         self.max.load(Ordering::Relaxed)
+    }
+
+    // A timer interrupt can preempt a limit update on this CPU. Skip that
+    // tick instead of spinning on the interrupted task's lock.
+    pub(crate) fn try_snapshot(&self)->Option<RawRLimit64>{
+        let _guard=self.lock.try_lock()?;
+        Some(RawRLimit64{cur:self.get_cur(),max:self.get_max()})
     }
 
     /// Gets the rlimit with synchronization.

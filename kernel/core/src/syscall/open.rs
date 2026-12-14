@@ -157,3 +157,13 @@ fn do_open_tmpfile(
         open_args.status_flags,
     )?))
 }
+
+/// Create an owner-only new file in the crashing task's current directory.
+/// Never follow links or replace a pre-existing name.
+pub(crate) fn create_core(ctx:&Context,name:&str)->Result<Arc<dyn FileLike>>{
+    let path=FsPath::from_fd_at(AT_FDCWD,name,EmptyPathStr::Reject)?;
+    let fs=ctx.thread_local.borrow_fs();
+    let resolver=fs.resolver().read();
+    let flags=AccessMode::O_WRONLY as u32 | CreationFlags::O_CREAT.bits() | CreationFlags::O_EXCL.bits();
+    do_open(&resolver,&path,flags,0o600,fs.umask().get(),SymlinkPolicy::NoSymlinks)
+}

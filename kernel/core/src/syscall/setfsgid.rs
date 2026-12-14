@@ -25,6 +25,7 @@ pub(super) fn sys_setfsgid(gid: i32, ctx: &Context) -> Result<SyscallReturn> {
             .set_fsgid(fsgid)
             .unwrap_or_else(|old_fsgid| old_fsgid)
     };
+    if old_fsgid != ctx.posix_thread.credentials().fsgid() {ctx.process.set_dumpable(false);}
     let old_fsgid = ctx.thread_local.borrow_user_ns().map_kgid(old_fsgid);
 
     Ok(SyscallReturn::Return(

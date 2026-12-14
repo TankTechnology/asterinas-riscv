@@ -176,6 +176,7 @@ impl FileTable {
             0..fd_limit
         };
 
+        if let Err(err)=file.common().try_charge(){return Err((err,file));}
         let entry = FileTableEntry::new(file, flags);
         let min_free_fd = self.table.try_put_in(entry, fd_range).map_err(|entry| {
             (

@@ -34,6 +34,7 @@ mod asterinas_rcu;
 mod asterinas_reboot_watchdog;
 mod asterinas_tlb_flush_stats;
 mod cap_last_cap;
+mod core_pattern;
 mod dmesg_restrict;
 mod msg;
 mod overflow_gid;
@@ -73,6 +74,7 @@ impl KernelDirOps {
             InodeType::File,
             perf_policy::PerfPolicy::new_inode,
         ),
+        ("core_pattern",InodeType::File,core_pattern::CorePatternFileOps::new_inode),
         ("shm_next_id", InodeType::File, shm::NextIdFile::new_inode),
         ("shmmax", InodeType::File, shm::ShmLimitFileOps::max_inode),
         ("shmall", InodeType::File, shm::ShmLimitFileOps::all_inode),

@@ -14,7 +14,9 @@ pub(super) fn sys_setuid(uid: i32, ctx: &Context) -> Result<SyscallReturn> {
         .make_kuid(uid.cast_unsigned())?;
 
     let credentials = ctx.credentials_mut();
+    let before = (credentials.euid(), credentials.fsuid());
     credentials.set_uid(uid)?;
 
+    if before != (credentials.euid(), credentials.fsuid()) {ctx.process.set_dumpable(false);}
     Ok(SyscallReturn::Return(0))
 }

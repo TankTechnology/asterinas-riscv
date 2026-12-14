@@ -382,6 +382,7 @@ fn set_cpu_context(
 
 /// Applies prepared credentials.
 fn apply_exec_cred(process: &Process, credentials: &Credentials<ReadWriteOp>, exec_cred: ExecCred) {
+    process.set_dumpable(!exec_cred.honors_setid());
     if exec_cred.honors_setid() {
         process.clear_parent_death_signal();
     }

@@ -753,6 +753,7 @@ fn clone_child_process(
             child_user_ns,
             &reservation,
         );
+        child.set_dumpable(ctx.process.dumpable());
         let child_task = child_thread_builder.process(Arc::downgrade(&child)).build();
         {
             let _parent_tasks = ctx.process.tasks().lock();

@@ -6,6 +6,7 @@ use super::signal::sig_num::SigNum;
 pub(crate) enum TermStatus {
     Exited(u8),
     Killed(SigNum),
+    Dumped(SigNum),
 }
 
 impl TermStatus {
@@ -13,6 +14,7 @@ impl TermStatus {
     pub(crate) fn as_u32(&self) -> u32 {
         match self {
             TermStatus::Exited(status) => (*status as u32) << 8,
+            TermStatus::Dumped(signum)=>u32::from(signum.as_u8())|0x80,
             TermStatus::Killed(signum) => signum.as_u8() as u32,
         }
     }

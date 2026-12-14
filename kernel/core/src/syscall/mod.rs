@@ -123,6 +123,7 @@ mod munmap;
 mod name_to_handle_at;
 mod nanosleep;
 mod open;
+pub(crate) use open::create_core;
 mod open_tree;
 mod openat2;
 mod pause;

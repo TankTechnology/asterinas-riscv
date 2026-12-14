@@ -2,6 +2,7 @@
 
 pub(crate) mod c_types;
 pub(crate) mod constants;
+pub(crate) mod core_dump;
 pub(in crate::process) mod job_control;
 mod pause;
 mod pending;
@@ -166,7 +167,11 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
                             sig_num.sig_name()
                         );
                         // The signal terminates the current process. Therefore, we should exit here.
-                        do_exit_group(TermStatus::Killed(sig_num), ctx, user_ctx);
+                        let status=if sig_default_action==SigDefaultAction::Core &&
+                            core_dump::write_core(ctx,user_ctx,sig_num).is_ok(){
+                            TermStatus::Dumped(sig_num)
+                        }else{TermStatus::Killed(sig_num)};
+                        do_exit_group(status, ctx, user_ctx);
                         return;
                     }
                     SigDefaultAction::Ign => {}
