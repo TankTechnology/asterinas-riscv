@@ -6,7 +6,7 @@
 The kernel reserves a fixed region for its own symbol table, because the table
 can only be known once the image has been linked:
 
-    kernel/src/trace/kallsyms.rs:  BLOB = magic "ASTERKALLSYMSv1\\0" + 2 MiB
+    kernel/core/src/trace/kallsyms.rs:  BLOB = magic "ASTERKALLSYMSv1\\0" + 2 MiB
 
 This tool reads the symbols out of the linked ELF, packs them -- sorted by
 address, names deduplicated and truncated -- and writes the result into that
@@ -17,7 +17,7 @@ the flat `Image` that boots, so both are patched from the magic search alone.
     tools/riscv/ksym/kallsyms.py show <image> [--limit N] [--grep PATTERN]
     tools/riscv/ksym/kallsyms.py lookup <image> <addr> [<addr> ...]
 
-The table layout is documented in `kernel/src/trace/kallsyms.rs`; the two must
+The table layout is documented in `kernel/core/src/trace/kallsyms.rs`; the two must
 stay in sync (`BLOB_SIZE`, `MAGIC`, `VERSION`).
 
 Needs `llvm-nm` (it demangles Rust's v0 names; GNU nm does not).
@@ -132,7 +132,7 @@ def build_blob(symbols: list[tuple[int, str]]) -> tuple[bytes, dict[str, int]]:
     if len(blob) > BLOB_SIZE:
         sys.exit(
             f"symbol table needs {len(blob)} bytes, the reserved region is "
-            f"{BLOB_SIZE} (raise BLOB_SIZE in kernel/src/trace/kallsyms.rs)"
+            f"{BLOB_SIZE} (raise BLOB_SIZE in kernel/core/src/trace/kallsyms.rs)"
         )
     return blob, stats
 
@@ -141,7 +141,7 @@ def patch(path: str, blob: bytes) -> int:
     data = bytearray(open(path, "rb").read())
     at = data.find(MAGIC)
     if at < 0:
-        sys.exit(f"{path}: placeholder not found (built without kernel/src/trace/kallsyms.rs?)")
+        sys.exit(f"{path}: placeholder not found (built without kernel/core/src/trace/kallsyms.rs?)")
     if data.find(MAGIC, at + 1) >= 0:
         sys.exit(f"{path}: placeholder appears more than once")
     start = at + len(MAGIC)
