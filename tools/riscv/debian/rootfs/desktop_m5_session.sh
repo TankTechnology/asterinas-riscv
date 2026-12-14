@@ -22,6 +22,41 @@ emit_stage() {
     printf '%s\n' "$line" >>/dev/console 2>/dev/null || true
 }
 
+# PCManFM handles ordinary directory windows in the desktop process. Recover
+# once per session after a crash. Respect logout, --desktop-off and SIGTERM.
+run_desktop_shell() {
+    local desktop_pid finished status attempt
+    for attempt in 0 1; do
+        /usr/bin/pcmanfm --desktop --profile Asterinas &
+        desktop_pid=$!
+        if (( attempt == 0 )); then
+            emit_stage desktop-start "$desktop_pid"
+            /usr/bin/lxpanel --profile Asterinas &
+            emit_stage panel-start "$!"
+        else
+            emit_stage desktop-restart "$desktop_pid"
+        fi
+        status=0
+        wait -n -p finished "$window_manager_pid" "$desktop_pid" || status=$?
+        if [[ "${finished:-}" == "$window_manager_pid" ]]; then
+            return "$status"
+        fi
+        if [[ "${finished:-}" != "$desktop_pid" ]]; then
+            emit_stage desktop-wait-failed "$desktop_pid" "status=$status"
+            break
+        fi
+        emit_stage desktop-exit "$desktop_pid" "status=$status"
+        case "$status" in
+            132|134|135|136|139) ;; # SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+            *) break ;;
+        esac
+        (( attempt == 0 )) || break
+        /usr/bin/sleep 1
+        kill -0 "$window_manager_pid" 2>/dev/null || break
+    done
+    wait "$window_manager_pid"
+}
+
 if [[ "${1-}" == --online-user-session ]]; then
     (( EUID == 1000 )) || exit 1
     export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx
@@ -29,12 +64,14 @@ if [[ "${1-}" == --online-user-session ]]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     user_manager_ready=0
     session_bus_dir=
-    desktop_jobs=()
     close_desktop_session() {
+        local -a desktop_jobs
         if (( user_manager_ready )); then
             /usr/bin/timeout 5 /usr/bin/systemctl --user stop \
                 asterinas-workbench.service >/dev/null 2>&1 || true
         fi
+        # Reaped desktop PIDs may already have been reused.
+        mapfile -t desktop_jobs < <(jobs -pr)
         if (( ${#desktop_jobs[@]} )); then
             kill "${desktop_jobs[@]}" 2>/dev/null || true
         fi
@@ -62,7 +99,6 @@ if [[ "${1-}" == --online-user-session ]]; then
         export DBUS_SESSION_BUS_ADDRESS="unix:path=$session_bus_dir/bus"
         /usr/bin/dbus-daemon --session --nofork --nopidfile \
             --address="$DBUS_SESSION_BUS_ADDRESS" &
-        desktop_jobs+=("$!")
         for _ in {1..10}; do
             [[ -S "$session_bus_dir/bus" ]] && break
             /usr/bin/sleep 0.1
@@ -72,20 +108,12 @@ if [[ "${1-}" == --online-user-session ]]; then
     fi
     if [[ -x /usr/bin/fcitx5 ]]; then
         /usr/bin/fcitx5 --replace --disable xim &
-        desktop_jobs+=("$!")
         /usr/bin/sleep 1
     fi
     /usr/bin/openbox --sm-disable &
     readonly window_manager_pid=$!
-    desktop_jobs+=("$window_manager_pid")
     emit_stage window-manager-start "$window_manager_pid"
-    /usr/bin/pcmanfm --desktop --profile Asterinas &
-    emit_stage desktop-start "$!"
-    desktop_jobs+=("$!")
-    /usr/bin/lxpanel --profile Asterinas &
-    emit_stage panel-start "$!"
-    desktop_jobs+=("$!")
-    wait "$window_manager_pid"
+    run_desktop_shell
     exit $?
 fi
 
