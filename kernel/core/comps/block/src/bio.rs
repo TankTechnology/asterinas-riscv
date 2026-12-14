@@ -159,6 +159,13 @@ impl Bio {
             return Err(e);
         }
 
+        // Enqueue may fail or complete synchronously. Use the original range
+        // retained by the waiter and never charge an unsuccessful submission.
+        if let Some(account) = ACCOUNTING_HOOK.get() {
+            let range = waiter_metadata.sid_range();
+            let sectors = range.end.to_raw() - range.start.to_raw();
+            account(waiter_metadata.type_(), sectors as usize * SECTOR_SIZE);
+        }
         io_batch.push(waiter_metadata);
         Ok(())
     }
@@ -387,6 +394,13 @@ fn call_bio_hook(event: &BioHookEvent<'_>) {
     if let Some(hook) = BIO_HOOK.get() {
         hook(event);
     }
+}
+
+static ACCOUNTING_HOOK: Once<fn(BioType, usize)> = Once::new();
+
+/// Registers a hook to account bytes on the submitter after successful enqueue.
+pub fn inject_accounting_hook(hook: fn(BioType, usize)) {
+    ACCOUNTING_HOOK.call_once(|| hook);
 }
 
 static BIO_WAIT_HOOK: Once<fn(bool)> = Once::new();

@@ -60,6 +60,11 @@ impl PidDirOps {
     const STATIC_ENTRIES: &[StaticEntryWithOps<PidDirOps>] = &[
         ("task", InodeType::Dir, TaskDirOps::new_inode),
         (
+            "io",
+            InodeType::File,
+            task::io::IoFileOps::new_process_inode,
+        ),
+        (
             "stat",
             InodeType::File,
             task::stat::StatFileOps::new_process_inode,
@@ -107,7 +112,7 @@ impl ProcDirOps for PidDirOps {
             return Err(errno!(ENOENT, "the process does not exist"));
         }
 
-        const PROCESS_OVERRIDE_NAMES: &[&str] = &["stat"];
+        const PROCESS_OVERRIDE_NAMES: &[&str] = &["io", "stat"];
 
         // Add the children that are inherited from `/proc/<pid>/task/<tid>` but not overridden
         // by process-specific entries under `/proc/<pid>`.

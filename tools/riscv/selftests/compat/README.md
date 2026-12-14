@@ -2,11 +2,18 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 78 regression programs and twelve standalone probes in
+The default target builds 78 regression programs and thirteen standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
 do not count towards LTP results.
+
+Run `io_stats` as root in a disposable guest with procfs and a private tmpfs
+at `/tmp`. Use `linux` for the Linux reference, or no arguments on Asterinas.
+The optional `ram` argument requires a new, unmounted Asterinas test RAM disk
+with `asterinas.ramdisk_kib=8192` and no MMC mounts. It reads a 4 KiB zero
+block from `/dev/ram0` and writes the same zeros back to check byte counts.
+Run it before initializing any filesystem on that test device.
 
 Run `thread_diagnostics` as root in a disposable guest with procfs.
 Use no arguments on a default Asterinas boot, `enabled` with the

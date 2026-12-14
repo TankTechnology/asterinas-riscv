@@ -42,6 +42,7 @@ use crate::{
     },
 };
 
+mod buddyinfo;
 mod cmdline;
 mod cpuinfo;
 mod drm_scanout;
@@ -51,6 +52,7 @@ mod loadavg;
 mod meminfo;
 mod mounts;
 mod net;
+mod pagetypeinfo;
 mod pid;
 mod pressure;
 mod sched_handoff;
@@ -63,6 +65,8 @@ mod thread_self;
 mod trace;
 mod uptime;
 mod version;
+mod vmstat;
+mod zoneinfo;
 
 /// Resolves only an open process directory, never a numeric path string.
 pub(crate) fn signal_process_from_inode(inode: &dyn Inode) -> Result<Arc<Process>> {
@@ -225,6 +229,16 @@ impl RootDirOps {
             FileSystemsFileOps::new_inode,
         ),
         ("loadavg", InodeType::File, LoadAvgFileOps::new_inode),
+        (
+            "buddyinfo",
+            InodeType::File,
+            buddyinfo::BuddyInfoFileOps::new_inode,
+        ),
+        (
+            "pagetypeinfo",
+            InodeType::File,
+            pagetypeinfo::PageTypeInfoFileOps::new_inode,
+        ),
         ("meminfo", InodeType::File, MemInfoFileOps::new_inode),
         (
             "pressure",
@@ -242,6 +256,12 @@ impl RootDirOps {
             ThreadSelfSymOps::new_inode,
         ),
         ("uptime", InodeType::File, UptimeFileOps::new_inode),
+        ("vmstat", InodeType::File, vmstat::VmStatFileOps::new_inode),
+        (
+            "zoneinfo",
+            InodeType::File,
+            zoneinfo::ZoneInfoFileOps::new_inode,
+        ),
         ("version", InodeType::File, VersionFileOps::new_inode),
     ];
 }

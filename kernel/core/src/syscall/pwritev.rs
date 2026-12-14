@@ -16,6 +16,7 @@ pub(super) fn sys_writev(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let res = do_sys_writev(raw_fd, io_vec_ptr, io_vec_count, ctx)?;
+    ctx.posix_thread.usage.io.write(res);
     Ok(SyscallReturn::Return(res as _))
 }
 
@@ -39,6 +40,7 @@ pub(super) fn sys_pwritev(
         RWFFlag::empty(),
         ctx,
     )?;
+    ctx.posix_thread.usage.io.write(res);
     Ok(SyscallReturn::Return(res as _))
 }
 
@@ -64,6 +66,7 @@ pub(super) fn sys_pwritev2(
     } else {
         do_sys_pwritev(raw_fd, io_vec_ptr, io_vec_count, offset, flags, ctx)?
     };
+    ctx.posix_thread.usage.io.write(res);
     Ok(SyscallReturn::Return(res as _))
 }
 

@@ -40,5 +40,6 @@ pub(super) fn sys_pread64(
         fs::vfs::notify::on_access(&file);
     }
 
+    ctx.posix_thread.usage.io.read(read_len);
     Ok(SyscallReturn::Return(read_len as _))
 }

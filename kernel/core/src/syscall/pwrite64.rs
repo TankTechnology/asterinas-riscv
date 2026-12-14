@@ -38,5 +38,6 @@ pub(super) fn sys_pwrite64(
         fs::vfs::notify::on_modify(&file);
     }
 
+    ctx.posix_thread.usage.io.write(write_len);
     Ok(SyscallReturn::Return(write_len as _))
 }

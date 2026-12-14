@@ -415,7 +415,7 @@ fn family_peak_rss_pages(process: &Process) -> usize {
     pages.max(process.reaped_children_stats().lock().max_rss_pages)
 }
 
-fn family_usage_counts(process: &Process) -> UsageCounts {
+pub(crate) fn family_usage_counts(process: &Process) -> UsageCounts {
     let mut counts = process.tasks().lock().usage_counts();
     counts += process.reaped_children_stats().lock().usage;
     counts

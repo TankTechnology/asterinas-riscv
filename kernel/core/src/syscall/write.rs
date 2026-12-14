@@ -37,5 +37,6 @@ pub(super) fn sys_write(
     if write_len > 0 {
         fs::vfs::notify::on_modify(&file);
     }
+    ctx.posix_thread.usage.io.write(write_len);
     Ok(SyscallReturn::Return(write_len as _))
 }

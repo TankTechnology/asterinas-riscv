@@ -4,6 +4,7 @@ mod clone;
 pub mod credentials;
 mod execve;
 mod exit;
+mod io_accounting;
 mod kill;
 mod namespace;
 mod pid_file;
@@ -26,6 +27,7 @@ mod wait;
 pub(crate) use clone::{CloneArgs, CloneFlags, clone_child};
 pub(crate) use credentials::{Credentials, Gid, Uid};
 pub(crate) use execve::do_execve;
+pub(crate) use io_accounting::{IoCounts, block_io_kib};
 pub(crate) use kill::{kill, kill_all, kill_group, kill_group_members, kill_process, tgkill};
 pub use namespace::user_ns::UserNamespace;
 pub(crate) use namespace::{
@@ -44,9 +46,9 @@ pub(crate) use process_filter::ProcessFilter;
 pub(crate) use process_vm::{INIT_STACK_SIZE, LockedHeap, ProcessVm, VmarSnapshot};
 pub(crate) use program_loader::{ShebangScriptPath, UndetectedExecutable};
 pub(crate) use rlimit::ResourceType;
-pub(crate) use stats::{UsageCounts, collect_process_creation_count};
+pub(crate) use stats::{UsageCounts, collect_process_creation_count, page_fault_counts};
 pub(crate) use term_status::TermStatus;
-pub(crate) use wait::{WaitOptions, WaitStatus, do_wait};
+pub(crate) use wait::{WaitOptions, WaitStatus, do_wait, family_usage_counts};
 
 pub(super) fn init() {
     posix_thread::futex::init();

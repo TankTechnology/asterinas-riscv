@@ -41,6 +41,7 @@ mod exe;
 mod fd;
 mod fs_path;
 mod id_map;
+pub(super) mod io;
 mod maps;
 mod mem;
 mod mountinfo;
@@ -133,6 +134,7 @@ impl TidDirOps {
             FdDirOps::<fd::FileInfoOps>::new_inode,
         ),
         ("gid_map", InodeType::File, IdMapFileOps::new_gid_inode),
+        ("io", InodeType::File, io::IoFileOps::new_thread_inode),
         ("mem", InodeType::File, MemFileOps::new_inode),
         ("mountinfo", InodeType::File, MountInfoFileOps::new_inode),
         ("mountstats", InodeType::File, MountStatsFileOps::new_inode),

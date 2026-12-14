@@ -16,6 +16,7 @@ pub(super) fn sys_readv(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let res = do_sys_readv(raw_fd, io_vec_ptr, io_vec_count, ctx)?;
+    ctx.posix_thread.usage.io.read(res);
     Ok(SyscallReturn::Return(res as _))
 }
 
@@ -39,6 +40,7 @@ pub(super) fn sys_preadv(
         RWFFlag::empty(),
         ctx,
     )?;
+    ctx.posix_thread.usage.io.read(res);
     Ok(SyscallReturn::Return(res as _))
 }
 
@@ -64,6 +66,7 @@ pub(super) fn sys_preadv2(
     } else {
         do_sys_preadv(raw_fd, io_vec_ptr, io_vec_count, offset, flags, ctx)?
     };
+    ctx.posix_thread.usage.io.read(res);
     Ok(SyscallReturn::Return(res as _))
 }
 

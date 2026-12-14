@@ -198,5 +198,7 @@ pub(super) fn sys_sendfile(
     fs::vfs::notify::on_access(&in_file);
     fs::vfs::notify::on_modify(&out_file);
 
+    ctx.posix_thread.usage.io.read(total_len);
+    ctx.posix_thread.usage.io.write(total_len);
     Ok(SyscallReturn::Return(total_len as _))
 }
