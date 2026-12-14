@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 pub(super) type RawTcpSocket = smoltcp::socket::tcp::Socket<'static>;
 pub type RawUdpSocket = smoltcp::socket::udp::Socket<'static>;
 
-pub(super) fn new_tcp_socket() -> Box<RawTcpSocket> {
-    let raw_tcp_socket = {
-        let rx_buffer = smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; TCP_RECV_BUF_LEN]);
-        let tx_buffer = smoltcp::socket::tcp::SocketBuffer::new(vec![0u8; TCP_SEND_BUF_LEN]);
-        RawTcpSocket::new(rx_buffer, tx_buffer)
-    };
-    Box::new(raw_tcp_socket)
+pub(super) fn new_tcp_socket() -> Option<Box<RawTcpSocket>> {
+    // These buffers require large allocations. A fragmented heap can run
+    // out of contiguous frames even while it has free memory.
+    fn buffer(len: usize) -> Option<smoltcp::socket::tcp::SocketBuffer<'static>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.resize(len, 0);
+        Some(smoltcp::socket::tcp::SocketBuffer::new(bytes))
+    }
+
+    Box::try_new(RawTcpSocket::new(
+        buffer(TCP_RECV_BUF_LEN)?,
+        buffer(TCP_SEND_BUF_LEN)?,
+    ))
+    .ok()
 }
 
 pub(super) fn new_udp_socket() -> Box<RawUdpSocket> {

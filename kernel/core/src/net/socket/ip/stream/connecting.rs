@@ -40,6 +40,9 @@ impl ConnectingStream {
                         bound_port,
                     ));
                 }
+                Err((bound_port, ConnectError::NoBufferSpace)) => {
+                    return Err((errno!(ENOBUFS), bound_port));
+                }
                 Err((bound_port, _)) => {
                     // The only reason this method might go to this branch is because
                     // we're trying to connect to an unspecified address (i.e. 0.0.0.0).

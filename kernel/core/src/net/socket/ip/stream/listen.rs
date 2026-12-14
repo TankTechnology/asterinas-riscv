@@ -32,6 +32,7 @@ impl ListenStream {
             Err((bound_port, ListenError::AddressInUse)) => {
                 Err((bound_port, errno!(EADDRINUSE, "listener key conflicts")))
             }
+            Err((bound_port, ListenError::NoBufferSpace)) => Err((bound_port, errno!(ENOBUFS))),
             Err((_, err)) => {
                 unreachable!("`new_listen` fails with {:?}, which should not happen", err)
             }

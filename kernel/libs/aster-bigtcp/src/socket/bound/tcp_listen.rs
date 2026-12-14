@@ -87,7 +87,9 @@ impl<E: Ext> TcpListener<E> {
         }
 
         let socket = {
-            let mut socket = new_tcp_socket();
+            let Some(mut socket) = new_tcp_socket() else {
+                return Err((bound, ListenError::NoBufferSpace));
+            };
 
             option.apply(&mut socket);
 
@@ -258,7 +260,14 @@ impl<E: Ext> TcpListenerBg<E> {
         }
 
         let new_socket = {
-            let mut socket = new_tcp_socket();
+            let Some(mut socket) = new_tcp_socket() else {
+                // Drop this request before advertising a connection. The
+                // listener keeps its buffers and can accept a later retry.
+                let endpoint = backlog.socket.listen_endpoint();
+                backlog.socket.abort();
+                backlog.socket.listen(endpoint).unwrap();
+                return (TcpProcessResult::Processed, None);
+            };
             RawTcpOption::inherit(&backlog.socket, &mut socket);
             socket.listen(backlog.socket.listen_endpoint()).unwrap();
             socket

@@ -31,6 +31,8 @@ pub mod tcp {
     /// [`TcpListener::new_listen`]: crate::socket::TcpListener::new_listen
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum ListenError {
+        /// Socket buffer memory is unavailable.
+        NoBufferSpace,
         InvalidState,
         Unaddressable,
         /// The specified address is in use.
@@ -51,6 +53,8 @@ pub mod tcp {
     /// [`TcpConnection::new_connect`]: crate::socket::TcpConnection::new_connect
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum ConnectError {
+        /// Socket buffer memory is unavailable.
+        NoBufferSpace,
         InvalidState,
         Unaddressable,
         /// The specified address is in use.
