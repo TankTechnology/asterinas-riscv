@@ -9,13 +9,14 @@ use crate::{
         procfs::{
             StaticEntryWithOps,
             pid::task::{
-                auxv::AuxvFileOps, cgroup::CgroupFileOps, cmdline::CmdlineFileOps,
-                comm::CommFileOps, environ::EnvironFileOps, exe::ExeSymOps, fd::FdDirOps,
-                fs_path::FsPathSymOps, id_map::IdMapFileOps, maps::MapsFileOps, mem::MemFileOps,
-                mountinfo::MountInfoFileOps, mounts::MountsFileOps, mountstats::MountStatsFileOps,
-                net::NetDirOps, ns::NsDirOps, oom_score_adj::OomScoreAdjFileOps,
-                schedstat::SchedstatFileOps, setgroups::SetgroupsFileOps, smaps::SmapsFileOps,
-                stat::StatFileOps, status::StatusFileOps,
+                asterinas_syscall::SyscallFileOps, auxv::AuxvFileOps, cgroup::CgroupFileOps,
+                cmdline::CmdlineFileOps, comm::CommFileOps, environ::EnvironFileOps,
+                exe::ExeSymOps, fd::FdDirOps, fs_path::FsPathSymOps, id_map::IdMapFileOps,
+                maps::MapsFileOps, mem::MemFileOps, mountinfo::MountInfoFileOps,
+                mounts::MountsFileOps, mountstats::MountStatsFileOps, net::NetDirOps, ns::NsDirOps,
+                oom_score_adj::OomScoreAdjFileOps, schedstat::SchedstatFileOps,
+                setgroups::SetgroupsFileOps, smaps::SmapsFileOps, stat::StatFileOps,
+                status::StatusFileOps,
             },
             template::{
                 ListedEntry, ProcDir, ProcDirOps, ReaddirEntry, keyed_readdir_entries,
@@ -30,6 +31,7 @@ use crate::{
     thread::{Thread, Tid},
 };
 
+mod asterinas_syscall;
 mod auxv;
 mod cgroup;
 mod cmdline;
@@ -112,6 +114,11 @@ impl TidDirOps {
     }
 
     const STATIC_ENTRIES: &'static [StaticEntryWithOps<TidDirOps>] = &[
+        (
+            "asterinas_syscall",
+            InodeType::File,
+            SyscallFileOps::new_inode,
+        ),
         ("auxv", InodeType::File, AuxvFileOps::new_inode),
         ("cgroup", InodeType::File, CgroupFileOps::new_inode),
         ("cmdline", InodeType::File, CmdlineFileOps::new_inode),
@@ -142,6 +149,12 @@ impl TidDirOps {
         ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
+        (
+            "syscall",
+            InodeType::File,
+            SyscallFileOps::new_syscall_inode,
+        ),
+        ("wchan", InodeType::File, SyscallFileOps::new_wchan_inode),
         (
             "timens_offsets",
             InodeType::File,

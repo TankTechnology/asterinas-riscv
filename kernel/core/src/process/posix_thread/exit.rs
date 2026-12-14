@@ -121,6 +121,7 @@ fn exit_internal(
     }
 
     // A successful join permits reuse of the exiting thread's stack and TLS.
+    crate::syscall::diagnostics::on_exit(ctx, term_status);
     posix_thread.perf_counters().on_exit();
     crate::perf::metadata::exit(ctx);
     posix_thread.exit_robust_list();

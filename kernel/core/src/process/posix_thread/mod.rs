@@ -187,6 +187,7 @@ pub struct PosixThread {
     prof_timer_manager: Arc<TimerManager>,
 
     robust_list_head: AtomicUsize,
+    syscall_diagnostics: crate::syscall::diagnostics::ThreadDiagnostics,
     io_context: IoContext,
     sem_undo: crate::ipc::semaphore::system_v::undo::SemUndo,
 
@@ -212,6 +213,10 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    pub(crate) fn syscall_diagnostics(&self) -> &crate::syscall::diagnostics::ThreadDiagnostics {
+        &self.syscall_diagnostics
+    }
+
     pub(crate) fn request_memory_throttle(&self) {
         self.memory_throttle_pending.store(true, Ordering::Relaxed);
     }

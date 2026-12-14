@@ -24,7 +24,7 @@ use crate::{cpu::LinuxAbi, prelude::*};
 mod arch;
 
 pub(crate) mod restart_syscall;
-pub(crate) use arch::SYS_RESTART_SYSCALL;
+pub(crate) use arch::{SYS_RESTART_SYSCALL, syscall_name};
 mod accept;
 mod access;
 mod adjtimex;
@@ -47,6 +47,7 @@ mod close;
 mod connect;
 mod constants;
 mod copy_file_range;
+pub(crate) mod diagnostics;
 mod dup;
 mod epoll;
 mod eventfd;
@@ -370,6 +371,13 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
             pub(crate) const $name: u64 = $num;
         )*
 
+        pub(crate) fn syscall_name(number: u64) -> &'static str {
+            match number {
+                $( $num => stringify!($name), )*
+                _ => "SYS_UNKNOWN",
+            }
+        }
+
         // Then, define the dispatcher function
         pub(crate) fn syscall_dispatch(
             syscall_number: u64,
@@ -437,6 +445,7 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         records_pid,
     };
     let nr = syscall_frame.syscall_number;
+    diagnostics::enter(ctx, nr, syscall_frame.args, user_ctx);
     if ctx.posix_thread.seccomp_mode() != seccomp::SECCOMP_MODE_DISABLED {
         use ostd::user::UserContextApi;
 
@@ -457,11 +466,13 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
                 return;
             }
             seccomp::SeccompDecision::Trap(data) => {
+                diagnostics::complete(ctx, diagnostics::Outcome::NoReturn);
                 let signal = seccomp::SigsysSignal::new(nr as u32, ip, data);
                 crate::process::signal::deliver_seccomp_trap(ctx, user_ctx, signal.to_info());
                 return;
             }
             seccomp::SeccompDecision::Errno(errno) => {
+                diagnostics::complete(ctx, diagnostics::Outcome::Error(-errno as isize));
                 user_ctx.set_syscall_ret((-errno) as usize);
                 return;
             }
@@ -485,8 +496,10 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     match syscall_return {
         Ok(return_value) => {
             if let SyscallReturn::Return(return_value) = return_value {
+                diagnostics::complete(ctx, diagnostics::Outcome::Return(return_value));
                 user_ctx.set_syscall_ret(return_value as usize);
             } else {
+                diagnostics::complete(ctx, diagnostics::Outcome::NoReturn);
                 // A restored user register (e.g. after rt_sigreturn) may
                 // numerically resemble an internal restart code.
                 ctx.thread_local.set_orig_syscall_ret(None);
@@ -495,6 +508,7 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         Err(err) => {
             debug!("syscall return error: {:?}", err);
             let errno = err.error() as i32;
+            diagnostics::complete(ctx, diagnostics::Outcome::Error(-errno as isize));
             user_ctx.set_syscall_ret((-errno) as usize)
         }
     }

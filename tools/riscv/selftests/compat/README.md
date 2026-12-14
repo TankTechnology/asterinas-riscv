@@ -2,13 +2,20 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 78 regression programs and eleven standalone probes in
+The default target builds 78 regression programs and twelve standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
 do not count towards LTP results.
 
-The RV64 programs came from the regression trees at 583a7e228 and
+Run `thread_diagnostics` as root in a disposable guest with procfs.
+Use no arguments on a default Asterinas boot, `enabled` with the
+`asterinas.syscall_diag` boot flag, or `linux` for the common blocked-read
+checks on Linux. Invoke it by path so that it can execute itself.
+The Asterinas checks include permission changes, repeated snapshot reads,
+and stale descriptors after exec and exit.
+
+The historical RV64 programs came from the regression trees at 583a7e228 and
 c2f864760. Five programs share their sources with the regular regression
 tree. The two cross-hart tests have separate executable names for instruction
 cache coherence and page access. The others

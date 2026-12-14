@@ -245,6 +245,7 @@ impl PosixThreadBuilder {
                     virtual_timer_manager,
                     prof_timer_manager,
                     robust_list_head: AtomicUsize::new(0),
+                    syscall_diagnostics: Default::default(),
                     io_context,
                     sem_undo,
                     ns_proxy: Mutex::new(Some(ns_proxy.clone())),

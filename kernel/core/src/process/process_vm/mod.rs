@@ -332,6 +332,9 @@ pub(super) fn activate_vmar<'a>(
         vmar_arc.vm_space().activate(&irq_guard);
         old_vmar
     };
+    // Invalidate the previous executable's syscall registers before a proc
+    // reader can obtain the new VM identity. History is keyed by VM already.
+    ctx.posix_thread.syscall_diagnostics().clear_current();
     vmar_guard.set_vmar(Some(vmar_arc));
 
     (vmar_guard, old_vmar)
