@@ -29,6 +29,11 @@ pub(super) struct Connected {
     // so it must not belong to `Inner`.
     addr: Option<UnixSocketAddrBound>,
     inner: Endpoint<Inner>,
+    // Only the receiver owns the queued file references. The endpoint pair
+    // outlives either half, so storing them in Inner would keep unread files
+    // alive after the receiver (or a pending connection) is closed.
+    incoming: Arc<AuxQueue>,
+    outgoing: Weak<AuxQueue>,
 }
 
 impl Connected {
@@ -48,8 +53,6 @@ impl Connected {
             state,
             reader: Mutex::new(this_reader),
             writer: Mutex::new(this_writer),
-            all_aux: Mutex::new(VecDeque::new()),
-            has_aux: AtomicBool::new(false),
             is_pass_cred: AtomicBool::new(false),
             cred,
         };
@@ -58,8 +61,6 @@ impl Connected {
             state: peer_state,
             reader: Mutex::new(peer_reader),
             writer: Mutex::new(peer_writer),
-            all_aux: Mutex::new(VecDeque::new()),
-            has_aux: AtomicBool::new(false),
             is_pass_cred: AtomicBool::new(false),
             cred: peer_cred,
         };
@@ -73,11 +74,17 @@ impl Connected {
 
         let (this_inner, peer_inner) = Endpoint::new_pair(this_inner, peer_inner);
 
+        let this_queue = Arc::new(AuxQueue::new());
+        let peer_queue = Arc::new(AuxQueue::new());
         let this = Connected {
+            incoming: this_queue.clone(),
+            outgoing: Arc::downgrade(&peer_queue),
             addr,
             inner: this_inner,
         };
         let peer = Connected {
+            incoming: peer_queue,
+            outgoing: Arc::downgrade(&this_queue),
             addr: peer_addr,
             inner: peer_inner,
         };
@@ -132,7 +139,6 @@ impl Connected {
         }
 
         let this_end = self.inner.this_end();
-        let peer_end = self.inner.peer_end();
 
         let mut reader = this_end.reader.lock();
         // `reader.len()` is an `Acquire` operation. So it can guarantee that the `has_aux`
@@ -143,7 +149,7 @@ impl Connected {
         let behavior = flags.receive_behavior();
 
         // Fast path: There are no auxiliary data to receive.
-        if !peer_end.has_aux.load(Ordering::Relaxed) {
+        if !self.incoming.has_aux.load(Ordering::Relaxed) {
             let read_len = self.inner.read_with(|| {
                 let head = reader.head();
                 let copy_range = head..head + Wrapping(no_aux_len);
@@ -164,7 +170,7 @@ impl Connected {
             return Ok((RecvOutput::new_for_stream(read_len), ctrl_msgs));
         }
 
-        let mut all_aux = peer_end.all_aux.lock();
+        let mut all_aux = self.incoming.messages.lock();
         let mut aux_pos = 0;
 
         let read_base = reader.head();
@@ -264,7 +270,7 @@ impl Connected {
                 } else {
                     all_aux.front_mut().unwrap().start = read_base + Wrapping(consume_len);
                 }
-                peer_end
+                self.incoming
                     .has_aux
                     .store(!all_aux.is_empty(), Ordering::Relaxed);
             }
@@ -319,11 +325,17 @@ impl Connected {
             return Ok(write_len);
         }
 
-        let mut all_aux = this_end.all_aux.lock();
+        // Pin the receive queue only for this send. Release it after its lock
+        // so closing the peer concurrently cannot drop files under the lock.
+        let outgoing = self
+            .outgoing
+            .upgrade()
+            .ok_or_else(|| errno!(EPIPE, "the receiver is closed"))?;
+        let mut all_aux = outgoing.messages.lock();
 
         // No matter we succeed later or not, set the flag first to ensure that the auxiliary
         // data are always visible to `try_recv`.
-        this_end.has_aux.store(true, Ordering::Relaxed);
+        outgoing.has_aux.store(true, Ordering::Relaxed);
 
         // Write the payload bytes.
         let (write_start, write_res) = if !is_empty {
@@ -340,7 +352,7 @@ impl Connected {
             (this_end.writer.lock().tail(), Ok(0))
         };
         let Ok(write_len) = write_res else {
-            this_end
+            outgoing
                 .has_aux
                 .store(!all_aux.is_empty(), Ordering::Relaxed);
             return write_res;
@@ -429,8 +441,6 @@ struct Inner {
     // Lock order: `reader` -> `all_aux` & `all_aux` -> `writer`
     reader: Mutex<RbConsumer<u8>>,
     writer: Mutex<RbProducer<u8>>,
-    all_aux: Mutex<VecDeque<RangedAuxiliaryData>>,
-    has_aux: AtomicBool,
     is_pass_cred: AtomicBool,
     cred: SocketCred,
 }
@@ -438,6 +448,20 @@ struct Inner {
 impl AsRef<EndpointState> for Inner {
     fn as_ref(&self) -> &EndpointState {
         &self.state
+    }
+}
+
+struct AuxQueue {
+    messages: Mutex<VecDeque<RangedAuxiliaryData>>,
+    has_aux: AtomicBool,
+}
+
+impl AuxQueue {
+    fn new() -> Self {
+        Self {
+            messages: Mutex::new(VecDeque::new()),
+            has_aux: AtomicBool::new(false),
+        }
     }
 }
 

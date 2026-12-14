@@ -24,6 +24,7 @@ sleep 0.2
 ./msg_trunc
 ./privileged_ports
 ./scm_rights_socket
+./scm_rights_close
 ./send_buf_full
 ./sendmmsg
 ./recvmmsg
