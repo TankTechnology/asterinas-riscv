@@ -3,6 +3,7 @@
 """Run bounded workstation measurements on an idle Megrez X11 session."""
 
 import argparse
+from functools import cache
 import hashlib
 import json
 import os
@@ -12,6 +13,13 @@ import subprocess as sp
 import tempfile
 import time
 import urllib.parse
+from uuid import UUID
+
+
+@cache
+def boot_id():
+    """A process lives in one boot. Read the ID outside the measured interval."""
+    return str(UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
 
 
 def snapshot():
@@ -51,7 +59,8 @@ def measurement(case, start, end, **fields):
 
 
 def emit(case, start, **fields):
-    print(json.dumps(measurement(case, start, snapshot(), **fields)), flush=True)
+    print(json.dumps(measurement(case, start, snapshot(), boot_id=boot_id(), **fields)),
+          flush=True)
 
 
 def build(folder, jobs, count):

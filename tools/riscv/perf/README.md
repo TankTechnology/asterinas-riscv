@@ -392,6 +392,28 @@ the observation window. The runner stops its local probe group on a serial
 failure and keeps collecting evidence for 90 seconds. Do not send recovery
 commands during this interval.
 
+For an already running desktop, record the idle interval after releasing
+the boot controller. Use the same lock file as the controller and a fresh
+directory outside the checkout. The UART must already be in noncanonical
+115200 mode with echo disabled.
+
+```sh
+python3 -m tools.riscv.megrez.board.megrez_board_session --observe-running \
+    "$UART" --lock "$BOARD_LOCK" --output "$RUN/idle" --seconds 600
+```
+
+This mode opens the port read-only and does not change terminal settings.
+`serial.raw` preserves the bytes and `receive.tsv` records host wall and
+monotonic receive times, byte offsets and sizes. These are host receive
+times, not guest event timestamps. The observer keeps a 90-second tail
+after a failure marker. A silent line is inconclusive. Independently check
+the boot ID and desktop PIDs before and after the interval.
+
+Workstation samples include the guest boot ID. The reducer rejects captures
+spanning boots or mixing labelled and unlabelled samples, including warmups.
+For older captures without IDs it returns `boot_id: null`. Compare those
+only when the boot identity can be established from separate evidence.
+
 For deliberate fault injection use **only a disposable QEMU desktop** with
 an isolated writable layer, root on `/dev/vda`, the test marker
 `megrez.repaired_qemu=1`, and the updated online session in the boot overlay.

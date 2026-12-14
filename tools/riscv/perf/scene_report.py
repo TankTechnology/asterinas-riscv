@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 from statistics import median
+from uuid import UUID
 
 
 def pairs():
@@ -79,8 +80,12 @@ def check_desktop_serial(serial):
     if not serial.strip():
         raise ValueError("missing post-ready UART evidence")
     failure = re.search(
-        r"terminating on signal SIG(?:SEGV|BUS|ILL|ABRT)|Uncaught panic|Kernel panic|"
+        r"terminating on signal SIG(?:SEGV|BUS|ILL|ABRT|FPE)|Uncaught panic|Kernel panic|"
         r"Fatal exception|I/O error|failed to sync filesystem|orphan reclaim failed|"
+        r"ASTERINAS_(?:PANIC_REBOOT_ARMED|SOFTWARE_REBOOT_SYNC_START|USERSPACE_REBOOT_QUIESCE)|"
+        r"ASTERINAS_CONSOLE_WATCHDOG state=(?:reboot|restart-limit)|"
+        r"ASTERINAS_NET_WATCHDOG state=rebooting|"
+        r"BROWSER_WEB_DESKTOP_STAGE=desktop-(?:exit|restart|wait-failed)|"
         r"OpenSBI v|U-Boot |MEGREZ_DISPATCH_STABLE_START|ASTERINAS_DESKTOP_BOOT_READY",
         serial,
     )
@@ -91,6 +96,7 @@ def check_desktop_serial(serial):
 def workstation(text):
     """Reduce one complete four-round capture, dropping the first warmup only."""
     samples = {}
+    boots = set()
     products = set()
     configs = set()
     scanout = {}
@@ -110,6 +116,11 @@ def workstation(text):
                 raise ValueError("incompatible window fixture")
             continue
         case = row["case"]
+        # Older captures have no ID. Keep them readable, but never mix them
+        # with identified rounds, even if only the warmup is unlabelled.
+        boots.add(str(UUID(str(row["boot_id"]))) if "boot_id" in row else None)
+        if len(boots) > 1:
+            raise ValueError("mixed or partially labelled boots")
         if case not in {f"S{i:02d}" for i in range(1, 11)}:
             raise ValueError(case)
         if case != "S02":
@@ -167,10 +178,11 @@ def workstation(text):
         raise ValueError("build order or object mismatch")
     if len(samples) != 15 or any(len(v) != 4 for v in samples.values()):
         raise ValueError("expected warmup and three rounds of all ten scenes")
-    report = {}
+    report = {"boot_id": boots.pop()}
     for name, (_, *values) in sorted(samples.items()):
         mid = median(values)
-        report[name] = dict(rounds=values, median=mid, noisy=max(values) - min(values) > .1 * mid)
+        spread = max(values) - min(values)
+        report[name] = dict(rounds=values, median=mid, range=spread, noisy=spread > .1 * mid)
     config = json.loads(configs.pop())
     if config:
         report["scanout"] = dict(config=config,

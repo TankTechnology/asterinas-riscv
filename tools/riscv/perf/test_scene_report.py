@@ -50,10 +50,17 @@ class TestScenes(unittest.TestCase):
 
 class WorkstationTests(unittest.TestCase):
     def test_reject_crashed_desktop_even_with_complete_action_log(self):
-        for bad in ("", "PID 427: terminating on signal SIGSEGV", "OpenSBI v1.0"):
+        for bad in ("", "PID 427: terminating on signal SIGSEGV", "OpenSBI v1.0",
+                    "ASTERINAS_PANIC_REBOOT_ARMED",
+                    "ASTERINAS_CONSOLE_WATCHDOG state=reboot restarts=4",
+                    "ASTERINAS_CONSOLE_WATCHDOG state=restart-limit restarts=4",
+                    "ASTERINAS_NET_WATCHDOG state=rebooting gateway=",
+                    "ASTERINAS_USERSPACE_REBOOT_QUIESCE_DONE",
+                    "BROWSER_WEB_DESKTOP_STAGE=desktop-restart pid=900"):
             with self.assertRaises(ValueError):
                 check_desktop_serial(bad)
         check_desktop_serial("PID 123: terminating on signal SIGHUP")
+        check_desktop_serial("ASTERINAS_CONSOLE_WATCHDOG state=recovered restarts=1")
 
     def fixture(self):
         rows = []
@@ -114,9 +121,25 @@ class WorkstationTests(unittest.TestCase):
 
     def test_drop_warmup_and_use_nearest_rank(self):
         result = workstation("\n".join(map(json.dumps, self.fixture())))
+        self.assertIsNone(result["boot_id"])
         self.assertEqual(result["S10.input_ms"]["rounds"], [2, 4, 3])
         self.assertEqual(result["S10.input_ms"]["median"], 3)
+        self.assertEqual(result["S10.input_ms"]["range"], 2)
         self.assertEqual(result["S03.open_enter_ms"]["median"], 2)
+
+    def test_boot_must_match_including_warmup_and_mapping(self):
+        rows = self.fixture()
+        boot = "b75418a6-84c4-491e-a80b-860076fab9ae"
+        for row in rows:
+            row["boot_id"] = boot
+        self.assertEqual(workstation("\n".join(map(json.dumps, rows)))["boot_id"], boot)
+        for value in ("247de042-5c2e-48da-b218-0604ace524f6", "", None):
+            rows[1]["boot_id"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                workstation("\n".join(map(json.dumps, rows)))
+        del rows[1]["boot_id"]
+        with self.assertRaisesRegex(ValueError, "partially labelled"):
+            workstation("\n".join(map(json.dumps, rows)))
 
     def test_reject_short_capture_and_mismatched_objects(self):
         rows = self.fixture()

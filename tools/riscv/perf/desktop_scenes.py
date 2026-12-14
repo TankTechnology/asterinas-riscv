@@ -39,7 +39,7 @@ def main():
         if Path(os.fsdecode(cmd[0])).name != "pcmanfm" or b"--daemon-mode" not in cmd:
             parser.error("expected pcmanfm --daemon-mode")
     if args.workstation or args.directory_pid:
-        from workstation import emit, snapshot
+        from workstation import boot_id, emit, snapshot
 
         args.drag = args.workstation
     if not os.getuid():
@@ -289,7 +289,8 @@ def main():
                                 break
                             time.sleep(.01)
                         marker.unlink()
-                        print(json.dumps(dict(case="S02", mapped_ms=mapped)), flush=True)
+                        print(json.dumps(dict(case="S02", boot_id=boot_id(), mapped_ms=mapped)),
+                              flush=True)
                         time.sleep(.3)
                         start = snapshot()
                         moves, commits = drag(first)

@@ -14,6 +14,9 @@ Usage:
         --expected-crc32 booti=8hex,dtb=8hex,initrd=8hex \
         [--yes] [--log FILE]
 
+With --observe-running as the first argument, only record an already
+configured UART. This mode cannot send commands or start a boot session.
+
 With --mock-qemu, the session talks to a QEMU serial (for harness
 testing of the serial/echo/milestone layers; no commands are sent), CRCs
 are optional, and --mock-timeout sets the finite milestone deadline.
@@ -359,6 +362,9 @@ def watch_desktop_probe(
         b"terminating on signal SIGABRT", b"terminating on signal SIGILL",
         b"OpenSBI v", b"U-Boot ", b"MEGREZ_DISPATCH_STABLE_START",
         b"ASTERINAS_SOFTWARE_REBOOT_SYNC_START", b"ASTERINAS_PANIC_REBOOT_ARMED",
+        b"ASTERINAS_CONSOLE_WATCHDOG state=reboot",
+        b"ASTERINAS_CONSOLE_WATCHDOG state=restart-limit",
+        b"ASTERINAS_NET_WATCHDOG state=rebooting",
         b"terminating on signal SIGFPE",
         b"ASTERINAS_DESKTOP_BOOT_READY", b"ASTERINAS_USERSPACE_REBOOT_QUIESCE",
         b"BROWSER_WEB_DESKTOP_STAGE=desktop-exit",
@@ -1335,7 +1341,57 @@ def run_debug_root_console(session: BoardSession, deadline: float):
         session._log(session.debug_console_transcript.decode("utf-8", errors="replace"))
 
 
+def observe_running(argv: list[str]) -> int:
+    """Record host receive times without reconfiguring or writing to the line."""
+    parser = argparse.ArgumentParser(prog="megrez_board_session --observe-running",
+                                     allow_abbrev=False)
+    parser.add_argument("device")
+    parser.add_argument("--lock", type=Path, required=True,
+                        help="existing lock file shared with the board controller")
+    parser.add_argument("--output", type=Path, required=True,
+                        help="new private directory for raw data and receive times")
+    parser.add_argument("--seconds", type=float, required=True)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
+        parser.error("--seconds must be finite and positive")
+
+    with args.lock.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd = os.open(args.device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            attrs = termios.tcgetattr(fd)
+            if (attrs[4:6] != [termios.B115200] * 2
+                    or attrs[3] & (termios.ICANON | termios.ECHO)):
+                raise RuntimeError("expected a noncanonical 115200 UART without echo")
+            args.output.mkdir(mode=0o700)
+            with (
+                (args.output / "serial.raw").open("xb") as log,
+                (args.output / "receive.tsv").open("x", buffering=1) as index,
+            ):
+                print("unix_ns\tmonotonic_ns\toffset\tbytes", file=index)
+
+                def read(wait: float) -> bytes:
+                    if not select.select([fd], [], [], wait)[0]:
+                        return b""
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        raise EOFError("UART disconnected")
+                    print(time.time_ns(), time.monotonic_ns(), log.tell(), len(chunk),
+                          sep="\t", file=index)
+                    return chunk
+
+                watch_desktop_probe(read, lambda: 0, log, timeout=args.seconds,
+                                    minimum=args.seconds)
+                if not log.tell():
+                    raise RuntimeError("no UART data, observation inconclusive")
+        finally:
+            os.close(fd)
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--observe-running"]:
+        return observe_running(argv[1:])
     args = parse_args(argv)
     if args.mock_qemu:
         return run_mock_qemu(args.device, args.mock_timeout)

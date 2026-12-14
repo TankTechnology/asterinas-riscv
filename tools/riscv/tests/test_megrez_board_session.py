@@ -1,10 +1,13 @@
 """Unit tests for the guarded Megrez board session contract."""
 
 import contextlib
+import fcntl
 import io
 import os
+import select
 import socket
 import tempfile
+import termios
 import threading
 import time
 import tty
@@ -2065,6 +2068,66 @@ class MegrezPartitionInventoryTests(unittest.TestCase):
                 board.read_partition_geometry(self.Session(outputs))
 
 
+class PassiveObservationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lock = Path(tmp.name) / "uart.lock"
+        self.lock.touch()
+        self.output = Path(tmp.name) / "record"
+        self.master, self.slave = os.openpty()
+        self.addCleanup(os.close, self.master)
+        self.addCleanup(os.close, self.slave)
+        tty.setraw(self.slave)
+        attrs = termios.tcgetattr(self.slave)
+        attrs[4] = attrs[5] = termios.B115200
+        termios.tcsetattr(self.slave, termios.TCSANOW, attrs)
+        self.args = ["--observe-running", os.ttyname(self.slave),
+                     "--lock", str(self.lock), "--output", str(self.output),
+                     "--seconds", "0.05"]
+
+    def test_capture_preserves_input_and_does_not_transmit(self):
+        attrs = termios.tcgetattr(self.slave)
+        payload = b"desktop\r\n\x00\xff"
+        os.write(self.master, payload)
+        self.assertEqual(board.main(self.args), 0)
+        self.assertEqual(termios.tcgetattr(self.slave), attrs)
+        self.assertEqual(select.select([self.master], [], [], 0)[0], [])
+        self.assertEqual((self.output / "serial.raw").read_bytes(), payload)
+        rows = (self.output / "receive.tsv").read_text().splitlines()[1:]
+        total = 0
+        for row in rows:
+            wall, mono, offset, length = map(int, row.split())
+            self.assertGreater(wall, 0)
+            self.assertGreater(mono, 0)
+            self.assertEqual(offset, total)
+            total += length
+        self.assertEqual(total, len(payload))
+        with self.assertRaises(FileExistsError):
+            board.main(self.args)
+
+    def test_busy_uart_and_boot_options_are_rejected(self):
+        with self.lock.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                board.main(self.args)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            board.main(self.args + ["--yes"])
+        self.assertFalse(self.output.exists())
+
+    def test_silence_is_inconclusive(self):
+        with self.assertRaisesRegex(RuntimeError, "inconclusive"):
+            board.main(self.args)
+
+    def test_rejects_echo_without_changing_the_device(self):
+        attrs = termios.tcgetattr(self.slave)
+        attrs[3] |= termios.ECHO
+        termios.tcsetattr(self.slave, termios.TCSANOW, attrs)
+        with self.assertRaisesRegex(RuntimeError, "without echo"):
+            board.main(self.args)
+        self.assertTrue(termios.tcgetattr(self.slave)[3] & termios.ECHO)
+
+
 class DesktopWatchTests(unittest.TestCase):
     def observe(self, statuses, chunks, initial=b""):
         self.log = io.BytesIO()
@@ -2124,6 +2187,15 @@ class DesktopWatchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "serial marker"):
             self.observe([0] * 4, [b"STABLE_START", b"next boot"], b"MEGREZ_DISPATCH_")
         self.assertTrue(self.log.getvalue().endswith(b"next boot"))
+
+    def test_watchdog_escalation_preserves_tail(self):
+        for state in (b"CONSOLE_WATCHDOG state=reboot restarts=4",
+                      b"CONSOLE_WATCHDOG state=restart-limit restarts=4",
+                      b"NET_WATCHDOG state=rebooting gateway="):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(RuntimeError, "serial marker"):
+                    self.observe([0] * 4, [state, b"trace"], b"ASTERINAS_")
+                self.assertTrue(self.log.getvalue().endswith(b"trace"))
 
     def test_disconnect_captures_late_firmware_output(self):
         with self.assertRaisesRegex(RuntimeError, "exited 255"):

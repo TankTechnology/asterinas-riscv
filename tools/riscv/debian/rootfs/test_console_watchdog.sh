@@ -13,6 +13,7 @@
 #   healthy      state R for a few ticks -- nothing may be restarted
 #   stopped      state T (the SIGTTIN wedge) -- restarted, never rebooted
 #   gone         no main pid -- restarted
+#   unavailable  systemctl query failed -- nothing may be restarted
 #   hopeless     repeated failures reach the limit without an automatic reboot
 set -uo pipefail
 export ASTERINAS_CONSOLE_WATCHDOG_REBOOT=0
@@ -31,7 +32,7 @@ stub_dir() {
 #!/bin/sh
 echo "systemctl \$*" >>"$dir/log/calls"
 case "\$*" in
-    *show*) echo 4242 ;;
+    *show*) [ ! -f "$dir/unavailable" ] || exit 1; echo 4242 ;;
     *restart*)
         # A successful restart brings the console back: model that, so the
         # watchdog can be seen stopping at one restart instead of escalating.
@@ -62,7 +63,9 @@ stat_line() {
 run_case() { # name, state-char-or-'none', expect(restart|reboot|quiet), recover(yes|no)
     local name=$1 state=$2 expect=$3 recover=${4:-yes}
     local dir; dir=$(stub_dir "$WORK/$name")
-    if [ "$state" = none ]; then
+    if [ "$state" = unavailable ]; then
+        touch "$dir/unavailable"
+    elif [ "$state" = none ]; then
         rm -f "$dir/proc/4242/stat"
     else
         stat_line 4242 "$state" >"$dir/proc/4242/stat"
@@ -80,6 +83,11 @@ run_case() { # name, state-char-or-'none', expect(restart|reboot|quiet), recover
     timeout 2 sh "$SCRIPT" >"$dir/log/console" 2>&1
 
     local got=quiet
+    if ! grep -q '^systemctl show ' "$dir/log/calls" 2>/dev/null; then
+        echo "FAIL $name: watchdog did not query the console"
+        failures=$((failures + 1))
+        return
+    fi
     grep -q "^reboot " "$dir/log/calls" 2>/dev/null && got=reboot
     [ "$got" = quiet ] && grep -q "systemctl restart" "$dir/log/calls" 2>/dev/null && got=restart
 
@@ -99,6 +107,7 @@ run_case healthy   R     quiet
 run_case healthy-s S     quiet
 run_case stopped   T     restart
 run_case gone      none  restart
+run_case query     unavailable quiet
 run_case zombie    Z     restart
 run_case hopeless  T     limit no
 
