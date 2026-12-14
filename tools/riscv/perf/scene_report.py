@@ -193,7 +193,10 @@ def workstation(text):
             jobs = build["jobs"]
             if not re.fullmatch("[0-9a-f]{64}", build["sha256"]):
                 raise ValueError("bad object digest")
-            products.add((build["objects"], build["sha256"]))
+            policy = build.get("policy", "default")
+            if policy not in ("default", "idle"):
+                raise ValueError("unknown build policy")
+            products.add((build["objects"], build["sha256"], policy))
             order.setdefault(case, []).append(jobs)
             add(f"{case}.j{jobs}_ms", build["elapsed_ms"])
     if len(configs) != 1:
@@ -202,7 +205,8 @@ def workstation(text):
         raise ValueError("build order or object mismatch")
     if len(samples) != 15 or any(len(v) != 4 for v in samples.values()):
         raise ValueError("expected warmup and three rounds of all ten scenes")
-    report = {"boot_id": boots.pop(), "mixed_desktop": mixed.pop()}
+    report = {"boot_id": boots.pop(), "mixed_desktop": mixed.pop(),
+              "build_policy": products.pop()[2]}
     for name, (_, *values) in sorted(samples.items()):
         mid = median(values)
         spread = max(values) - min(values)

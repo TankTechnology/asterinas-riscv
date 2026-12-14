@@ -64,7 +64,14 @@ def emit(case, start, **fields):
           flush=True)
 
 
-def build(folder, jobs, count):
+def idle_build():
+    """Set the policy only on the single-threaded runner's make child."""
+    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    if os.sched_getscheduler(0) != os.SCHED_IDLE:
+        raise RuntimeError("background policy not accepted")
+
+
+def build(folder, jobs, count, idle=False):
     # Compile distinct translation units with identical complexity on both systems.
     source = "".join(f"unsigned f{i}(unsigned x) {{return (x*{i+1}u + UNIT) ^ (x>>3);}}\n"
                      for i in range(128))
@@ -72,7 +79,8 @@ def build(folder, jobs, count):
     (folder / "Makefile").write_text("all: " + " ".join(f"{i}.o" for i in range(count))
                                      + "\n%.o: unit.c\n\tgcc -O2 -DUNIT=$* -c $< -o $@\n")
     start = time.monotonic_ns()
-    proc = sp.Popen(["make", "-rR", "-B", "-s", "-j", str(jobs)], cwd=folder)
+    proc = sp.Popen(["make", "-rR", "-B", "-s", "-j", str(jobs)], cwd=folder,
+                    preexec_fn=idle_build if idle else None)
 
     def finish():
         if proc.wait(timeout=100):
@@ -84,7 +92,8 @@ def build(folder, jobs, count):
             if obj[:4] != b"\x7fELF":
                 raise ValueError("invalid object")
             digest.update(obj)
-        return dict(jobs=jobs, objects=count, elapsed_ms=elapsed, sha256=digest.hexdigest())
+        return dict(jobs=jobs, objects=count, elapsed_ms=elapsed, sha256=digest.hexdigest(),
+                    policy="idle" if idle else "default")
     return proc, finish
 
 
@@ -101,7 +110,7 @@ def interleave(action):
     return rows[-1]
 
 
-def browser(case, folder, count, mixed=False):
+def browser(case, folder, count, mixed=False, idle=False):
     def service(key):
         return int(sp.check_output(["systemctl", "show", "--value", "-p", key,
                                     "asterinas-browser-web.service"]))
@@ -171,7 +180,7 @@ def browser(case, folder, count, mixed=False):
                 uid = element["element-6066-11e4-a52e-4f735466cecf"]
                 proc = None
                 if case == "S10":
-                    proc, finish = build(folder, 4, count)
+                    proc, finish = build(folder, 4, count, idle)
                     time.sleep(.3)
                 samples = []
                 starts = []
@@ -221,6 +230,8 @@ def main():
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=1)
     parser.add_argument("--mixed-desktop", action="store_true",
                         help="interleave drag and directory navigation during S10")
+    parser.add_argument("--idle-build", action="store_true",
+                        help="run only the S09/S10 make subprocess with SCHED_IDLE")
     args = parser.parse_args()
     if args.mixed_desktop and "S10" not in args.scenes:
         parser.error("--mixed-desktop requires S10")
@@ -235,7 +246,8 @@ def main():
                     time.sleep(60)
                     emit(case, start)
                 elif case in ("S06", "S07", "S10"):
-                    browser(case, folder, args.objects, args.mixed_desktop and case == "S10")
+                    browser(case, folder, args.objects, args.mixed_desktop and case == "S10",
+                            args.idle_build)
                 elif case == "S08":
                     result = sp.run(["x11perf", "-repeat", "1", "-time", "1", "-rect100",
                                      "-copywinwin500", "-scroll500", "-ftext"], timeout=45,
@@ -246,7 +258,7 @@ def main():
                 elif case == "S09":
                     for jobs in (1, 4):
                         start = snapshot()
-                        _, finish = build(folder, jobs, args.objects)
+                        _, finish = build(folder, jobs, args.objects, args.idle_build)
                         emit(case, start, build=finish())
                 else:
                     raise ValueError(case)

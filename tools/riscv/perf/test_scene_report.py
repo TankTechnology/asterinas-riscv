@@ -167,6 +167,16 @@ class WorkstationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reduce()
 
+    def test_reject_partial_build_policy_changes(self):
+        rows = self.fixture()
+        rows[-1]["build"]["policy"] = "idle"
+        with self.assertRaises(ValueError):
+            workstation("\n".join(map(json.dumps, rows)))
+        for row in rows:
+            if "build" in row:
+                row["build"]["policy"] = "idle"
+        self.assertEqual(workstation("\n".join(map(json.dumps, rows)))["build_policy"], "idle")
+
     def test_reject_short_capture_and_mismatched_objects(self):
         rows = self.fixture()
         for bad in (rows[:-1], rows * 2):

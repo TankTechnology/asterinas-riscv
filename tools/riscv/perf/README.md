@@ -373,6 +373,10 @@ and S03 navigation after the twentieth. All 40 inputs must finish while
 the build is still running. The reducer checks nested boot IDs, display
 settings, timestamps and action counts. Report older tab-only data
 separately. Keep the object count identical across S09 and S10.
+To evaluate background scheduling, pass `--idle-build` to **both** build
+scenes in a separate capture. Only make and its children use SCHED_IDLE.
+Compare against paired default runs and check the object hashes and
+elapsed build time before interpreting any input latency change.
 
 `python3 -IBu workstation_io.py` runs one warmup and three rounds of Git
 restore, Python execution and SQLite readback in disposable directories.
