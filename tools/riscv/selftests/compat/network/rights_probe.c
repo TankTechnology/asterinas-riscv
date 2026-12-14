@@ -129,22 +129,28 @@ static void live(int type)
 // Two queued references to the same socket must both count as internal.
 static void exec_close(int type)
 {
-	int p[2], x[2], gate[2], status;
-	assert(!pipe(gate));
+	int p[2], x[2], gate[2], ready[2], status;
+	assert(!pipe(gate) && !pipe(ready));
 	assert(!pipe2(p, O_CLOEXEC | O_NONBLOCK));
 	assert(!socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, x));
 	send_pair(x[0], p[1], x[1]);
 	send_pair(x[0], p[1], x[1]);
-	assert(!close(p[1]) && !close(x[0]));
+	assert(!close(p[1]));
 	pid_t child = fork();
 	assert(child >= 0);
 	if (!child) {
-		assert(!close(gate[1]));
+		assert(!close(gate[1]) && !close(ready[0]));
+		assert(dup2(ready[1], STDOUT_FILENO) == STDOUT_FILENO);
 		assert(dup2(gate[0], STDIN_FILENO) == STDIN_FILENO);
-		execl("/bin/sh", "sh", "-c", "read word && test x$word = xok", (char *)NULL);
+		execl("/bin/sh", "sh", "-c", "echo r && read word && test x$word = xok", (char *)NULL);
 		_exit(127);
 	}
-	assert(!close(x[1]) && !close(gate[0]));
+	assert(!close(x[1]) && !close(gate[0]) && !close(ready[1]));
+	// Wait for exec before dropping the peer. Linux may defer collection
+	// until the next UNIX socket release.
+	char byte;
+	assert(read(ready[0], &byte, 1) == 1 && byte == 'r');
+	assert(!close(ready[0]) && !close(x[0]));
 	expect_eof(p[0]);
 	assert(waitpid(child, &status, WNOHANG) == 0);
 	assert(write(gate[1], "ok\n", 3) == 3 && !close(gate[1]));
@@ -178,8 +184,8 @@ static void pending(int type, int consume)
 	} else {
 		assert(!close(server));
 	}
-	expect_eof(p[0]);
 	assert(!close(client));
+	expect_eof(p[0]);
 	printf("PENDING type=%d accepted=%d\n", type, consume);
 }
 
