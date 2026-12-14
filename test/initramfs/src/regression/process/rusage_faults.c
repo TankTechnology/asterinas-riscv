@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -30,6 +31,12 @@ static void check_anonymous(long page, int guarded)
 		for (int i = 0; i < 64; ++i)
 			assert(mprotect((void *)(anon + i * stride), page,
 					PROT_READ | PROT_WRITE) == 0);
+	} else {
+		// Keep the fault unit at one base page. Kernels built without
+		// transparent huge pages may not recognize this advice.
+		int ret = madvise((void *)anon, stride * 64, MADV_NOHUGEPAGE);
+		assert(ret == 0 || errno == EINVAL);
+		printf("MADV_NOHUGEPAGE rc=%d\n", ret);
 	}
 	struct rusage before = usage(RUSAGE_THREAD);
 	for (int i = 0; i < 64; ++i)
