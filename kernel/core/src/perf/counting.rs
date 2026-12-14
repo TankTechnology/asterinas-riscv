@@ -41,7 +41,7 @@ impl TaskCounters {
         clock: Arc<ProfClock>,
         disabled: bool,
     ) -> Result<Arc<Counter>> {
-        self.attach_event(config, clock, disabled, None)
+        self.attach_event(config, clock, disabled, None, || Ok(None))
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -54,13 +54,17 @@ impl TaskCounters {
         clock: Arc<ProfClock>,
         disabled: bool,
         group: Option<super::group::Membership>,
+        register: impl FnOnce() -> Result<Option<Arc<super::sampling::Sampler>>>,
     ) -> Result<Arc<Counter>> {
         let mut task = self.inner.lock();
         if task.exited {
             return Err(errno!(ESRCH, "the perf target has exited"));
         }
         task.counters.retain(|counter| counter.strong_count() != 0);
+        // Serialize registration with successful exec and task exit. A sampler
+        // registered before the exit check could be left in the live registry.
         let counter = Arc::new(Counter {
+            sampler: register()?,
             config,
             inner: SpinLock::new(CounterState {
                 members: BTreeMap::from([(
@@ -143,6 +147,9 @@ impl TaskCounters {
                     group.set_enabled(&counter, true, super::group::Scope::Event);
                 } else {
                     member.state.enable(member.raw(counter.config), wall_ns());
+                    if let Some(sampler) = &counter.sampler {
+                        sampler.set_enabled(true);
+                    }
                 }
             }
         }
@@ -184,6 +191,7 @@ impl Drop for TaskCounters {
 }
 
 pub(super) struct Counter {
+    pub(super) sampler: Option<Arc<super::sampling::Sampler>>,
     pub(super) group: Option<super::group::Membership>,
     config: CountingConfig,
     inner: SpinLock<CounterState>,

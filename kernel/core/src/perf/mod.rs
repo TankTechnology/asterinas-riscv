@@ -210,16 +210,20 @@ impl PerfEventFile {
                 .transpose()?;
             Some(group::Membership::new(id, counters.id(), parent)?)
         };
-        let counter =
-            counters.attach_event(counting, target.prof_clock().clone(), disabled, group)?;
-        let sampler = if let Some(config) = sample {
-            Some(sampling::Sampler::register(&thread, id, config, !disabled)?)
-        } else {
-            None
-        };
+        let counter = counters.attach_event(
+            counting,
+            target.prof_clock().clone(),
+            disabled,
+            group,
+            || {
+                sample
+                    .map(|config| sampling::Sampler::register(&thread, id, config, !disabled))
+                    .transpose()
+            },
+        )?;
         Ok(Self {
             id,
-            sampler,
+            sampler: counter.sampler.clone(),
             event,
             inherit: counting.inherit,
             read_format,

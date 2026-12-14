@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -317,69 +318,98 @@ END_TEST()
 
 FN_TEST(enable_on_exec_starts_only_after_successful_exec)
 {
-	int start[2], ready[2];
-	CHECK(pipe(start));
-	CHECK(pipe(ready));
-	pid_t child = CHECK(fork());
-	if (!child) {
+	for (int sampling = 0; sampling <= 1; ++sampling) {
+		int start[2], ready[2];
+		CHECK(pipe(start));
+		CHECK(pipe(ready));
+		pid_t child = CHECK(fork());
+		if (!child) {
+			CHECK(close(start[1]));
+			CHECK(close(ready[0]));
+			receive_byte(start[0]);
+			burn();
+			char *const argv[] = { "perf-count-worker", NULL };
+			char *const envp[] = { "PERF_COUNT_EXEC_WORKER=1",
+					       NULL };
+			CHECK_WITH(execve("/nonexistent-perf-exec", argv, envp),
+				   _ret == -1 && errno == ENOENT);
+			send_byte(ready[1]);
+			receive_byte(start[0]);
+			CHECK(execve("/proc/self/exe", argv, envp));
+			_exit(1);
+		}
+		CHECK(close(start[0]));
+		CHECK(close(ready[1]));
+		struct perf_event_attr attr = { 0 };
+		attr.type = PERF_TYPE_SOFTWARE;
+		attr.size = sizeof(attr);
+		attr.config = PERF_COUNT_SW_TASK_CLOCK;
+		attr.disabled = 1;
+		attr.inherit = !sampling;
+		attr.enable_on_exec = 1;
+		if (sampling) {
+			attr.exclude_kernel = 1;
+			attr.sample_period = 4000000;
+			attr.sample_type = PERF_SAMPLE_IP;
+		}
+		attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
+				   PERF_FORMAT_TOTAL_TIME_RUNNING;
+		int fd = syscall(SYS_perf_event_open, &attr, child, -1, -1,
+				 PERF_FLAG_FD_CLOEXEC);
+		/* Old kernels reject the feature; release the child without stranding it. */
+		int error = errno;
+		TEST_RES(fd, _ret >= 0);
+		struct perf_event_mmap_page *ring = NULL;
+		const long length = 3 * CHECK(sysconf(_SC_PAGESIZE));
+		if (sampling && fd >= 0) {
+			ring = CHECK_WITH(mmap(NULL, length,
+					       PROT_READ | PROT_WRITE,
+					       MAP_SHARED, fd, 0),
+					  _ret != MAP_FAILED);
+		}
+		send_byte(start[1]);
+		receive_byte(ready[0]);
+		if (ring)
+			TEST_RES(__atomic_load_n(&ring->data_head,
+						 __ATOMIC_ACQUIRE),
+				 _ret == 0);
+		if (fd >= 0) {
+			uint64_t data[3];
+			CHECK_WITH(read(fd, data, sizeof(data)),
+				   _ret == sizeof(data));
+			TEST_RES(data[0], _ret == 0);
+			TEST_RES(data[1], _ret == 0);
+		}
+		send_byte(start[1]);
+		wait_ok(child);
+		if (ring) {
+			uint64_t head = __atomic_load_n(&ring->data_head,
+							__ATOMIC_ACQUIRE);
+			TEST_RES(head, _ret > 0 && _ret <= ring->data_size);
+			printf("PERF_SAMPLE_EXEC bytes=%lu\n", head);
+			CHECK(munmap(ring, length));
+		}
+		if (fd >= 0) {
+			uint64_t first[3], second[3];
+			CHECK_WITH(read(fd, first, sizeof(first)),
+				   _ret == sizeof(first));
+			CHECK(usleep(50000));
+			CHECK_WITH(read(fd, second, sizeof(second)),
+				   _ret == sizeof(second));
+			printf("PERF_COUNT_EXEC value=%lu enabled=%lu running=%lu\n",
+			       first[0], first[1], first[2]);
+			TEST_RES(first[0], _ret >= 100000000);
+			TEST_RES(first[1], _ret > 0);
+			TEST_RES(first[2], _ret > 0 && _ret <= first[1]);
+			TEST_RES(memcmp(first, second, sizeof(first)),
+				 _ret == 0);
+			CHECK(close(fd));
+		} else {
+			printf("PERF_COUNT_EXEC unsupported_errno=%d\n", error);
+		}
 		CHECK(close(start[1]));
 		CHECK(close(ready[0]));
-		receive_byte(start[0]);
-		burn();
-		char *const argv[] = { "perf-count-worker", NULL };
-		char *const envp[] = { "PERF_COUNT_EXEC_WORKER=1", NULL };
-		CHECK_WITH(execve("/nonexistent-perf-exec", argv, envp),
-			   _ret == -1 && errno == ENOENT);
-		send_byte(ready[1]);
-		receive_byte(start[0]);
-		CHECK(execve("/proc/self/exe", argv, envp));
-		_exit(1);
 	}
-	CHECK(close(start[0]));
-	CHECK(close(ready[1]));
-	struct perf_event_attr attr = { 0 };
-	attr.type = PERF_TYPE_SOFTWARE;
-	attr.size = sizeof(attr);
-	attr.config = PERF_COUNT_SW_TASK_CLOCK;
-	attr.disabled = 1;
-	attr.inherit = 1;
-	attr.enable_on_exec = 1;
-	attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
-			   PERF_FORMAT_TOTAL_TIME_RUNNING;
-	int fd = syscall(SYS_perf_event_open, &attr, child, -1, -1,
-			 PERF_FLAG_FD_CLOEXEC);
-	/* Old kernels reject the feature; release the child without stranding it. */
-	int error = errno;
-	TEST_RES(fd, _ret >= 0);
-	send_byte(start[1]);
-	receive_byte(ready[0]);
-	if (fd >= 0) {
-		uint64_t data[3];
-		CHECK_WITH(read(fd, data, sizeof(data)), _ret == sizeof(data));
-		TEST_RES(data[0], _ret == 0);
-		TEST_RES(data[1], _ret == 0);
-	}
-	send_byte(start[1]);
-	wait_ok(child);
-	if (fd >= 0) {
-		uint64_t first[3], second[3];
-		CHECK_WITH(read(fd, first, sizeof(first)),
-			   _ret == sizeof(first));
-		CHECK(usleep(50000));
-		CHECK_WITH(read(fd, second, sizeof(second)),
-			   _ret == sizeof(second));
-		printf("PERF_COUNT_EXEC value=%lu enabled=%lu running=%lu\n",
-		       first[0], first[1], first[2]);
-		TEST_RES(first[0], _ret >= 100000000);
-		TEST_RES(first[1], _ret > 0);
-		TEST_RES(first[2], _ret > 0 && _ret <= first[1]);
-		TEST_RES(memcmp(first, second, sizeof(first)), _ret == 0);
-		CHECK(close(fd));
-	} else {
-		printf("PERF_COUNT_EXEC unsupported_errno=%d\n", error);
-	}
-	CHECK(close(start[1]));
-	CHECK(close(ready[0]));
 }
 END_TEST()
 

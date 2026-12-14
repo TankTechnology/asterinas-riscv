@@ -167,10 +167,10 @@ pub(super) fn sys_perf_event_open(
         if attr.flags & PERF_ATTR_WRITE_BACKWARD != 0 {
             return Err(errno!(EOPNOTSUPP, "backward perf rings are not supported"));
         }
-        if cpu_target.is_none() && attr.inherit() || attr.flags & PERF_ATTR_ENABLE_ON_EXEC != 0 {
+        if cpu_target.is_none() && attr.inherit() {
             return Err(errno!(
                 EOPNOTSUPP,
-                "sample events do not support inheritance or enable-on-exec"
+                "per-task sample events do not support inheritance"
             ));
         }
         let exclude_kernel = attr.flags & PERF_ATTR_EXCLUDE_KERNEL != 0;
