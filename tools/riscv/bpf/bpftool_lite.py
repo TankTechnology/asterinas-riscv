@@ -29,6 +29,7 @@ The kernel's context for a trace event is 48 bytes:
 """
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import errno
 import mmap
@@ -194,30 +195,10 @@ class Assembly:
         return bytes(out)
 
 
-def counter_program(map_fd, key_mask=1023):
-    """`array[pid & mask] += 1`."""
-    asm = Assembly()
-    asm.i(MOV64_REG, dst=R6, src=R1)                  # r6 = ctx
-    asm.i(LDX_MEM_W, dst=R4, src=R6, off=CTX_PID)     # r4 = pid
-    asm.i(AND64_IMM, dst=R4, imm=key_mask)
-    asm.i(STX_MEM_W, dst=R10, src=R4, off=-4)         # *(u32 *)(r10 - 4) = pid
-    asm.i(MOV64_REG, dst=R2, src=R10)
-    asm.i(ADD64_IMM, dst=R2, imm=-4)
-    asm.map_load(R1, map_fd)
-    asm.i(CALL, imm=HELPER_MAP_LOOKUP)
-    asm.i(JEQ_IMM, dst=R0, target="exit", imm=0)
-    asm.i(LDX_MEM_DW, dst=R1, src=R0, off=0)
-    asm.i(ADD64_IMM, dst=R1, imm=1)
-    asm.i(STX_MEM_DW, dst=R0, src=R1, off=0)
-    asm.i(MOV64_IMM, dst=R0, imm=0)
-    asm.label("exit")
-    asm.i(EXIT)
-    return asm.build()
-
-
 def histogram_program(map_fd, kind):
     """`hash[(pid << 32) | value] += 1`, creating the entry on first sight.
 
+    For count, the key is just the full PID. Otherwise
     `kind` picks what `value` is: the syscall number (`arg0`), or a bucket of
     a block request's size in sectors. Bucketing is a comparison ladder
     because the verifier allows no loops.
@@ -225,7 +206,8 @@ def histogram_program(map_fd, kind):
     asm = Assembly()
     asm.i(MOV64_REG, dst=R6, src=R1)                  # r6 = ctx
     asm.i(LDX_MEM_W, dst=R7, src=R6, off=CTX_PID)     # r7 = pid
-    asm.i(LDX_MEM_DW, dst=R8, src=R6, off=CTX_ARG0)   # r8 = arg0
+    if kind != "pid":
+        asm.i(LDX_MEM_DW if kind == "block" else LDX_MEM_W, dst=R8, src=R6, off=CTX_ARG0)
 
     if kind == "block":
         # Sector limits: 8 = 4 KiB, 16 = 8 KiB, 64 = 32 KiB, 256 = 128 KiB,
@@ -237,13 +219,13 @@ def histogram_program(map_fd, kind):
         asm.label("store")
         asm.i(MOV64_REG, dst=R8, src=R9)
         # Fold the request type (read/write/flush) into the key too:
-        # key = (pid << 40) | (kind << 32) | bucket.
+        # key = (pid << 32) | (kind << 8) | bucket.
         asm.i(LDX_MEM_DW, dst=R9, src=R6, off=CTX_ARG1)
-        asm.i(LSH64_IMM, dst=R9, imm=32)
+        asm.i(LSH64_IMM, dst=R9, imm=8)
         asm.i(OR64_REG, dst=R8, src=R9)
-        asm.i(LSH64_IMM, dst=R7, imm=40)
+        asm.i(LSH64_IMM, dst=R7, imm=32)
         asm.i(OR64_REG, dst=R7, src=R8)
-    else:
+    elif kind == "syscall":
         asm.i(LSH64_IMM, dst=R7, imm=32)
         asm.i(OR64_REG, dst=R7, src=R8)               # key = (pid << 32) | number
     asm.i(STX_MEM_DW, dst=R10, src=R7, off=-8)        # key at r10 - 8
@@ -262,7 +244,7 @@ def histogram_program(map_fd, kind):
     asm.i(ADD64_IMM, dst=R2, imm=-8)
     asm.i(MOV64_REG, dst=R3, src=R10)
     asm.i(ADD64_IMM, dst=R3, imm=-16)
-    asm.i(MOV64_IMM, dst=R4, imm=0)                   # BPF_ANY
+    asm.i(MOV64_IMM, dst=R4, imm=1)                   # BPF_NOEXIST
     asm.i(CALL, imm=HELPER_MAP_UPDATE)
     asm.map_load(R1, map_fd)
     asm.i(MOV64_REG, dst=R2, src=R10)
@@ -368,7 +350,7 @@ def map_create(map_type, key_size, value_size, max_entries, name=b"lite"):
 
 def map_lookup(fd, key, value_size=8):
     key_buffer = ctypes.create_string_buffer(key, len(key))
-    value = ctypes.create_string_buffer(0x1000)
+    value = ctypes.create_string_buffer(max(0x1000, value_size))
     attr = bytearray(32)
     struct.pack_into("<IIQQQ", attr, 0, fd, 0,
                      ctypes.addressof(key_buffer),
@@ -482,66 +464,59 @@ def process_name(pid):
 # --- commands ---------------------------------------------------------------
 
 
-def run_with(args, map_type, key_size, value_size, entries, code_fn, dump):
-    """Creates the map, loads the program, attaches it, samples, then dumps."""
-    if os.geteuid() != 0:
-        print("this must run as root: the kernel loads programs for root only",
-              file=sys.stderr)
-        return 1
-
-    map_fd = map_create(map_type, key_size, value_size, entries, b"litetool")
-    prog_fd = prog_load(code_fn(map_fd), b"litetool")
-    link_fd = raw_tracepoint_open(args.event, prog_fd)
-    print(f"attached to {args.event} (map_fd={map_fd} prog_fd={prog_fd})",
-          file=sys.stderr)
-
-    time.sleep(args.seconds)
-    dump(map_fd)
-    with open("/proc/trace/bpf") as handle:
-        sys.stderr.write(handle.read())
-
-    for fd in (link_fd, prog_fd, map_fd):
+@contextmanager
+def owned_fd(fd):
+    try:
+        yield fd
+    finally:
         os.close(fd)
-    return 0
 
 
-def cmd_count(args):
-    entries = 1024
+def map_stat(fd, name):
+    """Older kernels do not expose map-specific statistics."""
+    with open(f"/proc/self/fdinfo/{fd}") as handle:
+        for line in handle:
+            field, _, value = line.partition(":")
+            if field == name:
+                return int(value)
+    return None
 
-    def dump(map_fd):
-        rows = []
-        for pid in range(entries):
-            raw = map_lookup(map_fd, struct.pack("<I", pid))
-            count = struct.unpack("<Q", raw[:8])[0]
-            if count:
-                rows.append((count, pid))
-        rows.sort(reverse=True)
-        print(f"{'events':>10} {'pid':>6}  comm")
-        for count, pid in rows[: args.top]:
-            print(f"{count:>10} {pid:>6}  {process_name(pid)}")
 
-    return run_with(args, BPF_MAP_TYPE_ARRAY, 4, 8, entries,
-                    lambda fd: counter_program(fd, entries - 1), dump)
+def counter_slots(fd, key, size):
+    raw = map_lookup(fd, key, value_size=size)
+    return [value for value, in struct.iter_unpack("<Q", raw)]
+
+
+def read_counts(fd):
+    size = map_stat(fd, "bpf_element_size") or 8 * (os.cpu_count() or 1)
+    key = None
+    while (key := map_next_key(fd, key)) is not None:
+        yield struct.unpack("<Q", key)[0], sum(counter_slots(fd, key, size))
 
 
 def cmd_histogram(args, kind):
-    entries = 512
-
-    def dump(map_fd):
+    entries = 1024 if kind == "pid" else 512
+    with owned_fd(map_create(BPF_MAP_TYPE_PERCPU_HASH, 8, 8, entries)) as fd:
+        with owned_fd(prog_load(histogram_program(fd, kind))) as prog:
+            with owned_fd(raw_tracepoint_open(args.event, prog)):
+                time.sleep(args.seconds)
+        # Detach before issuing the syscalls to walk the map.
         rows = []
-        key = None
-        while True:
-            key = map_next_key(map_fd, key)
-            if key is None:
-                break
-            count = struct.unpack("<Q", map_lookup(map_fd, key))[0]
-            packed = struct.unpack("<Q", key)[0]
-            if kind == "block":
-                rows.append((count, packed >> 40, (packed >> 32) & 0xFF, packed & 0xFF))
+        for packed, count in read_counts(fd):
+            if kind == "pid":
+                rows.append((count, packed, 0, 0))
+            elif kind == "block":
+                rows.append((count, packed >> 32, (packed >> 8) & 0xFF, packed & 0xFF))
             else:
                 rows.append((count, packed >> 32, packed & 0xFFFFFFFF, 0))
+        if len(rows) == entries:
+            print("map at capacity, new keys may be missing", file=sys.stderr)
         rows.sort(reverse=True)
-        if kind == "syscall":
+        if kind == "pid":
+            print(f"{'events':>10} {'pid':>6}  comm")
+            for count, pid, _, _ in rows[: args.top]:
+                print(f"{count:>10} {pid:>6}  {process_name(pid)}")
+        elif kind == "syscall":
             print(f"{'calls':>10} {'pid':>6}  {'syscall':<20} comm")
             for count, pid, number, _ in rows[: args.top]:
                 name = SYSCALLS.get(number, f"syscall {number}")
@@ -554,49 +529,51 @@ def cmd_histogram(args, kind):
                 print(f"{count:>10} {pid:>6}  {io:<6} {name:<14} "
                       f"{process_name(pid)}")
 
-    return run_with(args, BPF_MAP_TYPE_HASH, 8, 8, entries,
-                    lambda fd: histogram_program(fd, kind), dump)
+    return 0
+
+
+def drain_ring(mapping, rows):
+    consumer, producer, capacity = struct.unpack_from("<QQQ", mapping)
+    if not capacity or capacity + RING_DATA != len(mapping):
+        raise ValueError("invalid ring capacity")
+    if not 0 <= producer - consumer <= capacity:
+        raise ValueError("invalid ring positions")
+    while consumer < producer:
+        position = consumer % capacity
+        offset = RING_DATA + position
+        length, = struct.unpack_from("<I", mapping, offset)
+        if length == RING_WRAP:
+            if capacity - position > producer - consumer:
+                raise ValueError("invalid wrap marker")
+            consumer += capacity - position
+            continue
+        if length != 16 or position + 24 > capacity or consumer + 24 > producer:
+            raise ValueError("invalid syscall record")
+        number, pid, _ = struct.unpack_from("<QII", mapping, offset + 8)
+        rows[(pid, number)] = rows.get((pid, number), 0) + 1
+        consumer += 24
+    struct.pack_into("<Q", mapping, RING_CONSUMER, consumer)
 
 
 def cmd_ringbuf(args):
     """Appends a record per event and drains the ring through mmap."""
-    map_fd = map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, args.capacity, b"ring")
-    prog_fd = prog_load(ringbuf_program(map_fd), b"ring")
-    link_fd = raw_tracepoint_open(args.event, prog_fd)
-
-    mapping = mmap.mmap(map_fd, RING_DATA + args.capacity, flags=mmap.MAP_SHARED,
-                        prot=mmap.PROT_READ | mmap.PROT_WRITE)
-    consumer, producer, capacity = struct.unpack_from("<QQQ", mapping, 0)
-    if capacity == 0:
-        print("the kernel reported no capacity", file=sys.stderr)
-        return 1
-
+    capacity = args.capacity
+    if not 4096 <= capacity <= 16 << 20 or capacity % 8:
+        raise ValueError("capacity must be 8-byte aligned and between 4 KiB and 16 MiB")
     rows = {}
-    dropped = 0
-    deadline = time.time() + args.seconds
-    while time.time() < deadline:
-        consumer, producer, capacity = struct.unpack_from("<QQQ", mapping, 0)
-        while consumer < producer:
-            position = consumer % capacity
-            if position + 8 > capacity:
-                consumer += capacity - position
-                continue
-            length, _ = struct.unpack_from("<II", mapping, RING_DATA + position)
-            if length == RING_WRAP:
-                consumer += capacity - position
-                continue
-            total = (8 + length + 7) & ~7
-            if position + total > capacity:
-                consumer += capacity - position
-                continue
-            payload = bytes(mapping[RING_DATA + position + 8:
-                                    RING_DATA + position + 8 + length])
-            if len(payload) >= 16:
-                number, pid, tid = struct.unpack("<QII", payload[:16])
-                rows[(pid, number)] = rows.get((pid, number), 0) + 1
-            consumer += total
-        struct.pack_into("<Q", mapping, RING_CONSUMER, consumer)
-        time.sleep(0.05)
+    with owned_fd(map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, capacity)) as fd:
+        with mmap.mmap(fd, RING_DATA + capacity, flags=mmap.MAP_SHARED,
+                       prot=mmap.PROT_READ | mmap.PROT_WRITE) as mapping:
+            with owned_fd(prog_load(ringbuf_program(fd))) as prog:
+                with owned_fd(raw_tracepoint_open(args.event, prog)):
+                    deadline = time.monotonic() + args.seconds
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        time.sleep(min(remaining, 0.05))
+                        drain_ring(mapping, rows)
+            drain_ring(mapping, rows)
+        dropped = map_stat(fd, "bpf_ring_dropped")
+        if dropped is None:
+            dropped = "unknown"
 
     print(f"capacity={capacity} bytes, records={sum(rows.values())} dropped={dropped}")
     print(f"{'records':>10} {'pid':>6}  {'syscall':<20} comm")
@@ -604,10 +581,6 @@ def cmd_ringbuf(args):
         name = SYSCALLS.get(number, f"syscall {number}")
         print(f"{count:>10} {pid:>6}  {name:<20} {process_name(pid)}")
 
-    mapping.close()
-    os.close(link_fd)
-    os.close(prog_fd)
-    os.close(map_fd)
     return 0
 
 
@@ -619,11 +592,8 @@ def cmd_percpu(args):
     time.sleep(args.seconds)
     os.close(link_fd)
 
-    raw = map_lookup(map_fd, struct.pack("<I", 0), value_size=8 * 64)
-    slots = [struct.unpack_from("<Q", raw, index * 8)[0]
-             for index in range(len(raw) // 8)]
-    while slots and slots[-1] == 0:
-        slots.pop()
+    size = map_stat(map_fd, "bpf_element_size") or 8 * (os.cpu_count() or 1)
+    slots = counter_slots(map_fd, struct.pack("<I", 0), size)
 
     total = sum(slots)
     print(f"cpus={len(slots)} total={total}")
@@ -748,7 +718,7 @@ def cmd_verifier(args):
         print(f"{'ok  ' if ok else 'FAIL'} {description}: {verdict}{detail}")
         return ok
 
-    good = counter_program(map_fd)
+    good = percpu_program(map_fd)
     loop = bytearray(good)
     # The conditional jump near the end targets `exit`; point it backwards.
     for index in range(len(good) // 8):
@@ -773,7 +743,7 @@ def cmd_verifier(args):
 def cmd_load(args):
     """Loads the counter program and prints what the kernel says about it."""
     map_fd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1024, b"counts")
-    prog_fd = prog_load(counter_program(map_fd), b"count")
+    prog_fd = prog_load(percpu_program(map_fd), b"count")
     print(f"map_fd={map_fd} prog_fd={prog_fd}")
     with open("/proc/trace/bpf") as handle:
         sys.stdout.write(handle.read())
@@ -798,7 +768,7 @@ def main():
         return command
 
     count = sampling("count", "count events per process")
-    count.set_defaults(run=cmd_count)
+    count.set_defaults(run=lambda args: cmd_histogram(args, "pid"))
 
     syscalls = sampling("syscalls", "count events per process and syscall number")
     syscalls.set_defaults(run=lambda args: cmd_histogram(args, "syscall"))

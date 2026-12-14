@@ -279,7 +279,6 @@ impl Map {
         self.updates.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)] // shown by /proc/trace/bpf once the ring is listed
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -743,6 +742,28 @@ impl FileLike for MapFile {
         self: Arc<Self>,
         fd_flags: crate::fs::file::file_table::FdFlags,
     ) -> Box<dyn core::fmt::Display> {
-        super::fdinfo(&self.common, self.common.access_mode(), fd_flags, "map")
+        // Snapshot the counters under the file table lock without locking map storage.
+        struct MapInfo {
+            common: Box<dyn core::fmt::Display>,
+            element_size: usize,
+            dropped: Option<u64>,
+        }
+
+        impl core::fmt::Display for MapInfo {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(f, "{}", self.common)?;
+                if let Some(dropped) = self.dropped {
+                    writeln!(f, "bpf_ring_dropped:\t{dropped}")
+                } else {
+                    writeln!(f, "bpf_element_size:\t{}", self.element_size)
+                }
+            }
+        }
+
+        Box::new(MapInfo {
+            common: super::fdinfo(&self.common, self.common.access_mode(), fd_flags, "map"),
+            element_size: self.map.element_size(),
+            dropped: (self.map.map_type == BPF_MAP_TYPE_RINGBUF).then(|| self.map.dropped()),
+        })
     }
 }
