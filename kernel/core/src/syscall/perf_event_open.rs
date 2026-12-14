@@ -6,7 +6,7 @@ use ostd::{cpu::CpuId, mm::VmIo};
 
 use super::SyscallReturn;
 use crate::{
-    fs::file::file_table::{FdFlags, FileTableInsert},
+    fs::file::file_table::{FdFlags, FileTableInsert, get_file_fast},
     perf::{CountingConfig, PerfEventFile, SampleConfig, SoftwareEvent},
     prelude::*,
     process::{
@@ -109,9 +109,15 @@ pub(super) fn sys_perf_event_open(
             "CPU-filtered task events are not supported"
         ));
     }
-    if group_fd >= 0 && flags & PERF_FLAG_FD_NO_GROUP == 0 {
-        return Err(errno!(EOPNOTSUPP, "perf event groups are not supported"));
-    }
+    let group_file = if group_fd >= 0 && flags & PERF_FLAG_FD_NO_GROUP == 0 {
+        if cpu_target.is_some() {
+            return Err(errno!(EOPNOTSUPP, "CPU-wide groups are not supported"));
+        }
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        Some(get_file_fast!(&mut table, group_fd.try_into()?).into_owned())
+    } else {
+        None
+    };
     if flags & (PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_OUTPUT) != 0 {
         return Err(errno!(EINVAL, "unsupported perf event flags"));
     }
@@ -245,6 +251,10 @@ pub(super) fn sys_perf_event_open(
             attr.disabled(),
             target_thread,
             sample,
+            group_file
+                .as_ref()
+                .map(|file| file.downcast_ref::<PerfEventFile>().ok_or(Errno::EBADF))
+                .transpose()?,
         )?
     };
 

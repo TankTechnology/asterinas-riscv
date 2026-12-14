@@ -54,6 +54,17 @@ struct CpuRegistry {
     slots: SpinLock<[Option<Arc<Sampler>>; MAX_SAMPLERS], LocalIrqDisabled>,
 }
 
+pub(crate) fn set_thread_enabled(thread: &Thread, enabled: bool) {
+    let live = LIVE.lock();
+    for sampler in live.iter().flatten() {
+        if let Target::Thread(target) = &sampler.target
+            && core::ptr::eq(target.as_ptr(), thread)
+        {
+            sampler.set_enabled(enabled);
+        }
+    }
+}
+
 enum Target {
     Thread(Weak<Thread>),
     Cpu(CpuId),

@@ -25,7 +25,15 @@ pub(super) fn sys_prctl(
 ) -> Result<SyscallReturn> {
     const PR_GET_SECCOMP: i32 = 21;
     const PR_SET_SECCOMP: i32 = 22;
+    const PR_TASK_PERF_EVENTS_DISABLE: i32 = 31;
+    const PR_TASK_PERF_EVENTS_ENABLE: i32 = 32;
     match option {
+        PR_TASK_PERF_EVENTS_DISABLE | PR_TASK_PERF_EVENTS_ENABLE => {
+            let enabled = option == PR_TASK_PERF_EVENTS_ENABLE;
+            ctx.posix_thread.perf_counters().set_task_enabled(enabled);
+            crate::perf::set_thread_enabled(&current_thread!(), enabled);
+            return Ok(SyscallReturn::Return(0));
+        }
         PR_GET_SECCOMP => {
             return Ok(SyscallReturn::Return(ctx.posix_thread.seccomp_mode() as _));
         }

@@ -7,6 +7,8 @@
 //! a bounded, mmap-backed perf ring.
 
 mod counting;
+mod group;
+pub(crate) use sampling::set_thread_enabled;
 pub(crate) mod metadata;
 mod sampling;
 mod sysfs;
@@ -54,6 +56,7 @@ const PERF_FORMAT_ID: u64 = 1 << 2;
 const PERF_FORMAT_GROUP: u64 = 1 << 3;
 const PERF_FORMAT_LOST: u64 = 1 << 4;
 
+const PERF_IOC_FLAG_GROUP: usize = 1;
 const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
 const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
 const PERF_EVENT_IOC_REFRESH: u32 = 0x2402;
@@ -188,16 +191,27 @@ impl PerfEventFile {
         disabled: bool,
         thread: Arc<Thread>,
         sample: Option<SampleConfig>,
+        leader: Option<&Self>,
     ) -> Result<Self> {
-        if read_format & PERF_FORMAT_GROUP != 0 {
-            return Err(errno!(EOPNOTSUPP, "perf groups are not supported"));
-        }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let target = thread.as_posix_thread().unwrap();
+        let counters = target.perf_counters();
+        let group = if counting.inherit || sample.is_some() {
+            if leader.is_some() || read_format & PERF_FORMAT_GROUP != 0 {
+                return Err(errno!(
+                    EOPNOTSUPP,
+                    "only ordinary task counters can be grouped"
+                ));
+            }
+            None
+        } else {
+            let parent = leader
+                .map(|file| file.membership().ok_or(Errno::EINVAL))
+                .transpose()?;
+            Some(group::Membership::new(id, counters.id(), parent)?)
+        };
         let counter =
-            target
-                .perf_counters()
-                .attach(counting, target.prof_clock().clone(), disabled)?;
+            counters.attach_event(counting, target.prof_clock().clone(), disabled, group)?;
         let sampler = if let Some(config) = sample {
             Some(sampling::Sampler::register(&thread, id, config, !disabled)?)
         } else {
@@ -247,16 +261,39 @@ impl PerfEventFile {
         })
     }
 
-    fn set_enabled(&self, enabled: bool) {
+    fn membership(&self) -> Option<&group::Membership> {
+        match &self.counter {
+            EventCounter::Task(counter) => counter.group.as_ref(),
+            EventCounter::Cpu(_) => None,
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool, all: bool) {
         if let Some(sampler) = &self.sampler {
             sampler.set_enabled(enabled);
         }
         if let EventCounter::Task(counter) = &self.counter {
-            counter.set_enabled(enabled);
+            if let Some(group) = &counter.group {
+                let scope = if all {
+                    group::Scope::Group
+                } else {
+                    group::Scope::Event
+                };
+                group.set_enabled(counter, enabled, scope);
+            } else {
+                counter.set_enabled(enabled);
+            }
         }
     }
 
-    fn reset(&self) {
+    fn reset(&self, all: bool) {
+        if all
+            && let EventCounter::Task(counter) = &self.counter
+            && let Some(group) = &counter.group
+        {
+            group.reset(counter);
+            return;
+        }
         match &self.counter {
             EventCounter::Task(counter) => counter.reset(),
             EventCounter::Cpu(sampler) => sampler.reset_counter(),
@@ -299,6 +336,9 @@ impl Pollable for PerfEventFile {
 
 impl Drop for PerfEventFile {
     fn drop(&mut self) {
+        if let Some(group) = self.membership() {
+            group.leave();
+        }
         if let Some(sampler) = &self.sampler {
             sampler.unregister();
         }
@@ -330,9 +370,24 @@ impl FileLike for PerfEventFile {
     }
 
     fn read(&self, writer: &mut VmWriter) -> Result<usize> {
-        let (value, time_enabled) = self.read_value();
         let mut fields = Vec::with_capacity(5);
-        fields.push(value);
+        let grouped = self.read_format & PERF_FORMAT_GROUP != 0;
+        let mut single = [(0, 0)];
+        let group_values;
+        let (time_enabled, values) = if grouped {
+            let EventCounter::Task(counter) = &self.counter else {
+                return Err(errno!(EOPNOTSUPP));
+            };
+            let (time, values) = self.membership().ok_or(Errno::EOPNOTSUPP)?.read(counter);
+            fields.push(values.len() as u64);
+            group_values = values;
+            (time, group_values.as_slice())
+        } else {
+            let (value, time) = self.read_value();
+            fields.push(value);
+            single[0] = (value, self.id);
+            (time, single.as_slice())
+        };
         if self.read_format & PERF_FORMAT_TOTAL_TIME_ENABLED != 0 {
             fields.push(time_enabled);
         }
@@ -340,11 +395,16 @@ impl FileLike for PerfEventFile {
             // This kernel never multiplexes, so running time equals enabled.
             fields.push(time_enabled);
         }
-        if self.read_format & PERF_FORMAT_ID != 0 {
-            fields.push(self.id);
-        }
-        if self.read_format & PERF_FORMAT_LOST != 0 {
-            fields.push(self.sampler.as_ref().map_or(0, |sampler| sampler.lost()));
+        for &(value, id) in values {
+            if grouped {
+                fields.push(value);
+            }
+            if self.read_format & PERF_FORMAT_ID != 0 {
+                fields.push(id);
+            }
+            if self.read_format & PERF_FORMAT_LOST != 0 {
+                fields.push(self.sampler.as_ref().map_or(0, |sampler| sampler.lost()));
+            }
         }
 
         let bytes = fields.len() * size_of::<u64>();
@@ -358,10 +418,11 @@ impl FileLike for PerfEventFile {
     }
 
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        let group = raw_ioctl.arg() & PERF_IOC_FLAG_GROUP != 0;
         match raw_ioctl.cmd() {
-            PERF_EVENT_IOC_ENABLE => self.set_enabled(true),
-            PERF_EVENT_IOC_DISABLE => self.set_enabled(false),
-            PERF_EVENT_IOC_RESET => self.reset(),
+            PERF_EVENT_IOC_ENABLE => self.set_enabled(true, group),
+            PERF_EVENT_IOC_DISABLE => self.set_enabled(false, group),
+            PERF_EVENT_IOC_RESET => self.reset(group),
             // `perf` tolerates a refresh/period that does nothing; the
             // counter is free-running rather than period-based.
             PERF_EVENT_IOC_REFRESH | PERF_EVENT_IOC_PERIOD if self.sampler.is_none() => {}

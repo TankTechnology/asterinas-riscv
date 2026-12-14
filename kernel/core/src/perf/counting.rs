@@ -34,11 +34,26 @@ impl TaskCounters {
         }
     }
 
-    pub(super) fn attach(
+    #[cfg(ktest)]
+    fn attach(
         &self,
         config: CountingConfig,
         clock: Arc<ProfClock>,
         disabled: bool,
+    ) -> Result<Arc<Counter>> {
+        self.attach_event(config, clock, disabled, None)
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn attach_event(
+        &self,
+        config: CountingConfig,
+        clock: Arc<ProfClock>,
+        disabled: bool,
+        group: Option<super::group::Membership>,
     ) -> Result<Arc<Counter>> {
         let mut task = self.inner.lock();
         if task.exited {
@@ -50,12 +65,21 @@ impl TaskCounters {
             inner: SpinLock::new(CounterState {
                 members: BTreeMap::from([(
                     self.id,
-                    Member::new(clock, config, disabled, config.enable_on_exec),
+                    Member::new(
+                        clock,
+                        config,
+                        disabled || group.is_some(),
+                        config.enable_on_exec,
+                    ),
                 )]),
                 value: 0,
                 time: 0,
             }),
+            group,
         });
+        if let Some(group) = &counter.group {
+            group.join(&counter, disabled);
+        }
         task.counters.push(Arc::downgrade(&counter));
         Ok(counter)
     }
@@ -88,6 +112,22 @@ impl TaskCounters {
         }
     }
 
+    /// prctl changes only the calling task, including its inherited members.
+    pub(crate) fn set_task_enabled(&self, enabled: bool) {
+        let mut task = self.inner.lock();
+        task.counters.retain(|counter| counter.strong_count() != 0);
+        for counter in task.counters.iter().filter_map(Weak::upgrade) {
+            if let Some(group) = &counter.group {
+                group.set_enabled(&counter, enabled, super::group::Scope::Task);
+                continue;
+            }
+            let mut state = counter.inner.lock();
+            if let Some(member) = state.members.get_mut(&self.id) {
+                member.set_enabled(counter.config, enabled, wall_ns());
+            }
+        }
+    }
+
     /// Starts armed events after a successful exec, independently per task.
     pub(crate) fn on_exec(&self) {
         let mut task = self.inner.lock();
@@ -98,7 +138,12 @@ impl TaskCounters {
                 && member.enable_on_exec
             {
                 member.enable_on_exec = false;
-                member.state.enable(member.raw(counter.config), wall_ns());
+                if let Some(group) = &counter.group {
+                    drop(state);
+                    group.set_enabled(&counter, true, super::group::Scope::Event);
+                } else {
+                    member.state.enable(member.raw(counter.config), wall_ns());
+                }
             }
         }
     }
@@ -139,6 +184,7 @@ impl Drop for TaskCounters {
 }
 
 pub(super) struct Counter {
+    pub(super) group: Option<super::group::Membership>,
     config: CountingConfig,
     inner: SpinLock<CounterState>,
 }
@@ -170,6 +216,15 @@ impl Member {
         }
     }
 
+    fn set_enabled(&mut self, config: CountingConfig, enabled: bool, wall: u64) {
+        let raw = self.raw(config);
+        if enabled {
+            self.state.enable(raw, wall);
+        } else {
+            self.state.disable(raw, wall);
+        }
+    }
+
     fn raw(&self, config: CountingConfig) -> u64 {
         clock_value(&self.clock, config.count_user, config.count_kernel)
     }
@@ -180,12 +235,7 @@ impl Counter {
         let mut state = self.inner.lock();
         let wall = wall_ns();
         for member in state.members.values_mut() {
-            let raw = member.raw(self.config);
-            if enabled {
-                member.state.enable(raw, wall);
-            } else {
-                member.state.disable(raw, wall);
-            }
+            member.set_enabled(self.config, enabled, wall);
         }
     }
 
