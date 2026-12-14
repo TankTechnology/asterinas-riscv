@@ -15,7 +15,7 @@ pub(super) fn sys_setsockopt(
     optlen: i32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let level = CSocketOptionLevel::try_from(level).map_err(|_| Errno::EOPNOTSUPP)?;
+    let level = CSocketOptionLevel::try_from(level).map_err(|_| Errno::ENOPROTOOPT)?;
 
     if optlen < 0 {
         return Err(errno!(EINVAL, "optlen is negative"));

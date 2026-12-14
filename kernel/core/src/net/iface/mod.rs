@@ -18,6 +18,7 @@ pub(super) type RawTcpSocketExt = aster_bigtcp::socket::RawTcpSocketExt<ext::Big
 
 pub(super) type TcpConnection = aster_bigtcp::socket::TcpConnection<ext::BigtcpExt>;
 pub(super) type TcpListener = aster_bigtcp::socket::TcpListener<ext::BigtcpExt>;
+pub(super) type IcmpSocketHandle = aster_bigtcp::socket::IcmpSocket<ext::BigtcpExt>;
 pub(super) type UdpSocket = aster_bigtcp::socket::UdpSocket<ext::BigtcpExt>;
 
 /// The default transmit queue length.

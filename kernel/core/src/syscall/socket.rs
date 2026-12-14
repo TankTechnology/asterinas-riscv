@@ -67,6 +67,7 @@ pub(super) fn sys_socket(
             let protocol = Protocol::try_from(protocol)?;
             debug!("protocol = {:?}", protocol);
             match protocol {
+                Protocol::IPPROTO_ICMP if domain==CSocketAddrFamily::AF_INET => crate::net::socket::ip::IcmpSocket::new(is_nonblocking)? as Arc<dyn FileLike>,
                 Protocol::IPPROTO_IP | Protocol::IPPROTO_UDP => {
                     let family = match domain {
                         CSocketAddrFamily::AF_INET => IpAddressFamily::IPv4,

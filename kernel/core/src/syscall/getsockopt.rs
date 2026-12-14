@@ -35,6 +35,9 @@ pub(super) fn sys_getsockopt(
     let file = get_file_fast!(&mut file_table, sockfd.try_into()?);
     let socket = file.as_socket_or_err()?;
 
+    // UDP-specific getsockopt is not implemented. Like an unknown level,
+    // this differs from an unknown option within a supported level.
+    if level == CSocketOptionLevel::SOL_UDP {return Err(Error::new(Errno::EOPNOTSUPP));}
     let mut raw_option = new_raw_socket_option(level, optname)?;
     debug!("raw option: {:?}", raw_option);
 

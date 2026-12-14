@@ -48,6 +48,7 @@ pub struct SocketBindings<E: Ext> {
     used_ports: SpinLock<PortTable, BottomHalfDisabled>,
     wildcards:
         SpinLock<BTreeMap<(NormalizedAddress, u16), Arc<TcpListenerBg<E>>>, BottomHalfDisabled>,
+    pub(crate) pings: SpinLock<BTreeMap<u16, Arc<crate::socket::icmp::Receiver<E>>>, BottomHalfDisabled>,
     datagrams: SpinLock<BTreeMap<u16, Arc<Vec<Arc<UdpSocketBg<E>>>>>, BottomHalfDisabled>,
 }
 
@@ -57,6 +58,7 @@ impl<E: Ext> SocketBindings<E> {
             next_index: AtomicU32::new(1),
             used_ports: SpinLock::new(PortTable::new()),
             wildcards: SpinLock::new(BTreeMap::new()),
+            pings: SpinLock::new(BTreeMap::new()),
             datagrams: SpinLock::new(BTreeMap::new()),
         })
     }
@@ -96,7 +98,8 @@ pub struct IfaceCommon<E: Ext> {
     stats: IfaceStats,
 
     interface: SpinLock<PollableIface<E>, BottomHalfDisabled>,
-    pub(super) bindings: Arc<SocketBindings<E>>,
+    pub(crate) bindings: Arc<SocketBindings<E>>,
+    pub(crate) echo_tx: SpinLock<alloc::collections::VecDeque<crate::socket::icmp::Echo>, BottomHalfDisabled>,
     pub(super) owner: Weak<dyn Iface<E>>,
     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,
     sched_poll: E::ScheduleNextPoll,
@@ -191,6 +194,7 @@ impl<E: Ext> IfaceCommon<E> {
             ),
             stats: IfaceStats::default(),
             interface: SpinLock::new(PollableIface::new(interface)),
+            echo_tx: SpinLock::new(alloc::collections::VecDeque::new()),
             bindings,
             owner,
             sockets: SpinLock::new(SocketTable::new()),

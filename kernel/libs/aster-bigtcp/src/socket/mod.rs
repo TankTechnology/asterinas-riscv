@@ -2,6 +2,8 @@
 
 mod bound;
 mod event;
+pub(crate) mod icmp;
+pub use icmp::IcmpSocket;
 mod option;
 mod unbound;
 

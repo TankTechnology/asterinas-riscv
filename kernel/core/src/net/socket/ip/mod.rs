@@ -3,6 +3,8 @@
 mod addr;
 mod common;
 mod datagram;
+mod icmp;
+pub(crate) use icmp::IcmpSocket;
 mod ioctl;
 pub(crate) mod options;
 mod stream;
