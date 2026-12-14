@@ -3,7 +3,9 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/filter.h>
 #include <linux/netlink.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,6 +43,27 @@ static int detach(int sock)
 	return setsockopt(sock, SOL_SOCKET, SO_DETACH_FILTER, &zero, sizeof(zero));
 }
 
+static void classic(int fd)
+{
+	struct sock_filter code[] = {
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x6162, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, 3),
+		BPF_STMT(BPF_RET | BPF_K, 0),
+	};
+	struct sock_fprog prog = { .len = 4, .filter = code };
+	assert(!setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)));
+}
+
+static void emit(void)
+{
+	const char change[] = "change 12345678-1234-1234-1234-123456789abc";
+	int fd = open("/sys/devices/virtual/mem/null/uevent", O_WRONLY);
+	assert(fd >= 0);
+	assert(write(fd, change, sizeof(change) - 1) == sizeof(change) - 1);
+	close(fd);
+}
+
 int main(void)
 {
 	int pair[2], invalid = -1;
@@ -53,6 +76,11 @@ int main(void)
 	assert(recv(rx, buf, sizeof(buf), 0) == 3 && !memcmp(buf, "old", 3));
 	assert(send(pair[0], "abcd", 4, 0) == 4);
 	assert(recv(rx, buf, sizeof(buf), 0) == 2 && !memcmp(buf, "ab", 2));
+	classic(rx);
+	assert(send(pair[0], "bad", 3, 0) == 3);
+	assert(recv(rx, buf, sizeof(buf), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+	assert(send(pair[0], "abcd", 4, 0) == 4);
+	assert(recv(rx, buf, sizeof(buf), 0) == 3 && !memcmp(buf, "abc", 3));
 	attach(rx, 0);
 	assert(setsockopt(rx, SOL_SOCKET, SO_ATTACH_BPF, &invalid, sizeof(invalid)) < 0 &&
 	       errno == EBADF);
@@ -69,12 +97,18 @@ int main(void)
 
 	int fd = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT);
 	assert(fd >= 0);
-	struct sockaddr_nl addr = { .nl_family = AF_NETLINK };
+	struct sockaddr_nl addr = { .nl_family = AF_NETLINK, .nl_groups = 1 };
 	attach(fd, 0);
 	assert(!bind(fd, (struct sockaddr *)&addr, sizeof(addr)));
+	emit();
+	assert(recv(fd, buf, sizeof(buf), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+	attach(fd, 6);
+	emit();
+	assert(recv(fd, buf, sizeof(buf), 0) == 6 && !memcmp(buf, "change", 6));
 	assert(!detach(fd));
-	attach(fd, -1);
-	assert(!detach(fd));
+	emit();
+	assert(recv(fd, buf, sizeof(buf), 0) == sizeof(buf));
+	puts("UEVENT_FILTER_DELIVERY_OK");
 	close(fd);
 	puts("UEVENT_FILTER_BIND_OK");
 	return 0;

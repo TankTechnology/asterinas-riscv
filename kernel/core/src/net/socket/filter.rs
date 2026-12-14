@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::{bpf::Program, prelude::*};
+use crate::{
+    bpf::Program,
+    prelude::*,
+    util::bpf::{SockFilter, run_filter},
+};
+
+#[derive(Clone)]
+enum Filter {
+    Classic(Arc<[SockFilter]>),
+    Extended(Arc<Program>),
+}
 
 /// A receiver owns its filter independently of the program descriptor.
 pub(crate) struct SocketFilter {
-    program: RwLock<Option<Arc<Program>>>,
+    program: RwLock<Option<Filter>>,
 }
 
 impl Default for SocketFilter {
@@ -14,12 +24,17 @@ impl Default for SocketFilter {
         }
     }
 }
+
 impl SocketFilter {
-    pub(crate) fn is_attached(&self) -> bool {
-        self.program.read().is_some()
+    pub(crate) fn attach_classic(&self, insns: Vec<SockFilter>) {
+        self.replace(Filter::Classic(insns.into()));
     }
 
     pub(crate) fn attach(&self, program: Arc<Program>) {
+        self.replace(Filter::Extended(program));
+    }
+
+    fn replace(&self, program: Filter) {
         let previous = self.program.write().replace(program);
         drop(previous);
     }
@@ -36,7 +51,10 @@ impl SocketFilter {
         let Some(program) = program else {
             return Some(packet.len());
         };
-        let limit = program.run_on_packet(packet)? as u32 as usize;
+        let limit = match program {
+            Filter::Classic(insns) => run_filter(&insns, packet, true)?,
+            Filter::Extended(program) => program.run_on_packet(packet)? as u32,
+        } as usize;
         (limit != 0).then_some(limit.min(packet.len()))
     }
 }

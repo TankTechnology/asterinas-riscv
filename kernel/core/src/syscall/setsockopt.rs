@@ -39,16 +39,15 @@ pub(super) fn sys_setsockopt(
     const SO_ATTACH_BPF: i32 = 50;
     const SO_DETACH_FILTER: i32 = 27;
     if matches!(level, CSocketOptionLevel::SOL_SOCKET) {
-        // The legacy classic filter option does not replace a live eBPF program.
         if optname == SO_ATTACH_FILTER
-            && socket
-                .socket_filter()
-                .is_some_and(|filter| filter.is_attached())
+            && let Some(filter) = socket.socket_filter()
         {
-            return Err(errno!(
-                EOPNOTSUPP,
-                "classic filter replacement is not supported"
-            ));
+            // sock_fprog is a padded u16 length followed by a user pointer.
+            if optlen as usize != 2 * size_of::<Vaddr>() {
+                return Err(errno!(EINVAL, "invalid sock_fprog size"));
+            }
+            filter.attach_classic(crate::util::bpf::read_prog_from_user(ctx, optval)?);
+            return Ok(SyscallReturn::Return(0));
         }
         if optname == SO_ATTACH_BPF {
             let filter = socket
