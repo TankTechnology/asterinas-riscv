@@ -422,12 +422,29 @@ impl CgroupSysNode for CgroupSystem {
     fn create_cgroup(&self, name: &str, mode: InodeMode) -> Result<Arc<CgroupNode>> {
         let _cgroup_read_guard = CgroupMembership::read_lock();
         let child = CgroupNode::new(name.to_string().into(), 1, &self.controller, mode);
-        self.add_child(child.clone())?;
+        child.publish(|node| self.add_child(node))?;
         Ok(child)
     }
 }
 
+// All controllers share a single hierarchy. Count the root once, regardless
+// of how many cgroupfs mounts or namespace views expose it.
+static CGROUP_COUNT: AtomicUsize = AtomicUsize::new(1);
+
+pub(in crate::fs) fn cgroup_count() -> usize {
+    CGROUP_COUNT.load(Ordering::Relaxed)
+}
+
 impl CgroupNode {
+    fn publish(self: &Arc<Self>, add: impl FnOnce(Arc<Self>) -> Result<()>) -> Result<()> {
+        // A second mount can remove the new directory immediately after add.
+        // Keep mark_as_dead out until we have charged the successful insertion.
+        let _inner = self.inner.write();
+        add(self.clone())?;
+        CGROUP_COUNT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(self) fn new(
         name: SysStr,
         depth: usize,
@@ -506,7 +523,7 @@ impl CgroupSysNode for CgroupNode {
                 &self.controller,
                 mode,
             );
-            self.add_child(child.clone())?;
+            child.publish(|node| self.add_child(node))?;
             Ok(child)
         })
         .ok_or(Error::NotFound)?
@@ -610,13 +627,11 @@ impl CgroupNode {
 
         let children = self.fields.children_ref().read();
         if !children.is_empty() {
-            return Err(errno!(
-                EBUSY,
-                "the cgroup hierarchy still has child groups"
-            ));
+            return Err(errno!(EBUSY, "the cgroup hierarchy still has child groups"));
         }
 
         *inner = None;
+        CGROUP_COUNT.fetch_sub(1, Ordering::Relaxed);
         drop(children);
         drop(inner);
         self.events_inode.remove();

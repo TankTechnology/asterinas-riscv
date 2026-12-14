@@ -43,6 +43,7 @@ use crate::{
 };
 
 mod buddyinfo;
+mod cgroups;
 mod cmdline;
 mod cpuinfo;
 mod devices;
@@ -223,6 +224,11 @@ impl RootDirOps {
             sched_handoff::HandoffFileOps::new_inode,
         ),
         ("cmdline", InodeType::File, CmdLineFileOps::new_inode),
+        (
+            "cgroups",
+            InodeType::File,
+            cgroups::CgroupsFileOps::new_inode,
+        ),
         ("cpuinfo", InodeType::File, CpuInfoFileOps::new_inode),
         (
             "filesystems",

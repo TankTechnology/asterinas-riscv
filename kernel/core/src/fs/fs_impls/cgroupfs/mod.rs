@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 pub(crate) use cgroup_ns::CgroupNamespace;
+pub(in crate::fs) use controller::controller_names;
 pub(crate) use controller::cpu::{CpuGroup, CpuStatKind, charge_cpu_time};
 use controller::memory::MemoryAccount;
 use fs::CgroupFsType;
 use inode::CgroupInode;
-pub(in crate::fs) use systree_node::CgroupSystem;
 pub(crate) use systree_node::{CgroupMembership, CgroupNode, CgroupSysNode};
+pub(in crate::fs) use systree_node::{CgroupSystem, cgroup_count};
 
 use crate::{
     fs::{

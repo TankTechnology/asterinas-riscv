@@ -77,6 +77,11 @@ impl SubCtrlType {
     }
 }
 
+/// Controllers exposed by the unified hierarchy, in cgroup.controllers order.
+pub(in crate::fs) fn controller_names() -> impl Iterator<Item = &'static str> {
+    SubCtrlType::ALL.into_iter().map(SubCtrlType::as_str)
+}
+
 impl FromStr for SubCtrlType {
     type Err = Error;
 
