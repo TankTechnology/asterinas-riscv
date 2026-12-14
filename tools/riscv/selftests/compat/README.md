@@ -19,6 +19,15 @@ The current `syslog` probe writes 513 records to overrun the 512-record
 ring. Keep older results for the 300-write probe separate. Run `trace_pipe`
 in an isolated guest with tracing events disabled. It drains the ring.
 
+The current UNIX socket probes check that unprivileged recipients can use
+passed descriptors. The historical binaries that expected EPERM reflect a
+retired policy. The unbindable mount probe checks that namespace copies
+retain the unbindable flag and distinguish locked descendants from ordinary
+ones. Keep results for the original executables separate when comparing
+branches. The standard network regression `scm_rights_close` checks that
+an unread descriptor is released on the last receiver close, including
+pre-accept connections and concurrent sends.
+
 ## Disposable QEMU guests
 
 Use a four-hart RV64 release kernel, a fresh guest root, procfs, sysfs,

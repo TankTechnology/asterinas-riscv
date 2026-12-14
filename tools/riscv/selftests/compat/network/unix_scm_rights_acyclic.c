@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdarg.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,18 +82,13 @@ static ssize_t receive_rights(int carrier, int flags, int *fds, size_t expected,
 	return result;
 }
 
-static void expect_send(int carrier, const int *fds, size_t nr_fds,
-			bool expect_eperm)
+static void expect_send(int carrier, const int *fds, size_t nr_fds)
 {
 	const char byte = 'x';
 	errno = 0;
 	ssize_t result = send_rights(carrier, fds, nr_fds, &byte, 1, 0);
 
-	if (expect_eperm) {
-		if (result != -1 || errno != EPERM)
-			fail("sendmsg returned %zd/%s, expected EPERM", result,
-			     strerror(errno));
-	} else if (result != 1) {
+	if (result != 1) {
 		fail("sendmsg returned %zd/%s, expected one byte", result,
 		     strerror(errno));
 	}
@@ -137,7 +131,7 @@ static void test_unrelated_socket(int carrier_type, int passed_type)
 	if (socketpair(AF_UNIX, carrier_type, 0, carrier) != 0 ||
 	    socketpair(AF_UNIX, passed_type, 0, passed) != 0)
 		fail("unrelated socketpair failed: %s", strerror(errno));
-	expect_send(carrier[0], passed, 1, false);
+	expect_send(carrier[0], passed, 1);
 	if (close(passed[0]) != 0)
 		fail("closing original passed FD failed: %s", strerror(errno));
 	if (receive_rights(carrier[1], 0, &received_fd, 1, &payload) != 1 ||
@@ -167,7 +161,7 @@ static void test_pipe_and_regular_leaf(void)
 	if (regular < 0 || unlink(path) != 0)
 		fail("regular-file setup failed: %s", strerror(errno));
 	int sent[2] = { pipe_fds[0], regular };
-	expect_send(carrier[0], sent, 2, false);
+	expect_send(carrier[0], sent, 2);
 	close(pipe_fds[0]);
 	close(regular);
 	if (receive_rights(carrier[1], 0, received, 2, &payload) != 1)
@@ -197,7 +191,7 @@ static void test_pidfd_leaf(void)
 	pidfd = syscall(SYS_pidfd_open, getpid(), 0);
 	if (pidfd < 0)
 		fail("pidfd_open failed: %s", strerror(errno));
-	expect_send(carrier[0], &pidfd, 1, false);
+	expect_send(carrier[0], &pidfd, 1);
 	if (receive_rights(carrier[1], 0, &received, 1, &payload) != 1 ||
 	    payload != 'x')
 		fail("pidfd SCM payload mismatch");
@@ -208,36 +202,26 @@ static void test_pidfd_leaf(void)
 	close_fds(carrier, 2);
 }
 
-static void test_slice5_closed_classes(void)
+static void test_datagram_and_eventfd(void)
 {
 	int carrier[2];
 	int datagram[2];
-#ifndef __asterinas__
 	int received;
 	char payload;
-#endif
 	int event;
 
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, carrier) != 0 ||
 	    socketpair(AF_UNIX, SOCK_DGRAM, 0, datagram) != 0)
-		fail("closed-class socketpair failed: %s", strerror(errno));
-#ifdef __asterinas__
-	expect_send(carrier[0], datagram, 1, true);
-#else
-	expect_send(carrier[0], datagram, 1, false);
+		fail("datagram and eventfd socketpair failed: %s", strerror(errno));
+	expect_send(carrier[0], datagram, 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
-#endif
 	event = eventfd(0, 0);
 	if (event < 0)
 		fail("eventfd setup failed: %s", strerror(errno));
-#ifdef __asterinas__
-	expect_send(carrier[0], &event, 1, true);
-#else
-	expect_send(carrier[0], &event, 1, false);
+	expect_send(carrier[0], &event, 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
-#endif
 	close(event);
 	close(datagram[0]);
 	close(datagram[1]);
@@ -248,24 +232,17 @@ static void test_slice5_closed_classes(void)
 static void test_self_cycle(int carrier_type)
 {
 	int carrier[2];
-#ifndef __asterinas__
 	int received;
 	char payload;
-#endif
 
 	if (socketpair(AF_UNIX, carrier_type, 0, carrier) != 0)
 		fail("self-cycle socketpair failed: %s", strerror(errno));
-#ifdef __asterinas__
-	expect_send(carrier[0], &carrier[0], 1, true);
-	expect_send(carrier[0], &carrier[1], 1, true);
-#else
-	expect_send(carrier[0], &carrier[0], 1, false);
+	expect_send(carrier[0], &carrier[0], 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
-	expect_send(carrier[0], &carrier[1], 1, false);
+	expect_send(carrier[0], &carrier[1], 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
-#endif
 	close(carrier[0]);
 	close(carrier[1]);
 }
@@ -280,18 +257,12 @@ static void test_two_storage_cycle(int first_type, int second_type)
 	if (socketpair(AF_UNIX, first_type, 0, first) != 0 ||
 	    socketpair(AF_UNIX, second_type, 0, second) != 0)
 		fail("two-storage setup failed: %s", strerror(errno));
-	expect_send(first[0], &second[0], 1, false);
-#ifdef __asterinas__
-	expect_send(second[0], &first[0], 1, true);
-#else
-	expect_send(second[0], &first[0], 1, false);
-#endif
+	expect_send(first[0], &second[0], 1);
+	expect_send(second[0], &first[0], 1);
 	receive_rights(first[1], 0, &received, 1, &payload);
 	close(received);
-#ifndef __asterinas__
 	receive_rights(second[1], 0, &received, 1, &payload);
 	close(received);
-#endif
 	close(first[0]);
 	close(first[1]);
 	close(second[0]);
@@ -308,21 +279,15 @@ static void test_long_cycle(void)
 	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, second) != 0 ||
 	    socketpair(AF_UNIX, SOCK_STREAM, 0, third) != 0)
 		fail("long-cycle setup failed: %s", strerror(errno));
-	expect_send(first[0], &second[0], 1, false);
-	expect_send(second[0], &third[0], 1, false);
-#ifdef __asterinas__
-	expect_send(third[0], &first[0], 1, true);
-#else
-	expect_send(third[0], &first[0], 1, false);
-#endif
+	expect_send(first[0], &second[0], 1);
+	expect_send(second[0], &third[0], 1);
+	expect_send(third[0], &first[0], 1);
 	receive_rights(first[1], 0, &received, 1, &payload);
 	close(received);
 	receive_rights(second[1], 0, &received, 1, &payload);
 	close(received);
-#ifndef __asterinas__
 	receive_rights(third[1], 0, &received, 1, &payload);
 	close(received);
-#endif
 	close_fds(first, 2);
 	close_fds(second, 2);
 	close_fds(third, 2);
@@ -338,7 +303,7 @@ static void test_duplicate_peek_then_consume(void)
 	    socketpair(AF_UNIX, SOCK_STREAM, 0, passed) != 0)
 		fail("duplicate setup failed: %s", strerror(errno));
 	int duplicates[2] = { passed[0], passed[0] };
-	expect_send(carrier[0], duplicates, 2, false);
+	expect_send(carrier[0], duplicates, 2);
 	if (receive_rights(carrier[1], MSG_PEEK, received, 2, &payload) != 1)
 		fail("peek SCM length mismatch");
 	close_fds(received, 2);
@@ -364,7 +329,7 @@ static void test_efault_then_retry(void)
 		    -1 ||
 	    errno != EFAULT)
 		fail("invalid iov did not return EFAULT: %s", strerror(errno));
-	expect_send(carrier[0], passed, 1, false);
+	expect_send(carrier[0], passed, 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
 	close_fds(passed, 2);
@@ -406,7 +371,7 @@ static void test_full_buffer_then_retry(void)
 			     strerror(errno));
 		queued -= result;
 	}
-	expect_send(carrier[0], passed, 1, false);
+	expect_send(carrier[0], passed, 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
 	close_fds(passed, 2);
@@ -438,7 +403,7 @@ static void test_full_seqpacket_then_retry(void)
 		    sizeof(packet))
 			fail("draining seqpacket buffer failed: %s",
 			     strerror(errno));
-	expect_send(carrier[0], passed, 1, false);
+	expect_send(carrier[0], passed, 1);
 	receive_rights(carrier[1], 0, &received, 1, &payload);
 	close(received);
 	close_fds(passed, 2);
@@ -481,7 +446,7 @@ static void test_blocking_retry(void)
 		if (write(ready[1], "r", 1) != 1)
 			_exit(2);
 		close(ready[1]);
-		expect_send(carrier[0], passed, 1, false);
+		expect_send(carrier[0], passed, 1);
 		_exit(0);
 	}
 	close(ready[1]);
@@ -520,11 +485,11 @@ static void test_receiver_close_drains_edges(void)
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, carrier) != 0 ||
 	    socketpair(AF_UNIX, SOCK_STREAM, 0, passed) != 0)
 		fail("receiver-close setup failed: %s", strerror(errno));
-	expect_send(carrier[0], passed, 1, false);
+	expect_send(carrier[0], passed, 1);
 	close(carrier[1]);
 	// If close failed to detach carrier-storage -> passed[0], this reverse send
 	// would still close a graph cycle through carrier[0] -> carrier-storage.
-	expect_send(passed[0], carrier, 1, false);
+	expect_send(passed[0], carrier, 1);
 	receive_rights(passed[1], 0, &received, 1, &payload);
 	close(received);
 	close_fds(passed, 2);
@@ -549,13 +514,13 @@ static void test_listener_close_drains_preaccept_edges(void)
 		    0 ||
 	    socketpair(AF_UNIX, SOCK_STREAM, 0, passed) != 0)
 		fail("preaccept setup failed: %s", strerror(errno));
-	expect_send(client, passed, 1, false);
+	expect_send(client, passed, 1);
 	close(listener);
 	unlink(address.sun_path);
 	// The queued server endpoint was never accepted. Listener close must detach
 	// its queued edge before dropping the passed file, so the reverse ownership
 	// direction is now legal.
-	expect_send(passed[0], &client, 1, false);
+	expect_send(passed[0], &client, 1);
 	receive_rights(passed[1], 0, &received, 1, &payload);
 	close(received);
 	close_fds(passed, 2);
@@ -568,10 +533,8 @@ test_preaccept_listener_self_cycle_and_address_reuse(int socket_type)
 	struct sockaddr_un address = { .sun_family = AF_UNIX };
 	int listener, client, replacement;
 	socklen_t address_len;
-#ifndef __asterinas__
 	int accepted, received;
 	char payload;
-#endif
 
 	int name_len = snprintf(address.sun_path + 1,
 				sizeof(address.sun_path) - 1,
@@ -590,30 +553,20 @@ test_preaccept_listener_self_cycle_and_address_reuse(int socket_type)
 		fail("listener-self setup failed: %s", strerror(errno));
 	}
 
-	/*
-	 * Before accept, the listener owns the pending server storage through its
-	 * backlog. Queuing the listener in that storage would close a real ownership
-	 * cycle and must be rejected by Asterinas B1 even for an otherwise acyclic
-	 * stream send path. Linux accepts the cycle and is used only as the syscall
-	 * shape oracle.
-	 */
-#ifdef __asterinas__
-	expect_send(client, &listener, 1, true);
-#else
-	expect_send(client, &listener, 1, false);
+	/* Accept the pending connection and consume the queued listener
+	 * reference to break the temporary cycle. */
+	expect_send(client, &listener, 1);
 	accepted = accept(listener, NULL, NULL);
 	if (accepted < 0)
 		fail("listener-self accept failed: %s", strerror(errno));
 	receive_rights(accepted, 0, &received, 1, &payload);
 	close(received);
 	close(accepted);
-#endif
 
 	close(listener);
 	close(client);
 
-	// Listener drop must remove both the backlog table entry and its graph edge,
-	// so the exact same abstract address is immediately reusable.
+	// The same abstract address must now be reusable.
 	replacement = socket(AF_UNIX, socket_type, 0);
 	if (replacement < 0 ||
 	    bind(replacement, (struct sockaddr *)&address, address_len) != 0 ||
@@ -640,7 +593,7 @@ static void test_fork_and_dup_identity(void)
 	if (sender < 0)
 		fail("fork/dup fork failed: %s", strerror(errno));
 	if (sender == 0) {
-		expect_send(carrier[0], &duplicate, 1, false);
+		expect_send(carrier[0], &duplicate, 1);
 		_exit(0);
 	}
 	receive_rights(carrier[1], 0, &received, 1, &payload);
@@ -681,7 +634,7 @@ static void run_all_tests(void)
 	test_unrelated_socket(SOCK_SEQPACKET, SOCK_STREAM);
 	test_pipe_and_regular_leaf();
 	test_pidfd_leaf();
-	test_slice5_closed_classes();
+	test_datagram_and_eventfd();
 	test_self_cycle(SOCK_STREAM);
 	test_self_cycle(SOCK_SEQPACKET);
 	test_two_storage_cycle(SOCK_STREAM, SOCK_STREAM);
@@ -702,7 +655,10 @@ static void run_all_tests(void)
 
 int main(void)
 {
-#ifdef __asterinas__
+	if (geteuid() != 0) {
+		run_all_tests();
+		return 0;
+	}
 	pid_t child = fork();
 	if (child < 0)
 		fail("privilege-test fork failed: %s", strerror(errno));
@@ -717,9 +673,6 @@ int main(void)
 	    WEXITSTATUS(status) != 0)
 		fail("unprivileged SCM regression failed with status %#x",
 		     status);
-#else
-	run_all_tests();
-#endif
 	fprintf(stderr, "B1_SLICE5_SCM_ACYCLIC_PASS\n");
 	fflush(stderr);
 	return EXIT_SUCCESS;

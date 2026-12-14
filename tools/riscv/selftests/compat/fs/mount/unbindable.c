@@ -52,21 +52,26 @@ static void clone_and_check(bool new_user_ns)
 	if (child == 0) {
 		assert(unshare(CLONE_NEWNS | (new_user_ns ? CLONE_NEWUSER : 0))
 		       == 0);
-		assert(!mountinfo_has_unbindable(src_child));
-		assert(mount(src_child, dst, NULL, MS_BIND, NULL) == 0);
-		assert(umount(dst) == 0);
-		if (new_user_ns) {
-			errno = 0;
-			assert(mount(src, dst, NULL, MS_BIND, NULL) == -1);
-			assert(errno == EINVAL);
-			assert(mount(src, dst, NULL, MS_BIND | MS_REC, NULL) == 0);
-			assert(access("/tmp/unbindable-test/dst/child/overlay", F_OK) == 0);
-			assert(umount2(dst, MNT_DETACH) == 0);
-			assert(mount(NULL, src_child, NULL, MS_UNBINDABLE, NULL) == 0);
-			errno = 0;
-			assert(mount(src, dst, NULL, MS_BIND | MS_REC, NULL) == -1);
-			assert(errno == EPERM);
+		assert(mountinfo_has_unbindable(src_child));
+		assert(mount(src_child, dst, NULL, MS_BIND, NULL) == -1);
+		assert(errno == EINVAL);
+		for (int recursive = 0; recursive <= 1; recursive++) {
+			int flags = MS_BIND | (recursive ? MS_REC : 0);
+
+			if (new_user_ns) {
+				/* The locked child cannot be exposed or pruned. */
+				assert(mount(src, dst, NULL, flags, NULL) == -1);
+				assert(errno == (recursive ? EPERM : EINVAL));
+				continue;
+			}
+			assert(mount(src, dst, NULL, flags, NULL) == 0);
+			assert(access("/tmp/unbindable-test/dst/child/underlay", F_OK) == 0);
+			assert(access("/tmp/unbindable-test/dst/child/overlay", F_OK) == -1);
+			assert(errno == ENOENT);
+			assert(umount(dst) == 0);
 		}
+		assert(mountinfo_has_unbindable(src_child));
+		assert(access("/tmp/unbindable-test/src/child/overlay", F_OK) == 0);
 		_exit(0);
 	}
 	int status;

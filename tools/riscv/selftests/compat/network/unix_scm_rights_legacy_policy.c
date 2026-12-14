@@ -4,7 +4,6 @@
 
 #include <errno.h>
 #include <stdarg.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,7 +103,7 @@ static void verify_received_fd(enum passed_kind kind, int received_fd,
 		fail("received socket FD is not usable");
 }
 
-static void run_case(int carrier_type, enum passed_kind kind, bool expect_eperm)
+static void run_case(int carrier_type, enum passed_kind kind)
 {
 	int carrier[2];
 	int passed[2];
@@ -123,18 +122,11 @@ static void run_case(int carrier_type, enum passed_kind kind, bool expect_eperm)
 
 	errno = 0;
 	result = send_fd(carrier[0], passed[0]);
-	if (expect_eperm) {
-		if (result != -1 || errno != EPERM)
-			fail("stream FD send returned %d/%s, expected EPERM",
-			     result, strerror(errno));
-	} else {
-		if (result != 1)
-			fail("SCM_RIGHTS send returned %d/%s", result,
-			     strerror(errno));
-		int received_fd = receive_fd(carrier[1]);
-		verify_received_fd(kind, received_fd, passed[1]);
-		close(received_fd);
-	}
+	if (result != 1)
+		fail("SCM_RIGHTS send returned %d/%s", result, strerror(errno));
+	int received_fd = receive_fd(carrier[1]);
+	verify_received_fd(kind, received_fd, passed[1]);
+	close(received_fd);
 
 	close(passed[0]);
 	close(passed[1]);
@@ -142,26 +134,23 @@ static void run_case(int carrier_type, enum passed_kind kind, bool expect_eperm)
 	close(carrier[1]);
 }
 
-static void run_policy_matrix(bool expect_stream_eperm)
+static void run_policy_matrix(void)
 {
 	const int carrier_types[] = { SOCK_STREAM, SOCK_DGRAM };
 
 	for (size_t i = 0; i < sizeof(carrier_types) / sizeof(carrier_types[0]);
 	     i++) {
-		run_case(carrier_types[i], PASSED_STREAM, expect_stream_eperm);
-		run_case(carrier_types[i], PASSED_DATAGRAM, false);
-		run_case(carrier_types[i], PASSED_PIPE, false);
+		run_case(carrier_types[i], PASSED_STREAM);
+		run_case(carrier_types[i], PASSED_DATAGRAM);
+		run_case(carrier_types[i], PASSED_PIPE);
 	}
 }
 
 int main(void)
 {
-#ifdef __asterinas__
+	run_policy_matrix();
 	if (geteuid() != 0)
-		fail("Asterinas guest init must start as root");
-	// The pre-Slice-4 privileged behavior must remain unchanged for both protocols.
-	run_case(SOCK_STREAM, PASSED_STREAM, false);
-	run_case(SOCK_DGRAM, PASSED_STREAM, false);
+		return 0;
 
 	pid_t child = fork();
 	if (child < 0)
@@ -169,7 +158,7 @@ int main(void)
 	if (child == 0) {
 		if (setgid(65534) != 0 || setuid(65534) != 0)
 			fail("dropping privileges failed: %s", strerror(errno));
-		run_policy_matrix(true);
+		run_policy_matrix();
 		_exit(EXIT_SUCCESS);
 	}
 	int status;
@@ -180,11 +169,4 @@ int main(void)
 	fprintf(stderr, "B1_SLICE4_SCM_LEGACY_POLICY_PASS\n");
 	fflush(stderr);
 	return EXIT_SUCCESS;
-#else
-	// Linux does not have Asterinas's temporary capability gate. Running as the ordinary host UID
-	// is the oracle: all three passed-file classes must remain accepted and usable.
-	run_policy_matrix(false);
-	fprintf(stderr, "B1_SLICE4_SCM_LINUX_ORACLE_PASS\n");
-	return EXIT_SUCCESS;
-#endif
 }
