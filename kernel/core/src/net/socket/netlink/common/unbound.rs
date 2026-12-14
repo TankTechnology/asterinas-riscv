@@ -16,14 +16,19 @@ use crate::{
 };
 
 pub(super) struct UnboundNetlink<P: SupportedNetlinkProtocol> {
+    filter: Option<Arc<crate::net::socket::SocketFilter>>,
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     groups: GroupIdSet,
     phantom: PhantomData<BoundNetlink<P::Message>>,
 }
 
 impl<P: SupportedNetlinkProtocol> UnboundNetlink<P> {
-    pub(super) fn new(net_ns: Arc<crate::net::net_ns::NetNamespace>) -> Self {
+    pub(super) fn new(
+        net_ns: Arc<crate::net::net_ns::NetNamespace>,
+        filter: Option<Arc<crate::net::socket::SocketFilter>>,
+    ) -> Self {
         Self {
+            filter,
             net_ns,
             groups: GroupIdSet::new_empty(),
             phantom: PhantomData,
@@ -56,7 +61,7 @@ impl<P: SupportedNetlinkProtocol> datagram_common::Unbound for UnboundNetlink<P>
         _options: Self::BindOptions,
     ) -> Result<Self::Bound> {
         let (message_queue, message_receiver) =
-            MessageQueue::<P::Message>::new_pair(pollee.clone());
+            MessageQueue::<P::Message>::new_pair(pollee.clone(), self.filter.clone());
 
         let bound_handle = {
             let endpoint = {
@@ -80,7 +85,7 @@ impl<P: SupportedNetlinkProtocol> datagram_common::Unbound for UnboundNetlink<P>
         pollee: &Pollee,
     ) -> Result<Self::Bound> {
         let (message_queue, message_receiver) =
-            MessageQueue::<P::Message>::new_pair(pollee.clone());
+            MessageQueue::<P::Message>::new_pair(pollee.clone(), self.filter.clone());
 
         let bound_handle = {
             let endpoint = {

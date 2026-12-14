@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub(super) struct MessageQueue {
+    pub(super) filter: crate::net::socket::SocketFilter,
     pub(super) receiver: Receiver,
     addr: Once<UnixSocketAddr>,
     inner: Mutex<Option<Inner>>,
@@ -81,6 +82,14 @@ impl MessageQueue {
         let msg = {
             let mut bytes = vec![0; len];
             reader.read(&mut VmWriter::from(bytes.as_mut_slice()))?;
+            // Filter before transferring ancillary data or accounting queued bytes.
+            let Some(keep) = self.filter.accepted_len(&bytes) else {
+                return Ok(len);
+            };
+            if keep < len {
+                bytes.truncate(keep);
+                bytes.shrink_to_fit();
+            }
 
             let mut aux = core::mem::take(aux_data);
             if self.is_pass_cred.load(Ordering::Relaxed)
@@ -151,6 +160,7 @@ impl MessageReceiver {
         };
 
         let queue = MessageQueue {
+            filter: Default::default(),
             receiver: Receiver::new(),
             addr: Once::new(),
             inner: Mutex::new(Some(inner)),

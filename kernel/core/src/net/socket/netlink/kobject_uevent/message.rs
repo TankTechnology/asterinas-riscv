@@ -42,6 +42,16 @@ impl UeventMessage {
 }
 
 impl QueueableMessage for UeventMessage {
+    fn apply_filter(&mut self, filter: &crate::net::socket::SocketFilter) -> bool {
+        let Some(length) = filter.accepted_len(&self.raw) else {
+            return false;
+        };
+        if length < self.raw.len() {
+            self.raw = Arc::from(&self.raw[..length]);
+        }
+        true
+    }
+
     fn total_len(&self) -> usize {
         self.raw.len()
     }
@@ -72,8 +82,8 @@ mod tests {
         let owner = UserNamespace::get_init_singleton();
         let one = NetNamespace::new_child(owner.clone());
         let two = NetNamespace::new_child(owner.clone());
-        let (queue, receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
-        let (other, receiver2) = MessageQueue::<UeventMessage>::new_pair(Pollee::new());
+        let (queue, receiver) = MessageQueue::<UeventMessage>::new_pair(Pollee::new(), None);
+        let (other, receiver2) = MessageQueue::<UeventMessage>::new_pair(Pollee::new(), None);
         let groups = GroupIdSet::from_group_id(1).unwrap();
         let addr = NetlinkSocketAddr::new(100, groups);
         let _bound = NetlinkUeventProtocol::bind(&one, &addr, receiver).unwrap();

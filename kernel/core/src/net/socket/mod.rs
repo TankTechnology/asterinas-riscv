@@ -18,6 +18,8 @@ use crate::{
     util::{MultiRead, MultiWrite, ioctl::RawIoctl},
 };
 
+mod filter;
+pub(crate) use filter::SocketFilter;
 pub(crate) mod ip;
 pub(crate) mod netlink;
 pub(crate) mod options;
@@ -80,6 +82,10 @@ mod private {
 
 /// Operations defined on a socket.
 pub(crate) trait Socket: private::SocketPrivate + Send + Sync {
+    fn socket_filter(&self) -> Option<&SocketFilter> {
+        None
+    }
+
     /// The network namespace that owns the socket, including after descriptor passing.
     fn net_ns(&self) -> &crate::net::net_ns::NetNamespace;
 

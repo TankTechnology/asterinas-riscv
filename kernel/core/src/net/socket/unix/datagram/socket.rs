@@ -174,6 +174,10 @@ impl SocketPrivate for UnixDatagramSocket {
 }
 
 impl Socket for UnixDatagramSocket {
+    fn socket_filter(&self) -> Option<&crate::net::socket::SocketFilter> {
+        Some(&self.local_receiver.queue().filter)
+    }
+
     fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
         &self.net_ns
     }

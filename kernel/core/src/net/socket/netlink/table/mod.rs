@@ -38,6 +38,7 @@ impl NetlinkSocketTable {
 }
 
 pub(crate) trait SupportedNetlinkProtocol {
+    const SUPPORTS_SOCKET_FILTER: bool = false;
     type Message: 'static + Send;
 
     fn protocol_id() -> NetlinkProtocolId;
@@ -115,6 +116,7 @@ impl SupportedNetlinkProtocol for NetlinkRouteProtocol {
 pub(crate) enum NetlinkUeventProtocol {}
 
 impl SupportedNetlinkProtocol for NetlinkUeventProtocol {
+    const SUPPORTS_SOCKET_FILTER: bool = true;
     type Message = UeventMessage;
 
     fn protocol_id() -> NetlinkProtocolId {

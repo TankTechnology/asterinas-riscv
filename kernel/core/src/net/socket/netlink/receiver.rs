@@ -3,6 +3,7 @@
 use crate::{events::IoEvents, prelude::*, process::signal::Pollee};
 
 pub(crate) struct MessageReceiver<Message> {
+    filter: Option<Arc<crate::net::socket::SocketFilter>>,
     message_queue: Arc<Mutex<MessageQueue<Message>>>,
     pollee: Pollee,
 }
@@ -15,13 +16,17 @@ pub(super) struct MessageQueue<Message> {
 
 impl<Message> MessageQueue<Message> {
     /// Creates a pair of a [`MessageQueue`] and a [`MessageReceiver`].
-    pub(super) fn new_pair(pollee: Pollee) -> (Arc<Mutex<Self>>, MessageReceiver<Message>) {
+    pub(super) fn new_pair(
+        pollee: Pollee,
+        filter: Option<Arc<crate::net::socket::SocketFilter>>,
+    ) -> (Arc<Mutex<Self>>, MessageReceiver<Message>) {
         let queue = Arc::new(Mutex::new(Self {
             messages: VecDeque::new(),
             total_length: 0,
             error: None,
         }));
         let receiver = MessageReceiver {
+            filter,
             message_queue: queue.clone(),
             pollee,
         };
@@ -44,6 +49,10 @@ impl<Message> MessageQueue<Message> {
 
 /// Messages that fit into the [`MessageQueue`].
 pub(crate) trait QueueableMessage {
+    fn apply_filter(&mut self, _filter: &crate::net::socket::SocketFilter) -> bool {
+        false
+    }
+
     /// Counts and returns the length of the message.
     fn total_len(&self) -> usize;
 }
@@ -99,7 +108,12 @@ impl<Message: QueueableMessage> MessageQueue<Message> {
 }
 
 impl<Message: QueueableMessage> MessageReceiver<Message> {
-    pub(super) fn enqueue_message(&self, message: Message) {
+    pub(super) fn enqueue_message(&self, mut message: Message) {
+        if let Some(filter) = &self.filter
+            && !message.apply_filter(filter)
+        {
+            return;
+        }
         let is_ok = self.message_queue.lock().enqueue(message);
         if is_ok {
             self.pollee.notify(IoEvents::IN);

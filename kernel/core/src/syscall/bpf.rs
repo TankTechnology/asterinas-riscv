@@ -167,6 +167,14 @@ fn prog_of_fd(ctx: &Context, fd: RawFileDesc) -> Result<Arc<Program>> {
     Ok(prog_file.program().clone())
 }
 
+pub(super) fn socket_filter_from_fd(ctx: &Context, fd: RawFileDesc) -> Result<Arc<Program>> {
+    let program = prog_of_fd(ctx, fd)?;
+    if program.prog_type() != BPF_PROG_TYPE_SOCKET_FILTER {
+        return Err(errno!(EINVAL, "expected a socket filter program"));
+    }
+    Ok(program)
+}
+
 fn map_create(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
     let bytes = read_attr(ctx, attr, size, MAP_CREATE_ATTR_LEN)?;
     let map_type = u32_at(&bytes, 0);

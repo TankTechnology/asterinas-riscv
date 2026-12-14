@@ -45,6 +45,7 @@ mod bound;
 mod unbound;
 
 pub(crate) struct NetlinkSocket<P: SupportedNetlinkProtocol> {
+    filter: Option<Arc<crate::net::socket::SocketFilter>>,
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     inner: RwMutex<Inner<UnboundNetlink<P>, BoundNetlink<P::Message>>>,
     options: RwLock<OptionSet>,
@@ -78,8 +79,11 @@ where
         debug_assert!(socket_type == SockType::SOCK_RAW || socket_type == SockType::SOCK_DGRAM);
 
         let net_ns = crate::net::net_ns::current_net_ns();
-        let unbound = UnboundNetlink::new(net_ns.clone());
+        let filter = P::SUPPORTS_SOCKET_FILTER
+            .then(|| Arc::new(crate::net::socket::SocketFilter::default()));
+        let unbound = UnboundNetlink::new(net_ns.clone(), filter.clone());
         Arc::new(Self {
+            filter,
             net_ns,
             inner: RwMutex::new(Inner::Unbound(unbound)),
             options: RwLock::new(OptionSet::new()),
@@ -133,6 +137,10 @@ impl<P: SupportedNetlinkProtocol> Socket for NetlinkSocket<P>
 where
     BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
 {
+    fn socket_filter(&self) -> Option<&crate::net::socket::SocketFilter> {
+        self.filter.as_deref()
+    }
+
     fn net_ns(&self) -> &crate::net::net_ns::NetNamespace {
         &self.net_ns
     }
