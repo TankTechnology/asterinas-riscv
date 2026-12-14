@@ -6,6 +6,7 @@ mod dri;
 mod evdev;
 mod fb;
 pub(crate) mod kmsg;
+pub(crate) mod loopback;
 mod mem;
 pub(crate) mod misc;
 mod model;
@@ -76,6 +77,7 @@ pub(crate) fn init_in_first_kthread() {
     crate::trace::init();
     ramdisk::init_in_first_kthread();
     registry::init_in_first_kthread();
+    loopback::init();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();
     misc::init_in_first_kthread();

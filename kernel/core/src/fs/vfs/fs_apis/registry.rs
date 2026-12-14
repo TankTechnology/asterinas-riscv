@@ -208,6 +208,7 @@ impl<'a> FsCreationCtx<'a> {
         let block_device = id
             .and_then(aster_block::lookup)
             .ok_or_else(|| errno!(ENODEV, "the device is not found"))?;
+        let block_device = crate::device::loopback::pin_mount(block_device)?;
         self.block_device = BlockDeviceResolution::Resolved(block_device);
 
         Ok(())

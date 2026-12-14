@@ -443,6 +443,65 @@ impl Pollable for InodeHandle {
     }
 }
 
+impl InodeHandle {
+    /// Use the loop device's I/O mode independently of F_SETFL on the caller's fd.
+    pub(crate) fn read_backing_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        direct: bool,
+    ) -> Result<usize> {
+        let ops = self.file_ops_for_positional_io()?;
+        if !self.access_mode().is_readable() || self.status_flags().contains(StatusFlags::O_PATH) {
+            return Err(Error::new(Errno::EBADF));
+        }
+        let mut flags = self.status_flags();
+        flags.set(StatusFlags::O_DIRECT, direct);
+        self.read_at_impl(ops, offset, writer, flags)
+    }
+
+    /// Block addresses must not be redirected by a later F_SETFL on the backing fd.
+    pub(crate) fn write_backing_at(
+        &self,
+        offset: usize,
+        reader: &mut VmReader,
+        direct: bool,
+    ) -> Result<usize> {
+        self.write_positional(offset, reader, Some(direct))
+    }
+
+    fn write_positional(
+        &self,
+        mut offset: usize,
+        reader: &mut VmReader,
+        backing_direct: Option<bool>,
+    ) -> Result<usize> {
+        let file_ops = self.file_ops_for_positional_io()?;
+        if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
+            return Err(errno!(EBADF, "the file is not opened writable"));
+        }
+        if reader.remain() > 0 {
+            clear_file_priv(self.path().dentry())?;
+        }
+
+        let mut status_flags = self.status_flags();
+        if let Some(direct) = backing_direct {
+            status_flags.remove(StatusFlags::O_APPEND);
+            status_flags.set(StatusFlags::O_DIRECT, direct);
+        }
+
+        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
+        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
+            // If the file has the `O_APPEND` flag, the offset is ignored.
+            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
+            // is writing to the file concurrently.
+            offset = self.path().size();
+        }
+
+        file_ops.write_at(offset, reader, status_flags)
+    }
+}
+
 impl FileLike for InodeHandle {
     fn read(&self, writer: &mut VmWriter) -> Result<usize> {
         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_readable() {
@@ -516,26 +575,8 @@ impl FileLike for InodeHandle {
         self.read_at_impl(file_ops, offset, writer, status_flags)
     }
 
-    fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {
-        let file_ops = self.file_ops_for_positional_io()?;
-        if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
-            return Err(errno!(EBADF, "the file is not opened writable"));
-        }
-        if reader.remain() > 0 {
-            clear_file_priv(self.path().dentry())?;
-        }
-
-        let status_flags = self.status_flags();
-
-        // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
-        if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
-            // If the file has the `O_APPEND` flag, the offset is ignored.
-            // FIXME: `O_APPEND` should ensure that new content is appended even if another process
-            // is writing to the file concurrently.
-            offset = self.path().size();
-        }
-
-        file_ops.write_at(offset, reader, status_flags)
+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+        self.write_positional(offset, reader, None)
     }
 
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {

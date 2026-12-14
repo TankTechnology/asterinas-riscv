@@ -78,8 +78,12 @@ const BLOCK_SYS_ATTRS: &[Attr<ClassDevice<BlockSysClass>>] = &[
         writeln!(w, "{}", dev.payload().metadata().nr_sectors)?;
         Ok(())
     }),
-    Attr::ro("ro", |_, w| {
-        writeln!(w, "0")?;
+    Attr::ro("ro", |dev, w| {
+        let ro = dev
+            .payload()
+            .downcast_ref::<crate::device::loopback::LoopDevice>()
+            .is_some_and(|disk| disk.read_only());
+        writeln!(w, "{}", u8::from(ro))?;
         Ok(())
     }),
 ];
@@ -138,6 +142,10 @@ pub(super) fn init_in_first_process() -> Result<()> {
             .build();
         aster_device::add_device(&sys_dev)
             .map_err(|_| errno!(EIO, "failed to register block disk in sysfs"))?;
+        if let Some(disk) = device.downcast_ref::<crate::device::loopback::LoopDevice>() {
+            aster_device::register_legacy_device_child(&sys_dev, disk.attributes())
+                .map_err(|_| errno!(EIO, "failed to publish loop attributes"))?;
+        }
         disks.push((device.clone(), sys_dev));
     }
 
@@ -176,7 +184,7 @@ mod ioctl_defs {
 
     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/linux/fs.h>
 
-    pub(super) type BlkRoGet = ioc!(BLKROGET, 0x12, 94, OutData<i32>);
+    pub(super) type BlkRoGet = ioc!(BLKROGET, 0x12, 94, NoData);
     pub(super) type BlkGetSize = ioc!(BLKGETSIZE, 0x12, 96, NoData);
     pub(super) type BlkFlsBuf = ioc!(BLKFLSBUF, 0x12, 97, NoData);
     pub(super) type BlkGetSectorSize = ioc!(BLKSSZGET, 0x12, 104, NoData);
@@ -217,6 +225,9 @@ impl Device for BlockFile {
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
+        if let Some(disk) = self.0.downcast_ref::<crate::device::loopback::LoopDevice>() {
+            return Ok(Box::new(disk.open()));
+        }
         Ok(Box::new(OpenBlockFile(self.0.clone())))
     }
 }

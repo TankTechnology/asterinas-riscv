@@ -71,6 +71,21 @@ pub fn register_legacy_virtual_node(class: &str, node: Arc<dyn SysObj>) -> Resul
     Ok(())
 }
 
+/// Registers a permanent attribute group on a built-in device.
+///
+/// Like other legacy subtrees this is only for devices that cannot be removed.
+pub fn register_legacy_device_child<D: AnyDevice>(
+    device: &Arc<D>,
+    node: Arc<dyn SysObj>,
+) -> Result<()> {
+    let dev = device.to_arc();
+    let state = dev.base().state().lock();
+    if !matches!(*state, State::Added(_)) {
+        return Err(Error::NotAdded);
+    }
+    dev.base().attach_child(node)
+}
+
 /// Attaches a permanent legacy sysfs subtree directly under `/devices`.
 pub fn register_legacy_devices_node(node: Arc<dyn SysObj>) -> Result<()> {
     registry::get().devices_root().attach_child(node)?;
