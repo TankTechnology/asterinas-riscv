@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sched.h>
 #include <stdio.h>
@@ -49,8 +50,34 @@ static void private_loopback(void)
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     CHECK(fd >= 0);
     CHECK(ioctl(fd, SIOCGIFFLAGS, &req) == 0);
-    req.ifr_flags |= IFF_UP;
-    CHECK(ioctl(fd, SIOCSIFFLAGS, &req) == 0);
+    CHECK(!(req.ifr_flags & IFF_UP));
+    CHECK(ioctl(fd, SIOCGIFINDEX, &req) == 0);
+    CHECK(req.ifr_ifindex == 1);
+    int rtnl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    CHECK(rtnl >= 0);
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    CHECK(bind(rtnl, (struct sockaddr *)&kernel, sizeof(kernel)) == 0);
+    struct {
+        struct nlmsghdr header;
+        struct ifinfomsg link;
+    } change = {.header = {.nlmsg_len = sizeof(change),
+                           .nlmsg_type = RTM_NEWLINK,
+                           .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
+                           .nlmsg_seq = 1},
+                .link = {.ifi_index = req.ifr_ifindex,
+                         .ifi_flags = IFF_UP,
+                         .ifi_change = IFF_UP}};
+    CHECK(sendto(rtnl, &change, sizeof(change), 0, (struct sockaddr *)&kernel,
+                 sizeof(kernel)) == sizeof(change));
+    struct {
+        struct nlmsghdr header;
+        struct nlmsgerr error;
+    } reply;
+    CHECK(recv(rtnl, &reply, sizeof(reply), 0) == sizeof(reply));
+    CHECK(reply.header.nlmsg_type == NLMSG_ERROR &&
+          reply.header.nlmsg_seq == change.header.nlmsg_seq && reply.error.error == 0);
+    CHECK(close(rtnl) == 0);
+    CHECK(ioctl(fd, SIOCGIFFLAGS, &req) == 0 && (req.ifr_flags & IFF_UP));
     CHECK(close(fd) == 0);
 }
 
