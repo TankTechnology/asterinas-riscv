@@ -67,3 +67,13 @@ offline checks and payload comparisons. It exits nonzero on any failure.
 The file-only cut checks a stronger condition than file fsync guarantees.
 Report it separately from the rename followed by directory fsync.
 The exFAT verification boot reuses the clean boot's image.
+
+Use the separate `tcp-retry` target to build `tcp_bound_retry`.
+With no arguments it checks eight loopback connections, active closes and
+listener port reuse. The `netns` argument repeats this in eight private
+network namespaces with their own loopback interfaces. Run as guest root.
+The `retry` argument is for a disposable, instrumented QEMU kernel only.
+Fail TCP buffer reservations 1, 5 and 8 in an otherwise idle guest, counting
+both receive and transmit buffers. This checks ENOBUFS and reuse of the same
+descriptor after failed listen and connect, then the recovery of the
+listener after an incoming connection runs out of buffers.

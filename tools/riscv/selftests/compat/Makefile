@@ -13,15 +13,16 @@ GUEST := ../../ltp/guest
 DIAGNOSTICS := $(wildcard $(GUEST)/*_compat.c)
 PERF := $(wildcard ../../perf/probes/*.c) ../../perf/syscall_microbench.c
 ALL := $(wildcard */*.c */*/*.c) $(MAIN) $(DIAGNOSTICS) $(PERF) $(GUEST)/pressure_io.c
-BASE := $(filter-out $(FAULT) $(PERF) $(GUEST)/pressure_io.c,$(ALL))
+BASE := $(filter-out network/tcp_bound_retry.c $(FAULT) $(PERF) $(GUEST)/pressure_io.c,$(ALL))
 bins = $(addprefix $(OUT)/,$(basename $(notdir $(1))))
 ifneq ($(words $(ALL)),$(words $(sort $(notdir $(ALL)))))
 $(error Duplicate compatibility probe basename)
 endif
 
-.PHONY: all faults perf pressure
+.PHONY: all faults perf pressure tcp-retry
 all: $(call bins,$(BASE))
 faults: $(call bins,$(FAULT))
+tcp-retry: $(OUT)/tcp_bound_retry
 perf: $(call bins,$(PERF))
 pressure: $(call bins,$(GUEST)/pressure_io.c)
 $(OUT):
