@@ -37,7 +37,7 @@ import sys
 import termios
 import time
 from dataclasses import asdict, dataclass
-from typing import TextIO
+from typing import BinaryIO, Callable, TextIO
 
 from tools.riscv.megrez.image.megrez_debian_shell_physical import (
     run_debian_shell_phase as run_debian_shell_phase,
@@ -326,6 +326,65 @@ def observe_milestones(
     tail_length = max(len(marker) for marker in markers.values()) - 1
     tail = window[cursor:][-tail_length:]
     return found, next_index, tail
+
+
+def watch_desktop_probe(
+    read: Callable[[float], bytes],
+    poll: Callable[[], int | None],
+    log: BinaryIO,
+    *,
+    timeout: float,
+    minimum: float = 90,
+    failure_tail: float = 90,
+    initial: bytes = b"",
+) -> None:
+    """Drain the already locked UART during a bounded SSH desktop probe.
+
+    Keep the line open even if SSH fails before a watchdog reset. The caller
+    owns the probe, its deadline and cleanup. Pass only bytes after the ready
+    marker as initial data. The observer never sends input to the firmware.
+    """
+    if not all(math.isfinite(t) and t > 0 for t in (timeout, minimum, failure_tail)):
+        raise ValueError("invalid desktop observation interval")
+    if timeout < minimum:
+        raise ValueError("desktop probe timeout shorter than observation interval")
+    fatal = (
+        b"Uncaught panic", b"Kernel panic", b"Fatal exception",
+        b"failed to sync filesystem", b"orphan reclaim failed", b"I/O error",
+        b"OpenSBI v", b"U-Boot ", b"MEGREZ_DISPATCH_STABLE_START",
+        b"ASTERINAS_DESKTOP_BOOT_READY",
+    )
+    overlap = max(map(len, fatal)) - 1
+    start = time.monotonic()
+    deadline = start + timeout
+    failure = None
+    tail = b""
+    chunk = initial
+    while True:
+        if chunk:
+            log.write(chunk)
+            log.flush()
+            window = tail + chunk
+            marker = next((m for m in fatal if m in window), None)
+            tail = window[-overlap:]
+        else:
+            marker = None
+        now = time.monotonic()
+        if failure is None:
+            status = poll()
+            if marker is not None:
+                failure = f"serial marker {marker!r}"
+            elif status is not None and status != 0:
+                failure = f"desktop probe exited {status}"
+            elif status == 0 and now >= start + minimum:
+                return
+            elif now >= deadline:
+                failure = "desktop probe timeout"
+            if failure is not None:
+                deadline = now + failure_tail
+        elif now >= deadline:
+            raise RuntimeError(failure)
+        chunk = read(min(.25, max(0.0, deadline - now)))
 
 
 def validate_recovery_epoch(text: str) -> None:

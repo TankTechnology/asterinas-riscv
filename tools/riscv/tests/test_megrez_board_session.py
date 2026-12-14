@@ -2065,5 +2065,49 @@ class MegrezPartitionInventoryTests(unittest.TestCase):
                 board.read_partition_geometry(self.Session(outputs))
 
 
+class DesktopWatchTests(unittest.TestCase):
+    def observe(self, statuses, chunks, initial=b""):
+        self.log = io.BytesIO()
+        now = 0.0
+        stream = iter(chunks)
+        codes = iter(statuses)
+
+        def read(wait):
+            nonlocal now
+            now += wait
+            return next(stream, b"")
+
+        with mock.patch.object(board.time, "monotonic", side_effect=lambda: now):
+            board.watch_desktop_probe(
+                read, lambda: next(codes, None), self.log, timeout=1,
+                minimum=.5, failure_tail=.5, initial=initial,
+            )
+        return now
+
+    def test_early_success_still_drains_serial(self):
+        self.assertEqual(self.observe([0] * 3, [b"one", b"two"]), .5)
+        self.assertEqual(self.log.getvalue(), b"onetwo")
+
+    def test_split_reset_overrides_ssh_success(self):
+        with self.assertRaisesRegex(RuntimeError, "serial marker"):
+            self.observe([0] * 4, [b"STABLE_START", b"next boot"], b"MEGREZ_DISPATCH_")
+        self.assertTrue(self.log.getvalue().endswith(b"next boot"))
+
+    def test_disconnect_captures_late_firmware_output(self):
+        with self.assertRaisesRegex(RuntimeError, "exited 255"):
+            self.observe([255], [b"", b"U-Boot 2024"])
+        self.assertIn(b"U-Boot", self.log.getvalue())
+
+    def test_timeout_drains_failure_tail(self):
+        with self.assertRaisesRegex(RuntimeError, "timeout"):
+            self.observe([], [b""] * 4 + [b"panic details"])
+        self.assertIn(b"panic details", self.log.getvalue())
+
+    def test_invalid_intervals(self):
+        for timeout in (0, -1, float("nan"), float("inf"), 10):
+            with self.assertRaises(ValueError):
+                board.watch_desktop_probe(None, None, io.BytesIO(), timeout=timeout)
+
+
 if __name__ == "__main__":
     unittest.main()
