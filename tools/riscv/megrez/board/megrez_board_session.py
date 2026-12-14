@@ -1071,6 +1071,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             ["--root-init=systemd", "--debug-console=root"],
             ["--root-init=systemd", "--debug-console=root", "--volatile-home"],
             ["--root-init=systemd", "--debug-console=isolated-root"],
+            # The desktop needs the namespace's visible root for unprivileged
+            # user namespaces. Older stage1 binaries reject this opt-in flag.
+            ["--root-init=systemd", "--move-debian-root", "--debug-console=isolated-root"],
             [
                 "--root-init=systemd",
                 "--debug-console=isolated-root",

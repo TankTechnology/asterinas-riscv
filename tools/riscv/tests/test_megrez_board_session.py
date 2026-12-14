@@ -244,6 +244,26 @@ class ArgumentContractTests(unittest.TestCase):
             with self.subTest(rejected=rejected):
                 _parse_fails(_required_args() + crc_args + ["--bootargs", rejected])
 
+    def test_moved_root_requires_exact_isolated_contract(self):
+        args = _required_args() + [
+            "--expected-crc32",
+            "booti=0123abcd,dtb=89abcdef,initrd=00000001",
+            "--final-profile",
+            "debug-root-console",
+            "--bootargs",
+        ]
+        prefix = "console=tty0 loglevel=off init=/init -- --root-init=systemd "
+        moved = prefix + "--move-debian-root --debug-console=isolated-root"
+        self.assertEqual(board.parse_args(args + [moved]).bootargs, moved)
+        for rejected in (
+            moved + " --move-debian-root",
+            moved.replace("isolated-root", "root"),
+            moved.replace("--root-init=systemd", "--root-init=interactive"),
+            moved + " --root-device=/dev/vda",
+        ):
+            with self.subTest(rejected=rejected):
+                _parse_fails(args + [rejected])
+
     def test_debug_root_console_admits_isolated_persistent_desktop_contract(self):
         args = board.parse_args(
             _required_args()
