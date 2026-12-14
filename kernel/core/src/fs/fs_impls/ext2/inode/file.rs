@@ -492,6 +492,9 @@ fn is_block_aligned(offset: usize) -> bool {
 }
 
 #[cfg(ktest)]
+mod direct_io_test;
+
+#[cfg(ktest)]
 mod test {
     use ostd::prelude::ktest;
 

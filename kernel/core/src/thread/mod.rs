@@ -123,7 +123,7 @@ impl Thread {
     }
 
     /// Returns the task associated with this thread.
-    #[expect(dead_code)]
+    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(crate) fn task(&self) -> Arc<Task> {
         self.task.upgrade().unwrap()
     }
