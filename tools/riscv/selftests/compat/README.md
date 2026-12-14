@@ -2,11 +2,22 @@
 
 Build in the project development container with
 `make -C tools/riscv/selftests/compat -j4`.
-The default target builds 78 regression programs and fourteen standalone probes in
+The default target cross-compiles the regression programs and standalone probes in
 `target/rv64-compat`. No target runs a program or installs it in the default
 initramfs. The four manifests in `../../ltp/manifests` for fs, mm, sched and
 observability-base are optional LTP selections. These standalone programs
 do not count towards LTP results.
+
+Run `group_counts` in a disposable guest with procfs and a writable cgroup2
+root at `/sys/fs/cgroup`. It verifies short reads and checks the hierarchy
+size across nested directory creation, failed removal and cleanup. Pass
+`linux` on Linux, where the procfs list may omit v2-only controllers.
+
+Run `inotify_accounts` and `inotify_limits_compat` as root only in an isolated
+test guest with private kernel state and writable `/tmp`. They temporarily
+change system-wide inotify limits. Keep them separate from desktop sessions.
+Check UID accounting, inheritance, concurrent allocation, overflow delivery,
+watch reuse and restoration of the original limits.
 
 Run `device_stats` to compare per-CPU IRQ activity with `/proc/stat`.
 Pass `linux` for the Linux control. In the disposable Asterinas RAM guest
