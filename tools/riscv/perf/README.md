@@ -377,3 +377,29 @@ submissions. Divide changes in `full_total_ns` and `dirty_total_ns` by changes
 in `full_timed` and `dirty_timed`, respectively. A zero denominator means there
 is no timing sample. A missing denominator on an older kernel also leaves
 steady-state timing unverified.
+
+### Checking desktop recovery
+
+The online desktop session relaunches PCManFM at most once after a crash.
+An exit or a replacement during ordinary measurement invalidates the run.
+For a host-side, read-only SSH probe, call
+`megrez_board_session.run_desktop_probe` **before leaving the boot controller's
+UART context**, passing the same reader, a dedicated host command, a binary
+log, and `initial=bytes(buffer[ready.end():])` from the read that matched
+the ready line. Use an independent SSH connection with bounded remote
+commands. Verify the boot ID and original desktop PIDs again at the end of
+the observation window. The runner stops its local probe group on a serial
+failure and keeps collecting evidence for 90 seconds. Do not send recovery
+commands during this interval.
+
+For deliberate fault injection use **only a disposable QEMU desktop** with
+an isolated writable layer, root on `/dev/vda`, the test marker
+`megrez.repaired_qemu=1`, and the updated online session in the boot overlay.
+Check the overlay copy, since it can override the rootfs copy.
+Install [the guest fixture](../tests/fixtures/desktop_recovery.sh) in
+`/run` and run it with `timeout -k 3 105 runuser -u asterinas -- bash /run/desktop_recovery.sh`
+after Firefox is ready. Expect one SIGSEGV for the recorded PID, a matching
+exit status of 139, one new PCManFM PID, three directory round trips,
+unchanged peers and exit status zero. Require clean timed shutdown and a
+read-only filesystem check of the detached write layer.
+Keep this run separate from performance results.

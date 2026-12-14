@@ -31,6 +31,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -337,11 +338,14 @@ def watch_desktop_probe(
     minimum: float = 90,
     failure_tail: float = 90,
     initial: bytes = b"",
+    cancel: Callable[[], None] | None = None,
 ) -> None:
     """Drain the already locked UART during a bounded SSH desktop probe.
 
     Keep the line open even if SSH fails before a watchdog reset. The caller
-    owns the probe, its deadline and cleanup. Pass only bytes after the ready
+    owns the probe, its deadline and cleanup. The optional cancel callback
+    must be nonblocking. It runs once before the failure tail is collected.
+    Pass only bytes after the ready
     marker as initial data. The observer never sends input to the firmware.
     """
     if not all(math.isfinite(t) and t > 0 for t in (timeout, minimum, failure_tail)):
@@ -354,7 +358,12 @@ def watch_desktop_probe(
         b"terminating on signal SIGSEGV", b"terminating on signal SIGBUS",
         b"terminating on signal SIGABRT", b"terminating on signal SIGILL",
         b"OpenSBI v", b"U-Boot ", b"MEGREZ_DISPATCH_STABLE_START",
-        b"ASTERINAS_DESKTOP_BOOT_READY",
+        b"ASTERINAS_SOFTWARE_REBOOT_SYNC_START", b"ASTERINAS_PANIC_REBOOT_ARMED",
+        b"terminating on signal SIGFPE",
+        b"ASTERINAS_DESKTOP_BOOT_READY", b"ASTERINAS_USERSPACE_REBOOT_QUIESCE",
+        b"BROWSER_WEB_DESKTOP_STAGE=desktop-exit",
+        b"BROWSER_WEB_DESKTOP_STAGE=desktop-restart",
+        b"BROWSER_WEB_DESKTOP_STAGE=desktop-wait-failed",
     )
     overlap = max(map(len, fatal)) - 1
     start = time.monotonic()
@@ -373,7 +382,7 @@ def watch_desktop_probe(
             marker = None
         now = time.monotonic()
         if failure is None:
-            status = poll()
+            status = None if marker is not None else poll()
             if marker is not None:
                 failure = f"serial marker {marker!r}"
             elif status is not None and status != 0:
@@ -384,9 +393,56 @@ def watch_desktop_probe(
                 failure = "desktop probe timeout"
             if failure is not None:
                 deadline = now + failure_tail
+                if cancel is not None:
+                    cancel()
         elif now >= deadline:
             raise RuntimeError(failure)
         chunk = read(min(.25, max(0.0, deadline - now)))
+
+
+def run_desktop_probe(
+    read: Callable[[float], bytes],
+    argv: list[str],
+    log: BinaryIO,
+    *,
+    initial: bytes,
+    timeout: float,
+    minimum: float = 90,
+    failure_tail: float = 90,
+) -> None:
+    """Run a read-only host probe without releasing the boot controller's UART.
+
+    Pass the portion of the last read after the ready line. Start lazily so a
+    reset in that same read vetoes the probe. Use a private process group for
+    the runner and its SSH children. Remote commands must have their own
+    deadlines and must not depend on SSH disconnect for cleanup.
+    """
+    process = None
+
+    def poll():
+        nonlocal process
+        if process is None:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+        return process.poll()
+
+    def cancel():
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    try:
+        watch_desktop_probe(
+            read, poll, log, initial=initial, timeout=timeout, minimum=minimum,
+            failure_tail=failure_tail, cancel=cancel,
+        )
+    finally:
+        cancel()
+        if process is not None:
+            process.wait(timeout=5)
 
 
 def validate_recovery_epoch(text: str) -> None:

@@ -2088,6 +2088,38 @@ class DesktopWatchTests(unittest.TestCase):
         self.assertEqual(self.observe([0] * 3, [b"one", b"two"]), .5)
         self.assertEqual(self.log.getvalue(), b"onetwo")
 
+    def test_initial_reset_never_starts_host_probe(self):
+        with mock.patch.object(board.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "U-Boot"):
+                board.run_desktop_probe(
+                    time.sleep, ["unused"], io.BytesIO(), initial=b"U-Boot 2024",
+                    timeout=1, minimum=.1, failure_tail=.001,
+                )
+            spawn.assert_not_called()
+
+    def test_crash_cancels_running_probe_before_collecting_tail(self):
+        log = io.BytesIO()
+        child = mock.Mock(pid=700)
+        child.poll.side_effect = [None, None, -9]
+        chunks = iter([b"BROWSER_WEB_DESKTOP_STAGE=desktop-restart", b"recovery"])
+
+        def read(wait):
+            if log.tell():
+                stop.assert_called_once_with(700, board.signal.SIGKILL)
+            time.sleep(min(wait, .001))
+            return next(chunks, b"")
+
+        with mock.patch.object(board.subprocess, "Popen", return_value=child) as spawn, \
+                mock.patch.object(board.os, "killpg") as stop:
+            with self.assertRaisesRegex(RuntimeError, "desktop-restart"):
+                board.run_desktop_probe(
+                    read, ["probe"], log, initial=b"", timeout=1,
+                    minimum=.1, failure_tail=.01,
+                )
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            child.wait.assert_called_once()
+        self.assertTrue(log.getvalue().endswith(b"recovery"))
+
     def test_split_reset_overrides_ssh_success(self):
         with self.assertRaisesRegex(RuntimeError, "serial marker"):
             self.observe([0] * 4, [b"STABLE_START", b"next boot"], b"MEGREZ_DISPATCH_")
