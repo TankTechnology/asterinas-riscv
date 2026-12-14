@@ -2,7 +2,10 @@
 
 //! Form file paths within and across FSes with dentries and mount points.
 
-use core::{sync::atomic::Ordering, time::Duration};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 pub(crate) use dentry::Dentry;
 use inherit_methods_macro::inherit_methods;
@@ -48,6 +51,33 @@ mod mount_propagation;
 mod mount_stat;
 pub(crate) use mount_stat::MountStat;
 mod resolver;
+
+static PROTECTED_HARDLINKS: AtomicBool = AtomicBool::new(true);
+static PROTECTED_SYMLINKS: AtomicBool = AtomicBool::new(false);
+
+/// System-wide policy for link creation and traversal.
+#[derive(Clone, Copy)]
+pub(crate) enum LinkProtection {
+    Hard,
+    Symbolic,
+}
+
+impl LinkProtection {
+    fn setting(self) -> &'static AtomicBool {
+        match self {
+            Self::Hard => &PROTECTED_HARDLINKS,
+            Self::Symbolic => &PROTECTED_SYMLINKS,
+        }
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        self.setting().load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(self, enabled: bool) {
+        self.setting().store(enabled, Ordering::Relaxed);
+    }
+}
 
 /// A `Path` is used to represent an exact location in the VFS tree.
 ///
@@ -572,6 +602,9 @@ impl Path {
 
     /// Checks whether an inode may be used as the source of a hard link.
     fn check_hardlink_source(&self) -> Result<()> {
+        if !LinkProtection::Hard.enabled() {
+            return Ok(());
+        }
         let current_thread = current_thread!();
         let Some(posix_thread) = current_thread.as_posix_thread() else {
             return Ok(());

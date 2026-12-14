@@ -50,6 +50,7 @@ mod mountstats;
 mod net;
 mod ns;
 mod oom_score_adj;
+mod pagemap;
 mod schedstat;
 mod setgroups;
 mod smaps;
@@ -147,6 +148,11 @@ impl TidDirOps {
         ),
         ("schedstat", InodeType::File, SchedstatFileOps::new_inode),
         ("root", InodeType::SymLink, FsPathSymOps::new_root_inode),
+        (
+            "pagemap",
+            InodeType::File,
+            pagemap::PagemapFileOps::new_inode,
+        ),
         ("smaps", InodeType::File, SmapsFileOps::new_inode),
         ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),

@@ -4,11 +4,11 @@ use alloc::str;
 
 use ostd::task::Task;
 
-use super::{Mount, MountTopology, Path, PerMountFlags};
+use super::{LinkProtection, Mount, MountTopology, Path, PerMountFlags};
 use crate::{
     fs::{
         file::{
-            InodeType, Permission,
+            InodeMode, InodeType, Permission,
             file_table::{FileDesc, RawFileDesc, get_file_fast},
         },
         utils::{PATH_MAX, SYMLINKS_MAX},
@@ -839,6 +839,7 @@ impl PathResolver {
                 if follows >= SYMLINKS_MAX {
                     return Err(errno!(ELOOP, "there are too many symlinks"));
                 }
+                check_protected_symlink(&current_path, &next_path)?;
                 let read_link_res = next_path.inode().read_link()?;
                 match read_link_res {
                     SymbolicLink::Plain(mut tmp_link_path) => {
@@ -886,6 +887,28 @@ impl PathResolver {
 
         Ok(LookupResult::Resolved(current_path))
     }
+}
+
+fn check_protected_symlink(parent: &Path, symlink: &Path) -> Result<()> {
+    if !LinkProtection::Symbolic.enabled() {
+        return Ok(());
+    }
+    let parent = parent.metadata()?;
+    if !parent
+        .mode
+        .contains(InodeMode::S_ISVTX | InodeMode::S_IWOTH)
+    {
+        return Ok(());
+    }
+    let current_thread = current_thread!();
+    let Some(thread) = current_thread.as_posix_thread() else {
+        return Ok(());
+    };
+    let owner = symlink.metadata()?.uid;
+    if owner == parent.uid || owner == thread.credentials().fsuid() {
+        return Ok(());
+    }
+    Err(errno!(EACCES, "following this symlink is forbidden"))
 }
 
 // A result type for lookup operations.

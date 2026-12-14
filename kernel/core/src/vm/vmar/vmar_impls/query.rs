@@ -86,7 +86,8 @@ impl VmarQueryGuard<'_> {
         Ok(output_idx)
     }
 
-    fn vmar_is_page_present(&self, page_addr: Vaddr) -> Result<bool> {
+    /// Checks the actual page table, independently of the backing file cache.
+    pub(crate) fn vmar_is_page_present(&self, page_addr: Vaddr) -> Result<bool> {
         let preempt_guard = disable_preempt();
         let mut cursor = self
             .vm_space

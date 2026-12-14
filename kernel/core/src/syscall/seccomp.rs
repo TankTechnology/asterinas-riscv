@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use ostd::mm::VmIo;
+
 use super::SyscallReturn;
 use crate::{
     prelude::*,
@@ -19,6 +21,7 @@ const SECCOMP_MODE_FILTER: u32 = 2;
 // --- `seccomp(2)` operations (`linux/seccomp.h`) ---
 pub(super) const SECCOMP_SET_MODE_STRICT: u32 = 0;
 pub(super) const SECCOMP_SET_MODE_FILTER: u32 = 1;
+const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 
 /// Synchronize a newly installed filter to all threads in the process.
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1 << 0;
@@ -313,6 +316,21 @@ pub(super) fn sys_seccomp(
             }
             drop(tasks);
             Ok(SyscallReturn::Return(0))
+        }
+        SECCOMP_GET_ACTION_AVAIL => {
+            if flags != 0 {
+                return Err(errno!(EINVAL, "action queries take no flags"));
+            }
+            // Match the entire action. In particular, LOG currently only falls
+            // through to ALLOW and must not be advertised as implemented.
+            match ctx.user_space().read_val::<u32>(args)? {
+                SECCOMP_RET_KILL_THREAD
+                | SECCOMP_RET_KILL_PROCESS
+                | SECCOMP_RET_TRAP
+                | SECCOMP_RET_ERRNO
+                | SECCOMP_RET_ALLOW => Ok(SyscallReturn::Return(0)),
+                _ => Err(errno!(EOPNOTSUPP, "unsupported seccomp action")),
+            }
         }
         _ => return Err(errno!(EINVAL, "unknown seccomp operation")),
     }

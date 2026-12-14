@@ -20,6 +20,7 @@ mod inotify;
 mod mqueue;
 mod nr_open;
 mod pipe_max_size;
+mod protected_links;
 
 /// Represents the inode at `/proc/sys/fs`.
 pub(super) struct FsDirOps;
@@ -40,6 +41,16 @@ impl FsDirOps {
             "pipe-max-size",
             InodeType::File,
             pipe_max_size::PipeMaxSizeFileOps::new_inode,
+        ),
+        (
+            "protected_hardlinks",
+            InodeType::File,
+            protected_links::ProtectedLinksFileOps::hardlinks_inode,
+        ),
+        (
+            "protected_symlinks",
+            InodeType::File,
+            protected_links::ProtectedLinksFileOps::symlinks_inode,
         ),
     ];
 }
