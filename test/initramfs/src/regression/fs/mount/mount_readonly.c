@@ -64,9 +64,9 @@ END_TEST()
 
 // Existing files on a read-only mount must not be writable,
 // even when their inode permissions allow writes.
-FN_TEST(readonly_rejects_writable_opens_and_truncate)
+static void check_readonly_file(const char *file)
 {
-	pid_t pid = TEST_SUCC(fork());
+	pid_t pid = CHECK(fork());
 	if (pid == 0) {
 		CHECK(setgid(1000));
 		CHECK(setuid(1000));
@@ -81,16 +81,15 @@ FN_TEST(readonly_rejects_writable_opens_and_truncate)
 			O_RDONLY | O_TRUNC,
 		};
 		for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-			CHECK_WITH(open(ALIAS "/file", flags[i], 0666),
+			CHECK_WITH(open(file, flags[i], 0666),
 				   _ret == -1 && errno == EROFS);
 		}
 
-		CHECK_WITH(truncate(ALIAS "/file", 0),
-			   _ret == -1 && errno == EROFS);
-		CHECK_WITH(truncate(ALIAS "/file", sizeof(CONTENT) - 1),
+		CHECK_WITH(truncate(file, 0), _ret == -1 && errno == EROFS);
+		CHECK_WITH(truncate(file, sizeof(CONTENT) - 1),
 			   _ret == -1 && errno == EROFS);
 
-		int fd = CHECK(open(ALIAS "/file", O_RDONLY));
+		int fd = CHECK(open(file, O_RDONLY));
 
 		char buf[sizeof(CONTENT)] = { 0 };
 		CHECK_WITH(read(fd, buf, sizeof(buf)),
@@ -104,37 +103,47 @@ FN_TEST(readonly_rejects_writable_opens_and_truncate)
 
 		CHECK(close(fd));
 
-		exit(EXIT_SUCCESS);
+		_exit(EXIT_SUCCESS);
 	}
 
-	int status = 0;
-	TEST_RES(waitpid(pid, &status, 0),
-		 _ret == pid && WIFEXITED(status) &&
-			 WEXITSTATUS(status) == EXIT_SUCCESS);
+	int status;
+	CHECK_WITH(waitpid(pid, &status, 0), _ret == pid && WIFEXITED(status) &&
+						     WEXITSTATUS(status) == 0);
+}
+
+FN_TEST(readonly_rejects_writable_opens_and_truncate)
+{
+	check_readonly_file(ALIAS "/file");
+	TEST_SUCC(mount(NULL, SOURCE, NULL, MS_REMOUNT | MS_RDONLY, NULL));
+	check_readonly_file(SOURCE "/file");
+	TEST_SUCC(mount(NULL, SOURCE, NULL, MS_REMOUNT, NULL));
 }
 END_TEST()
 
 FN_TEST(readonly_allows_path_and_special_file_opens)
 {
-	int fd;
+	// Exercise both a read-only bind and a full remount.
+	for (int remount = 0; remount <= 1; ++remount) {
+		const char *path = remount ? SOURCE : ALIAS;
+		if (remount)
+			CHECK(mount(NULL, SOURCE, NULL, MS_REMOUNT | MS_RDONLY,
+				    NULL));
+		int dir = TEST_SUCC(open(path, O_RDONLY | O_DIRECTORY));
+		int fd = TEST_SUCC(
+			openat(dir, "file", O_PATH | O_RDWR | O_TRUNC));
+		TEST_SUCC(close(fd));
 
-	fd = TEST_SUCC(open(ALIAS "/file", O_PATH | O_RDWR | O_TRUNC));
-	TEST_SUCC(close(fd));
-
-	fd = TEST_SUCC(open(ALIAS "/file", O_RDONLY | O_CREAT, 0666));
-	TEST_SUCC(close(fd));
-
-	fd = TEST_SUCC(open(ALIAS, O_RDONLY | O_DIRECTORY));
-	TEST_SUCC(close(fd));
-
-	fd = TEST_SUCC(open(ALIAS "/fifo", O_RDWR | O_NONBLOCK));
-	TEST_SUCC(close(fd));
-
-	fd = TEST_SUCC(open(ALIAS "/null", O_WRONLY));
-	TEST_RES(write(fd, "x", 1), _ret == 1);
-	TEST_SUCC(close(fd));
-
-	TEST_ERRNO(open(ALIAS, O_WRONLY), EISDIR);
+		fd = TEST_SUCC(openat(dir, "file", O_RDONLY | O_CREAT, 0666));
+		TEST_SUCC(close(fd));
+		fd = TEST_SUCC(openat(dir, "fifo", O_RDWR | O_NONBLOCK));
+		TEST_SUCC(close(fd));
+		fd = TEST_SUCC(openat(dir, "null", O_WRONLY));
+		TEST_RES(write(fd, "x", 1), _ret == 1);
+		TEST_SUCC(close(fd));
+		TEST_ERRNO(open(path, O_WRONLY), EISDIR);
+		TEST_SUCC(close(dir));
+	}
+	CHECK(mount(NULL, SOURCE, NULL, MS_REMOUNT, NULL));
 }
 END_TEST()
 
