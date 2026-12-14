@@ -611,8 +611,8 @@ impl CgroupNode {
         let children = self.fields.children_ref().read();
         if !children.is_empty() {
             return Err(errno!(
-                ENOTEMPTY,
-                "only an empty cgroup hierarchy can be removed"
+                EBUSY,
+                "the cgroup hierarchy still has child groups"
             ));
         }
 

@@ -514,17 +514,26 @@ impl Inode for CgroupInode {
         }
     }
 
-    fn revalidate_exists(&self, _name: &str, child: &dyn Inode) -> bool {
-        // Attribute nodes in the cache should not be trusted because they
-        // may be dynamically created or removed based on the state of the
-        // cgroup controller.
-        child
-            .downcast_ref::<Self>()
-            .is_some_and(|child| match child.node_kind() {
-                // This fixed attribute must retain its inode and inotify watches.
-                SysTreeNodeKind::Attr(attr, _) => attr.name().as_ref() == "cgroup.events",
-                _ => true,
-            })
+    fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
+        let Some(child) = child.downcast_ref::<Self>() else {
+            return false;
+        };
+
+        match child.node_kind() {
+            // Another mount may have removed and recreated this directory.
+            SysTreeNodeKind::Branch(cached) => {
+                let SysTreeNodeKind::Branch(parent) = self.node_kind() else {
+                    return false;
+                };
+                parent
+                    .child(name)
+                    .is_some_and(|live| live.id() == cached.id())
+            }
+            // Preserve watches on the fixed events inode only while its group
+            // is alive. Controller attributes may appear or disappear dynamically.
+            SysTreeNodeKind::Attr(_, node) => name == "cgroup.events" && !node.is_attr_absent(name),
+            _ => false,
+        }
     }
 
     fn revalidate_absent(&self, _name: &str) -> bool {
