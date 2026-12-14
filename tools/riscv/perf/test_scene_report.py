@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from scene_report import desktop, pairs, ram, summarize
+from scene_report import desktop, pairs, ram, summarize, workstation
 
 
 def ram_trace():
@@ -46,6 +46,46 @@ class TestScenes(unittest.TestCase):
         self.assertEqual(result["move_ack"]["off_median"], 1)
         with self.assertRaises(ValueError):
             summarize(desktop("\n".join(map(json.dumps, rows[:-1]))))
+
+
+class WorkstationTests(unittest.TestCase):
+    def fixture(self):
+        rows = []
+        for r in (100, 1, 3, 2):
+            for case, field in zip(range(1, 11), (
+                None, "mapped_ms", "open_enter_ms", "submit_ms", "switch_ms",
+                "raf_ms", "input_ms", None, None, "input_ms",
+            )):
+                for jobs in ((1, 4) if case == 9 else (4,)):
+                    row = dict(case=f"S{case:02d}", delta=dict(
+                        mono_ns=60_000_000_000, ticks=24000, idle=23000))
+                    if field:
+                        row[field] = r if case < 4 else [r] * 37 + [r+1, 500, 600]
+                    if case == 8:
+                        row["x11perf"] = "".join(f"(100.0/sec): test{i}\n" for i in range(4))
+                    if case in (9, 10):
+                        row["build"] = dict(objects=20, sha256="a"*64, jobs=jobs, elapsed_ms=50)
+                    rows.append(row)
+        return rows
+
+    def test_drop_warmup_and_use_nearest_rank(self):
+        result = workstation("\n".join(map(json.dumps, self.fixture())))
+        self.assertEqual(result["S10.input_ms"]["rounds"], [2, 4, 3])
+        self.assertEqual(result["S10.input_ms"]["median"], 3)
+        self.assertEqual(result["S03.open_enter_ms"]["median"], 2)
+
+    def test_reject_short_capture_and_mismatched_objects(self):
+        rows = self.fixture()
+        for bad in (rows[:-1], rows * 2):
+            with self.assertRaises(ValueError):
+                workstation("\n".join(map(json.dumps, bad)))
+        rows[-1]["build"]["sha256"] = "b"*64
+        with self.assertRaises(ValueError):
+            workstation("\n".join(map(json.dumps, rows)))
+        rows = self.fixture()
+        rows[-1]["input_ms"].pop()
+        with self.assertRaises(ValueError):
+            workstation("\n".join(map(json.dumps, rows)))
 
 
 if __name__ == "__main__":

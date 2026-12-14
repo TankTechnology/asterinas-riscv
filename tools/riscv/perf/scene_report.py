@@ -74,10 +74,78 @@ def summarize(records):
     return result
 
 
+def workstation(text):
+    """Reduce one complete four-round capture, dropping the first warmup only."""
+    samples = {}
+    products = set()
+    order = {}
+    fields = {"S02": "mapped_ms", "S03": "open_enter_ms", "S04": "submit_ms",
+              "S05": "switch_ms", "S06": "raf_ms", "S07": "input_ms", "S10": "input_ms"}
+
+    def add(name, value):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid sample for {name}")
+        samples.setdefault(name, []).append(value)
+
+    for line in text.splitlines():
+        row = json.loads(line)
+        if "display" in row:
+            if row["entries"] != 1024 or not row["drag"] or row["moves"] != 40:
+                raise ValueError("incompatible window fixture")
+            continue
+        case = row["case"]
+        if case not in {f"S{i:02d}" for i in range(1, 11)}:
+            raise ValueError(case)
+        if case != "S02":
+            delta = row["delta"]
+            if delta["mono_ns"] <= 0 or delta.get("underflow", 0):
+                raise ValueError("clock or scanout failure")
+        if case in fields:
+            key = fields[case]
+            value = row[key]
+            if case not in ("S02", "S03"):
+                if len(value) != 40 or not all(math.isfinite(v) and v > 0 for v in value):
+                    raise ValueError("expected 40 positive action times")
+                value = sorted(value)[37]
+            add(f"{case}.{key}", value)
+        if case == "S01":
+            if delta["mono_ns"] < 60_000_000_000 or not 0 <= delta["idle"] <= delta["ticks"]:
+                raise ValueError("bad idle sample")
+            add("S01.busy_pct", 100 * (1 - delta["idle"] / delta["ticks"]))
+        if case == "S08":
+            rates = re.findall(r"\(\s*([\d.]+)/sec\): (.+)", row["x11perf"])
+            if len(rates) != 4 or len(set(name for _, name in rates)) != 4:
+                raise ValueError("missing or duplicate x11perf rate")
+            for rate, name in rates:
+                add("S08." + name, float(rate))
+        if case in ("S09", "S10"):
+            build = row["build"]
+            jobs = build["jobs"]
+            if not re.fullmatch("[0-9a-f]{64}", build["sha256"]):
+                raise ValueError("bad object digest")
+            products.add((build["objects"], build["sha256"]))
+            order.setdefault(case, []).append(jobs)
+            add(f"{case}.j{jobs}_ms", build["elapsed_ms"])
+    if order != {"S09": [1, 4] * 4, "S10": [4] * 4} or len(products) != 1:
+        raise ValueError("build order or object mismatch")
+    if len(samples) != 15 or any(len(v) != 4 for v in samples.values()):
+        raise ValueError("expected warmup and three rounds of all ten scenes")
+    report = {}
+    for name, (_, *values) in sorted(samples.items()):
+        mid = median(values)
+        report[name] = dict(rounds=values, median=mid, noisy=max(values) - min(values) > .1 * mid)
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["desktop", "ram"])
+    parser.add_argument("kind", choices=["desktop", "ram", "workstation"])
     parser.add_argument("log", type=Path)
     args = parser.parse_args()
-    decode = desktop if args.kind == "desktop" else ram
-    print(json.dumps(summarize(decode(args.log.read_text(errors="replace"))), indent=2))
+    text = args.log.read_text(errors="replace")
+    if args.kind == "workstation":
+        report = workstation(text)
+    else:
+        decode = desktop if args.kind == "desktop" else ram
+        report = summarize(decode(text))
+    print(json.dumps(report, indent=2))

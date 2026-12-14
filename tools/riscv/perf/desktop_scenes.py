@@ -20,7 +20,15 @@ from Xlib import X, display, protocol
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drag", action="store_true", help="use XTEST on an idle, supervised display")
+    parser.add_argument("--workstation", action="store_true",
+                        help="measure drag, switching and directory navigation on an idle desktop")
+    parser.add_argument("--rounds", type=int, choices=range(1, 6), default=4,
+                        help="workstation rounds including warmup")
     args = parser.parse_args()
+    if args.workstation:
+        from workstation import emit, snapshot
+
+        args.drag = True
     if not os.getuid():
         raise SystemExit("run as desktop user")
     d = display.Display()
@@ -47,14 +55,14 @@ def main():
     print(json.dumps(dict(display=[d.screen().width_in_pixels, d.screen().height_in_pixels],
                           entries=1024, drag=args.drag, moves=40, pid=os.getpid())), flush=True)
 
-    def launch(argv, tag, expected):
-        if windows() != initial:
+    def launch(argv, tag, expected, known=frozenset()):
+        if windows() != initial | known:
             raise RuntimeError("desktop changed")
         start = time.monotonic_ns()
         proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=None)
         try:
             while time.monotonic_ns() - start < 8_000_000_000:
-                for xid in windows() - initial:
+                for xid in windows() - initial - known:
                     w = window(xid)
                     name = w.get_full_property(title, X.AnyPropertyType)
                     if ((name and tag.encode() in name.value) or tag in (w.get_wm_name() or "")) and w.get_attributes().map_state == X.IsViewable:
@@ -110,7 +118,7 @@ def main():
         if start_x + 200 >= d.screen().width_in_pixels:
             raise RuntimeError("insufficient space for drag")
         pressed = False
-        samples = []
+        samples, commits = [], []
         try:
             xtest.fake_input(d, X.MotionNotify, x=start_x, y=start_y)
             d.sync()
@@ -135,6 +143,8 @@ def main():
                 if cursor.root_y != start_y or cursor.root_x != start_x + prev - base:
                     raise RuntimeError("pointer moved outside drag")
                 target = base + 8 * i
+                if args.workstation:
+                    count = submitted()
                 start = time.monotonic_ns()
                 xtest.fake_input(d, X.MotionNotify, x=start_x + 8 * i, y=start_y)
                 d.flush()
@@ -143,13 +153,131 @@ def main():
                         raise TimeoutError((i, target, frame.get_geometry().x))
                     time.sleep(.001)
                 samples.append((time.monotonic_ns() - start) / 1e6)
+                if args.workstation:
+                    wait_submit(count)
+                    commits.append((time.monotonic_ns() - start) / 1e6)
                 prev = target
         finally:
             if pressed:
                 xtest.fake_input(d, X.ButtonRelease, 1)
             xtest.fake_input(d, X.MotionNotify, x=pointer.root_x, y=pointer.root_y)
             d.sync()
+        return (samples, commits) if args.workstation else samples
+
+    def submitted():
+        line = Path("/proc/asterinas_drm_scanout").read_text()
+        return int(dict(item.split("=") for item in line.split())["successes"])
+
+    def wait_submit(previous):
+        deadline = time.monotonic() + 1
+        while submitted() <= previous:
+            if time.monotonic() > deadline:
+                raise TimeoutError("no DRM submission")
+            time.sleep(.001)
+
+    def switch(first, second):
+        # Sample an interior pixel, away from the prompt and text cursor.
+        def pixel():
+            return root.get_image(370, 320, 1, 1, X.ZPixmap, 0xffffffff).data[:3]
+
+        targets = [(first, bytes(3)), (second, bytes([255]) * 3)]
+        samples = []
+        for w, color in targets * 20:
+            if windows() != initial | {first.id, second.id}:
+                raise RuntimeError("desktop changed")
+            count = submitted()
+            start = time.monotonic_ns()
+            wm(w, "_NET_ACTIVE_WINDOW", [2, X.CurrentTime, 0, 0, 0])
+            while root.get_full_property(active, X.AnyPropertyType).value[0] != w.id or pixel() != color:
+                if time.monotonic_ns() - start > 1_000_000_000:
+                    raise TimeoutError("focus or pixel")
+                time.sleep(.001)
+            wait_submit(count)
+            samples.append((time.monotonic_ns() - start) / 1e6)
         return samples
+
+    def listing(folder):
+        start = time.monotonic_ns()
+        w, p, mapped = launch(["pcmanfm", "--no-desktop", "-n", str(folder)],
+                              folder.name, "pcmanfm")
+        try:
+            def key(*keys):
+                if windows() != initial | {w.id} or root.get_full_property(
+                        active, X.AnyPropertyType).value[0] != w.id:
+                    raise RuntimeError("focus changed")
+                subprocess.run(["xdotool", "key", "--delay", "12", *keys], check=True, timeout=3)
+
+            def wait_for(name, limit):
+                for _ in range(limit):
+                    prop = w.get_full_property(title, X.AnyPropertyType)
+                    if prop and name.encode() in prop.value:
+                        return True
+                    time.sleep(.01)
+                return False
+
+            for _ in range(8):
+                if wait_for("000-inside", 5):
+                    break
+                key("Home", "Return")
+                if wait_for("000-inside", 35):
+                    break
+            else:
+                raise TimeoutError("directory navigation")
+            opened = (time.monotonic_ns() - start) / 1e6
+            back = time.monotonic_ns()
+            key("alt+Left")
+            if not wait_for(folder.name, 200):
+                raise TimeoutError("back")
+            return dict(mapped_ms=mapped, open_enter_ms=opened,
+                        back_ms=(time.monotonic_ns() - back) / 1e6)
+        finally:
+            close(w, p)
+
+    if args.workstation:
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="scene-") as tmp:
+            folder = Path(tmp)
+            for i in range(1023):
+                (folder / f"sample-{i:04d}.txt").touch()
+            (folder / "000-inside").mkdir()
+            try:
+                for r in range(args.rounds):
+                    first, p, mapped = launch(["xterm", "-bg", "black", "-title", folder.name,
+                                               "-geometry", "80x24+250+200", "-e", "sh", "-c",
+                                               'printf "ready"; touch "$1"; sleep 30', "sh",
+                                               str(folder / ".ready")], folder.name, "xterm")
+                    try:
+                        marker = folder / ".ready"
+                        for _ in range(150):
+                            if marker.exists():
+                                break
+                            time.sleep(.01)
+                        marker.unlink()
+                        print(json.dumps(dict(case="S02", mapped_ms=mapped)), flush=True)
+                        time.sleep(.3)
+                        start = snapshot()
+                        moves, commits = drag(first)
+                        emit("S04", start, ack_ms=moves, submit_ms=commits)
+                        time.sleep(.3)
+                        second, q, _ = launch(["xterm", "-bg", "white", "-title", folder.name + "2",
+                                               "-geometry", "80x24+250+200", "-e", "sleep", "30"],
+                                              folder.name + "2", "xterm", {first.id})
+                        try:
+                            time.sleep(.35)
+                            start = snapshot()
+                            emit("S05", start, switch_ms=switch(first, second))
+                        finally:
+                            close(second, q)
+                    finally:
+                        close(first, p)
+                    time.sleep(.4)
+                    start = snapshot()
+                    emit("S03", start, **listing(folder))
+                    time.sleep(.5)
+            finally:
+                if focus in initial and windows() == initial:
+                    wm(window(focus), "_NET_ACTIVE_WINDOW", [2, X.CurrentTime, 0, 0, 0])
+        d.close()
+        return
 
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="scene-") as tmp:
         folder = Path(tmp)

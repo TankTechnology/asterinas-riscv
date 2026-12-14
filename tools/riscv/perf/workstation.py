@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Run bounded workstation measurements on an idle Megrez X11 session."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+import time
+import urllib.parse
+
+
+def snapshot():
+    values = {"mono_ns": time.monotonic_ns()}
+    with open("/proc/stat") as f:
+        cpu = list(map(int, f.readline().split()[1:9]))
+    values.update(ticks=sum(cpu), idle=cpu[3])
+    drm = Path("/proc/asterinas_drm_scanout")
+    if drm.exists():
+        for field in drm.read_text().split():
+            key, _, value = field.partition("=")
+            if value.isdecimal():
+                values[key] = int(value)
+    for kind in ("cpu", "memory", "io"):
+        path = Path("/proc/pressure") / kind
+        if path.exists():
+            for line in path.read_text().splitlines():
+                values[kind + "_" + line.split()[0]] = int(line.split("total=")[1])
+    return values
+
+
+def emit(case, start, **fields):
+    end = snapshot()
+    delta = {k: end[k] - v for k, v in start.items() if k in end}
+    print(json.dumps(dict(case=case, start_ns=start["mono_ns"], delta=delta, **fields)), flush=True)
+
+
+def build(folder, jobs, count):
+    # Compile distinct translation units with identical complexity on both systems.
+    source = "".join(f"unsigned f{i}(unsigned x) {{return (x*{i+1}u + UNIT) ^ (x>>3);}}\n"
+                     for i in range(128))
+    (folder / "unit.c").write_text(source)
+    (folder / "Makefile").write_text("all: " + " ".join(f"{i}.o" for i in range(count))
+                                     + "\n%.o: unit.c\n\tgcc -O2 -DUNIT=$* -c $< -o $@\n")
+    start = time.monotonic_ns()
+    proc = sp.Popen(["make", "-rR", "-B", "-s", "-j", str(jobs)], cwd=folder)
+
+    def finish():
+        if proc.wait(timeout=100):
+            raise RuntimeError("build failed")
+        elapsed = (time.monotonic_ns() - start) / 1e6
+        digest = hashlib.sha256()
+        for i in range(count):
+            obj = (folder / f"{i}.o").read_bytes()
+            if obj[:4] != b"\x7fELF":
+                raise ValueError("invalid object")
+            digest.update(obj)
+        return dict(jobs=jobs, objects=count, elapsed_ms=elapsed, sha256=digest.hexdigest())
+    return proc, finish
+
+
+def browser(case, folder, count):
+    def service(key):
+        return int(sp.check_output(["systemctl", "show", "--value", "-p", key,
+                                    "asterinas-browser-web.service"]))
+
+    pid = service("MainPID")
+    if pid < 2 or "firefox" not in os.readlink(f"/proc/{pid}/exe") or service("NRestarts"):
+        raise RuntimeError("unstable service")
+    driver = runpy.run_path("/run/asterinas-tools/browser_m5_marionette_gate.py")
+    conn = driver["Marionette"]("127.0.0.1", 2828, 42)
+
+    def cmd(name, **kw):
+        reply = conn.command("WebDriver:" + name, kw)
+        return reply.get("value", reply) if isinstance(reply, dict) else reply
+
+    def js(src):
+        return cmd("ExecuteScript", script=src, args=[], newSandbox=True,
+                   sandbox="default", line=1, filename="workstation")
+
+    created = []
+    session = cmd("NewSession", pageLoadStrategy="none")
+    try:
+        if session["capabilities"]["moz:processID"] != pid:
+            raise RuntimeError("Firefox identity changed")
+        old = cmd("GetWindowHandle")
+        original = set(cmd("GetWindowHandles"))
+        try:
+            for _ in range(1 if case == "S06" else 2):
+                handle = cmd("NewWindow", type="tab")["handle"]
+                if handle in original or handle in created:
+                    raise RuntimeError("unexpected tab")
+                created.append(handle)
+                cmd("SwitchToWindow", handle=handle)
+            html = """<input id="field" oninput="document.title=this.value">
+            <div id="box" style="width:850px;height:500px;overflow:auto"></div>
+            <script>box.innerHTML=Array.from({length:350},(_,i)=>
+            '<div style="height:32px;border-bottom:1px solid #777">Megrez '+i+'</div>').join('');
+            field.focus();document.title='ready42'</script>"""
+            cmd("Navigate", url="data:text/html," + urllib.parse.quote(html))
+            for _ in range(50):
+                if js("return document.title") == "ready42":
+                    break
+                time.sleep(.1)
+            else:
+                raise TimeoutError("local document")
+            time.sleep(.4)
+            start = snapshot()
+            if case == "S06":
+                js("""let a=document.getElementById("box"),last, samples=[];
+                    function tick(t) {
+                      if(last!==undefined) samples.push(t-last);
+                      last=t;
+                      if(samples.length===40) a.dataset.times=JSON.stringify(samples);
+                      else {a.scrollTop+=80; requestAnimationFrame(tick)}
+                    }
+                    requestAnimationFrame(tick)""")
+                for _ in range(90):
+                    data = js("return document.getElementById('box').dataset.times")
+                    if data:
+                        break
+                    time.sleep(.1)
+                samples = json.loads(data)
+                if len(samples) != 40 or js("return document.getElementById('box').scrollTop") != 3200:
+                    raise RuntimeError("scroll verification")
+                emit(case, start, raf_ms=samples)
+            else:
+                element = cmd("FindElement", using="css selector", value="#field")
+                uid = element["element-6066-11e4-a52e-4f735466cecf"]
+                proc = None
+                if case == "S10":
+                    proc, finish = build(folder, 4, count)
+                    time.sleep(.3)
+                samples = []
+                starts = []
+                try:
+                    for i in range(40):
+                        if i in (10, 20, 30):
+                            for h in created:
+                                cmd("SwitchToWindow", handle=h)
+                        if cmd("GetWindowHandle") != handle:
+                            raise RuntimeError("focus changed")
+                        starts.append(time.monotonic_ns())
+                        cmd("ElementSendKeys", id=uid, text="w", value=["w"])
+                        if js("return document.title") != "w" * (i + 1):
+                            raise RuntimeError("input verification")
+                        samples.append((time.monotonic_ns() - starts[-1]) / 1e6)
+                        if proc and proc.poll() is not None:
+                            raise RuntimeError("build finished during input")
+                finally:
+                    result = finish() if proc else None
+                emit(case, start, input_ms=samples, actions_ns=starts, build=result)
+        finally:
+            for h in reversed(created):
+                if h in cmd("GetWindowHandles"):
+                    cmd("SwitchToWindow", handle=h)
+                    if cmd("GetWindowHandle") == h:
+                        cmd("CloseWindow")
+            cmd("SwitchToWindow", handle=old)
+            if set(cmd("GetWindowHandles")) != original or cmd("GetWindowHandle") != old:
+                raise RuntimeError("restore failed")
+    finally:
+        conn.command("WebDriver:DeleteSession")
+        conn.close()
+    if service("MainPID") != pid or service("NRestarts"):
+        raise RuntimeError("Firefox restarted")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenes", nargs="+", choices=("S01", "S06", "S07", "S08", "S09", "S10"))
+    parser.add_argument("--objects", type=int, choices=range(1, 129), default=20)
+    parser.add_argument("--rounds", type=int, choices=range(1, 6), default=1)
+    args = parser.parse_args()
+    if os.getuid() != 1000 or os.stat("/tmp").st_dev == os.stat("/").st_dev:
+        raise SystemExit("requires desktop uid and separate scratch space")
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mg-work-") as tmp:
+        folder = Path(tmp)
+        for _ in range(args.rounds):
+            for case in args.scenes:
+                start = snapshot()
+                if case == "S01":
+                    time.sleep(60)
+                    emit(case, start)
+                elif case in ("S06", "S07", "S10"):
+                    browser(case, folder, args.objects)
+                elif case == "S08":
+                    result = sp.run(["x11perf", "-repeat", "1", "-time", "1", "-rect100",
+                                     "-copywinwin500", "-scroll500", "-ftext"], timeout=45,
+                                    check=True, stdout=sp.PIPE, text=True)
+                    if result.stdout.count(" reps @") != 4:
+                        raise RuntimeError("incomplete x11perf result")
+                    emit(case, start, x11perf=result.stdout)
+                elif case == "S09":
+                    for jobs in (1, 4):
+                        start = snapshot()
+                        _, finish = build(folder, jobs, args.objects)
+                        emit(case, start, build=finish())
+                else:
+                    raise ValueError(case)
+
+
+if __name__ == "__main__":
+    main()
