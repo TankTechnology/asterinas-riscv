@@ -176,23 +176,66 @@ impl TryFrom<&CpuException> for PageFaultInfo {
 ///
 /// Different CPUs may have different information, such as the core ID. Therefore, [`Self::new`]
 /// should be called on every CPU.
-//
-// TODO: Implement CPU information retrieval on RISC-V platforms.
 pub(crate) struct CpuInformation {
     processor: u32,
+    hart: u32,
+    mmu: Option<&'static str>,
+    uarch: Option<&'static str>,
 }
 
 impl CpuInformation {
     /// Constructs the information for the current CPU.
     pub(crate) fn new(guard: &DisabledPreemptGuard) -> Self {
+        let hart = ostd::arch::cpu::current_hart_id(guard);
+        let node = ostd::arch::boot::DEVICE_TREE.get().and_then(|tree| {
+            tree.cpus().find(|cpu| {
+                cpu.property("reg").and_then(|reg| reg.as_usize()) == Some(hart as usize)
+            })
+        });
+        let property = |name: &str| {
+            node.as_ref()?
+                .property(name)?
+                .as_str()?
+                .split('\0')
+                .next()
+                .filter(|value| !value.is_empty())
+        };
         Self {
             processor: guard.current_cpu().into(),
+            hart,
+            mmu: property("mmu-type").map(|mmu| mmu.strip_prefix("riscv,").unwrap_or(mmu)),
+            uarch: property("compatible"),
         }
     }
 }
 
 impl fmt::Display for CpuInformation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "processor\t: {}", self.processor)
+        writeln!(f, "processor\t: {}", self.processor)?;
+        writeln!(f, "hart\t\t: {}", self.hart)?;
+
+        // Keep the single-letter ISA string consistent with AT_HWCAP. In
+        // particular, do not advertise V solely because firmware lists it.
+        let hwcap = elf_hwcap();
+        write!(f, "isa\t\t: rv64")?;
+        for &letter in b"imafdc" {
+            if hwcap & (1 << (letter - b'a')) != 0 {
+                write!(f, "{}", char::from(letter))?;
+            }
+        }
+        writeln!(f)?;
+        if let Some(mmu) = self.mmu {
+            writeln!(f, "mmu\t\t: {mmu}")?;
+        }
+        if let Some(uarch) = self.uarch {
+            writeln!(f, "uarch\t\t: {uarch}")?;
+        }
+
+        // Use the same SBI values as riscv_hwprobe. perf reads these fields
+        // when writing the CPU identification header of perf.data.
+        let info = ostd::arch::cpu::extension::cpu_machine_info();
+        writeln!(f, "mvendorid\t: {:#x}", info.mvendorid)?;
+        writeln!(f, "marchid\t\t: {:#x}", info.marchid)?;
+        writeln!(f, "mimpid\t\t: {:#x}", info.mimpid)
     }
 }
