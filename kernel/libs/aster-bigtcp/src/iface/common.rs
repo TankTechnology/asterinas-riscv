@@ -356,6 +356,21 @@ impl<E: Ext> IfaceCommon<E> {
         debug_assert!(removed.is_some());
     }
 
+    pub(super) fn retire_tcp_connections(&self) {
+        // Polling updates both collections in this lock order. Each retains
+        // background TCP sockets whose ports in turn keep this interface alive.
+        let (pending, connections) = {
+            let mut interface = self.interface();
+            let mut sockets = self.sockets.lock();
+            (
+                interface.take_pending_connections(),
+                sockets.take_connections(),
+            )
+        };
+        // Dropping the last background socket also releases its bound port.
+        drop((pending, connections));
+    }
+
     pub(crate) fn remove_udp_socket(&self, socket: &Arc<UdpSocketBg<E>>) {
         let mut sockets = self.sockets.lock();
         let port = socket.local_endpoint().port;

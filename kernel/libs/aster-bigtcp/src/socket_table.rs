@@ -208,6 +208,13 @@ const_assert!(LISTENER_BUCKET_COUNT.is_power_of_two());
 const_assert!(CONNECTION_BUCKET_COUNT.is_power_of_two());
 
 impl<E: Ext> SocketTable<E> {
+    pub(crate) fn take_connections(&mut self) -> Vec<Arc<TcpConnectionBg<E>>> {
+        self.connection_buckets
+            .iter_mut()
+            .flat_map(|bucket| bucket.connections.drain(..))
+            .collect()
+    }
+
     pub(crate) fn new() -> Self {
         let listener_buckets = (0..LISTENER_BUCKET_COUNT)
             .map(|_| ListenerHashBucket::new())

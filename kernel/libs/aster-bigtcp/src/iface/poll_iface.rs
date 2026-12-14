@@ -23,6 +23,10 @@ pub(crate) struct PollableIface<E: Ext> {
 }
 
 impl<E: Ext> PollableIface<E> {
+    pub(super) fn take_pending_connections(&mut self) -> PendingConnSet<E> {
+        core::mem::replace(&mut self.pending_conns, PendingConnSet::new())
+    }
+
     pub(super) fn new(interface: smoltcp::iface::Interface) -> Self {
         Self {
             interface,

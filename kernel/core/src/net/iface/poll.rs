@@ -42,7 +42,7 @@ fn spawn_background_poll_thread(iface: Arc<Iface>) {
             let Some(next_poll_at_ms) = next_poll_at_ms else {
                 // The last namespace reference is gone and its sockets have closed.
                 // No further poll will expire the remaining TCP timers.
-
+                iface.retire_tcp_connections();
                 break;
             };
 

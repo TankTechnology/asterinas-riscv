@@ -63,6 +63,14 @@ impl<E: Ext> dyn Iface<E> {
         common.bind_udp(self.clone(), config)
     }
 
+    /// Releases background TCP state after this interface has been withdrawn.
+    ///
+    /// All user sockets must have closed and polling must have stopped. A closing
+    /// connection may still be queued for a retransmission or TIME_WAIT expiry.
+    pub fn retire_tcp_connections(&self) {
+        self.common().retire_tcp_connections();
+    }
+
     /// Returns the interface index.
     pub fn index(&self) -> u32 {
         self.common().index()
