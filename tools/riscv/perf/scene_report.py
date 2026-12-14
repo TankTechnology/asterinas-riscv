@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Validate paired RAM or Openbox traces and summarize medians and ranges."""
+"""Validate and summarize RAM, desktop and pipe wakeup traces."""
 import argparse
 import json
 import math
@@ -14,6 +14,48 @@ def pairs():
     for i in (1, 2, 3):
         for mode in (("on", "off") if i == 2 else ("off", "on")):
             yield i, mode
+
+
+def pipe_wakeups(text):
+    """Pair the pipe writer with its child in 32 independent sched_trace runs."""
+    cases = re.findall(r"SCHED_TRACE parent=(\d+) child=(\d+)(.*?)BPF_SCHED_TRACE_PASS",
+                       text, re.S)
+    if (len(cases) != 32 or text.count("SCHED_TRACE parent=") != 32
+            or len({child for _, child, _ in cases}) != 32):
+        raise ValueError("expected 32 complete traces with distinct children")
+    stamp = r"(\d+)\.(\d{6})\s+\[\s*(\d+)\]\s+"
+
+    def events(body, pattern):
+        return [(int(s) * 1_000_000 + int(us), int(cpu))
+                for s, us, cpu in re.findall(stamp + pattern, body)]
+
+    delays = []
+    prior = cross_cpu = missing = ambiguous = reversed_only = 0
+    for parent, child, body in cases:
+        wake = events(body, rf"{parent}/{parent} sched:sched_wakeup: pid={child} tid={child}\b")
+        switches = events(body, rf"\d+/\d+ sched:sched_switch: next_pid={child} next_tid={child}\b")
+        if not wake or not switches:
+            missing += 1
+            continue
+        # Trace buffers are grouped by CPU. The child may also have run
+        # once to block on read before its parent wrote the pipe.
+        start, cpu = wake[0]
+        after = [(t, core) for t, core in switches if t >= start]
+        prior += len(switches) - len(after)
+        if len(wake) != 1 or len(after) > 1:
+            ambiguous += 1
+        elif not after:
+            reversed_only += 1
+        else:
+            end, dest = after[0]
+            delays.append(end - start)
+            cross_cpu += cpu != dest
+    delays.sort()
+    return dict(expected=len(cases), valid=len(delays), missing=missing, ambiguous=ambiguous,
+                reversed_only=reversed_only, prior_switches=prior, cross_cpu=cross_cpu,
+                median_us=median(delays) if delays else None,
+                p95_us=delays[math.ceil(.95 * len(delays)) - 1] if delays else None,
+                max_us=max(delays, default=None))
 
 
 def ram(text):
@@ -220,12 +262,14 @@ def workstation(text):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["desktop", "ram", "workstation"])
+    parser.add_argument("kind", choices=["desktop", "ram", "workstation", "pipe-wakeups"])
     parser.add_argument("log", type=Path)
     parser.add_argument("--serial", type=Path, help="UART capture from after desktop readiness")
     args = parser.parse_args()
     text = args.log.read_text(errors="replace")
-    if args.kind == "workstation":
+    if args.kind == "pipe-wakeups":
+        report = pipe_wakeups(text)
+    elif args.kind == "workstation":
         if args.serial is None:
             parser.error("workstation requires --serial")
         check_desktop_serial(args.serial.read_text(errors="replace"))

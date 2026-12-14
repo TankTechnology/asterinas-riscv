@@ -378,6 +378,14 @@ scenes in a separate capture. Only make and its children use SCHED_IDLE.
 Compare against paired default runs and check the object hashes and
 elapsed build time before interpreting any input latency change.
 
+For the controlled pipe test, capture 32 consecutive successful runs of
+`sched_trace` in one boot with distinct child PIDs. Reserve the trace
+controls for this test and check they are restored after each run.
+`python3 scene_report.py pipe-wakeups runs.log` pairs the parent's wakeup
+with the child's switch by timestamp across per-CPU buffers. Inspect
+`valid` (at least 31 of 32), exclusions and earlier switches separately.
+The reported delay applies only to these pipe readers.
+
 `python3 -IBu workstation_io.py` runs one warmup and three rounds of Git
 restore, Python execution and SQLite readback in disposable directories.
 It uses tmpfs on the board and a private ext2 overlay on the marked QEMU

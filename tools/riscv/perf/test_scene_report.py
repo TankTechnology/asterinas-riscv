@@ -2,7 +2,41 @@
 import json
 import unittest
 
-from scene_report import check_desktop_serial, desktop, pairs, ram, summarize, workstation
+from scene_report import check_desktop_serial, desktop, pairs, pipe_wakeups, ram, summarize, workstation
+
+
+class PipeWakeupTests(unittest.TestCase):
+    def fixture(self):
+        return "".join(
+            f"SCHED_TRACE parent=42 child={n}\n"
+            f" 1.000010 [ 2] 0/0 sched:sched_switch: next_pid={n} next_tid={n}\n"
+            f" 0.900000 [ 2] 0/0 sched:sched_switch: next_pid={n} next_tid={n}\n"
+            f" 0.999999 [ 3] 42/42 sched:sched_wakeup: pid={n} tid={n}\n"
+            "BPF_SCHED_TRACE_PASS\n" for n in range(100, 132))
+
+    def test_grouped_by_cpu_and_initial_block(self):
+        report = pipe_wakeups(self.fixture())
+        self.assertEqual(report["valid"], 32)
+        self.assertEqual(report["prior_switches"], 32)
+        self.assertEqual(report["cross_cpu"], 32)
+        self.assertEqual(report["p95_us"], 11)
+
+    def test_exclusions(self):
+        text = self.fixture().replace("1.000010", "0.800000", 1)
+        text = text.replace("0.900000", "1.000011", 2)
+        text = text.replace("pid=102 tid=102", "pid=102 tid=103")
+        report = pipe_wakeups(text)
+        self.assertEqual(report["valid"], 30)
+        self.assertEqual(report["ambiguous"], 1)
+        self.assertEqual(report["missing"], 1)
+        report = pipe_wakeups(self.fixture().replace("1.000010", "0.800000"))
+        self.assertEqual(report["reversed_only"], 32)
+        self.assertIsNone(report["p95_us"])
+
+    def test_reject_reused_pid_or_partial_run(self):
+        for text in (self.fixture().replace("child=100", "child=101"), self.fixture()[:-4]):
+            with self.assertRaises(ValueError):
+                pipe_wakeups(text)
 
 
 def ram_trace():
