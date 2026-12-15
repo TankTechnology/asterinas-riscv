@@ -66,10 +66,15 @@ pub(crate) fn handle_user_page_fault(
         .get()
         .expect("a page fault handler is missing");
 
-    let res = handler(exception);
-    // Copying bytes by bytes can recover directly
-    // if handling the page fault successfully.
-    if res.is_ok() {
+    // Resolving even a resident page can block on the VMAR lock. In
+    // atomic mode, a fallible kernel access must take its exception-table
+    // fixup instead. Faults without a registered fixup remain fatal.
+    #[cfg(target_arch = "riscv64")]
+    let may_resolve = !crate::task::atomic_mode::in_atomic_mode();
+    #[cfg(not(target_arch = "riscv64"))]
+    let may_resolve = true;
+
+    if may_resolve && handler(exception).is_ok() {
         return;
     }
 
