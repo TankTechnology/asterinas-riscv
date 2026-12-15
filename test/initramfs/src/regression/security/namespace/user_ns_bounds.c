@@ -98,13 +98,45 @@ static void check_chroot(void)
 	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-int main(void)
+static void check_exec(const char *file, int map_root)
 {
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		assert(setgroups(0, NULL) == 0);
+		assert(setgid(1001) == 0 && setuid(1001) == 0);
+		assert(unshare(CLONE_NEWUSER) == 0);
+		write_map("/proc/self/uid_map", map_root ? "0 1001 1\n" : "7 1001 1\n", 0);
+		execl("/proc/self/exe", "user_ns_bounds", map_root ? "root" : "user", file, NULL);
+		_exit(127);
+	}
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	assert(access("/proc/self/fdinfo/", F_OK) == 0);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc == 3) {
+		int root = strcmp(argv[1], "root") == 0;
+		assert(getuid() == (root ? 0U : 7U));
+		assert(open(argv[2], O_RDONLY) == -1 && errno == EACCES);
+		assert(chmod(argv[2], 0644) == -1 && errno == EPERM);
+		if (root)
+			assert(chroot("/proc/self/fdinfo/") == 0);
+		else
+			assert(chroot("/proc/self/fdinfo/") == -1 && errno == EPERM);
+		return 0;
+	}
 	check_chroot();
 	check_user_ns_chroot();
 	char file[] = "/tmp/user-ns-XXXXXX";
 	int fd = mkstemp(file);
 	assert(fd >= 0 && close(fd) == 0);
+	check_exec(file, 0);
+	check_exec(file, 1);
+	puts("USER_NS_EXEC_PASS");
 	pid_t child = fork();
 	assert(child >= 0);
 	if (!child) {

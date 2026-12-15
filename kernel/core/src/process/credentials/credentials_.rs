@@ -660,6 +660,7 @@ impl Credentials_ {
         file_capabilities: Option<FileCapabilities>,
         setuid: Option<Uid>,
         setgid: Option<Gid>,
+        root_uid: Option<Uid>,
     ) -> Result<ExecCred> {
         let no_new_privs = self.no_new_privs();
         let (setuid, setgid) = if no_new_privs {
@@ -672,8 +673,13 @@ impl Credentials_ {
         let new_egid = setgid.unwrap_or_else(|| self.egid());
         let id_changed = new_euid != self.euid()
             || (new_egid != self.fsgid() && !self.groups().contains(&new_egid));
-        let (permitted, effective, ambient, file_effective) =
-            self.calculate_capsets_for_exec(file_capabilities, no_new_privs, new_euid, id_changed)?;
+        let (permitted, effective, ambient, file_effective) = self.calculate_capsets_for_exec(
+            file_capabilities,
+            no_new_privs,
+            new_euid,
+            id_changed,
+            root_uid,
+        )?;
 
         let ruid = self.ruid();
         let rgid = self.rgid();
@@ -681,7 +687,7 @@ impl Credentials_ {
         let secure_exec = id_changed
             || new_euid != ruid
             || new_egid != rgid
-            || (!ruid.is_root() && (file_effective || !ambient.contains(permitted)));
+            || (Some(ruid) != root_uid && (file_effective || !ambient.contains(permitted)));
 
         Ok(ExecCred {
             ruid,
@@ -714,6 +720,7 @@ impl Credentials_ {
         no_new_privs: bool,
         new_euid: Uid,
         id_changed: bool,
+        root_uid: Option<Uid>,
     ) -> Result<(CapSet, CapSet, CapSet, bool)> {
         // Reference: The "Transformation of capabilities during execve()" section and
         // the "Capabilities and execution of programs by root" section in
@@ -740,16 +747,19 @@ impl Credentials_ {
         // When a file has capabilities and setuid changes a non-root user's effective UID to root,
         // Linux derives the capability sets only from the file's capability xattr; UID 0 does not
         // additionally grant full capability sets.
-        let is_setuid_root = !self.ruid().is_root() && new_euid.is_root();
+        // A child namespace may have no mapping for UID 0 at all.
+        let real_root = Some(self.ruid()) == root_uid;
+        let effective_root = Some(new_euid) == root_uid;
+        let is_setuid_root = !real_root && effective_root;
         if !self.securebits().no_root() && !(has_file_capabilities && is_setuid_root) {
-            if self.ruid().is_root() || new_euid.is_root() {
+            if real_root || effective_root {
                 file_permitted = CapSet::all();
                 file_inheritable = CapSet::all();
             }
 
             // Linux uses UID 0 to enable the effective capability set only when it is the
             // effective UID.
-            if new_euid.is_root() {
+            if effective_root {
                 file_effective = CapSet::all();
             }
         }

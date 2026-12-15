@@ -164,18 +164,20 @@ fn read_cstring_vec(
 /// Prepares credential changes.
 fn prepare_exec_cred(elf_path: &Path, ctx: &Context) -> Result<ExecCred> {
     let credentials = ctx.posix_thread.credentials();
+    let user_ns = ctx.thread_local.borrow_user_ns();
+    let root_uid = user_ns.make_kuid(0).ok();
     // Only the initial namespace currently supports file capabilities and set-ID
     // exec transitions. Never install an unmapped global identity in a child.
-    if ctx.thread_local.borrow_user_ns().parent_ns().is_some()
+    if user_ns.parent_ns().is_some()
         || elf_path
             .mount_node()
             .flags()
             .contains(PerMountFlags::NOSUID)
     {
-        return credentials.prepare_exec_cred(None, None, None);
+        return credentials.prepare_exec_cred(None, None, None, root_uid);
     }
 
-    let current_user_ns_owner_uid = ctx.thread_local.borrow_user_ns().owner_uid()?;
+    let current_user_ns_owner_uid = user_ns.owner_uid()?;
     let file_capabilities =
         FileCapabilities::read_from_inode(elf_path.inode())?.filter(|file_capabilities| {
             file_capabilities
@@ -199,7 +201,7 @@ fn prepare_exec_cred(elf_path: &Path, ctx: &Context) -> Result<ExecCred> {
         None
     };
 
-    credentials.prepare_exec_cred(file_capabilities, setuid, setgid)
+    credentials.prepare_exec_cred(file_capabilities, setuid, setgid, root_uid)
 }
 
 fn do_execve_no_return(

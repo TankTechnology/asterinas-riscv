@@ -409,8 +409,10 @@ impl<R: TRights> Credentials<R> {
         file_capabilities: Option<FileCapabilities>,
         setuid: Option<Uid>,
         setgid: Option<Gid>,
+        root_uid: Option<Uid>,
     ) -> Result<ExecCred> {
-        self.0.prepare_exec_cred(file_capabilities, setuid, setgid)
+        self.0
+            .prepare_exec_cred(file_capabilities, setuid, setgid, root_uid)
     }
 
     /// Applies previously computed credentials for `execve()`.

@@ -12,7 +12,7 @@ use crate::{
     },
     prelude::*,
     process::{
-        Credentials, PidNamespace, ProcessVm, ShebangScriptPath, UndetectedExecutable,
+        Credentials, PidNamespace, ProcessVm, ShebangScriptPath, Uid, UndetectedExecutable,
         UserNamespace, pid_table,
         posix_thread::{PosixThreadBuilder, allocate_posix_tid, derive_thread_name},
         program_loader::ProgramToLoad,
@@ -122,7 +122,7 @@ fn create_init_task(
     let credentials = Credentials::new_root();
     // FIXME: The init process currently runs with root credentials.
     // Its credentials should reflect the executable's set-ID bits and file capabilities.
-    let exec_cred = credentials.prepare_exec_cred(None, None, None)?;
+    let exec_cred = credentials.prepare_exec_cred(None, None, None, Some(Uid::new_root()))?;
 
     let elf_load_info = {
         let path_resolver = fs.resolver().read();
