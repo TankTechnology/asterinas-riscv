@@ -183,8 +183,10 @@ impl PathResolver {
     pub(crate) fn chroot(&mut self, path: Path, ctx: &Context) -> Result<()> {
         path.check_dir_search_permission()?;
 
+        // chroot changes the caller's filesystem view. Entering a new
+        // user namespace already requires unsharing that view.
         lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-            crate::process::UserNamespace::get_init_singleton().as_ref(),
+            ctx.thread_local.borrow_user_ns().as_ref(),
             ctx.posix_thread,
             CapSet::SYS_CHROOT,
         ))?;

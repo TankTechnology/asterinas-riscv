@@ -60,6 +60,30 @@ static void exercise(const char *file)
 	assert(setgroups(0, NULL) == -1 && errno == EPERM);
 }
 
+static void check_user_ns_chroot(void)
+{
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		assert(setgroups(0, NULL) == 0);
+		assert(setgid(1001) == 0 && setuid(1001) == 0);
+		assert(chroot("/proc/self/fdinfo/") == -1 && errno == EPERM);
+		assert(unshare(CLONE_NEWUSER) == 0);
+		write_map("/proc/self/uid_map", "0 1001 1\n", 0);
+		// The sandbox can narrow its own view, not its parent's.
+		assert(chroot("/proc/self/fdinfo/") == 0);
+		assert(chdir("/") == 0);
+		assert(access("/proc/self", F_OK) == -1 && errno == ENOENT);
+		assert(unshare(CLONE_NEWUSER) == -1 && errno == EPERM);
+		_exit(0);
+	}
+	int status;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	assert(access("/proc/self/fdinfo/", F_OK) == 0);
+	puts("USER_NS_CHROOT_PASS");
+}
+
 static void check_chroot(void)
 {
 	pid_t child = fork();
@@ -77,6 +101,7 @@ static void check_chroot(void)
 int main(void)
 {
 	check_chroot();
+	check_user_ns_chroot();
 	char file[] = "/tmp/user-ns-XXXXXX";
 	int fd = mkstemp(file);
 	assert(fd >= 0 && close(fd) == 0);
