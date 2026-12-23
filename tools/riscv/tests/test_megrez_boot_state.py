@@ -16,7 +16,11 @@ SCRIPT = ROOTFS / "asterinas_boot_state.sh"
 
 
 def run(state_dir: Path, action: str) -> subprocess.CompletedProcess[str]:
-    environment = {**os.environ, "ASTERINAS_BOOT_STATE_DIR": str(state_dir)}
+    environment = {
+        **os.environ,
+        "ASTERINAS_BOOT_STATE_DIR": str(state_dir),
+        "ASTERINAS_BOOT_STATE_CONSOLE": str(state_dir / "console"),
+    }
     return subprocess.run(
         ["/bin/sh", str(SCRIPT), action],
         env=environment,
@@ -33,6 +37,7 @@ class BootStateTests(unittest.TestCase):
             result = run(state, "start")
 
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((state / "console").exists())
             self.assertNotIn("ASTERINAS_UNCLEAN_SHUTDOWN", result.stdout)
             self.assertEqual((state / "boot-state").read_text().strip(), "running")
 
@@ -45,6 +50,7 @@ class BootStateTests(unittest.TestCase):
             self.assertEqual((state / "boot-state").read_text().strip(), "clean")
 
             result = run(state, "start")
+            self.assertFalse((state / "console").exists())
             self.assertNotIn("ASTERINAS_UNCLEAN_SHUTDOWN", result.stdout)
 
     def test_a_crash_is_reported_on_the_next_boot(self) -> None:
@@ -55,8 +61,25 @@ class BootStateTests(unittest.TestCase):
             result = run(state, "start")
 
             self.assertIn(
-                "ASTERINAS_UNCLEAN_SHUTDOWN previous_state=running", result.stdout
+                "ASTERINAS_UNCLEAN_SHUTDOWN previous_state=running",
+                (state / "console").read_text(),
             )
+
+    def test_reboot_request_preserves_the_running_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            run(state, "start")
+            request = run(state, "prepare-reboot")
+            self.assertEqual(request.returncode, 0, request.stderr)
+            self.assertEqual((state / "boot-state").read_text().strip(), "running")
+
+            # A directory cannot be opened for output. Exercise the fallback
+            # without depending on access to the container's real console.
+            (state / "console").mkdir()
+            result = run(state, "start")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("state=reboot-requested", result.stdout)
+            self.assertIn("ASTERINAS_UNCLEAN_SHUTDOWN previous_state=running", result.stdout)
 
     def test_the_unit_keeps_default_dependencies(self) -> None:
         # Units with DefaultDependencies=no that hang off basic.target never ran

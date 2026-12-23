@@ -21,6 +21,7 @@ state_file="$state_dir/boot-state"
 details_file="$state_dir/boot-details"
 boot_id_file="${ASTERINAS_BOOT_STATE_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 uptime_file="${ASTERINAS_BOOT_STATE_UPTIME_FILE:-/proc/uptime}"
+console="${ASTERINAS_BOOT_STATE_CONSOLE:-/dev/console}"
 
 valid_boot_id() {
     printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -69,7 +70,7 @@ start)
         ;;
     *)
         # Keep the warning visible even when journald cannot start.
-        printf 'ASTERINAS_UNCLEAN_SHUTDOWN previous_state=%s\n' "$previous" >/dev/console 2>/dev/null ||
+        printf 'ASTERINAS_UNCLEAN_SHUTDOWN previous_state=%s\n' "$previous" 2>/dev/null >"$console" ||
             printf 'ASTERINAS_UNCLEAN_SHUTDOWN previous_state=%s\n' "$previous"
         ;;
     esac
