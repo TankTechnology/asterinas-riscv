@@ -3289,6 +3289,11 @@ WantedBy=multi-user.target
         ):
             self.assertEqual((stage / "home/asterinas" / relative).stat().st_uid, 1000)
 
+        associations = stage / "etc/xdg/mimeapps.list"
+        self.assertEqual(associations.stat().st_mode & 0o777, 0o644)
+        self.assertIn("image/png=org.xfce.ristretto.desktop;", associations.read_text())
+        self.assertIn("application/pdf=atril.desktop;", associations.read_text())
+        self.assertIn("text/plain=org.xfce.mousepad.desktop;", associations.read_text())
         desktop = stage / "home/asterinas/Desktop"
         self.assertEqual(
             sorted(path.name for path in desktop.glob("*.desktop")),

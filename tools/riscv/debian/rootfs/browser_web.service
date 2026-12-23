@@ -16,6 +16,10 @@ AmbientCapabilities=
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 Environment=HOME=/home/asterinas
+# The browser is a system service and does not inherit the GTK session.
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=GTK_IM_MODULE=fcitx
 Environment=ASTERINAS_FIREFOX_WEB_TARGET_URL=https://www.baidu.com/
 # The board reaches the internet directly. A profile that wants a proxy sets
 # this to `proxy` together with the proxy variables; leaving it unset made the

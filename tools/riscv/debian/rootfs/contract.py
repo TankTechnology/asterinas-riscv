@@ -21,6 +21,7 @@ from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 from tools.riscv.debian.rootfs.profiles import (
+    BROWSER_WEB_ASSOCIATION_PACKAGES,
     BROWSER_WEB_SCHEMA_SEVEN_PACKAGES,
     RootfsProfile,
     get_profile,
@@ -758,8 +759,10 @@ def _profile_for_manifest(
     if schema_version == 7 and name == "browser-web" and gate_packages is not None:
         # The same schema covers earlier signed images with these
         # complete package sets.
-        session_packages = {"dbus-user-session"}
+        associations = set(BROWSER_WEB_ASSOCIATION_PACKAGES)
+        session_packages = associations | {"dbus-user-session"}
         for excluded in (
+            associations,
             session_packages,
             session_packages.union({"python3-gi"}),
             session_packages.union(BROWSER_WEB_SCHEMA_SEVEN_PACKAGES),

@@ -1416,6 +1416,12 @@ finalize_browser_startup_caches() {
         (
             umask 022
             run_chroot "$stage" /usr/bin/update-mime-database /usr/share/mime
+            if [[ "$PROFILE" == browser-web ]]; then
+                run_chroot "$stage" /usr/bin/update-desktop-database /usr/share/applications
+                local index="$stage/usr/share/applications/mimeinfo.cache"
+                [[ -s "$index" ]] || die "missing desktop application index"
+                chmod 0644 -- "$index"
+            fi
         )
         # The builder normally uses umask 077 for private workspaces. Cache
         # generation may preserve that mode even with a subprocess umask, so
@@ -2220,6 +2226,8 @@ EOF
     elif [[ "$generation" == m5 ]]; then
         if [[ "$browser_mode" == online ]]; then
             install_online_desktop_shell "$stage"
+            install -D -m 0644 -- "$script_directory/desktop_mimeapps.list" \
+                "$stage/etc/xdg/mimeapps.list"
             install -D -m 0755 -- "$script_directory/browser_web_marionette_gate.py" \
                 "$stage/usr/lib/asterinas/browser-web-marionette-gate"
             configure_dns_shim "$stage" "$script_directory"
@@ -2865,6 +2873,7 @@ browser_web_runtime_digest() {
         desktop_terminal_icon.svg
         desktop_pcmanfm.conf
         desktop_online_lxpanel.conf
+        desktop_mimeapps.list
         asterinas_firefox.desktop
         asterinas-files.desktop
         asterinas-terminal.desktop

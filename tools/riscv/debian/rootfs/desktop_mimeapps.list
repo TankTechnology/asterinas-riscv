@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+[Default Applications]
+application/pdf=atril.desktop;
+application/zip=xarchiver.desktop;
+image/png=org.xfce.ristretto.desktop;
+image/jpeg=org.xfce.ristretto.desktop;
+image/gif=org.xfce.ristretto.desktop;
+image/bmp=org.xfce.ristretto.desktop;
+image/tiff=org.xfce.ristretto.desktop;
+inode/directory=pcmanfm.desktop;
+text/plain=org.xfce.mousepad.desktop;
+text/html=firefox-esr.desktop;
+x-scheme-handler/http=firefox-esr.desktop;
+x-scheme-handler/https=firefox-esr.desktop;

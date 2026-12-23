@@ -415,7 +415,12 @@ BROWSER_WEB_SCHEMA_SEVEN_PACKAGES = (
     "dbus-x11",
 )
 
+# Keep these together for older browser-web manifests. GIO needs the
+# desktop-entry index in addition to shared-mime-info's file type database.
+BROWSER_WEB_ASSOCIATION_PACKAGES = ("desktop-file-utils", "libglib2.0-bin", "xdg-utils")
+
 BROWSER_WEB_DESKTOP_PACKAGES = BROWSER_WEB_SCHEMA_SEVEN_PACKAGES + (
+    *BROWSER_WEB_ASSOCIATION_PACKAGES,
     # The online desktop is the board's daily-use environment, so it has to be
     # able to write and build a program without a package download first:
     # gcc/make were present but there was no editor and no C++ front end.

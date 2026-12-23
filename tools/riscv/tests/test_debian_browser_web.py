@@ -1134,6 +1134,9 @@ class BrowserWebContractTests(unittest.TestCase):
             "dropbear-bin",
             "rsync",
             "sudo",
+            "desktop-file-utils",
+            "libglib2.0-bin",
+            "xdg-utils",
         ):
             self.assertIn(package, profile.requested_packages)
             self.assertIn(package, profile.identity_packages)
@@ -1172,6 +1175,7 @@ class BrowserWebContractTests(unittest.TestCase):
             "desktop_terminal_icon.svg",
             "desktop_pcmanfm.conf",
             "desktop_online_lxpanel.conf",
+            "desktop_mimeapps.list",
             "asterinas_firefox.desktop",
             "asterinas-files.desktop",
             "asterinas-terminal.desktop",
@@ -1629,6 +1633,16 @@ class BrowserWebContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
             payload = self._schema7_payload()
+            # Partial removal is not a recognised historical image.
+            payload["gate_packages"].pop("xdg-utils")
+            path.write_text(json.dumps(payload))
+            with self.assertRaises(ContractError):
+                load_manifest(path)
+            payload["gate_packages"].pop("desktop-file-utils")
+            payload["gate_packages"].pop("libglib2.0-bin")
+            path.write_text(json.dumps(payload))
+            self.assertEqual(set(dict(load_manifest(path).gate_packages)),
+                             set(payload["gate_packages"]))
             payload["gate_packages"].pop("dbus-user-session")
             path.write_text(json.dumps(payload))
             manifest = load_manifest(path)
