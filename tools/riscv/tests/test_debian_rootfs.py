@@ -1724,6 +1724,65 @@ int main(void)
         self.assertEqual(provider.returncode, 0, provider.stderr)
         self.assertEqual(provider.stdout.strip(), str(published.parent))
 
+    def test_input_timeout_uses_display_only_config_and_rechecks_on_restart(self) -> None:
+        root = self.directory / "providers"
+        runtime = self.directory / "published"
+        for provider in ("fbdev", "drm"):
+            directory = root / provider / "xorg.conf.d"
+            directory.mkdir(parents=True)
+            (directory / "20-asterinas-no-input.conf").write_text(provider + " no input")
+            (directory / "20-asterinas.conf").write_text(
+                'Identifier "Asterinas keyboard"\nOption "Device" "kb"\nEndSection\n'
+                'Identifier "Asterinas pointer"\nOption "Device" "ptr"\nEndSection\n'
+            )
+        source = STAGE1_PHYSICAL_GRAPHICS_CONTROL.read_text()
+        functions = source[: source.index("\nboot_phase() {")]
+        functions = functions.replace("/etc/asterinas/display-providers", str(root))
+        functions = functions.replace("/run/asterinas-physical-display-providers", str(runtime))
+        functions = functions.replace("/usr/bin/timeout --kill-after=1s 8s", "true")
+        functions = functions.replace("/usr/bin/sleep 1", ":")
+        script = functions + """
+exec 3>&1
+systemctl_bounded() { echo "$*" >&3; }
+input_identity() { echo "$INPUT"; }
+monotonic_seconds() { echo 0; }
+start_browser 0
+"""
+        for identity, fallback in [
+            ("0 0 0 missing missing", True),
+            ("1 1 0 event1 missing", True),
+            ("2 1 1 event1 event1", True),
+            ("2 1 1 event1 event0", False),
+        ]:
+            with self.subTest(identity=identity):
+                env = dict(os.environ, INPUT=identity, ASTERINAS_DESKTOP_OFFLINE="1",
+                           ASTERINAS_DESKTOP_INPUT_FALLBACK="1")
+                result = subprocess.run(
+                    ["/bin/sh", "-c", script], env=env,
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("asterinas-dns-shim.service", result.stdout)
+                self.assertIn("stage=browser-start", result.stdout)
+                self.assertIn(f"ASTERINAS_DESKTOP_OFFLINE={int(fallback)}", result.stdout)
+                self.assertEqual("stage=input-fallback" in result.stdout, fallback)
+                self.assertEqual("stage=input-ready" in result.stdout, not fallback)
+                for provider in ("fbdev", "drm"):
+                    config = (runtime / provider / "xorg.conf.d/20-asterinas.conf").read_text()
+                    if fallback:
+                        self.assertEqual(config, provider + " no input")
+                    else:
+                        self.assertIn("/dev/input/event1", config)
+                        self.assertIn("/dev/input/event0", config)
+
+        (root / "fbdev/xorg.conf.d/20-asterinas-no-input.conf").unlink()
+        result = subprocess.run(
+            ["/bin/sh", "-c", script], env=dict(os.environ, INPUT="0 0 0 missing missing"),
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 126)
+        self.assertNotIn("stage=desktop-start", result.stdout)
+
     def test_browser_device_access_allows_offline_framebuffer_without_usb(self) -> None:
         source = (REPOSITORY_ROOT / "tools/riscv/debian/rootfs/desktop_m3_device_access.sh").read_text()
         self.assertIn("ASTERINAS_DESKTOP_OFFLINE", source)

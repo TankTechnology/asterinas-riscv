@@ -10,6 +10,12 @@ case "$offline_desktop" in
     *) exit 2 ;;
 esac
 
+# An earlier automatic fallback must not turn a new probe into an
+# explicitly offline session when systemd starts this helper again.
+if [ "${ASTERINAS_DESKTOP_INPUT_FALLBACK:-0}" = 1 ]; then
+    offline_desktop=0
+fi
+
 systemctl_bounded() {
     /usr/bin/timeout --kill-after=1s 10s /usr/bin/systemctl "$@"
 }
@@ -186,26 +192,35 @@ start_browser() {
 
     keyboard_node=missing
     mouse_node=missing
+    no_input=$offline_desktop
+    input_fallback=0
     if [ "$offline_desktop" -eq 1 ]; then
         browser_stage input-disabled
     else
         browser_stage input-wait
+        input_start=$(monotonic_seconds) || return 1
         attempt=0
         while [ "$status" -eq 0 ]; do
             set -- $(input_identity)
-            if [ "$4" != missing ] && [ "$5" != missing ] && [ "$4" != "$5" ]; then
+            if [ "$#" -eq 5 ] && [ "$4" != missing ] && [ "$5" != missing ] && [ "$4" != "$5" ]; then
                 keyboard_node=$4
                 mouse_node=$5
+                browser_stage input-ready
                 break
             fi
             attempt=$((attempt + 1))
-            if [ "$attempt" -ge 30 ]; then
-                [ "$status" -ne 0 ] || status=125
+            # Give xHCI time to enumerate. A missing pair must not consume
+            # the rest of the safe-reboot window or suppress the desktop.
+            input_now=$(monotonic_seconds) || return 1
+            if [ "$attempt" -ge 30 ] || [ "$((input_now - input_start))" -ge 30 ]; then
+                no_input=1
+                input_fallback=1
+                source_config=/etc/asterinas/display-providers/fbdev/xorg.conf.d/20-asterinas-no-input.conf
+                browser_stage input-fallback
                 break
             fi
             /usr/bin/sleep 1
         done
-        [ "$status" -ne 0 ] || browser_stage input-ready
     fi
 
     if [ "$status" -eq 0 ]; then
@@ -214,28 +229,28 @@ start_browser() {
     if [ "$status" -eq 0 ]; then
         /usr/bin/mkdir -p "$runtime_config_directory" || status=126
     fi
-    if [ "$status" -eq 0 ] && [ "$offline_desktop" -eq 1 ]; then
+    if [ "$status" -eq 0 ] && [ "$no_input" -eq 1 ]; then
         /usr/bin/cp "$source_config" "$runtime_config" || status=126
     fi
-    if [ "$status" -eq 0 ] && [ "$offline_desktop" -eq 0 ]; then
+    if [ "$status" -eq 0 ] && [ "$no_input" -eq 0 ]; then
         /usr/bin/sed \
             -e '/Identifier "Asterinas keyboard"/,/EndSection/ s#Option "Device" "[^"]*"#Option "Device" "/dev/input/'"$keyboard_node"'"#' \
             -e '/Identifier "Asterinas pointer"/,/EndSection/ s#Option "Device" "[^"]*"#Option "Device" "/dev/input/'"$mouse_node"'"#' \
             "$source_config" >"$runtime_config" || status=126
     fi
-    if [ "$status" -eq 0 ] && [ "$offline_desktop" -eq 0 ]; then
+    if [ "$status" -eq 0 ] && [ "$no_input" -eq 0 ]; then
         grep -Fq "Option \"Device\" \"/dev/input/$keyboard_node\"" "$runtime_config" &&
             grep -Fq "Option \"Device\" \"/dev/input/$mouse_node\"" "$runtime_config" || status=126
     fi
     drm_source_config=/etc/asterinas/display-providers/drm/xorg.conf.d/20-asterinas.conf
-    if [ "$offline_desktop" -eq 1 ]; then
+    if [ "$no_input" -eq 1 ]; then
         drm_source_config=/etc/asterinas/display-providers/drm/xorg.conf.d/20-asterinas-no-input.conf
     fi
     if [ "$status" -eq 0 ] && [ -f "$drm_source_config" ]; then
         drm_runtime_directory=$runtime_provider_root/drm/xorg.conf.d
         drm_runtime_config=$drm_runtime_directory/20-asterinas.conf
         /usr/bin/mkdir -p "$drm_runtime_directory" || status=126
-        if [ "$status" -eq 0 ] && [ "$offline_desktop" -eq 1 ]; then
+        if [ "$status" -eq 0 ] && [ "$no_input" -eq 1 ]; then
             /usr/bin/cp "$drm_source_config" "$drm_runtime_config" || status=126
         elif [ "$status" -eq 0 ]; then
             /usr/bin/sed \
@@ -245,7 +260,11 @@ start_browser() {
         fi
     fi
     if [ "$status" -eq 0 ]; then
+        # The installed device-access helper uses DESKTOP_OFFLINE to skip
+        # its second input wait. Keep browser and DNS policy independent.
         systemctl_bounded set-environment \
+            ASTERINAS_DESKTOP_OFFLINE="$no_input" \
+            ASTERINAS_DESKTOP_INPUT_FALLBACK="$input_fallback" \
             ASTERINAS_DISPLAY_PROVIDER_ROOT="$runtime_provider_root" \
             >/dev/null 2>&1 || status=126
     fi
