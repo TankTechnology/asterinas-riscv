@@ -37,9 +37,14 @@ set -euo pipefail
 
 readonly USER_NAME=asterinas
 readonly USER_ID=1000
+readonly USER_HOME="/home/${USER_NAME}"
 
-install -d -o "$USER_ID" -g "$USER_ID" "/home/${USER_NAME}/.config/fcitx5"
-cat >"/home/${USER_NAME}/.config/fcitx5/profile" <<'EOF'
+# install -d applies ownership only to its final arguments. A root-owned
+# .local/share prevents GTK from creating autosave and recent-file data.
+install -d -m 0700 -o "$USER_ID" -g "$USER_ID" \
+    "$USER_HOME/.config" "$USER_HOME/.config/fcitx5" \
+    "$USER_HOME/.local" "$USER_HOME/.local/share"
+cat >"$USER_HOME/.config/fcitx5/profile" <<'EOF'
 [Groups/0]
 Name=Default
 Default Layout=us
@@ -58,21 +63,22 @@ Layout=
 EOF
 
 # Start with the input method switched on; see the header for why.
-cat >"/home/${USER_NAME}/.config/fcitx5/config" <<'EOF'
+cat >"$USER_HOME/.config/fcitx5/config" <<'EOF'
 [Behavior]
 ActiveByDefault=True
 EOF
-chown -R "$USER_ID:$USER_ID" "/home/${USER_NAME}/.config/fcitx5"
+chown "$USER_ID:$USER_ID" "$USER_HOME/.config/fcitx5/"{profile,config}
 
 # Load the engine with the rest of the input-method addons rather than on
 # first use, so the first keystroke in a fresh session already has a live
 # pinyin engine behind it.
 if [ -f /usr/share/fcitx5/addon/pinyin.conf ]; then
     sed -i 's/^OnDemand=True/OnDemand=False/' /usr/share/fcitx5/addon/pinyin.conf
-    install -d -o "$USER_ID" -g "$USER_ID" "/home/${USER_NAME}/.local/share/fcitx5/addon"
+    install -d -m 0700 -o "$USER_ID" -g "$USER_ID" \
+        "$USER_HOME/.local/share/fcitx5" "$USER_HOME/.local/share/fcitx5/addon"
     sed 's/^OnDemand=True/OnDemand=False/' /usr/share/fcitx5/addon/pinyin.conf \
-        >"/home/${USER_NAME}/.local/share/fcitx5/addon/pinyin.conf"
-    chown -R "$USER_ID:$USER_ID" "/home/${USER_NAME}/.local/share/fcitx5"
+        >"$USER_HOME/.local/share/fcitx5/addon/pinyin.conf"
+    chown "$USER_ID:$USER_ID" "$USER_HOME/.local/share/fcitx5/addon/pinyin.conf"
 fi
 
 # xterm: no XIM (see above).

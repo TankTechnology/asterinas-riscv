@@ -3291,6 +3291,10 @@ WantedBy=multi-user.target
 
         associations = stage / "etc/xdg/mimeapps.list"
         self.assertEqual(associations.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(
+            associations.read_bytes(),
+            BUILD_SCRIPT.with_name("desktop_mimeapps.list").read_bytes(),
+        )
         self.assertIn("image/png=org.xfce.ristretto.desktop;", associations.read_text())
         self.assertIn("application/pdf=atril.desktop;", associations.read_text())
         self.assertIn("text/plain=org.xfce.mousepad.desktop;", associations.read_text())

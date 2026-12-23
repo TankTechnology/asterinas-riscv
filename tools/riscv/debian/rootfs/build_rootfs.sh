@@ -1760,6 +1760,8 @@ install_online_desktop_shell() {
     local script_directory
     script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
+    install -D -m 0644 -- "$script_directory/desktop_mimeapps.list" \
+        "$stage/etc/xdg/mimeapps.list"
     install -d -m 0755 -o 1000 -g 1000 -- "$stage/home/asterinas/Desktop"
     install -d -m 0700 -o 1000 -g 1000 -- "$stage/home/asterinas/.config"
     install -d -m 0755 -o 1000 -g 1000 -- \
@@ -2226,8 +2228,6 @@ EOF
     elif [[ "$generation" == m5 ]]; then
         if [[ "$browser_mode" == online ]]; then
             install_online_desktop_shell "$stage"
-            install -D -m 0644 -- "$script_directory/desktop_mimeapps.list" \
-                "$stage/etc/xdg/mimeapps.list"
             install -D -m 0755 -- "$script_directory/browser_web_marionette_gate.py" \
                 "$stage/usr/lib/asterinas/browser-web-marionette-gate"
             configure_dns_shim "$stage" "$script_directory"
