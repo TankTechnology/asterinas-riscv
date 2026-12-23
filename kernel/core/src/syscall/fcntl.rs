@@ -248,7 +248,7 @@ fn handle_getlk(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> 
         from_c_flock_and_file(&lock_mut_c, &**file)?,
     );
 
-    let lock = file.as_inode_handle_or_err()?.test_range_lock(lock)?;
+    let lock = file.range_lock_file()?.test_range_lock(lock)?;
 
     lock_mut_c.copy_from_range_lock(&lock);
     ctx.user_space().write_val(lock_mut_ptr, &lock_mut_c)?;
@@ -276,8 +276,8 @@ fn handle_setlk(
         from_c_flock_and_file(&lock_mut_c, &*file)?,
     );
 
-    let inode_file = file.as_inode_handle_or_err()?;
-    inode_file.set_range_lock(&lock, is_nonblocking)?;
+    let common = file.range_lock_file()?;
+    common.set_range_lock(&lock, is_nonblocking)?;
 
     if lock.type_() == RangeLockType::Unlock {
         return Ok(SyscallReturn::Return(0));
@@ -291,7 +291,7 @@ fn handle_setlk(
             .is_ok_and(|current_file| Arc::ptr_eq(current_file, &file))
     });
     if !file_is_still_open {
-        inode_file.release_range_locks(owner);
+        common.release_range_locks(owner);
         return Err(errno!(
             EBADF,
             "the file descriptor was closed while setting a range lock"
@@ -483,6 +483,8 @@ fn from_c_flock_and_file(lock: &c_flock, file: &dyn FileLike) -> Result<FileRang
         let whence = RangeLockWhence::try_from(lock.l_whence)?;
         match whence {
             RangeLockWhence::SEEK_SET => lock.l_start,
+            // Socket I/O leaves the file position at zero.
+            RangeLockWhence::SEEK_CUR if file.as_socket().is_some() => lock.l_start,
             RangeLockWhence::SEEK_CUR => (file.as_inode_handle_or_err()?.offset() as off_t)
                 .checked_add(lock.l_start)
                 .ok_or_else(|| errno!(EOVERFLOW, "start overflow"))?,

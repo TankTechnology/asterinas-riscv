@@ -296,6 +296,15 @@ impl dyn FileLike {
         Err(errno!(ENOTSOCK, "the file is not a socket"))
     }
 
+    /// Socket endpoints have distinct sockfs inodes, so they can use the
+    /// same POSIX lock list and close semantics as inode handles.
+    pub(crate) fn range_lock_file(&self) -> Result<&FileCommon> {
+        if self.as_socket().is_none() {
+            self.as_inode_handle_or_err()?;
+        }
+        Ok(self.common())
+    }
+
     pub(crate) fn as_inode_handle_or_err(&self) -> Result<&InodeHandle> {
         self.downcast_ref()
             .ok_or_else(|| errno!(EINVAL, "the file is not related to an inode"))

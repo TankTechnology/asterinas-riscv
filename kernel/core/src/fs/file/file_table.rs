@@ -320,8 +320,8 @@ impl Drop for FileTable {
     fn drop(&mut self) {
         for (_, file) in self.fds_and_files() {
             self.remove_directory_watch(file);
-            if let Ok(inode_handle) = file.as_inode_handle_or_err() {
-                inode_handle.release_range_locks(self.as_range_lock_owner());
+            if let Ok(common) = file.range_lock_file() {
+                common.release_range_locks(self.as_range_lock_owner());
             }
         }
     }
@@ -400,8 +400,8 @@ impl ClosedFile {
 
 impl Drop for ClosedFile {
     fn drop(&mut self) {
-        if let Ok(inode_handle) = self.file.as_inode_handle_or_err() {
-            inode_handle.release_range_locks(self.range_lock_owner);
+        if let Ok(common) = self.file.range_lock_file() {
+            common.release_range_locks(self.range_lock_owner);
         }
     }
 }

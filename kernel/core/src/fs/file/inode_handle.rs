@@ -19,7 +19,6 @@ use crate::{
             inode::{FallocMode, FileOps},
             inode_ext::InodeExt,
             path::{Path, PerMountFlags},
-            range_lock::{RangeLockItem, RangeLockOwner, RangeLockType},
             xattr::clear_file_priv,
         },
     },
@@ -267,84 +266,6 @@ impl InodeHandle {
         let read_cnt = file_ops.readdir_at(*offset, visitor)?;
         *offset += read_cnt;
         Ok(read_cnt)
-    }
-
-    pub(crate) fn test_range_lock(&self, mut lock: RangeLockItem) -> Result<RangeLockItem> {
-        if self.status_flags().contains(StatusFlags::O_PATH) {
-            return Err(errno!(EBADF, "the file is opened as a path"));
-        }
-
-        let Some(range_lock_list) = self
-            .path()
-            .inode()
-            .fs_lock_context()
-            .map(|c| c.range_lock_list())
-        else {
-            // The lock list is not present. So nothing is locked.
-            lock.set_type(RangeLockType::Unlock);
-            return Ok(lock);
-        };
-
-        let req_lock = range_lock_list.test_lock(lock);
-        Ok(req_lock)
-    }
-
-    pub(crate) fn set_range_lock(&self, lock: &RangeLockItem, is_nonblocking: bool) -> Result<()> {
-        match lock.type_() {
-            RangeLockType::ReadLock => {
-                if self.status_flags().contains(StatusFlags::O_PATH)
-                    || !self.access_mode().is_readable()
-                {
-                    return Err(errno!(EBADF, "the file is not opened readable"));
-                }
-            }
-            RangeLockType::WriteLock => {
-                if self.status_flags().contains(StatusFlags::O_PATH)
-                    || !self.access_mode().is_writable()
-                {
-                    return Err(errno!(EBADF, "the file is not opened writable"));
-                }
-            }
-            RangeLockType::Unlock => {
-                if self.status_flags().contains(StatusFlags::O_PATH) {
-                    return Err(errno!(EBADF, "the file is opened as a path"));
-                }
-            }
-        }
-
-        if RangeLockType::Unlock == lock.type_() {
-            self.unlock_range_lock(lock);
-            return Ok(());
-        }
-
-        let range_lock_list = self
-            .path()
-            .inode()
-            .fs_lock_context_or_init()
-            .range_lock_list();
-        range_lock_list.set_lock(lock, is_nonblocking)
-    }
-
-    pub(crate) fn release_range_locks(&self, owner: RangeLockOwner) {
-        if let Some(range_lock_list) = self
-            .path()
-            .inode()
-            .fs_lock_context()
-            .map(|context| context.range_lock_list())
-        {
-            range_lock_list.unlock_all(owner);
-        }
-    }
-
-    fn unlock_range_lock(&self, lock: &RangeLockItem) {
-        if let Some(range_lock_list) = self
-            .path()
-            .inode()
-            .fs_lock_context()
-            .map(|c| c.range_lock_list())
-        {
-            range_lock_list.unlock(lock);
-        }
     }
 
     pub(crate) fn set_flock(&self, lock: FlockItem, is_nonblocking: bool) -> Result<()> {
