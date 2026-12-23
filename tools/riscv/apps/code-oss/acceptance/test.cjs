@@ -2,13 +2,14 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vscode = require("vscode");
 
+const savedTest = "\n#[test]\nfn returns_answer() { assert_eq!(answer(), 42); }\n";
+
 async function saveAndTest(doc, root) {
-    const test = "\n#[test]\nfn returns_answer() { assert_eq!(answer(), 42); }\n";
     const edit = new vscode.WorkspaceEdit();
-    edit.insert(doc.uri, doc.positionAt(doc.getText().length), test);
+    edit.insert(doc.uri, doc.positionAt(doc.getText().length), savedTest);
     assert.equal(await vscode.workspace.applyEdit(edit), true);
     assert.equal(await doc.save(), true);
-    assert.ok(fs.readFileSync(doc.uri.fsPath, "utf8").includes("fn returns_answer()"));
+    assert.ok(fs.readFileSync(doc.uri.fsPath, "utf8").endsWith(savedTest));
     const terminal = vscode.window.createTerminal({ name: "Megrez Cargo test", cwd: root });
     try {
         terminal.show(true);
@@ -38,6 +39,15 @@ async function run() {
     const root = vscode.workspace.workspaceFolders[0].uri;
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, "src/main.rs"));
     await vscode.window.showTextDocument(doc);
+    if (process.env.MEGREZ_EDITOR_PHASE === "reopen") {
+        assert.equal(doc.isDirty, false);
+        assert.equal(doc.getText(), fs.readFileSync(doc.uri.fsPath, "utf8"));
+        assert.ok(doc.getText().endsWith(savedTest));
+        fs.writeFileSync(process.env.MEGREZ_EDITOR_RESULT, JSON.stringify({
+            reopened: true, file: doc.uri.fsPath, appRoot: vscode.env.appRoot,
+        }));
+        return;
+    }
     assert.equal(vscode.workspace.getConfiguration("rust-analyzer").get("server.path"),
         "/data/apps/megrez-rust-1.85.1/bin/rust-analyzer");
     await ext.activate();
