@@ -1,0 +1,29 @@
+--- a/src/gtk/fm-standard-view.c
++++ b/src/gtk/fm-standard-view.c
+@@ -1543,7 +1543,6 @@
+ }
+
+-static gboolean on_sel_changed_real(FmStandardView* fv)
+-{
+-    /* clear cached selected files */
++static void clear_selection_cache(FmStandardView* fv)
++{
+     if(fv->cached_selected_files)
+     {
+@@ -1556,4 +1555,8 @@
+         fv->cached_selected_file_paths = NULL;
+     }
++}
++
++static gboolean on_sel_changed_real(FmStandardView* fv)
++{
+     fm_folder_view_sel_changed(NULL, FM_FOLDER_VIEW(fv));
+     fv->sel_changed_pending = FALSE;
+@@ -1584,4 +1587,7 @@
+ static void on_sel_changed(GObject* obj, FmStandardView* fv)
+ {
++    /* Activation reads the selection synchronously. Coalesce notifications,
++       but never retain the previous selection during the 200 ms delay. */
++    clear_selection_cache(fv);
+     if(!fv->sel_changed_idle)
+     {
