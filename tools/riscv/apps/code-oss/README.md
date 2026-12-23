@@ -48,3 +48,48 @@ Repeat an offline launch and normal close twice.
 Check that Agent Host started, the window and all child processes exited,
 and the fresh logs contain no missing imports or forced termination.
 Use `check-rust.sh` and `check-workbench.sh` for the separate Rust workflow.
+
+## Identify a renderer
+
+Start from an idle X11 desktop with no Code - OSS process for UID 1000.
+Resolve the selected build and compare it with the expected local build
+manifest and executable hash before running the test.
+
+```sh
+workspace=/data/workspaces/code-oss-2d0b7506
+build=$(cat "$workspace/selected-build")
+timeout 170 python3 -IB tools/riscv/apps/code-oss/check_renderer.py "$build/code-oss"
+```
+
+The script opens one disposable profile, file and window. It matches the
+visible X11 title and owning executable with the workbench page on a private
+debugging pipe. Both snapshots must identify the same single renderer.
+A zygote, several renderers or an ambiguous title cannot pass.
+Compare the recorded UID, NoNewPrivs, Seccomp and namespace IDs with
+[the original acceptance criteria](acceptance-megrez.json).
+Require `RENDERER_VERIFIED` and normal process exit.
+
+## Check a two-crate workspace
+
+In the same desktop session, verify the Rust tool directory and the local,
+offline rust-analyzer extension as for `check-workbench.sh`.
+The following command creates a new test workspace and a dedicated editor
+profile. Only the generated project is trusted in that profile.
+
+```sh
+sh tools/riscv/apps/code-oss/check-workspace.sh /data/workspaces/code-oss-2d0b7506
+```
+
+Inspect the printed evidence directory. The test must navigate from
+`cli/src/main.rs` to `lib/src/lib.rs` and observe external atomic saves
+in the same active document. The test follows the URI and range
+returned by the definition provider and verifies the active selection.
+It does not send F12. Separately, it saves a type error at line 2,
+checks the diagnostic range and then verifies its removal.
+`builds.jsonl` records the Cargo artifacts. Both targets should be fresh only
+on the second build. The three executions should print 42, 42 and 43.
+`events.jsonl` records navigation, edits, diagnostics and the integrated
+terminal test. Check `tests.rc`, `tests.log` and the final `WORKSPACE_OK`.
+The build directory is temporary. Save `sources.sha256` outside the board.
+After normal recovery, compare the manifest against the saved copy and run
+`sha256sum -c ../sources.sha256` from the fixture's `project` directory.
