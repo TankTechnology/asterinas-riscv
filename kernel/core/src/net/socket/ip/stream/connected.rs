@@ -6,7 +6,7 @@ use aster_bigtcp::{
     wire::IpEndpoint,
 };
 
-use super::observer::StreamObserver;
+use super::{copy::CopyCursor, observer::StreamObserver};
 use crate::{
     events::IoEvents,
     net::{
@@ -73,6 +73,7 @@ impl ConnectedStream {
         &self,
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
+        cursor: &mut CopyCursor,
     ) -> Result<(usize, NeedIfacePoll)> {
         let mut trunc_len = if flags.contains(RecvFlags::MSG_TRUNC) {
             Some(writer.sum_lens())
@@ -87,12 +88,15 @@ impl ConnectedStream {
                     *remaining -= recv_len;
                     Ok(recv_len)
                 } else {
-                    writer.write(&mut VmReader::from(socket_buffer))
+                    cursor.recv(writer, socket_buffer)
                 }
             });
 
         match result {
-            Ok((recv_bytes, need_poll)) => Ok((recv_bytes.get(), need_poll)),
+            Ok((recv_bytes, need_poll)) => {
+                writer.skip_some(recv_bytes.get());
+                Ok((recv_bytes.get(), need_poll))
+            }
             Err(IoError::NoProgress) => Err(errno!(EAGAIN, "the receive buffer is empty")),
             Err(IoError::Copy(e)) => Err(e.into()),
             Err(IoError::Socket(RecvError::Finished | RecvError::InvalidState)) => {
@@ -110,13 +114,17 @@ impl ConnectedStream {
         &self,
         reader: &mut dyn MultiRead,
         _flags: SendFlags,
+        cursor: &mut CopyCursor,
     ) -> Result<(usize, NeedIfacePoll)> {
         let result = self
             .tcp_conn
-            .send(|socket_buffer| reader.read(&mut VmWriter::from(socket_buffer)));
+            .send(|socket_buffer| cursor.send(reader, socket_buffer));
 
         match result {
-            Ok((sent_bytes, need_poll)) => Ok((sent_bytes.get(), need_poll)),
+            Ok((sent_bytes, need_poll)) => {
+                reader.skip_some(sent_bytes.get());
+                Ok((sent_bytes.get(), need_poll))
+            }
             Err(IoError::NoProgress) => Err(errno!(EAGAIN, "the send buffer is full")),
             Err(IoError::Copy(e)) => Err(e.into()),
             Err(IoError::Socket(SendError::InvalidState)) => {

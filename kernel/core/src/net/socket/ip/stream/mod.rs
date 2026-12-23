@@ -50,6 +50,7 @@ use crate::{
 
 mod connected;
 mod connecting;
+mod copy;
 mod init;
 mod listen;
 pub(super) mod observer;
@@ -59,8 +60,7 @@ mod util;
 pub(crate) struct StreamSocket {
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `state` first, `options` second
-    // FIXME: We perform userspace reads/writes when holding the spin locks (e.g., this state lock
-    // and other locks in `aster-bigtcp`), which will break the atomic mode.
+    // TCP copies must release this lock as well as the transport locks before resolving faults.
     state: RwLock<Takeable<State>>,
     family: IpAddressFamily,
     options: RwLock<OptionSet>,
@@ -362,6 +362,15 @@ impl StreamSocket {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(usize, SocketAddr)> {
+        copy::retry(|cursor| self.try_recv_once(writer, flags, cursor))
+    }
+
+    fn try_recv_once(
+        &self,
+        writer: &mut dyn MultiWrite,
+        flags: RecvFlags,
+        cursor: &mut copy::CopyCursor,
+    ) -> Result<(usize, SocketAddr)> {
         let state = self.read_updated_state();
 
         let connected_stream = match state.as_ref() {
@@ -375,7 +384,7 @@ impl StreamSocket {
             State::Connecting(_) => return Err(errno!(EAGAIN, "the socket is connecting")),
         };
 
-        let result = connected_stream.try_recv(writer, flags);
+        let result = connected_stream.try_recv(writer, flags, cursor);
         self.pollee.invalidate();
 
         let (recv_bytes, need_poll) = result?;
@@ -391,6 +400,15 @@ impl StreamSocket {
     }
 
     fn try_send(&self, reader: &mut dyn MultiRead, flags: SendFlags) -> Result<usize> {
+        copy::retry(|cursor| self.try_send_once(reader, flags, cursor))
+    }
+
+    fn try_send_once(
+        &self,
+        reader: &mut dyn MultiRead,
+        flags: SendFlags,
+        cursor: &mut copy::CopyCursor,
+    ) -> Result<usize> {
         let state = self.read_updated_state();
 
         let connected_stream = match state.as_ref() {
@@ -410,7 +428,7 @@ impl StreamSocket {
             }
         };
 
-        let result = connected_stream.try_send(reader, flags);
+        let result = connected_stream.try_send(reader, flags, cursor);
         self.pollee.invalidate();
 
         let (sent_bytes, need_poll) = result?;

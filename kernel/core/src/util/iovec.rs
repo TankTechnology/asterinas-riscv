@@ -185,6 +185,9 @@ impl<'a> VmWriterArray<'a> {
 
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
+    /// Borrows a single remaining segment without advancing the original cursor.
+    fn reader_at(&self, index: usize) -> Option<VmReader<'_>>;
+
     /// Reads the exact number of bytes required to exhaust `self` or fill `writer`,
     /// accumulating total bytes read.
     ///
@@ -213,6 +216,9 @@ pub(crate) trait MultiRead: ReadCString {
 
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
+    /// Borrows a single remaining segment without advancing the original cursor.
+    fn writer_at(&mut self, index: usize) -> Option<VmWriter<'_>>;
+
     /// Writes the exact number of bytes required to exhaust `writer` or fill `self`,
     /// accumulating total bytes read.
     ///
@@ -241,6 +247,10 @@ pub(crate) trait MultiWrite {
 }
 
 impl MultiRead for VmReaderArray<'_> {
+    fn reader_at(&self, index: usize) -> Option<VmReader<'_>> {
+        self.0.get(index).cloned()
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         let mut total_len = 0;
 
@@ -274,6 +284,10 @@ impl MultiRead for VmReaderArray<'_> {
 }
 
 impl MultiRead for VmReader<'_> {
+    fn reader_at(&self, index: usize) -> Option<VmReader<'_>> {
+        (index == 0).then(|| self.clone())
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         self.read_fallible(writer)
     }
@@ -302,6 +316,10 @@ impl dyn MultiRead + '_ {
 }
 
 impl MultiWrite for VmWriterArray<'_> {
+    fn writer_at(&mut self, index: usize) -> Option<VmWriter<'_>> {
+        self.0.get_mut(index).map(VmWriter::clone_exclusive)
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,
@@ -338,6 +356,10 @@ impl MultiWrite for VmWriterArray<'_> {
 }
 
 impl MultiWrite for VmWriter<'_> {
+    fn writer_at(&mut self, index: usize) -> Option<VmWriter<'_>> {
+        (index == 0).then(|| self.clone_exclusive())
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,
