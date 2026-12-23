@@ -175,7 +175,13 @@ impl<'a> ManagedTimeout<'a> {
 
     /// Creates a timer for the timeout.
     pub(crate) fn create_timer<F: TimerFn>(&self, callback: F) -> Arc<Timer<F>> {
-        let timer = self.manager.create_timer(callback);
+        let manager = self.manager;
+        // Keep the local queue and the one-shot interrupt on the same CPU.
+        #[cfg(target_arch = "riscv64")]
+        let guard = ostd::task::disable_preempt();
+        #[cfg(target_arch = "riscv64")]
+        let manager = super::clocks::MonotonicClock::wait_manager(manager, &guard);
+        let timer = manager.create_timer(callback);
         timer.lock().set_timeout(self.timeout.clone());
         timer
     }

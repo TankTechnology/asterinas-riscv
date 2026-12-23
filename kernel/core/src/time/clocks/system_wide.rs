@@ -119,7 +119,30 @@ pub(crate) struct MonotonicClock {
     _private: (),
 }
 
+#[cfg(target_arch = "riscv64")]
+cpu_local! {
+    static WAIT_TIMERS: Once<Arc<TimerManager>> = Once::new();
+}
+
 impl MonotonicClock {
+    // A one-shot wait is armed and consumed on the same hart. Other timers
+    // may be rearmed from a different CPU and still need the shared queue.
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn wait_manager<'a>(
+        manager: &'a Arc<TimerManager>,
+        guard: &impl PinCurrentCpu,
+    ) -> &'a Arc<TimerManager> {
+        let cpu = guard.current_cpu();
+        if CLOCK_MONOTONIC_MANAGER
+            .get_on_cpu(cpu)
+            .get()
+            .is_some_and(|shared| Arc::ptr_eq(shared, manager))
+        {
+            return WAIT_TIMERS.get_on_cpu(cpu).get().unwrap();
+        }
+        manager
+    }
+
     /// Gets the singleton of this clock.
     pub(crate) fn get() -> &'static Arc<MonotonicClock> {
         CLOCK_MONOTONIC_INSTANCE.get().unwrap()
@@ -346,6 +369,22 @@ fn init_system_wide_clocks() {
 /// Initializes the system-wide CPU-local [`TimerManager`]s.
 fn init_system_wide_timer_managers() {
     _init_system_wide_timer_managers();
+    #[cfg(target_arch = "riscv64")]
+    {
+        for cpu in ostd::cpu::all_cpus() {
+            WAIT_TIMERS
+                .get_on_cpu(cpu)
+                .call_once(|| TimerManager::new_system_wide(MonotonicClock::get().clone()));
+        }
+        time::softirq::register_callback(|| {
+            let guard = disable_preempt();
+            WAIT_TIMERS
+                .get_on_cpu(guard.current_cpu())
+                .get()
+                .unwrap()
+                .process_expired_timers();
+        });
+    }
 }
 
 /// The system-wide [`TimerManager`] for the [`JiffiesClock`].
