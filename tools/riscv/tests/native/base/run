@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+sha256sum -c original.sha256
+rustc -vV
+cargo --version
+cc --version|head -1
+ld --version|head -1
+for p in jhash sparse-id-alloc;do
+ cargo build --offline --locked -p "$p"
+ cargo test --offline --locked -p "$p"
+done
+sha256sum -c original.sha256
+echo NATIVE_C1_OK

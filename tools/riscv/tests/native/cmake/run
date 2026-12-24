@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+prefix=${NATIVE_TOOLS:-$PWD/tools}
+export PATH="$prefix/bin:$PATH"
+export LD_LIBRARY_PATH="$prefix/lib/$(gcc -dumpmachine)"
+export LC_ALL=C
+test ! -e build
+cmake --version
+ninja --version
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
+ninja -C build -v
+ctest --test-dir build --output-on-failure
+file_path=build/CMakeFiles/demo.dir/main.cpp.o
+c_path=build/CMakeFiles/answer.dir/answer.c.o
+sha256sum "$file_path" >cpp.sha256
+a=$(sha256sum "$c_path")
+test "$(build/demo)" = 42
+echo FIRST_42
+ninja -C build -v | tee second.log
+grep -Fx 'ninja: no work to do.' second.log
+sed -i 's/return 42;/return 43;/' answer.c
+ninja -C build -v | tee changed.log
+grep -F 'answer.c.o' changed.log
+test "$(grep -Fc ' -c ' changed.log)" = 1
+sha256sum -c cpp.sha256
+test "$a" != "$(sha256sum "$c_path")"
+ctest --test-dir build --output-on-failure
+test "$(build/demo)" = 43
+echo SECOND_43
+readelf -h build/demo | grep Machine
+echo NATIVE_C5_OK

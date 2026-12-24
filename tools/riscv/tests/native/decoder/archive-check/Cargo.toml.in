@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "archive-check"
+edition.workspace = true
+version = "0.1.0"
+
+[dependencies]
+cpio-decoder = { path = "../kernel/libs/cpio-decoder" }
+lending-iterator.workspace = true
+
+[lints]
+workspace = true

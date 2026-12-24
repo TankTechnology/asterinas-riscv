@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+sha256sum -c original.sha256
+rustc -vV
+cargo --version
+cc --version|head -1
+ld --version|head -1
+cpio --version|head -1
+printf 'hello Megrez\n' >hello.txt
+printf 'second\n' >'test file'
+printf 'hello.txt\ntest file\n'|cpio -o -H newc >sample.cpio
+cargo tree --offline --locked -p cpio-decoder
+cargo test --offline --locked -j2 -p cpio-decoder -p int-to-c-enum -p int-to-c-enum-derive
+cargo run --offline --locked -j2 -p archive-check
+sha256sum -c original.sha256
+echo NATIVE_C2_OK

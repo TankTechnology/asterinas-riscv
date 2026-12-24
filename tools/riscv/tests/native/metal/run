@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+sha256sum -c original.sha256
+rustc -vV
+target=riscv64imac-unknown-none-elf
+rustc --print cfg --target "$target"
+RUSTFLAGS="-Zembed-metadata=yes" cargo build --frozen --target "$target" -j2 --release -p sparse-id-alloc -p jhash -p int-to-c-enum -p cpio-decoder --message-format=json >build.jsonl
+python3 -IB artifacts.py
+sha256sum -c original.sha256
+# Prove the exported libraries work outside the Cargo build directory.
+rustc --crate-type lib --edition 2024 --target "$target" -O \
+    -L dependency=archives/deps -L dependency=archives \
+    --extern sparse_id_alloc=archives/libsparse_id_alloc.rlib \
+    --extern jhash=archives/libjhash.rlib \
+    --extern int_to_c_enum=archives/libint_to_c_enum.rlib \
+    --extern cpio_decoder=archives/libcpio_decoder.rlib consumer.rs
+test -s libconsumer.rlib
+echo NATIVE_BARE_OK

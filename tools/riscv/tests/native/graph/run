@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+sha256sum -c original.sha256
+rustc -vV
+cargo --version
+python3 -IB builds.py
+sha256sum -c original.sha256
+echo NATIVE_C3_OK
