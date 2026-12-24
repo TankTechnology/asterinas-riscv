@@ -78,9 +78,14 @@ pub(super) fn sys_splice(
         if flags.contains(StatusFlags::O_DIRECT) {
             return Err(errno!(EINVAL, "packet pipes cannot carry FUSE frames"));
         }
-        let nonblocking =
-            nonblocking || (in_file.status_flags() | flags).contains(StatusFlags::O_NONBLOCK);
-        let moved = channel.splice_to(pipe, len, nonblocking)?;
+        // libfuse keeps its staging pipe nonblocking while waiting for
+        // requests on a blocking device. Honor each endpoint separately.
+        let moved = channel.splice_to(
+            pipe,
+            len,
+            nonblocking || in_file.status_flags().contains(StatusFlags::O_NONBLOCK),
+            nonblocking || flags.contains(StatusFlags::O_NONBLOCK),
+        )?;
         fs::vfs::notify::on_access(&in_file);
         fs::vfs::notify::on_modify(&out_file);
         return Ok(SyscallReturn::Return(moved as _));

@@ -11,6 +11,7 @@ import stat
 from struct import pack, unpack_from
 import sys
 import tempfile
+import time
 import traceback
 
 
@@ -98,7 +99,7 @@ class Fixture:
             return b""
         raise OSError(errno.ENOSYS, "unsupported")
 
-    def serve(self, fd):
+    def serve(self, fd, ready):
         read_end, write_end = os.pipe()
         capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
         assert capacity >= 8192
@@ -113,6 +114,9 @@ class Fixture:
             raise AssertionError("splice to a full pipe did not report EAGAIN")
         assert os.read(read_end, capacity) == bytes(capacity)
         print("FUSE_SPLICE_BACKPRESSURE_OK")
+        # libfuse uses a blocking device and a nonblocking output pipe.
+        # Wait for the next request even when it is not already queued.
+        os.set_blocking(write_end, False)
         while True:
             if not self.seen:
                 request = os.read(fd, 131072)
@@ -135,6 +139,9 @@ class Fixture:
                 error, result = -exc.errno, b""
             total = len(result) + 16
             assert os.writev(fd, [pack("<IiQ", total, error, unique), result]) == total
+            if op == 26:
+                os.write(ready, b"1")
+                os.close(ready)
 
 
 def exercise(root):
@@ -187,17 +194,24 @@ def main():
         if libc.mount(b"fixture", os.fsencode(path), b"fuse.fixture", 6, opts.encode()):
             raise OSError(ctypes.get_errno(), "mount")
         print("FUSE_MOUNT_OK")
+        start, ready = os.pipe()
         pid = os.fork()
         if not pid:
             try:
-                Fixture().serve(fd)
+                os.close(start)
+                Fixture().serve(fd, ready)
             except BaseException:
                 traceback.print_exc()
                 os._exit(1)
             os._exit(0)
         os.close(fd)
+        os.close(ready)
         try:
+            assert os.read(start, 1) == b"1"
+            os.close(start)
+            time.sleep(0.15)
             exercise(root)
+            print("FUSE_BLOCKING_INPUT_OK")
             assert os.waitpid(pid, 0)[1] == 0
             pid = None
         finally:

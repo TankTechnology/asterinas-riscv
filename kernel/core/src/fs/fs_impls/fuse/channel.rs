@@ -311,17 +311,26 @@ impl Channel {
         &self,
         pipe: &PipeHandle,
         limit: usize,
-        nonblocking: bool,
+        input_nonblocking: bool,
+        output_nonblocking: bool,
     ) -> Result<usize> {
         let transfer =
             || pipe.try_splice_record(|capacity, free| self.0.dequeue(limit.min(capacity), free));
-        if nonblocking {
-            return transfer()?.ok_or_else(|| errno!(EAGAIN));
+        let receive = || {
+            let result = if output_nonblocking {
+                transfer()
+            } else {
+                pipe.wait_events(IoEvents::OUT, None, transfer)
+            };
+            // Only an empty source should sleep on IN. Keep a full pipe's
+            // EAGAIN inside the result so it reaches the caller immediately.
+            result.transpose().ok_or_else(|| errno!(EAGAIN))
+        };
+        if input_nonblocking {
+            receive()?
+        } else {
+            self.wait_events(IoEvents::IN, None, receive)?
         }
-        self.wait_events(IoEvents::IN, None, || {
-            pipe.wait_events(IoEvents::OUT, None, transfer)?
-                .ok_or_else(|| errno!(EAGAIN))
-        })
     }
 
     pub(crate) fn reply(&self, reader: &mut impl MultiRead) -> Result<usize> {
