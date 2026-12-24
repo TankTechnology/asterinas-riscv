@@ -13,7 +13,7 @@ old=$(cat revision)
 git -C "$repo" merge-base --is-ancestor "$old" "$rev"
 
 # Dependency, feature, linker and toolchain changes require a new export.
-# Only replace existing Rust sources. Leave untouched inputs at their
+# Only add or replace regular Rust sources. Leave untouched inputs at their
 # original mtimes so Cargo can reuse their release artifacts after a reboot.
 paths=(Cargo.toml Cargo.lock Components.toml kernel osdk ostd third_party
        rust-toolchain.toml tools/riscv/ksym)
@@ -33,9 +33,17 @@ while IFS= read -r -d '' path; do
         kernel/*.rs|ostd/*.rs) ;;
         *) echo "new kit required for $path" >&2; exit 1 ;;
     esac
-    test -f "src/$path" && test ! -L "src/$path" || exit 1
     test "$(git -C "$repo" ls-tree "$rev" -- "$path" | cut -d' ' -f1)" = 100644
-    git -C "$repo" show "$old:$path" | cmp - "src/$path"
+    # Never traverse a symlink in the export, including the final component.
+    test "$(realpath -ms "src/$path")" = "$(realpath -m "src/$path")"
+    test ! -L "src/$path"
+    if git -C "$repo" cat-file -e "$old:$path" 2>/dev/null; then
+        test -f "src/$path"
+        git -C "$repo" show "$old:$path" | cmp - "src/$path"
+    else
+        test ! -e "src/$path"
+        mkdir -p -- "$(dirname "src/$path")"
+    fi
     git -C "$repo" show "$rev:$path" >"src/$path"
 done <"$changes"
 

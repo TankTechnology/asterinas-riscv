@@ -227,11 +227,11 @@ The rebuild check allows fresh dependencies but requires a new build of
 for the changed component as well. Use the same compiler, features and kit
 for the entire chain. Run the boot checks above for each new image.
 
-The refresh step accepts edits to existing Rust files under `kernel/` and
+The refresh step accepts additions and edits to regular Rust files under `kernel/` and
 `ostd/`. It reconstructs the entry point and verifies the linker script
 against the OSDK templates. The generated manifest, lockfile, vDSO, Rust
 sources and vendored dependencies still come from the seed kit.
-For new files, dependencies, configuration, or toolchain changes, prepare
+For deletions, other file types, dependencies, configuration, or toolchain changes, prepare
 a new kit and start with a cold build.
 
 ## Paired development with a build host

@@ -91,3 +91,30 @@ class RefreshTests(unittest.TestCase):
         result = self.refresh()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("new kit required", result.stderr)
+
+    def test_add_module_and_verify_manifest(self):
+        new = self.source.parent / "fs/fuse/mod.rs"
+        new.parent.mkdir(parents=True)
+        new.write_text("fn init() {}\n")
+        self.commit()
+        result = self.refresh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.export.parent / "fs/fuse/mod.rs").read_bytes(), new.read_bytes())
+        self.assertIn("  src/kernel/fs/fuse/mod.rs", (self.kit / "sources.sha256").read_text())
+        subprocess.run(["sha256sum", "--quiet", "-c", "sources.sha256"], cwd=self.kit, check=True)
+
+    def test_new_module_cannot_follow_export_symlink(self):
+        (self.source.parent / "fs").mkdir()
+        (self.source.parent / "fs/mod.rs").touch()
+        self.commit()
+        (self.export.parent / "fs").symlink_to(self.kit / "toolroot")
+        self.assertNotEqual(self.refresh().returncode, 0)
+        self.assertFalse((self.kit / "toolroot/mod.rs").exists())
+
+    def test_added_module_cannot_replace_export_file(self):
+        (self.source.parent / "new.rs").touch()
+        self.commit()
+        target = self.export.parent / "new.rs"
+        target.write_text("preserve")
+        self.assertNotEqual(self.refresh().returncode, 0)
+        self.assertEqual(target.read_text(), "preserve")
