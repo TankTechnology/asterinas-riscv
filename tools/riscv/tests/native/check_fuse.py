@@ -68,7 +68,10 @@ class Fixture:
             self.next_id += 1
             return self.entry(name) + (b"" if op == 9 else pack("<QII", 42, 1, 0))
         if op in (10, 11):  # UNLINK, RMDIR
-            del self.names[body.rstrip(b"\0")]
+            # Like SSHFS, retire the object immediately. A later GETATTR
+            # cannot turn a committed removal into a failed syscall.
+            removed = self.names.pop(body.rstrip(b"\0"))
+            del self.files[removed]
             return b""
         if op in (12, 45):  # RENAME, RENAME2
             old, new = body[8 if op == 12 else 16:].rstrip(b"\0").split(b"\0")

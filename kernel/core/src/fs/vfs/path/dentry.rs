@@ -702,10 +702,14 @@ impl DirDentry<'_> {
         let child_dentry = self.remove_child(name, |dir_inode, child| dir_inode.unlink(child))?;
         let child_inode = child_dentry.inode();
 
-        let nlinks = child_inode.metadata()?.nr_hard_links;
+        // Removal has committed. A remote server may already have retired
+        // the inode, so a notification lookup cannot fail the syscall.
+        let last_link = child_inode
+            .metadata()
+            .is_ok_and(|meta| meta.nr_hard_links == 0);
         fs::vfs::notify::on_link_count(child_inode);
         fs::vfs::notify::on_delete(dir_inode, child_inode, || name.to_string());
-        if nlinks == 0 {
+        if last_link {
             fs::vfs::notify::on_last_unlink(child_inode);
         }
         Ok(())
@@ -724,13 +728,16 @@ impl DirDentry<'_> {
         let child_dentry = self.remove_child(name, |dir_inode, child| dir_inode.rmdir(child))?;
         let child_inode = child_dentry.inode();
 
-        let nlinks = child_inode.metadata()?.nr_hard_links;
-        if nlinks == 0 {
+        // As with unlink, metadata is only needed for notifications.
+        let last_link = child_inode
+            .metadata()
+            .is_ok_and(|meta| meta.nr_hard_links == 0);
+        if last_link {
             // FIXME: `DELETE_SELF` should be generated after closing the last FD.
             fs::vfs::notify::on_inode_removed(child_inode);
         }
         fs::vfs::notify::on_delete(dir_inode, child_inode, || name.to_string());
-        if nlinks == 0 {
+        if last_link {
             // Ideally, we would use `fs_event_publisher()` here to avoid creating a
             // `FsEventPublisher` instance on a dying inode. However, it isn't possible because we
             // need to disable new subscribers.
