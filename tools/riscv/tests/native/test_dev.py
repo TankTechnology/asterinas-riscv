@@ -91,6 +91,40 @@ class PairTests(unittest.TestCase):
         self.assertEqual(data["revision"], rev)
         self.assertEqual(data["warnings"], "warnings.log")
 
+    def test_disconnected_peer_does_not_advance_either_checkout(self):
+        rev = self.commit(self.host, "next")
+        previous = git(self.board, "rev-parse", "HEAD")
+        with patch.object(dev, "PEER", ["false"]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                dev.sync()
+        self.assertEqual(dev.revision(), rev)
+        self.assertEqual(dev.revision(peer=True), previous)
+
+    def test_mismatched_board_receipt_never_passes(self):
+        def build(directory, name, command):
+            if name == "board":
+                (directory / "board.log").write_text("NATIVE_TEST_OK " + "0" * 40 + "\n")
+            return 0.1
+
+        results = self.host.parent / "results"
+        with patch.dict(os.environ, ASTER_RESULTS=str(results)), patch.object(
+            dev, "execute", side_effect=build
+        ):
+            with self.assertRaisesRegex(RuntimeError, "receipt"):
+                dev.pipeline("test", dev.revision())
+        self.assertEqual(list(results.glob("*/passed.json")), [])
+
+    def test_unanswered_request_times_out_and_removes_pending_file(self):
+        queue = self.host.parent / "queue"
+        queue.mkdir()
+        rev = dev.revision()
+        with patch.object(dev, "QUEUE", queue), patch.object(
+            dev.time, "monotonic", side_effect=[0, 26]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no reply"):
+                dev.request("run", rev)
+        self.assertEqual(list(queue.iterdir()), [])
+
     def test_selfhost_uses_the_requested_board_cache(self):
         with patch.object(dev, "BOARD", True), patch.dict(
             os.environ, ASTER_BOARD_WORKSPACE=str(self.host.parent)

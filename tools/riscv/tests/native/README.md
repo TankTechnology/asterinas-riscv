@@ -245,7 +245,7 @@ syncing. Save edits and commit on the machine where you made them first.
 
 | Command | On the host | On the board |
 | --- | --- | --- |
-| `aster test` | Container tests and board tests in parallel | Native sparse allocator unit tests and 768 combinations |
+| `aster test` | Container tests and board tests in parallel | Sparse allocator tests and 768 combinations, EIC7700 display contracts, file and pipe I/O, subprocess and loopback TCP checks |
 | `aster build` | Cached RISC-V release build | Request the host build |
 | `aster run` | Host build and board tests, followed by isolated QEMU | Request the host pipeline |
 | `aster selfhost` | Start the native build on the board | Build from the local kit and save a cache |

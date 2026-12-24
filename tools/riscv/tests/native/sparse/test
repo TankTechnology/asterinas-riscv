@@ -11,6 +11,8 @@ trap 'rm -rf -- "$dir"' EXIT
 mkdir "$dir/src" "$dir/tests"
 git show "$rev:kernel/libs/sparse-id-alloc/src/lib.rs" >"$dir/src/lib.rs"
 git show "$rev:tools/riscv/tests/native/sparse/model.rs" >"$dir/tests/model.rs"
+git show "$rev:kernel/core/src/device/dri/eic7700_contract.rs" >"$dir/eic7700_contract.rs"
+git show "$rev:tools/riscv/tests/native/workstation.rs" >"$dir/workstation.rs"
 cd "$dir"
 cat >Cargo.toml <<'EOF'
 [workspace]
@@ -23,4 +25,6 @@ EOF
 export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$dir/target"
 cargo generate-lockfile --offline
 cargo test --frozen --lib --test model
+rustc --edition 2024 --test workstation.rs -o workstation
+timeout 60 ./workstation --test-threads=1
 echo "NATIVE_TEST_OK $rev"
