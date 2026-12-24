@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::{
-    collections::HashMap, fs::File, io::Read, ops::Add, path::PathBuf, process::Command,
-    str::FromStr,
-};
+use std::{collections::HashMap, fs::File, io::Read, path::Path, process::Command};
 
 use json::JsonValue;
-use proc_macro2::{Group, TokenStream};
-use quote::{ToTokens, TokenStreamExt};
+use proc_macro2::TokenStream;
+use quote::{ToTokens, quote};
 
 use crate::COMPONENT_FILE_NAME;
 
@@ -21,11 +18,13 @@ pub(crate) struct ComponentInfo {
 
 impl ToTokens for ComponentInfo {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let token = TokenStream::from_str(
-            format!("\"{}\",\"{}\",{}", self.name, self.path, self.priority).as_str(),
-        )
-        .unwrap();
-        tokens.append(Group::new(proc_macro2::Delimiter::Parenthesis, token));
+        let Self {
+            name,
+            path,
+            priority,
+        } = self;
+        let priority = u32::from(*priority);
+        tokens.extend(quote! { (#name, #path, #priority) });
     }
 }
 
@@ -36,9 +35,8 @@ pub(crate) fn component_generate() -> Vec<ComponentInfo> {
 
     let mut component_packages = vec![];
     let workspace_root = metadata["workspace_root"].as_str().unwrap();
-    let workspace_root = String::from_str(workspace_root).unwrap().replace('\\', "/");
 
-    let comps_name = get_components_name(&workspace_root, &metadata["packages"]);
+    let comps_name = get_components_name(workspace_root, &metadata["packages"]);
     for package in metadata["packages"].members_mut() {
         let name = package["name"].as_str().unwrap();
         if comps_name.contains(&name.to_string()) {
@@ -76,27 +74,14 @@ pub(crate) fn component_generate() -> Vec<ComponentInfo> {
     // priority calculation complete
     let mut components_info = Vec::new();
     for package in component_packages {
-        let path = {
-            // Parse the package ID <https://doc.rust-lang.org/cargo/reference/pkgid-spec.html>
-            // and extract the path. Let's take `path+file:///path/to/comps/pci#aster-pci@0.1.0`
-            // as an example package ID.
-            let id = package["id"].as_str().unwrap();
-            // Remove the prefix `path+file://`.
-            assert!(id.starts_with("path+file://"));
-            let id = id.trim_start_matches("path+file://");
-            // Remove the fragment part `#aster-pci@0.1.0`. Note that the package name part
-            // may be missing if the directory name is the same as the package name.
-            id.split(['#', '@']).next().unwrap()
-        };
+        // Use the same directory as CARGO_MANIFEST_DIR at the registration
+        // site. Package IDs can contain URL-encoded path components.
+        let manifest = Path::new(package["manifest_path"].as_str().unwrap());
         let component_info = {
             let package_name = package["name"].as_str().unwrap().to_string();
             ComponentInfo {
                 name: package_name.clone(),
-                path: PathBuf::from(&workspace_root)
-                    .join(path)
-                    .to_str()
-                    .unwrap()
-                    .to_string(),
+                path: manifest.parent().unwrap().to_str().unwrap().to_string(),
                 priority: *mapping.get(&package_name).unwrap(),
             }
         };
@@ -110,14 +95,9 @@ pub(crate) fn component_generate() -> Vec<ComponentInfo> {
 pub(crate) fn get_component_toml_path() -> TokenStream {
     let metadata = metadata();
     let workspace_root = metadata["workspace_root"].as_str().unwrap();
-    let mut workspace_root = String::from_str(workspace_root)
-        .unwrap()
-        .replace('\\', "/")
-        .add("/")
-        .add(COMPONENT_FILE_NAME)
-        .add("\"");
-    workspace_root.insert(0, '\"');
-    TokenStream::from_str(workspace_root.as_str()).unwrap()
+    let path = Path::new(workspace_root).join(COMPONENT_FILE_NAME);
+    let path = path.to_str().unwrap();
+    quote! { #path }
 }
 
 fn is_component(package: &JsonValue) -> bool {
@@ -137,7 +117,8 @@ fn get_components_name(workspace_root: &str, packages: &JsonValue) -> Vec<String
         if is_component(package) {
             if !file_components_name.contains(&package["name"].as_str().unwrap().to_string()) {
                 // if the package is in the workspace_root
-                if package["id"].as_str().unwrap().contains(workspace_root) {
+                if Path::new(package["manifest_path"].as_str().unwrap()).starts_with(workspace_root)
+                {
                     panic!(
                         "Package {} in the workspace that not written in the {} file",
                         package["name"].as_str().unwrap(),
