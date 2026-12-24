@@ -68,6 +68,23 @@ pub(super) fn sys_splice(
         .ok_or_else(|| errno!(EINVAL))?;
     let in_pipe = input.downcast_open_file::<PipeHandle>()?;
     let out_pipe = output.downcast_open_file::<PipeHandle>()?;
+    if let Some(pipe) = out_pipe
+        && let Some(channel) = input.downcast_open_file::<fs::fuse::Channel>()?
+    {
+        if off_in_ptr != 0 || off_out_ptr != 0 {
+            return Err(errno!(ESPIPE));
+        }
+        let flags = out_file.status_flags();
+        if flags.contains(StatusFlags::O_DIRECT) {
+            return Err(errno!(EINVAL, "packet pipes cannot carry FUSE frames"));
+        }
+        let nonblocking =
+            nonblocking || (in_file.status_flags() | flags).contains(StatusFlags::O_NONBLOCK);
+        let moved = channel.splice_to(pipe, len, nonblocking)?;
+        fs::vfs::notify::on_access(&in_file);
+        fs::vfs::notify::on_modify(&out_file);
+        return Ok(SyscallReturn::Return(moved as _));
+    }
     let in_is_pipe = in_pipe.is_some();
     let out_is_pipe = out_pipe.is_some();
     if (!in_is_pipe && !out_is_pipe)

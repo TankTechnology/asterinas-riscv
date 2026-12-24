@@ -19,6 +19,7 @@ use crate::{
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
         file::{PerOpenFileOps, StatusFlags, mkmod},
+        pipe::PipeHandle,
         vfs::inode::FileOps,
     },
     prelude::*,
@@ -265,16 +266,21 @@ impl Connection {
         )?)
     }
 
-    fn receive(&self, writer: &mut VmWriter) -> Result<usize> {
+    fn dequeue(&self, limit: usize, available: usize) -> Result<Option<Vec<u8>>> {
         let mut queue = self.queue.lock();
         match queue.phase {
             Phase::Idle => return Err(errno!(EPERM)),
             Phase::Closed => return Err(errno!(ENODEV)),
             _ => {}
         }
-        let msg = queue.outgoing.front().ok_or_else(|| errno!(EAGAIN))?;
-        if writer.avail() < msg.bytes.len() {
+        let Some(msg) = queue.outgoing.front() else {
+            return Ok(None);
+        };
+        if limit < msg.bytes.len() {
             return Err(errno!(EINVAL));
+        }
+        if available < msg.bytes.len() {
+            return Err(errno!(EAGAIN));
         }
         let msg = queue.outgoing.pop_front().unwrap();
         if !matches!(msg.destination, Destination::Forget) {
@@ -282,8 +288,15 @@ impl Connection {
         }
         drop(queue);
         self.readable.invalidate();
+        Ok(Some(msg.bytes))
+    }
+
+    fn receive(&self, writer: &mut VmWriter) -> Result<usize> {
+        let bytes = self
+            .dequeue(writer.avail(), usize::MAX)?
+            .ok_or_else(|| errno!(EAGAIN))?;
         writer
-            .write_fallible(&mut VmReader::from(msg.bytes.as_slice()))
+            .write_fallible(&mut VmReader::from(bytes.as_slice()))
             .map_err(|(err, _)| {
                 self.disconnect();
                 Error::from(err)
@@ -292,6 +305,25 @@ impl Connection {
 }
 
 impl Channel {
+    /// libfuse reads exactly one request per splice, including the header.
+    /// Never release a partial frame or dequeue it while the pipe is full.
+    pub(crate) fn splice_to(
+        &self,
+        pipe: &PipeHandle,
+        limit: usize,
+        nonblocking: bool,
+    ) -> Result<usize> {
+        let transfer =
+            || pipe.try_splice_record(|capacity, free| self.0.dequeue(limit.min(capacity), free));
+        if nonblocking {
+            return transfer()?.ok_or_else(|| errno!(EAGAIN));
+        }
+        self.wait_events(IoEvents::IN, None, || {
+            pipe.wait_events(IoEvents::OUT, None, transfer)?
+                .ok_or_else(|| errno!(EAGAIN))
+        })
+    }
+
     pub(crate) fn reply(&self, reader: &mut impl MultiRead) -> Result<usize> {
         let len = reader.sum_lens();
         if !(size_of::<ReplyHeader>()..=MAX_MESSAGE).contains(&len) {

@@ -104,6 +104,30 @@ impl PipeHandle {
         }
     }
 
+    /// Appends a whole record from a nonblocking source. While the producer
+    /// is locked, `take` may consume one record fitting (capacity, free space).
+    /// An empty source returns None, a full pipe returns EAGAIN.
+    pub(crate) fn try_splice_record(
+        &self,
+        take: impl FnOnce(usize, usize) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<usize>> {
+        if !self.access_mode.is_writable() {
+            return Err(errno!(EBADF));
+        }
+        let writer = &self.inner.writer;
+        let mut producer = writer.producer.lock();
+        if writer.state.is_shutdown() {
+            drop(producer);
+            return self.inner.finish_write(Err(errno!(EPIPE))).map(Some);
+        }
+        let Some(record) = take(producer.capacity(), producer.free_len())? else {
+            return Ok(None);
+        };
+        producer.push_slice(&record).ok_or_else(|| errno!(EIO))?;
+        drop(producer);
+        self.inner.finish_write(Ok(record.len())).map(Some)
+    }
+
     /// Copies a prefix without consuming it until the destination accepts it.
     /// A reservation excludes competing readers, but holds no pipe lock across
     /// destination I/O. Writers and resizes can still append or move the ring.
@@ -417,7 +441,10 @@ impl PipeObj {
             producer.write_fallible(reader)
         };
 
-        let res = self.writer.state.write_with(write);
+        self.finish_write(self.writer.state.write_with(write))
+    }
+
+    fn finish_write(&self, res: Result<usize>) -> Result<usize> {
         if res.is_ok() {
             self.writer.state.notify_write();
         }

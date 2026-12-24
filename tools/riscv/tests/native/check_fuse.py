@@ -3,6 +3,7 @@
 
 import ctypes
 import errno
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -98,8 +99,27 @@ class Fixture:
         raise OSError(errno.ENOSYS, "unsupported")
 
     def serve(self, fd):
+        read_end, write_end = os.pipe()
+        capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
+        assert capacity >= 8192
+        # INIT is pending. A nonblocking splice to a full pipe must leave
+        # the request available for the subsequent plain read.
+        assert os.write(write_end, bytes(capacity)) == capacity
+        try:
+            os.splice(fd, write_end, capacity, flags=os.SPLICE_F_NONBLOCK)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("splice to a full pipe did not report EAGAIN")
+        assert os.read(read_end, capacity) == bytes(capacity)
+        print("FUSE_SPLICE_BACKPRESSURE_OK")
         while True:
-            request = os.read(fd, 131072)
+            if not self.seen:
+                request = os.read(fd, 131072)
+            else:
+                moved = os.splice(fd, write_end, capacity)
+                request = os.read(read_end, moved)
+                assert len(request) == moved
             size, op, unique, node = unpack_from("<IIQQ", request)
             assert size == len(request) and unique
             if op in (2, 42):  # FORGET has no reply
