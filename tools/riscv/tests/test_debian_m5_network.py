@@ -1282,6 +1282,54 @@ configure_and_normalize_rootfs
                         console.read_text(encoding="utf-8").splitlines(),
                     )
 
+        # Model a newly started daemon, a failed exit request and an
+        # already closed desktop. Never consult the host's session bus.
+        ready.write_text(current_boot + "\n", encoding="utf-8")
+        watchdog.write_text("0\n", encoding="utf-8")
+        running = self.directory / "fcitx-running"
+        queried = self.directory / "fcitx-queried"
+        for name, body in {
+            "pgrep": 'test "$3" = -x && test "$4" = fcitx5 && test -f "$RUNNING"',
+            "runuser": 'test "$1 $2 $3" = "-u asterinas --" || exit 2\nshift 3\nexec "$@"',
+            "fcitx5-remote": """
+echo "remote:$*" >>"$ASTERINAS_SAFE_REBOOT_ACTIONS"
+case "$*" in
+    "--check -n") test -f "$QUERIED" || { touch "$QUERIED"; exit 1; } ;;
+    "--check -e") test "$MODE" = ready && rm "$RUNNING" ;;
+    *) exit 2 ;;
+esac
+""",
+        }.items():
+            command = fake_bin / name
+            command.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+            command.chmod(0o755)
+        for mode in ("closed", "ready", "failed"):
+            with self.subTest(fcitx=mode):
+                queried.unlink(missing_ok=True)
+                if mode == "failed":
+                    queried.touch()
+                if mode != "closed":
+                    running.touch()
+                actions.write_text("", encoding="utf-8")
+                console.write_text("", encoding="utf-8")
+                subprocess.run(
+                    ["/bin/bash", str(SAFE_REBOOT_SCRIPT)],
+                    env=dict(environment, RUNNING=str(running), QUERIED=str(queried), MODE=mode),
+                    check=True,
+                    timeout=5,
+                )
+                entries = actions.read_text(encoding="utf-8").splitlines()
+                messages = console.read_text(encoding="utf-8")
+                self.assertIn("reboot:-f", entries)
+                if mode == "closed":
+                    self.assertNotIn("REBOOT_FCITX", messages)
+                    continue
+                self.assertEqual(entries.count("remote:--check -n"), 2 if mode == "ready" else 1)
+                stop = next(line for line in entries if line.startswith("systemctl:stop "))
+                self.assertLess(entries.index("remote:--check -e"), entries.index(stop))
+                state = "exited" if mode == "ready" else "fallback"
+                self.assertIn(f"REBOOT_FCITX state={state}", messages)
+
     def test_safe_reboot_stops_root_evidence_and_skips_absent_browser_units(self) -> None:
         fake_bin = self.directory / "safe-reboot-network-bin"
         fake_bin.mkdir()

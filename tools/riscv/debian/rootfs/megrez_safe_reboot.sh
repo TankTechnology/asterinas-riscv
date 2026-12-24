@@ -163,6 +163,28 @@ for unit in "${WRITE_HEAVY_UNITS[@]}"; do
     [[ -f "$UNIT_DIR/$unit" ]] && present_units+=("$unit")
 done
 emit "ASTERINAS_USERSPACE_REBOOT_QUIESCE_START deadline=$DEADLINE units=${#present_units[@]}"
+# Fcitx can still be registering on the session bus when the desktop
+# becomes ready. Let it save state and exit while X and D-Bus are alive.
+# Never spend the automatic recovery watchdog's budget on this step.
+if [[ "$MANUAL_REBOOT" == 1 ]] && pgrep -u "$USER_ID" -x fcitx5 >/dev/null; then
+    if bounded_timeout 45 0 runuser -u asterinas -- env \
+        DISPLAY=:0 XAUTHORITY=/home/asterinas/.Xauthority \
+        XDG_RUNTIME_DIR="/run/user/$USER_ID" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_ID/bus" bash -ec '
+            command -v fcitx5-remote >/dev/null || exit 1
+            running() { pgrep -u "$UID" -x fcitx5 >/dev/null; }
+            until fcitx5-remote --check -n >/dev/null 2>&1; do
+                running || exit 0
+                sleep 1
+            done
+            fcitx5-remote --check -e
+            while running; do sleep 0.1; done
+        '; then
+        emit "ASTERINAS_USERSPACE_REBOOT_FCITX state=exited"
+    else
+        emit "ASTERINAS_USERSPACE_REBOOT_FCITX state=fallback"
+    fi
+fi
 if ((${#present_units[@]} > 0)); then
     if ! bounded_timeout "$QUIESCE_TIMEOUT_SECONDS" "$SYNC_RESERVE_SECONDS" \
         systemctl stop "${present_units[@]}"; then
