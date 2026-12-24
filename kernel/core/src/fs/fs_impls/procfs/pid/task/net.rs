@@ -39,6 +39,21 @@ impl ProcDirOps for NetDirOps {
         match name {
             "dev" => Ok(DevFileOps::new_inode(self.0.clone(), parent)),
             "route" => Ok(RouteFileOps::new_inode(self.0.clone(), parent)),
+            "snmp" => Ok(SummaryFileOps::new_inode(
+                self.0.clone(),
+                parent,
+                Summary::Snmp,
+            )),
+            "sockstat" => Ok(SummaryFileOps::new_inode(
+                self.0.clone(),
+                parent,
+                Summary::Ipv4,
+            )),
+            "sockstat6" => Ok(SummaryFileOps::new_inode(
+                self.0.clone(),
+                parent,
+                Summary::Ipv6,
+            )),
             "tcp" => Ok(TcpFileOps::new_inode(self.0.clone(), parent)),
             "udp" => Ok(UdpFileOps::new_inode(self.0.clone(), parent)),
             _ => Err(errno!(ENOENT, "the file does not exist")),
@@ -54,6 +69,9 @@ impl ProcDirOps for NetDirOps {
             [
                 ListedEntry::new("dev", InodeType::File),
                 ListedEntry::new("route", InodeType::File),
+                ListedEntry::new("snmp", InodeType::File),
+                ListedEntry::new("sockstat", InodeType::File),
+                ListedEntry::new("sockstat6", InodeType::File),
                 ListedEntry::new("tcp", InodeType::File),
                 ListedEntry::new("udp", InodeType::File),
             ],
@@ -236,5 +254,67 @@ fn ipv4_hex(address: IpAddress) -> u32 {
     match address {
         IpAddress::Ipv4(address) => u32::from_le_bytes(address.octets()),
         IpAddress::Ipv6(_) => 0,
+    }
+}
+
+enum Summary {
+    Snmp,
+    Ipv4,
+    Ipv6,
+}
+
+struct SummaryFileOps(TidDirOps, Summary);
+
+impl SummaryFileOps {
+    fn new_inode(dir: TidDirOps, parent: Weak<dyn Inode>, view: Summary) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir, view), parent, mkmod!(a+r))
+    }
+}
+
+impl ProcFileOps for SummaryFileOps {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let ns = net_ns(&self.0)?;
+        let tcp = crate::net::tcp_socket_snapshots(&ns);
+        let mut out = VmPrinter::new_skip(writer, offset);
+        if matches!(self.1, Summary::Snmp) {
+            // CurrEstab includes ESTABLISHED and CLOSE_WAIT. Publish only the
+            // gauge we measure, with the matching SNMP column name.
+            let established = tcp
+                .iter()
+                .filter(|s| matches!(s.state, 0x01 | 0x08))
+                .count();
+            writeln!(out, "Tcp: CurrEstab")?;
+            writeln!(out, "Tcp: {established}")?;
+            return Ok(out.bytes_written());
+        }
+
+        // The interface tables cover bound Internet sockets. Unbound and
+        // non-Internet sockets are not visible in these totals.
+        let udp = crate::net::udp_socket_snapshots(&ns);
+        let tcp6 = tcp
+            .iter()
+            .filter(|s| matches!(s.local_address, IpAddress::Ipv6(_)) && s.state != 0x06)
+            .count();
+        let udp6 = udp
+            .iter()
+            .filter(|s| matches!(s.local_address, IpAddress::Ipv6(_)))
+            .count();
+        if matches!(self.1, Summary::Ipv6) {
+            writeln!(out, "TCP6: inuse {tcp6}")?;
+            writeln!(out, "UDP6: inuse {udp6}")?;
+        } else {
+            // Linux counts TIME_WAIT separately. alloc covers both families.
+            let tw = tcp.iter().filter(|s| s.state == 0x06).count();
+            let allocated = tcp.len() - tw;
+            let orphan = tcp.iter().filter(|s| s.orphaned && s.state != 0x06).count();
+            writeln!(out, "sockets: used {}", allocated + udp.len() - orphan)?;
+            writeln!(
+                out,
+                "TCP: inuse {} orphan {orphan} tw {tw} alloc {allocated}",
+                allocated - tcp6
+            )?;
+            writeln!(out, "UDP: inuse {}", udp.len() - udp6)?;
+        }
+        Ok(out.bytes_written())
     }
 }

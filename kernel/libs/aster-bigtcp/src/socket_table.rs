@@ -163,6 +163,8 @@ pub struct TcpSocketSnapshot {
     pub remote_address: IpAddress,
     pub remote_port: u16,
     pub state: u8,
+    /// Whether the foreground socket was dropped.
+    pub orphaned: bool,
 }
 
 /// A read-only snapshot of one UDP socket.
@@ -388,6 +390,7 @@ impl<E: Ext> SocketTable<E> {
                     remote_address: unspecified,
                     remote_port: 0,
                     state: 0x0a,
+                    orphaned: false,
                 });
             }
         }
@@ -401,6 +404,7 @@ impl<E: Ext> SocketTable<E> {
                     remote_address: key.remote_addr,
                     remote_port: key.remote_port,
                     state: connection.tcp_state(),
+                    orphaned: connection.is_orphaned(),
                 });
             }
         }

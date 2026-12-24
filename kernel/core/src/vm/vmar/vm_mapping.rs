@@ -445,11 +445,8 @@ impl VmMapping {
         Ok(())
     }
 
-    pub(crate) fn print_smaps_stats(
-        &self,
-        printer: &mut impl core::fmt::Write,
-        vm_space: &VmSpace,
-    ) -> Result<()> {
+    /// Resident bytes and whether all visited frames have a single owner.
+    pub(crate) fn resident_sample(&self, vm_space: &VmSpace) -> Result<(usize, bool)> {
         let mut resident = 0;
         let mut exclusive = true;
         let mut start = self.map_to_addr;
@@ -484,6 +481,15 @@ impl VmMapping {
                 }
             }
         }
+        Ok((resident, exclusive))
+    }
+
+    pub(crate) fn print_smaps_stats(
+        &self,
+        printer: &mut impl core::fmt::Write,
+        vm_space: &VmSpace,
+    ) -> Result<()> {
+        let (resident, exclusive) = self.resident_sample(vm_space)?;
         let locked = if self.memory_lock.is_locked() {
             resident
         } else {

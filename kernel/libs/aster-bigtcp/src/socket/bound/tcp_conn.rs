@@ -7,6 +7,7 @@ use alloc::{
 use core::{
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use aster_softirq::BottomHalfDisabled;
@@ -42,6 +43,8 @@ pub struct TcpConnectionInner<E: Ext> {
     socket: SpinLock<RawTcpSocketExt<E>, BottomHalfDisabled>,
     poll_key: PollKey,
     connection_key: ConnectionKey,
+    // Independent sampling flag for procfs, not a lifetime guard.
+    orphaned: AtomicBool,
 }
 
 pub struct RawTcpSocketExt<E: Ext> {
@@ -243,6 +246,7 @@ impl<E: Ext> TcpConnectionInner<E> {
 
         TcpConnectionInner {
             socket: SpinLock::new(socket_ext),
+            orphaned: AtomicBool::new(false),
             poll_key,
             connection_key,
         }
@@ -258,6 +262,7 @@ impl<E: Ext> Inner<E> for TcpConnectionInner<E> {
     type Observer = E::TcpEventObserver;
 
     fn on_drop(this: &Arc<SocketBg<Self, E>>) {
+        this.inner.orphaned.store(true, Ordering::Relaxed);
         debug_assert!(
             {
                 let socket = this.inner.lock();
@@ -634,6 +639,10 @@ impl<E: Ext> RawTcpSetOption for TcpConnection<E> {
 }
 
 impl<E: Ext> SocketBg<TcpConnectionInner<E>, E> {
+    pub(crate) fn is_orphaned(&self) -> bool {
+        self.inner.orphaned.load(Ordering::Relaxed)
+    }
+
     /// Returns the Linux-compatible TCP state code used by `/proc/net/tcp`.
     pub(crate) fn tcp_state(&self) -> u8 {
         match self.inner.lock().state() {

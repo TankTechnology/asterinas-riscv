@@ -31,11 +31,21 @@ use crate::{
 };
 
 /// Represents the inode at `/proc/[pid]/task/[tid]/smaps` (and `/proc/[pid]/smaps`).
-pub(super) struct SmapsFileOps(TidDirOps);
+pub(super) struct SmapsFileOps(TidDirOps, View);
+
+#[derive(Clone, Copy)]
+enum View {
+    Mappings,
+    Rollup,
+}
 
 impl SmapsFileOps {
     pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
-        ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r))
+        ProcFile::new(Self(dir.clone(), View::Mappings), parent, mkmod!(a+r))
+    }
+
+    pub(super) fn new_rollup_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir.clone(), View::Rollup), parent, mkmod!(a+r))
     }
 }
 
@@ -68,12 +78,13 @@ impl ProcFileOpsByHandle for SmapsFileOps {
             self.0.clone(),
             vmar,
             Mutex::new(None),
+            self.1,
         )))
     }
 }
 
 /// A file handle opened from `/proc/[pid]/task/[tid]/smaps`.
-struct SmapsFileHandle(TidDirOps, VmarSnapshot, Mutex<Option<String>>);
+struct SmapsFileHandle(TidDirOps, VmarSnapshot, Mutex<Option<String>>, View);
 
 impl Pollable for SmapsFileHandle {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
@@ -103,19 +114,42 @@ impl FileOps for SmapsFileHandle {
             let Some(vmar) = vmar_guard.as_ref() else {
                 return Ok(0);
             };
-            let current = current_thread!();
-            let fs = current.as_posix_thread().unwrap().read_fs();
-            let resolver = fs
-                .as_ref()
-                .ok_or_else(|| errno!(ESRCH, "the task has exited"))?
-                .resolver()
-                .read();
-            let heap = vmar.process_vm().heap().lock();
-            let mappings = vmar.query(VMAR_LOWEST_ADDR..VMAR_CAP_ADDR);
             let mut snapshot = BoundedSnapshot(String::new());
-            for mapping in mappings.iter() {
-                mapping.print_to_maps(&mut snapshot, vmar, &heap, &resolver)?;
-                mapping.print_smaps_stats(&mut snapshot, vmar.vm_space())?;
+            if matches!(self.3, View::Rollup) {
+                // The VMAR read guard fixes the extent of the disjoint mappings.
+                // Only aggregate resident bytes. PSS needs per-frame map counts.
+                let mappings = vmar.query(VMAR_LOWEST_ADDR..VMAR_CAP_ADDR);
+                let mut first = None;
+                let mut end = 0;
+                let mut resident = 0;
+                for mapping in mappings.iter() {
+                    first.get_or_insert(mapping.map_to_addr());
+                    end = mapping.map_end();
+                    resident += mapping.resident_sample(vmar.vm_space())?.0;
+                }
+                if let Some(start) = first {
+                    writeln!(
+                        snapshot,
+                        "{start:08x}-{end:08x} ---p 00000000 00:00 0          [rollup]"
+                    )
+                    .map_err(|_| errno!(EFAULT, "cannot print rollup range"))?;
+                    writeln!(snapshot, "Rss: {:>19} kB", resident / 1024)
+                        .map_err(|_| errno!(EFAULT, "cannot print rollup RSS"))?;
+                }
+            } else {
+                let current = current_thread!();
+                let fs = current.as_posix_thread().unwrap().read_fs();
+                let resolver = fs
+                    .as_ref()
+                    .ok_or_else(|| errno!(ESRCH, "the task has exited"))?
+                    .resolver()
+                    .read();
+                let heap = vmar.process_vm().heap().lock();
+                let mappings = vmar.query(VMAR_LOWEST_ADDR..VMAR_CAP_ADDR);
+                for mapping in mappings.iter() {
+                    mapping.print_to_maps(&mut snapshot, vmar, &heap, &resolver)?;
+                    mapping.print_smaps_stats(&mut snapshot, vmar.vm_space())?;
+                }
             }
             *cached = Some(snapshot.0);
         }

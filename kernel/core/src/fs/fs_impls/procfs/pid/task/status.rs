@@ -7,12 +7,12 @@ use crate::{
     events::IoEvents,
     fs::{
         file::{AccessMode, PerOpenFileOps, StatusFlags, mkmod},
-        procfs::template::{ProcFile, ProcFileOpsByHandle},
+        procfs::template::{ProcFile, ProcFileOps, ProcFileOpsByHandle},
         vfs::inode::{FileOps, Inode},
     },
     prelude::*,
     process::{
-        UserNamespace,
+        ResourceType, UserNamespace,
         posix_thread::{AsPosixThread, SleepingState},
         signal::{PollHandle, Pollable},
     },
@@ -295,5 +295,67 @@ impl FileOps for StatusHandle {
         )?;
 
         Ok(printer.bytes_written())
+    }
+}
+
+/// The process-wide limits shared by all threads, in Linux resource order.
+pub(super) struct LimitsFileOps(TidDirOps);
+
+impl LimitsFileOps {
+    pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r))
+    }
+}
+
+impl ProcFileOps for LimitsFileOps {
+    fn owner_thread(&self) -> Option<Arc<Thread>> {
+        self.0.thread()
+    }
+
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let process = self.0.process().ok_or(Errno::ESRCH)?;
+        let mut out = VmPrinter::new_skip(writer, offset);
+        writeln!(
+            out,
+            "{:<25} {:<20} {:<20} {:<10}",
+            "Limit", "Soft Limit", "Hard Limit", "Units"
+        )?;
+        for (resource, name, unit) in [
+            (ResourceType::RLIMIT_CPU, "Max cpu time", "seconds"),
+            (ResourceType::RLIMIT_FSIZE, "Max file size", "bytes"),
+            (ResourceType::RLIMIT_DATA, "Max data size", "bytes"),
+            (ResourceType::RLIMIT_STACK, "Max stack size", "bytes"),
+            (ResourceType::RLIMIT_CORE, "Max core file size", "bytes"),
+            (ResourceType::RLIMIT_RSS, "Max resident set", "bytes"),
+            (ResourceType::RLIMIT_NPROC, "Max processes", "processes"),
+            (ResourceType::RLIMIT_NOFILE, "Max open files", "files"),
+            (ResourceType::RLIMIT_MEMLOCK, "Max locked memory", "bytes"),
+            (ResourceType::RLIMIT_AS, "Max address space", "bytes"),
+            (ResourceType::RLIMIT_LOCKS, "Max file locks", "locks"),
+            (
+                ResourceType::RLIMIT_SIGPENDING,
+                "Max pending signals",
+                "signals",
+            ),
+            (ResourceType::RLIMIT_MSGQUEUE, "Max msgqueue size", "bytes"),
+            (ResourceType::RLIMIT_NICE, "Max nice priority", ""),
+            (ResourceType::RLIMIT_RTPRIO, "Max realtime priority", ""),
+            (ResourceType::RLIMIT_RTTIME, "Max realtime timeout", "us"),
+        ] {
+            let limits = process
+                .resource_limits()
+                .get_rlimit(resource)
+                .get_raw_rlimit();
+            write!(out, "{name:<25} ")?;
+            for value in [limits.cur, limits.max] {
+                if value == u64::MAX {
+                    write!(out, "{:<20} ", "unlimited")?;
+                } else {
+                    write!(out, "{value:<20} ")?;
+                }
+            }
+            writeln!(out, "{unit:<10}")?;
+        }
+        Ok(out.bytes_written())
     }
 }
