@@ -71,8 +71,23 @@ impl CurrentLine {
     }
 
     /// Removes the last character, if it is present.
-    fn backspace(&mut self) {
-        self.len = self.len.saturating_sub(1);
+    fn backspace(&mut self, utf8: bool) {
+        let end = self.len;
+        self.len = end.saturating_sub(1);
+        if !utf8 || end == 0 || self.buffer[self.len].is_ascii() {
+            return;
+        }
+
+        // Inspect at most one code point. For an incomplete or malformed
+        // sequence erase one byte without consuming the preceding character.
+        for start in (end.saturating_sub(4)..self.len).rev() {
+            if let Ok(s) = core::str::from_utf8(&self.buffer[start..end]) {
+                if s.chars().count() == 1 {
+                    self.len = start;
+                }
+                break;
+            }
+        }
     }
 
     /// Returns the number of characters in the current line.
@@ -99,6 +114,11 @@ impl LineDiscipline {
         mut signal_callback: F1,
         echo_callback: F2,
     ) -> Result<()> {
+        let ch = if self.termios.input_flags().contains(CInputFlags::ISTRIP) {
+            ch & 0x7f
+        } else {
+            ch
+        };
         let ch = if self.termios.input_flags().contains(CInputFlags::ICRNL) && ch == b'\r' {
             b'\n'
         } else {
@@ -147,25 +167,20 @@ impl LineDiscipline {
 
         // Canonical mode
 
-        if ch == self.termios.special_char(CCtrlCharId::VKILL) {
+        if ch != 0 && ch == self.termios.special_char(CCtrlCharId::VKILL) {
             // Erase current line
             self.current_line.drain();
-        }
-
-        if ch == self.termios.special_char(CCtrlCharId::VERASE) {
-            // Type backspace
-            self.current_line.backspace();
-        }
-
-        if is_line_terminator(ch, &self.termios) {
+        } else if ch != 0 && ch == self.termios.special_char(CCtrlCharId::VERASE) {
+            self.current_line
+                .backspace(self.termios.input_flags().contains(CInputFlags::IUTF8));
+        } else if is_line_terminator(ch, &self.termios) {
             // A new line is met. Move all bytes in `current_line` to `read_buffer`.
             // Note that `unwrap()` below won't fail because we checked `is_full()` above.
             self.flush_line().unwrap();
             self.read_buffer.push(ch).unwrap();
-        }
-
-        if is_printable_char(ch) {
-            // Printable character
+        } else {
+            // Canonical input is a byte stream. Echo policy must not discard
+            // data such as tabs or individual bytes of a UTF-8 sequence.
             self.current_line.push_char(ch);
         }
 
@@ -177,11 +192,11 @@ impl LineDiscipline {
         match ch {
             b'\n' => echo_callback(b"\n"),
             b'\r' => echo_callback(b"\r\n"),
-            ch if ch == self.termios.special_char(CCtrlCharId::VERASE) => {
+            ch if ch != 0 && ch == self.termios.special_char(CCtrlCharId::VERASE) => {
                 // The driver should erase the current character
                 echo_callback(b"\x08");
             }
-            ch if is_printable_char(ch) => echo_callback(&[ch]),
+            ch if ch == b'\t' || !ch.is_ascii_control() => echo_callback(&[ch]),
             ch if is_ctrl_char(ch) && self.termios.local_flags().contains(CLocalFlags::ECHOCTL) => {
                 echo_callback(&[b'^', ctrl_char_to_printable(ch)]);
             }
@@ -286,6 +301,9 @@ impl LineDiscipline {
 }
 
 fn is_line_terminator(ch: u8, termios: &CTermios) -> bool {
+    if ch == 0 {
+        return false;
+    }
     if ch == b'\n'
         || ch == termios.special_char(CCtrlCharId::VEOF)
         || ch == termios.special_char(CCtrlCharId::VEOL)
@@ -303,11 +321,7 @@ fn is_line_terminator(ch: u8, termios: &CTermios) -> bool {
 }
 
 fn is_eof(ch: u8, termios: &CTermios) -> bool {
-    ch == termios.special_char(CCtrlCharId::VEOF)
-}
-
-fn is_printable_char(ch: u8) -> bool {
-    (0x20..0x7f).contains(&ch)
+    ch != 0 && ch == termios.special_char(CCtrlCharId::VEOF)
 }
 
 fn is_ctrl_char(ch: u8) -> bool {
