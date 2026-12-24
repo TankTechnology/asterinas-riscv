@@ -554,9 +554,12 @@ impl InodeInner {
         let data_blocks = file_size.div_ceil(BLOCK_SIZE);
         let page_cache = self.page_cache();
 
+        let mut scratch = vec![0; BLOCK_SIZE];
         for block_idx in 0..data_blocks {
             let block = DirBlockView::from_index(page_cache, block_idx, file_size);
-            let mut entry_iter = block.iter_entries();
+            let Ok(mut entry_iter) = block.iter_entries(&mut scratch) else {
+                return false;
+            };
 
             loop {
                 let entry = match entry_iter.next_entry() {
@@ -604,6 +607,7 @@ impl InodeInner {
 
         let total_blocks = size.div_ceil(BLOCK_SIZE);
         let page_cache = self.page_cache();
+        let mut scratch = vec![0; BLOCK_SIZE];
         for block_idx in start_block..total_blocks {
             let block_offset = block_idx * BLOCK_SIZE;
             if block_offset >= size {
@@ -611,7 +615,7 @@ impl InodeInner {
             }
 
             let block = DirBlockView::from_index(page_cache, block_idx, size);
-            let mut entry_iter = block.iter_entries();
+            let mut entry_iter = block.iter_entries(&mut scratch)?;
             while let Some((entry_offset_in_block, entry)) = entry_iter.next_entry()? {
                 let entry_offset = block_offset + entry_offset_in_block;
                 let rec_len = entry.header.rec_len as usize;
@@ -666,10 +670,11 @@ impl InodeInner {
         let data_blocks = file_size.div_ceil(BLOCK_SIZE);
         let page_cache = self.page_cache();
 
+        let mut scratch = vec![0; BLOCK_SIZE];
         for block_idx in 0..data_blocks {
             let block_offset = block_idx * BLOCK_SIZE;
             let block = DirBlockView::from_index(page_cache, block_idx, file_size);
-            let mut entry_iter = block.iter_entries();
+            let mut entry_iter = block.iter_entries(&mut scratch)?;
 
             while let Some((entry_offset, header)) = entry_iter.next_entry_header()? {
                 let ino = header.ino;
@@ -760,10 +765,11 @@ impl InodeInner {
         let name_bytes = name.as_bytes();
         let page_cache = self.page_cache();
 
+        let mut scratch = vec![0; BLOCK_SIZE];
         for block_idx in 0..file_size.div_ceil(BLOCK_SIZE) {
             let block_offset = block_idx * BLOCK_SIZE;
             let block = DirBlockView::from_index(page_cache, block_idx, file_size);
-            let mut entry_iter = block.iter_entries();
+            let mut entry_iter = block.iter_entries(&mut scratch)?;
             while let Some((entry_offset, entry)) = entry_iter.next_entry()? {
                 let ino = entry.header.ino;
                 if ino == 0 || entry.name != name_bytes {
