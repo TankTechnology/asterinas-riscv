@@ -52,6 +52,7 @@ GATES: dict[str, str] = {
 # command -> ("module", dotted module that runs as __main__)
 #            ("script", path relative to this directory)
 COMMANDS: dict[str, tuple[str, str]] = {
+    "native-dev": ("module", "tools.riscv.tests.native.dev"),
     # host tests and kernel tests
     "test": ("module", "tools.riscv.host_test_runner"),
     "selftest": ("module", "tools.riscv.selftests.runner"),

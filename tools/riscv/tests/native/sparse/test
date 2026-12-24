@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# An isolated Cargo workspace avoids resolving the kernel's entire graph.
+set -euo pipefail
+umask 077
+[[ $(uname -m) == riscv64 && $(id -u) != 0 ]]
+rev=$(git rev-parse --verify HEAD)
+test "$rev" = "$1"
+dir=$(mktemp -d /tmp/aster-test.XXXXXXXX)
+trap 'rm -rf -- "$dir"' EXIT
+mkdir "$dir/src" "$dir/tests"
+git show "$rev:kernel/libs/sparse-id-alloc/src/lib.rs" >"$dir/src/lib.rs"
+git show "$rev:tools/riscv/tests/native/sparse/model.rs" >"$dir/tests/model.rs"
+cd "$dir"
+cat >Cargo.toml <<'EOF'
+[workspace]
+[package]
+name = "sparse-id-alloc"
+edition = "2024"
+version = "0.1.0"
+publish = false
+EOF
+export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$dir/target"
+cargo generate-lockfile --offline
+cargo test --frozen --lib --test model
+echo "NATIVE_TEST_OK $rev"

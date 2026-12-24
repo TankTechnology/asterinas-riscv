@@ -233,3 +233,50 @@ against the OSDK templates. The generated manifest, lockfile, vDSO, Rust
 sources and vendored dependencies still come from the seed kit.
 For new files, dependencies, configuration, or toolchain changes, prepare
 a new kit and start with a cold build.
+
+## Paired development with a build host
+
+Use `tools/riscv/rt native-dev` from a clean, trusted main checkout on each
+machine. The examples use a local launcher called `aster` for that command.
+Run `aster status` and `aster sync` on the host. Sync sends a Git bundle
+to the older checkout and fast-forwards it. It never pushes to a remote,
+switches branches or resolves divergence. Review incoming commits before
+syncing. Save edits and commit on the machine where you made them first.
+
+| Command | On the host | On the board |
+| --- | --- | --- |
+| `aster test` | Container tests and board tests in parallel | Native sparse allocator unit tests and 768 combinations |
+| `aster build` | Cached RISC-V release build | Request the host build |
+| `aster run` | Host build and board tests, followed by isolated QEMU | Request the host pipeline |
+| `aster selfhost` | Start the native build on the board | Build from the local kit and save a cache |
+
+For requests initiated on the board, start `aster serve` on the host first.
+Use `--once` for a single request. The foreground process polls over the
+existing board connection. It accepts only build or run for the exact clean
+host revision. It cannot sync or boot hardware. Interrupting the board client
+does not cancel an accepted host build. A transport failure or a timeout
+requires checking the host logs before retrying.
+
+The board launcher sets `ASTER_BOARD_WORKSPACE` to the private directory
+containing `main` and `kit`. Native builds accept `--previous OUTPUT` after
+a reboot, subject to the kit restrictions above. The host launcher uses
+`ASTER_RESULTS` for artifacts (default `~/aster-results`). Each job has its
+own logs and revision file. Only successful jobs write `passed.json`.
+
+Keep machine-specific paths, SSH identities, addresses and recovery assets
+outside Git. Configure three executable adapters under `~/.config/aster-dev`
+or `ASTER_CONFIG` on the host.
+
+- `board COMMAND ARG...` runs argv as the ordinary build user at the board
+  checkout root with the board environment. Pin the SSH host key, disable
+  interactive prompts and preserve binary stdin and stdout for Git bundles.
+- `host ACTION DIRECTORY` runs the persistent project container. Run host
+  tests for test and run, and write the built `kernel.Image` to DIRECTORY
+  for build and run. Use an independent Cargo target directory per machine.
+- `qemu DIRECTORY` boots that exact image in an isolated guest, checks the
+  application and shutdown markers and verifies the post-boot filesystem.
+  Exit nonzero on missing evidence. Physical boot is a separate operation.
+
+The host holds a job lock. Use one editor per checkout during a build.
+Do not edit sources until the job finishes. A successful QEMU run does
+not qualify a kernel for installation on the board.
