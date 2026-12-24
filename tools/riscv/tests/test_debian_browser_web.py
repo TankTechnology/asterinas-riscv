@@ -733,6 +733,7 @@ class BrowserWebContractTests(unittest.TestCase):
         )
 
     _BACKGROUND_STARTUP_PREFERENCES = {
+        'user_pref("focusmanager.testmode", false);',
         'user_pref("browser.newtabpage.enabled", false);',
         'user_pref("browser.pagethumbnails.capturing_disabled", true);',
         'user_pref("browser.region.network.url", "");',

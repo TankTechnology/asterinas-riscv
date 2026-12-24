@@ -124,6 +124,26 @@ DSH 页面可见且编辑框已聚焦。未向会话发送测试文字，实体�
 编辑框中的中文提交待验证。没有修改桌面配置或重启服务，关闭专用
 Firefox 窗口即可回到原窗口。
 
+12 月 24 日同一桌面上，用户确认实体键仍不能输入中文。
+在隔离测试页用 `MOZ_LOG=IMEHandler:5` 观察到 Firefox 收到按键，
+但 `SetInputContext` 和 `OnKeyEvent` 均因 `mLastFocusedWindow=0x0` 失败。
+此时网页的 `document.hasFocus()` 仍为真。
+板上 Firefox 的 `RecommendedPreferences.sys.mjs` 在 Marionette 启动时
+默认开启 `focusmanager.testmode`，使网页焦点与 GTK 输入法焦点脱节。
+同样的启动参数和用户总线环境下，仅在 `user.js` 中显式设为 `false`，
+保留 Marionette，普通输入框便可输入“你好”。
+
+[浏览器启动脚本](../../tools/riscv/debian/rootfs/browser_web_firefox.sh)
+现为生成的配置写入该选项。旧版板载 `/usr/lib/asterinas/browser-web-firefox`
+另补齐当前仓库服务已有的 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS`
+和 `GTK_IM_MODULE`。用 `--prepare-profile` 生成临时配置并启动新实例，
+在 `contenteditable` 中模拟输入、Ctrl+空格切换后读回“你好a”。
+左 Shift 在普通输入框有效，在可编辑区域复测未切换。优先使用 Ctrl+空格。
+用户已在前台 DSH 用实体键盘确认输入“你好”。中文输入已恢复。
+未重启原浏览器服务，旧窗口仍用旧配置，整机重启后的验证尚未进行。
+回退时先确认板载脚本仍与 `/var/backups/asterinas-IME-003/fixed` 相同，
+再用同目录的 `original` 恢复原脚本，下一次服务启动生效。
+
 ## NET-002 · TCP 目标地址检查
 
 12 月 23 日，四核隔离 QEMU 基线镜像 `f121a1d9f9ae` 通过上游普通用户端口检查。

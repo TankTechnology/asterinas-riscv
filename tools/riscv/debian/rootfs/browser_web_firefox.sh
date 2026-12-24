@@ -100,7 +100,11 @@ seed_profile() {
         # `MediaSource.isTypeSupported` answers false for H.264, VP9, HEVC and
         # Theora while every audio codec still answers true, so no player can
         # create a <video> element and nothing plays. Leave it enabled.
+        # Marionette normally enables focusmanager.testmode. On the X11
+        # desktop that leaves Firefox's GTK IM context without a focused
+        # window even when the page has focus, bypassing Fcitx (IME-003).
         printf '%s\n' \
+            'user_pref("focusmanager.testmode", false);' \
             'user_pref("browser.newtabpage.enabled", false);' \
             'user_pref("browser.pagethumbnails.capturing_disabled", true);' \
             'user_pref("browser.region.network.url", "");' \
