@@ -114,15 +114,18 @@ impl LineDiscipline {
         mut signal_callback: F1,
         echo_callback: F2,
     ) -> Result<()> {
-        let ch = if self.termios.input_flags().contains(CInputFlags::ISTRIP) {
+        let flags = self.termios.input_flags();
+        let ch = if flags.contains(CInputFlags::ISTRIP) {
             ch & 0x7f
         } else {
             ch
         };
-        let ch = if self.termios.input_flags().contains(CInputFlags::ICRNL) && ch == b'\r' {
-            b'\n'
-        } else {
-            ch
+        // IGNCR takes precedence over ICRNL. Apply at most one translation.
+        let ch = match ch {
+            b'\r' if flags.contains(CInputFlags::IGNCR) => return Ok(()),
+            b'\r' if flags.contains(CInputFlags::ICRNL) => b'\n',
+            b'\n' if flags.contains(CInputFlags::INLCR) => b'\r',
+            _ => ch,
         };
 
         if let Some(signum) = char_to_signal(ch, &self.termios) {

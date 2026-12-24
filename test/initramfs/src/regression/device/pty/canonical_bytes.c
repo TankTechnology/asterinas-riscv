@@ -43,3 +43,42 @@ FN_TEST(canonical_bytes)
 	CHECK(close(master));
 }
 END_TEST()
+
+FN_TEST(input_cr_nl)
+{
+	int master, slave;
+	struct termios t;
+	char buf[16];
+	CHECK(openpty(&master, &slave, NULL, NULL, NULL));
+	CHECK(tcgetattr(slave, &t));
+	t.c_lflag = ICANON;
+	t.c_iflag = IGNCR | ICRNL;
+	CHECK(tcsetattr(slave, TCSANOW, &t));
+
+	// IGNCR takes precedence over ICRNL. A pasted CRLF ends one line.
+	struct pollfd pfd = { .fd = slave, .events = POLLIN };
+	TEST_RES(write(master, "a\rb\r\n", 5), _ret == 5);
+	CHECK_WITH(poll(&pfd, 1, 2000), _ret == 1);
+	TEST_RES(read(slave, buf, sizeof(buf)),
+		 _ret == 3 && !memcmp(buf, "ab\n", 3));
+	TEST_RES(poll(&pfd, 1, 0), _ret == 0);
+	CHECK(close(slave));
+	CHECK(close(master));
+
+	// In noncanonical mode translate each input byte just once.
+	CHECK(openpty(&master, &slave, NULL, NULL, NULL));
+	CHECK(tcgetattr(slave, &t));
+	t.c_lflag = 0;
+	t.c_iflag = INLCR | ICRNL;
+	t.c_cc[VMIN] = 2;
+	t.c_cc[VTIME] = 0;
+	CHECK(tcsetattr(slave, TCSANOW, &t));
+	pfd.fd = slave;
+	TEST_RES(write(master, "\n\r", 2), _ret == 2);
+	CHECK_WITH(poll(&pfd, 1, 2000), _ret == 1);
+	TEST_RES(read(slave, buf, sizeof(buf)),
+		 _ret == 2 && !memcmp(buf, "\r\n", 2));
+	CHECK(close(slave));
+	CHECK(close(master));
+}
+END_TEST()
