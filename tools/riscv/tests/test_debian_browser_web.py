@@ -1138,6 +1138,9 @@ class BrowserWebContractTests(unittest.TestCase):
             "desktop-file-utils",
             "libglib2.0-bin",
             "xdg-utils",
+            "cmake",
+            "ninja-build",
+            "cpio",
         ):
             self.assertIn(package, profile.requested_packages)
             self.assertIn(package, profile.identity_packages)
@@ -1635,6 +1638,15 @@ class BrowserWebContractTests(unittest.TestCase):
             path = Path(directory) / "manifest.json"
             payload = self._schema7_payload()
             # Partial removal is not a recognised historical image.
+            payload["gate_packages"].pop("cpio")
+            path.write_text(json.dumps(payload))
+            with self.assertRaises(ContractError):
+                load_manifest(path)
+            payload["gate_packages"].pop("cmake")
+            payload["gate_packages"].pop("ninja-build")
+            path.write_text(json.dumps(payload))
+            self.assertEqual(set(dict(load_manifest(path).gate_packages)),
+                             set(payload["gate_packages"]))
             payload["gate_packages"].pop("xdg-utils")
             path.write_text(json.dumps(payload))
             with self.assertRaises(ContractError):
