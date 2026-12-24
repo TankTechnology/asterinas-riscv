@@ -1,0 +1,104 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MPL-2.0
+"""Display live Megrez session information using the local kernel interfaces."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+
+def counters():
+    result = []
+    for entry in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        name, _, fields = entry.partition(":")
+        values = fields.split()
+        if name.strip() != "lo" and len(values) >= 9:
+            rx, tx = (int(values[i]) / 1048576 for i in (0, 8))
+            result.append(f"{name.strip()}    接收 {rx:.1f} MiB    发送 {tx:.1f} MiB")
+    return "\n".join(result) or "未发现外部网络接口"
+
+
+def space(mount):
+    total, _, free = shutil.disk_usage(mount)
+    return f"{free / 2**30:.1f} GiB 可用    共 {total / 2**30:.1f} GiB"
+
+
+def available():
+    data = dict(
+        row.split(":", 1)
+        for row in Path("/proc/meminfo").read_text().splitlines()
+        if ":" in row
+    )
+    free = data.get("MemAvailable") or data["MemFree"]
+    return f"{int(free.split()[0]) / 1024:.0f} MiB 可用"
+
+
+def run():
+    window = Gtk.Window(title="星绽 · 系统状态")
+    window.set_default_size(550, 335)
+    window.set_border_width(24)
+    window.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+    window.add(box)
+    title = Gtk.Label(xalign=0)
+    title.set_markup('<span size="x-large" weight="bold">Megrez     系统状态</span>')
+    box.pack_start(title, False, False, 0)
+    grid = Gtk.Grid(column_spacing=30, row_spacing=13)
+    box.pack_start(grid, True, True, 0)
+    rows = [
+        ("系统盘  /", lambda: space("/")),
+        (
+            "数据盘  /data",
+            lambda: space("/data") if Path("/data").is_mount() else "未挂载",
+        ),
+        ("内存", available),
+        ("网络流量", counters),
+        (
+            "声卡",
+            lambda: (
+                "已发现播放设备"
+                if any(Path("/dev/snd").glob("pcm*D*p"))
+                else "未发现播放设备"
+            ),
+        ),
+    ]
+    fields = []
+    for i, (label, getter) in enumerate(rows):
+        grid.attach(Gtk.Label(label=label, xalign=0), 0, i, 1, 1)
+        output = Gtk.Label(xalign=0, selectable=True)
+        grid.attach(output, 1, i, 1, 1)
+        fields.append((output, getter))
+    buttons = Gtk.Box(spacing=10)
+    box.pack_end(buttons, False, False, 0)
+    for label, command in [
+        ("任务管理器", ["/usr/bin/xfce4-taskmanager"]),
+        ("打开数据盘", ["/usr/bin/thunar", "/data"]),
+        ("桌面设置", ["/usr/bin/xfce4-settings-manager"]),
+    ]:
+        button = Gtk.Button(label=label)
+        button.connect("clicked", lambda _, cmd=command: subprocess.Popen(cmd))
+        buttons.pack_start(button, True, True, 0)
+
+    def update():
+        for output, getter in fields:
+            try:
+                value = getter()
+            except (OSError, KeyError, ValueError, IndexError):
+                value = "当前无法读取"
+            if output.get_text() != value:
+                output.set_text(value)
+        return True
+
+    update()
+    GLib.timeout_add_seconds(3, update)
+    window.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    run()

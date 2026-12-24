@@ -1,0 +1,68 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MPL-2.0
+"""Open a local document with the session default or explain the error."""
+
+import os
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk
+
+
+def choose():
+    dialog = Gtk.FileChooserDialog(
+        title="选择要打开的文件", action=Gtk.FileChooserAction.OPEN
+    )
+    dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "打开", Gtk.ResponseType.OK)
+    try:
+        if dialog.run() == Gtk.ResponseType.OK:
+            return dialog.get_filename()
+    finally:
+        dialog.destroy()
+    return None
+
+
+def launch(filename):
+    path = Path(filename).absolute()
+    if not path.is_file():
+        return "找不到普通文件，请检查文件名或挂载位置。"
+    if not os.access(path, os.R_OK):
+        return "当前账户没有读取这个文件的权限。"
+    file = Gio.File.new_for_path(str(path))
+    try:
+        handler = file.query_default_handler(None)
+        if handler.launch([file], None):
+            return None
+    except GLib.Error as exc:
+        if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_SUPPORTED):
+            return "没有关联的应用。请在文件管理器里右键选择“打开方式”。"
+        return "无法打开文件。\n" + exc.message
+    return "应用没有启动。请检查默认程序是否已安装。"
+
+
+def main():
+    if len(sys.argv) > 2 or os.geteuid() == 0:
+        return 2
+    selected = sys.argv[1] if len(sys.argv) == 2 else choose()
+    if not selected:
+        return 0
+    error = launch(selected)
+    if not error:
+        return 0
+    print(error, file=sys.stderr)
+    dialog = Gtk.MessageDialog(
+        text=Path(selected).name,
+        message_type=Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.CLOSE,
+    )
+    dialog.format_secondary_text(error)
+    dialog.run()
+    dialog.destroy()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
