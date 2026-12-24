@@ -126,3 +126,33 @@ The observer exposes the single visible model item as an X11 property
 on this test window. The script compares its absolute path with the
 fixture, closes the window and rechecks the desktop PID.
 These tests use GIO and do not simulate a mouse double-click.
+
+## Add LibreOffice to an expanded Megrez desktop
+
+Use a Debian installation with room for the additional packages
+and writable space for the user's documents.
+The base browser image keeps its original package set and size.
+Run the package step as root with a current trusted APT index,
+then run the desktop step as the regular user in the graphical session.
+
+```sh
+sudo bash tools/riscv/apps/guest/setup-office.sh
+bash tools/riscv/apps/guest/setup-office.sh
+python3 -IB tools/riscv/apps/guest/check_office.py
+```
+
+The desktop step adds a Chinese launch shortcut if the desktop directory exists.
+For a new LibreOffice profile, it selects the Chinese interface
+and skips the first-run dialog and daily tips.
+It fills missing or generic Office associations while preserving
+entries in the user's MIME preferences.
+PDF and HTML retain their own viewers.
+
+The probe creates a private temporary LibreOffice profile.
+It saves a Chinese paragraph, a spreadsheet with a formula,
+three presentation slides, a rectangle and a MathML expression.
+It checks the saved XML and reopens the files to produce PDFs.
+Expect five successful exports and page counts of 1, 1, 3, 1 and 1.
+A zero process exit alone cannot confirm a conversion.
+Check file manager activation, input focus, clipboard and slideshow
+playback separately in a disposable graphical session.
