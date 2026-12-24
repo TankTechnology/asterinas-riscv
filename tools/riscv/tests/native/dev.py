@@ -2,7 +2,6 @@
 """Run paired builds and tests on a development host and a Megrez board."""
 
 import argparse
-from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -141,8 +141,13 @@ def pipeline(action, rev):
         results["sha256"] = digest
     if paired:
         require_pair(rev)
+    warnings = directory / "warnings.log"
+    if warnings.is_file() and warnings.stat().st_size:
+        results["warnings"] = warnings.name
+        print(f"WARNING {warnings}", file=sys.stderr)
     (directory / "passed.json").write_text(json.dumps(results, indent=2) + "\n")
     print(f"PASS {directory}", flush=True)
+    return "warnings" in results
 
 
 def selfhost(previous):
@@ -192,7 +197,9 @@ def request(action, rev):
         while time.monotonic() < deadline:
             if reply.exists():
                 state = reply.read_text().strip()
-                if state == "passed":
+                if state in ("passed", "warnings"):
+                    if state == "warnings":
+                        print("WARNING inspect warnings.log on the host", file=sys.stderr)
                     print(f"Host {action} passed for {rev}")
                     return
                 if state != "running":
@@ -243,12 +250,12 @@ def serve(once):
             with exclusive():
                 require_pair(rev)
                 reply("running")
-                pipeline(action, rev)
+                warnings = pipeline(action, rev)
                 require_pair(rev)
         except Exception:
             reply("failed")
             raise
-        reply("passed")
+        reply("warnings" if warnings else "passed")
         if once:
             return
 

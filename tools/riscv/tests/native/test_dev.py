@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise paired development with two local scratch repositories."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -72,3 +73,34 @@ class PairTests(unittest.TestCase):
                      f"build {rev} ../reply", f"run {rev} {nonce} extra"]:
             with self.assertRaises(ValueError):
                 dev.parse_request(line)
+
+    def test_build_receipt_records_warnings(self):
+        def build(directory, name, command):
+            (directory / "kernel.Image").write_bytes(bytes(128))
+            (directory / "warnings.log").write_text("shutdown warning")
+            return 0.1
+
+        results = self.host.parent / "results"
+        rev = dev.revision()
+        with patch.dict(os.environ, ASTER_RESULTS=str(results)), patch.object(
+            dev, "execute", side_effect=build
+        ):
+            self.assertTrue(dev.pipeline("build", rev))
+        receipt, = results.glob("*/passed.json")
+        data = json.loads(receipt.read_text())
+        self.assertEqual(data["revision"], rev)
+        self.assertEqual(data["warnings"], "warnings.log")
+
+    def test_selfhost_uses_the_requested_board_cache(self):
+        with patch.object(dev, "BOARD", True), patch.dict(
+            os.environ, ASTER_BOARD_WORKSPACE=str(self.host.parent)
+        ), patch.object(dev, "revision", return_value="a" * 40), patch.object(
+            dev.subprocess, "run"
+        ) as run:
+            with self.assertRaises(ValueError):
+                dev.selfhost("../escape")
+            run.assert_not_called()
+            dev.selfhost("D")
+            build, cache = run.call_args_list
+            self.assertEqual(build.args[0][-1], self.host.parent / "D")
+            self.assertEqual(build.args[0][-2], cache.args[0][-1])

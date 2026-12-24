@@ -262,6 +262,8 @@ containing `main` and `kit`. Native builds accept `--previous OUTPUT` after
 a reboot, subject to the kit restrictions above. The host launcher uses
 `ASTER_RESULTS` for artifacts (default `~/aster-results`). Each job has its
 own logs and revision file. Only successful jobs write `passed.json`.
+Adapters may record non-fatal diagnostics in `warnings.log`. The command
+reports the warning on both machines and includes it in the result.
 
 Keep machine-specific paths, SSH identities, addresses and recovery assets
 outside Git. Configure three executable adapters under `~/.config/aster-dev`
