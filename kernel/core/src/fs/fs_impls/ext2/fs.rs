@@ -955,12 +955,31 @@ impl Ext2 {
         inode_type: InodeType,
         perm: FilePerm,
     ) -> Result<Arc<Inode>> {
+        let link_count = if inode_type.is_directory() { 2 } else { 1 };
+        self.allocate_inode(parent_ino, inode_type, perm, link_count)
+    }
+
+    /// Stage zero links from the start, before an unnamed file can be synced.
+    pub(super) fn create_unnamed_inode(
+        &self,
+        parent_ino: Ext2Ino,
+        perm: FilePerm,
+    ) -> Result<Arc<Inode>> {
+        self.allocate_inode(parent_ino, InodeType::File, perm, 0)
+    }
+
+    fn allocate_inode(
+        &self,
+        parent_ino: Ext2Ino,
+        inode_type: InodeType,
+        perm: FilePerm,
+        link_count: u16,
+    ) -> Result<Arc<Inode>> {
         if inode_type == InodeType::Unknown {
             return Err(errno!(EINVAL, "cannot create inode with unknown type"));
         }
 
         let ino = self.alloc_ino(parent_ino, inode_type)?;
-        let link_count = if inode_type.is_directory() { 2 } else { 1 };
         let (uid, gid) = Thread::current()
             .and_then(|thread| {
                 thread

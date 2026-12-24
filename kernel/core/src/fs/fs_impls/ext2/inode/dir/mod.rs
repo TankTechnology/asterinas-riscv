@@ -189,15 +189,27 @@ impl Inode {
         Ok(child)
     }
 
+    pub(in ext2) fn create_unnamed(&self, perm: FilePerm, linkable: bool) -> Result<Arc<Inode>> {
+        if self.type_ != InodeType::Dir {
+            return Err(errno!(ENOTDIR));
+        }
+        let fs = self.fs()?;
+        // Do not install a strong inode-cache reference before publication.
+        // Closing the last anonymous handle uses the normal unlink reclaim path.
+        let child = fs.create_unnamed_inode(self.ino, perm)?;
+        child.inner.write().linkable_without_links = linkable;
+        Ok(child)
+    }
+
     /// Adds a hard link in this directory to an existing non-directory inode.
-    pub(in ext2) fn link(&self, old: &Inode, name: &str) -> Result<()> {
+    pub(in ext2) fn link(self: &Arc<Self>, old: &Arc<Inode>, name: &str) -> Result<()> {
         let fs = self.fs()?;
         let dir_entry_file_type = DirEntryFileType::from(old.type_);
-        let lock_targets = [self, old];
+        let lock_targets = [self.as_ref(), old.as_ref()];
         let mut guards = MultiInodeInnerGuards::lock(&lock_targets);
 
         let old_link_count = guards.inner(old.ino()).link_count();
-        if old_link_count == 0 {
+        if old_link_count == 0 && !guards.inner(old.ino()).linkable_without_links {
             return Err(errno!(ENOENT, "the inode has no links"));
         }
         if old_link_count >= MAX_LINK_COUNT {
@@ -211,12 +223,19 @@ impl Inode {
         };
         dir_inner.add_entry(&slot, name, old.ino, dir_entry_file_type)?;
         dir_inner.set_mtime_ctime(utils::now());
-        dir_inner.stage_directory_blocks(&fs)?;
-
+        // Once add_entry succeeds the directory references this inode.
+        // Publish its cache entry before any fallible directory writeback.
         let old_inner = guards.inner_mut(old.ino());
         old_inner.set_ctime(utils::now());
         old_inner.inc_link_count(1);
-        Ok(())
+        if old_link_count == 0 {
+            old_inner.linkable_without_links = false;
+            if !fs.has_journal() {
+                old_inner.creation_parent = Arc::downgrade(self);
+            }
+            fs.insert_inode(old.clone());
+        }
+        guards.inner(self.ino()).stage_directory_blocks(&fs)
     }
 
     /// Removes a non-directory entry from this directory.
@@ -903,7 +922,7 @@ mod test {
     fn rename_two_hardlinks_to_same_inode_is_noop() {
         let (f, root) = default_fixture();
         let source = create_file(&root, "source");
-        root.link(source.as_ref(), "target").unwrap();
+        root.link(&source, "target").unwrap();
         assert_eq!(source.link_count(), 2);
 
         root.rename(

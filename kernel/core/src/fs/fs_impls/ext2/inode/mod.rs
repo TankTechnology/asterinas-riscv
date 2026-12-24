@@ -428,6 +428,8 @@ struct InodeInner {
     /// The original directory of a newly created non-journaled file or
     /// directory. Only set before publication. Never follows a rename.
     creation_parent: Weak<Inode>,
+    /// Only an unpublished, non-exclusive O_TMPFILE may acquire a first link.
+    linkable_without_links: bool,
     /// Full persistence mirror of the on-disk inode.
     desc: Dirty<InodeDesc>,
     /// Type-specific payload stored in ext2's overloaded `i_block` area.
@@ -456,6 +458,7 @@ impl InodeInner {
 
         Self {
             creation_parent: Weak::new(),
+            linkable_without_links: false,
             desc: inode_desc,
             payload,
         }
