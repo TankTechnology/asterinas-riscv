@@ -149,6 +149,19 @@ mod test {
     }
 
     #[test]
+    fn sparse_alloc_reuses_upper_boundary_after_splitting_a_run() {
+        let mut ids = SparseIdAlloc::new(u32::MAX - 2, u32::MAX);
+        for id in u32::MAX - 2..=u32::MAX {
+            assert_eq!(ids.alloc(), Some(id));
+        }
+        ids.free(u32::MAX - 1);
+        assert_eq!(ids.alloc(), Some(u32::MAX - 1));
+        ids.free(u32::MAX);
+        assert_eq!(ids.alloc(), Some(u32::MAX));
+        assert_eq!(ids.alloc(), None);
+    }
+
+    #[test]
     fn sparse_alloc_handles_single_id_range() {
         let mut a = SparseIdAlloc::new(u32::MAX, u32::MAX);
         assert_eq!(a.alloc(), Some(u32::MAX));
