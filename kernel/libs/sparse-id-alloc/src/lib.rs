@@ -47,38 +47,20 @@ impl SparseIdAlloc {
     ///
     /// Returns `None` when every ID in `[min, max]` is in use.
     pub fn alloc(&mut self) -> Option<u32> {
-        let first = self
-            .allocated_runs
-            .first_key_value()
-            .map(|(&start, &end)| (start, end));
+        // Allocating the lowest free ID always creates or extends the run at min.
+        let id = match self.allocated_runs.get(&self.min) {
+            Some(&end) if end == self.max => return None,
+            Some(&end) => end + 1,
+            None => self.min,
+        };
 
-        match first {
-            // The range's lowest IDs are allocated; the smallest free ID
-            // is just past the first run (unless the range is exhausted).
-            Some((start, end)) if start == self.min => {
-                if end == self.max {
-                    return None;
-                }
-
-                let id = end + 1;
-                let new_end = id
-                    .checked_add(1)
-                    .and_then(|next_start| self.allocated_runs.remove(&next_start))
-                    .unwrap_or(id);
-                *self.allocated_runs.get_mut(&start).unwrap() = new_end;
-                Some(id)
-            }
-            // `min` itself is free.
-            _ => {
-                let id = self.min;
-                let end = id
-                    .checked_add(1)
-                    .and_then(|next_start| self.allocated_runs.remove(&next_start))
-                    .unwrap_or(id);
-                self.allocated_runs.insert(id, end);
-                Some(id)
-            }
-        }
+        // Filling a one-ID gap joins the next run, if any.
+        let end = id
+            .checked_add(1)
+            .and_then(|next_start| self.allocated_runs.remove(&next_start))
+            .unwrap_or(id);
+        self.allocated_runs.insert(self.min, end);
+        Some(id)
     }
 
     /// Releases the given ID.
