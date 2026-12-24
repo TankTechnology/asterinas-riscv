@@ -183,3 +183,53 @@ boot ID, trial argument, `/proc/version` marker, systemd, desktop, network and
 persistent files. Return through the normal shutdown path, recheck both
 unmounted filesystems and verify the default entry. These scripts neither
 install a kernel nor change the boot selection.
+
+### Repeat a build from a board checkout
+
+Keep a full Git checkout, the kit, and one output directory per build on
+persistent storage. Use a trusted kit and local cache owned by the build
+account. The cache contains executable host artifacts.
+In the kit directory on the build host, record the digests before transfer.
+
+```sh
+sha256sum tools.tgz source.tgz >archives.sha256
+```
+
+If the native linker tools were packaged separately in `extras.tgz`,
+append `sha256sum extras.tgz >>archives.sha256` on that host.
+Copy the manifest with the archives and verify it against the host copy.
+The following commands assume that `main` and `kit` are sibling directories
+on the board and that `/tmp` is an executable tmpfs with at least 3.2 GiB free.
+Install Git, GNU tar, zstd and util-linux in addition to the prerequisites above.
+
+```sh
+native=main/tools/riscv/tests/native/kernel
+bash "$native/iterate" main kit first
+bash "$native/cache" first
+```
+
+After a normal reboot, edit and test the sources, then commit in `main`.
+The checkout must be clean and descend from the exported revision.
+Rebuild after confirming that the previous output and its cache are intact.
+
+```sh
+native=main/tools/riscv/tests/native/kernel
+bash "$native/iterate" main kit second first
+bash "$native/cache" second
+```
+
+The last argument selects a previous output. Cargo needs the same absolute
+build path for cache reuse. The script refuses an occupied path. Omit the
+last argument for a cold build in a new directory. Cache snapshots use GNU
+tar's pax format to retain subsecond timestamps.
+The rebuild check allows fresh dependencies but requires a new build of
+`aster_core`, `asterinas` and the linked boot binary. Check `artifacts.jsonl`
+for the changed component as well. Use the same compiler, features and kit
+for the entire chain. Run the boot checks above for each new image.
+
+The refresh step accepts edits to existing Rust files under `kernel/` and
+`ostd/`. It reconstructs the entry point and verifies the linker script
+against the OSDK templates. The generated manifest, lockfile, vDSO, Rust
+sources and vendored dependencies still come from the seed kit.
+For new files, dependencies, configuration, or toolchain changes, prepare
+a new kit and start with a cold build.
