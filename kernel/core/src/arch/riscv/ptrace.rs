@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! RISC-V ptrace general-purpose register ABI.
+//! RISC-V ptrace register ABI.
 
-use ostd::{arch::cpu::context::UserContext, user::UserContextApi};
+use ostd::{
+    arch::cpu::context::{FpuContext, UserContext},
+    user::UserContextApi,
+};
 
-use crate::prelude::*;
+use crate::{prelude::*, process::posix_thread::SuppUserContext};
 
 /// Linux `struct user_regs_struct` in the `NT_PRSTATUS` regset.
 ///
 /// Reference: <https://codebrowser.dev/linux/linux/arch/riscv/include/uapi/asm/ptrace.h.html#24>.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]
-pub(crate) struct PtraceState {
+struct GeneralRegs {
     pc: usize,
     ra: usize,
     sp: usize,
@@ -46,10 +49,10 @@ pub(crate) struct PtraceState {
     t6: usize,
 }
 
-impl PtraceState {
+impl GeneralRegs {
     /// Writes the registers back into a user context (used at resume, after a
     /// tracer may have changed them with `PTRACE_SETREGSET`).
-    pub(crate) fn apply_to_user_context(&self, ctx: &mut UserContext) {
+    fn apply_to_user_context(&self, ctx: &mut UserContext) {
         ctx.set_instruction_pointer(self.pc);
         let regs = ctx.general_regs_mut();
         regs.ra = self.ra;
@@ -86,7 +89,7 @@ impl PtraceState {
     }
 
     /// Captures the Linux ABI register order while the tracee is stopped.
-    pub(crate) fn from_user_context(ctx: &UserContext) -> Self {
+    fn from_user_context(ctx: &UserContext) -> Self {
         let regs = ctx.general_regs();
         Self {
             pc: ctx.instruction_pointer(),
@@ -125,13 +128,14 @@ impl PtraceState {
     }
 }
 
-const _: () = assert!(size_of::<PtraceState>() == 32 * size_of::<usize>());
+const _: () = assert!(size_of::<GeneralRegs>() == 32 * size_of::<usize>());
 
 /// ELF note types supported by the RISC-V ptrace ABI.
 #[repr(u32)]
 #[derive(Clone, Copy, TryFromInt)]
 pub(crate) enum Regset {
     General = 1,
+    FloatingPoint = 2,
 }
 
 impl Regset {
@@ -139,21 +143,80 @@ impl Regset {
         if !len.is_multiple_of(size_of::<usize>()) {
             return Err(errno!(EINVAL, "unaligned ptrace regset length"));
         }
-        Ok(len.min(size_of::<PtraceState>()))
+        let size = match self {
+            Self::General => size_of::<GeneralRegs>(),
+            Self::FloatingPoint => FP_SIZE,
+        };
+        Ok(len.min(size))
     }
 }
 
+// Linux exposes the D-extension layout for NT_PRFPREG. The final word
+// holds the 32-bit FCSR followed by four zero bytes, even on short reads.
+// See <https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/ptrace.c#L48-L76>.
+const FP_SIZE: usize = 33 * size_of::<u64>();
+const FP_DATA_END: usize = FP_SIZE - size_of::<u32>();
+
+pub(crate) struct PtraceState {
+    general: GeneralRegs,
+    fpu: FpuContext,
+    is_fpu_dirty: bool,
+}
+
 impl PtraceState {
-    pub(crate) fn get_regset(&self, _: Regset, writer: &mut VmWriter) -> Result<()> {
-        writer.write_fallible(&mut VmReader::from(self.as_bytes()))?;
+    pub(crate) fn new(ctx: &UserContext, supp: &SuppUserContext) -> Self {
+        Self {
+            general: GeneralRegs::from_user_context(ctx),
+            fpu: supp.fpu().get(),
+            is_fpu_dirty: false,
+        }
+    }
+
+    pub(crate) fn restore(self, ctx: &mut UserContext, supp: &SuppUserContext) {
+        self.general.apply_to_user_context(ctx);
+        if self.is_fpu_dirty {
+            supp.fpu().set(self.fpu);
+        }
+    }
+
+    fn fp_regs(&self) -> Result<[u8; FP_SIZE]> {
+        let src = self.fpu.as_bytes();
+        if src.len() != FP_SIZE {
+            return Err(errno!(EINVAL, "expected D-extension context"));
+        }
+        let mut regs = [0; FP_SIZE];
+        regs[..FP_DATA_END].copy_from_slice(&src[..FP_DATA_END]);
+        Ok(regs)
+    }
+
+    pub(crate) fn get_regset(&self, set: Regset, writer: &mut VmWriter) -> Result<()> {
+        let fp;
+        let bytes = match set {
+            Regset::General => self.general.as_bytes(),
+            Regset::FloatingPoint => {
+                fp = self.fp_regs()?;
+                &fp[..]
+            }
+        };
+        writer.write_fallible(&mut VmReader::from(bytes))?;
         Ok(())
     }
 
-    pub(crate) fn set_regset(&mut self, _: Regset, reader: &mut VmReader) -> Result<()> {
+    pub(crate) fn set_regset(&mut self, set: Regset, reader: &mut VmReader) -> Result<()> {
         // Preserve registers outside the prefix and never commit a faulting copy.
-        let mut updated = *self;
-        reader.read_fallible(&mut VmWriter::from(updated.as_mut_bytes()))?;
-        *self = updated;
+        match set {
+            Regset::General => {
+                let mut updated = self.general;
+                reader.read_fallible(&mut VmWriter::from(updated.as_mut_bytes()))?;
+                self.general = updated;
+            }
+            Regset::FloatingPoint => {
+                let mut updated = self.fp_regs()?;
+                reader.read_fallible(&mut VmWriter::from(&mut updated[..]))?;
+                self.fpu.as_bytes_mut()[..FP_DATA_END].copy_from_slice(&updated[..FP_DATA_END]);
+                self.is_fpu_dirty = true;
+            }
+        }
         Ok(())
     }
 }

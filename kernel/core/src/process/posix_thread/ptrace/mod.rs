@@ -689,10 +689,8 @@ impl TraceeStatus {
         ctx: &Context,
         user_ctx: &mut UserContext,
     ) {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = ctx;
         #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
-        let _ = user_ctx;
+        let _ = (ctx, user_ctx);
 
         debug_assert!(!self.is_ptrace_stopped());
 
@@ -712,7 +710,10 @@ impl TraceeStatus {
         }
         #[cfg(target_arch = "riscv64")]
         {
-            state.arch_state = Some(arch_ptrace::PtraceState::from_user_context(user_ctx));
+            state.arch_state = Some(arch_ptrace::PtraceState::new(
+                user_ctx,
+                ctx.thread_local.supp_user_context(),
+            ));
         }
         self.is_stopped.store(true, Ordering::Relaxed);
     }
@@ -784,7 +785,7 @@ impl TraceeStatus {
             .arch_state
             .take()
             .unwrap()
-            .apply_to_user_context(user_ctx);
+            .restore(user_ctx, ctx.thread_local.supp_user_context());
         PtraceStopResult::Continued(signal)
     }
 

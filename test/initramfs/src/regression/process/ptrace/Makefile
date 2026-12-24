@@ -13,4 +13,8 @@ C_OBJS_FILTER += \
 	regset
 endif
 
+ifneq ($(HOST_PLATFORM), riscv64-linux)
+C_OBJS_FILTER += riscv_fpregs
+endif
+
 include ../../common/Makefile
