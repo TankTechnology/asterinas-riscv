@@ -19,6 +19,7 @@ class Fixture:
         self.files = {1: (stat.S_IFDIR | 0o755, b""), 2: (stat.S_IFREG | 0o644, b"hello")}
         self.next_id = 3
         self.seen = set()
+        self.truncated = False
 
     def attr(self, node):
         mode, data = self.files[node]
@@ -43,11 +44,13 @@ class Fixture:
         self.seen.add(op)
         if op == 26:  # INIT
             major, minor, _, flags = unpack_from("<4I", body)
-            assert major == 7 and minor >= 23
-            return pack("<4IHHI", 7, min(38, minor), 0, flags & 32, 12, 9, 4096) + bytes(40)
+            assert major == 7 and minor >= 23 and flags & 8
+            # libfuse 3.17 reports its own maximum minor even for older kernels.
+            return pack("<4IHHI", 7, 40, 0, flags & 40, 12, 9, 4096) + bytes(40)
         if op == 1:  # LOOKUP
             name = body.rstrip(b"\0")
             if name == b"disconnect":
+                assert self.truncated
                 assert {1, 3, 9, 10, 11, 14, 15, 16, 20, 28, 35} <= self.seen, self.seen
                 return None
             return self.entry(name)
@@ -72,6 +75,9 @@ class Fixture:
             self.names[new] = self.names.pop(old)
             return b""
         if op in (14, 27):  # OPEN, OPENDIR
+            if op == 14 and unpack_from("<I", body)[0] & os.O_TRUNC:
+                self.files[node] = self.files[node][0], b""
+                self.truncated = True
             return pack("<QII", 42, int(op == 14), 0)
         if op in (15, 16, 28):  # READ, WRITE, READDIR
             handle, offset, size = unpack_from("<QQI", body)
@@ -110,6 +116,9 @@ class Fixture:
 
 def exercise(root):
     assert (root / "hello").read_bytes() == b"hello"
+    with (root / "hello").open("wb") as stream:
+        stream.write(b"x")
+    assert (root / "hello").read_bytes() == b"x"
     assert not (root / "absent").exists()
     print("FUSE_LOOKUP_OK")
     (root / "dir").mkdir()

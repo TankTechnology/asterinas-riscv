@@ -110,6 +110,7 @@ struct Message {
 struct Queue {
     phase: Phase,
     sequence: u64,
+    atomic_truncate: bool,
     outgoing: VecDeque<Message>,
     in_flight: BTreeMap<u64, Destination>,
 }
@@ -128,10 +129,14 @@ impl Connection {
             FUSE_KERNEL_VERSION,
             FUSE_KERNEL_MINOR_VERSION,
             0,
-            FuseInitFlags::BIG_WRITES,
+            FuseInitFlags::BIG_WRITES | FuseInitFlags::ATOMIC_O_TRUNC,
             FuseInitFlags2::empty(),
         ));
         self.enqueue(FUSE_ROOT_ID, op, &[], Destination::Init)
+    }
+
+    pub(super) fn atomic_truncate(&self) -> bool {
+        self.queue.lock().atomic_truncate
     }
 
     pub(super) fn disconnect(&self) {
@@ -318,12 +323,16 @@ impl Channel {
         match destination {
             Destination::Init => {
                 let init = InitOperation::parse_reply(payload.len(), &mut VmReader::from(payload));
+                // The peer advertises its highest minor version. The wire
+                // format is bounded by the lower of the two advertised minors.
+                let Ok(init) = init else {
+                    self.0.disconnect();
+                    return Err(errno!(EPROTO));
+                };
                 if header.error() != 0
-                    || !init.is_ok_and(|r| {
-                        r.major() == FUSE_KERNEL_VERSION
-                            && (23..=FUSE_KERNEL_MINOR_VERSION).contains(&r.minor())
-                            && r.max_write() >= CHUNK as u32
-                    })
+                    || init.major() != FUSE_KERNEL_VERSION
+                    || init.minor() < 23
+                    || init.max_write() < CHUNK as u32
                 {
                     self.0.disconnect();
                     return Err(errno!(EPROTO));
@@ -332,6 +341,7 @@ impl Channel {
                 if queue.phase != Phase::Negotiating {
                     return Err(errno!(ENODEV));
                 }
+                queue.atomic_truncate = init.flags().contains(FuseInitFlags::ATOMIC_O_TRUNC);
                 queue.phase = Phase::Connected;
                 drop(queue);
                 self.0.initialized.wake_all();

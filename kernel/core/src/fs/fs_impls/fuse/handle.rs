@@ -13,7 +13,7 @@ use super::{FuseFs, channel::CHUNK, inode::Node};
 use crate::{
     events::IoEvents,
     fs::{
-        file::{AccessMode, InodeType, PerOpenFileOps, StatusFlags, SyncMode},
+        file::{AccessMode, CreationFlags, InodeType, PerOpenFileOps, StatusFlags, SyncMode},
         utils::DirentVisitor,
         vfs::inode::{FileOps, Inode},
     },
@@ -34,10 +34,15 @@ impl Handle {
         node: Arc<Node>,
         access: AccessMode,
         status: StatusFlags,
+        truncate: bool,
     ) -> Result<Box<dyn PerOpenFileOps>> {
         let fs = node.checked_mount()?;
         let flags = access as u32 | status.bits();
-        let req = OpenReq::new(flags);
+        let req = OpenReq::new(if truncate {
+            flags | CreationFlags::O_TRUNC.bits()
+        } else {
+            flags
+        });
         let reply = match node.type_() {
             InodeType::Dir => node.call(OpendirOperation::new(req))?,
             InodeType::File => node.call(OpenOperation::new(req))?,

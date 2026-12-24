@@ -289,6 +289,22 @@ impl Path {
             if creation_flags.contains(CreationFlags::O_TRUNC) {
                 inode.check_permission(Permission::MAY_WRITE)?;
                 self.check_mount_writable()?;
+                if inode.supports_atomic_truncate() {
+                    let _write = if open_args.access_mode.is_writable() {
+                        None
+                    } else {
+                        Some(OpenPermit::acquire(
+                            self.inode(),
+                            OpenKind::Write,
+                            status_flags.contains(StatusFlags::O_NONBLOCK),
+                        )?)
+                    };
+                    return InodeHandle::open_truncated(
+                        self.clone(),
+                        open_args.access_mode,
+                        *status_flags,
+                    );
+                }
             }
         }
 
@@ -1026,9 +1042,11 @@ impl Path {
         }
         let mut topology = MountTopology::write_lock();
         let mut pending = PendingPropagationChanges::default();
+        // Detached trees are not attached to the namespace root yet, but
+        // move_mount still checks that their creator owns the tree.
         let mount = self.mount.clone_mount_tree_deferred(
             &self.dentry,
-            &Weak::new(),
+            &Arc::downgrade(current),
             recursive,
             MountTreeCloneMode::Bind,
             &mut pending,

@@ -77,6 +77,20 @@ impl InodeHandle {
         Self::new_unchecked_access(path, access_mode, status_flags)
     }
 
+    pub(in crate::fs) fn open_truncated(
+        path: Path,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Self> {
+        path.inode().check_permission(access_mode.into())?;
+        let kind = if access_mode.is_writable() {
+            OpenKind::Write
+        } else {
+            OpenKind::Read
+        };
+        Self::open_with_kind(path, access_mode, status_flags, kind, true)
+    }
+
     pub(crate) fn new_unchecked_access(
         path: Path,
         access_mode: AccessMode,
@@ -87,7 +101,7 @@ impl InodeHandle {
         } else {
             OpenKind::Read
         };
-        Self::open_with_kind(path, access_mode, status_flags, kind)
+        Self::open_with_kind(path, access_mode, status_flags, kind, false)
     }
 
     /// Called after the loader checks execute permission and mount flags.
@@ -97,6 +111,7 @@ impl InodeHandle {
             AccessMode::O_RDONLY,
             StatusFlags::empty(),
             OpenKind::Execute,
+            false,
         )
     }
 
@@ -109,6 +124,7 @@ impl InodeHandle {
         mut access_mode: AccessMode,
         status_flags: StatusFlags,
         kind: OpenKind,
+        truncate: bool,
     ) -> Result<Self> {
         let inode = path.inode();
         let inode_type = inode.type_();
@@ -136,9 +152,14 @@ impl InodeHandle {
                     status_flags.contains(StatusFlags::O_NONBLOCK),
                 )?);
             }
-            inode
-                .open(path.dentry(), access_mode, status_flags)
-                .transpose()?
+            if truncate {
+                clear_file_priv(path.dentry())?;
+                Some(inode.open_truncated(access_mode, status_flags)?)
+            } else {
+                inode
+                    .open(path.dentry(), access_mode, status_flags)
+                    .transpose()?
+            }
         };
 
         if access_mode.is_readable()

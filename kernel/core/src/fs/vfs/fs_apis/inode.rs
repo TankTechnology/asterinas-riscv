@@ -531,6 +531,21 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         None
     }
 
+    /// Whether this inode can consume O_TRUNC as part of the open itself.
+    fn supports_atomic_truncate(&self) -> bool {
+        false
+    }
+
+    /// Opens and truncates a regular file in a single filesystem operation.
+    /// Called only after the access, mount, and open permit checks.
+    fn open_truncated(
+        &self,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Box<dyn PerOpenFileOps>> {
+        Err(errno!(EOPNOTSUPP))
+    }
+
     /// Creates a hard link to an existing inode.
     fn link(&self, self_dentry: &Dentry, old_dentry: &Dentry, name: &str) -> Result<()> {
         Err(errno!(ENOTDIR))

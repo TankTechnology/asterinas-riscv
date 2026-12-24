@@ -240,7 +240,26 @@ impl Inode for Node {
         access: AccessMode,
         status: StatusFlags,
     ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
-        Some(Handle::open(self.this.upgrade().unwrap(), access, status))
+        Some(Handle::open(
+            self.this.upgrade().unwrap(),
+            access,
+            status,
+            false,
+        ))
+    }
+
+    fn supports_atomic_truncate(&self) -> bool {
+        self.mount
+            .upgrade()
+            .is_some_and(|fs| fs.connection.atomic_truncate())
+    }
+
+    fn open_truncated(
+        &self,
+        access: AccessMode,
+        status: StatusFlags,
+    ) -> Result<Box<dyn PerOpenFileOps>> {
+        Handle::open(self.this.upgrade().unwrap(), access, status, true)
     }
     fn lookup(&self, name: &str) -> Result<Arc<dyn Inode>> {
         self.child(self.call(LookupOperation::new(name))?)
