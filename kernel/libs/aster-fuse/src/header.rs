@@ -44,6 +44,14 @@ impl ReqHeader {
         }
     }
 
+    /// Sets the requesting task's filesystem credentials and thread ID.
+    pub fn with_caller(mut self, uid: u32, gid: u32, pid: u32) -> Self {
+        self.uid = uid;
+        self.gid = gid;
+        self.pid = pid;
+        self
+    }
+
     /// Returns the total request length in bytes, including this header.
     pub fn len(&self) -> u32 {
         self.len

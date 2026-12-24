@@ -295,7 +295,12 @@ fn do_new_mount(
         let fs_type_str = fs_type_cstr
             .to_str()
             .map_err(|_| errno!(ENODEV, "invalid file system type"))?;
-        crate::fs::vfs::registry::look_up(fs_type_str)
+        // libfuse applications identify their daemon using fuse.<subtype>.
+        let file_system = match fs_type_str.strip_prefix("fuse.") {
+            Some(subtype) if !subtype.is_empty() => "fuse",
+            _ => fs_type_str,
+        };
+        crate::fs::vfs::registry::look_up(file_system)
             .ok_or_else(|| errno!(ENODEV, "the filesystem is not configured in the kernel",))?
     };
 

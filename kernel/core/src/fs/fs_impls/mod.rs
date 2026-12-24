@@ -10,6 +10,7 @@ pub(crate) mod devpts;
 pub mod devtmpfs;
 pub(crate) mod exfat;
 pub(crate) mod ext2;
+pub(crate) mod fuse;
 mod mqueue;
 pub(crate) mod overlayfs;
 pub(crate) mod procfs;
@@ -33,6 +34,7 @@ pub(super) fn init() {
 
     ext2::init();
     exfat::init();
+    fuse::init();
     overlayfs::init();
     virtiofs::init();
 }

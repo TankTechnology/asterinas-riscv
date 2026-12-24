@@ -20,6 +20,7 @@ pub(super) fn init_in_first_kthread() {
     MISC_MAJOR.call_once(|| acquire_major(MajorId::new(10)).unwrap());
 
     hwrng::init_in_first_kthread();
+    crate::fs::fuse::register_device(MISC_MAJOR.get().unwrap().get());
     sound::init_in_first_kthread();
 
     #[cfg(target_arch = "x86_64")]

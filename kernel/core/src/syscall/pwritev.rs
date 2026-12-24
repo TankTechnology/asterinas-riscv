@@ -163,6 +163,17 @@ fn do_sys_writev(
         }
         return Ok(len);
     }
+    // A FUSE daemon commonly supplies the reply header and body in
+    // separate iovecs. They constitute one indivisible protocol message.
+    if !reader_array.readers_mut().is_empty()
+        && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(channel) = inode.downcast_open_file::<fs::fuse::Channel>()?
+    {
+        if !inode.access_mode().is_writable() {
+            return Err(errno!(EBADF));
+        }
+        return channel.reply(&mut reader_array);
+    }
     // A vector denotes a single socket operation. Iterating over its elements
     // would split a datagram on write or consume multiple packets on read.
     if !reader_array.readers_mut().is_empty()
