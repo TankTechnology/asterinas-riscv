@@ -6,7 +6,14 @@ umask 077
 test "$(uname -m)" = riscv64
 test "$(id -u)" != 0
 root=$PWD
-test ! -e target && test ! -e image-tools || { echo "need a clean build directory" >&2; exit 1; }
+if (( $# == 0 )); then
+    test ! -e target && test ! -e image-tools || { echo "need a clean build directory" >&2; exit 1; }
+elif [[ $# == 1 && $1 == --rebuild ]]; then
+    test -d target && test -d image-tools || { echo "missing release cache" >&2; exit 1; }
+else
+    echo "usage: bash build [--rebuild]" >&2
+    exit 2
+fi
 unset RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTDOC CARGO_ENCODED_RUSTFLAGS
 sha256sum --quiet -c sources.sha256
 export PATH="$root/toolroot/bin:/usr/bin:/bin"
@@ -38,4 +45,4 @@ cargo build --frozen --features riscv_sv39_mode --target riscv64imac-unknown-non
     --release -j"${JOBS:-2}" --message-format=json-render-diagnostics >"$root/artifacts.jsonl"
 cd "$root"
 unset RUSTFLAGS
-bash make-image
+bash make-image "$@"

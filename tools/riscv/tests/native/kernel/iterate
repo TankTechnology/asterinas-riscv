@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Build from a clean Git checkout using an offline export prepared for this board.
+set -euo pipefail
+umask 077
+if (( $# < 3 || $# > 4 )); then
+    echo "usage: bash iterate CHECKOUT KIT NEW_OUTPUT [PREVIOUS_OUTPUT]" >&2
+    exit 2
+fi
+test "$(id -u)" != 0 && test "$(uname -m)" = riscv64 || exit 1
+repo=$(git -C "$1" rev-parse --show-toplevel)
+kit=$(realpath "$2")
+mkdir -- "$3"
+out=$(realpath "$3")
+test "$(findmnt -nro FSTYPE -T /tmp)" = tmpfs
+test "$(df -Pk /tmp | awk 'END{print $4}')" -gt 3200000
+cat /proc/version >"$out/parent.version"
+cat /proc/sys/kernel/random/boot_id >"$out/parent.id"
+(
+    cd "$kit"
+    archives=(tools.tgz source.tgz)
+    if test -f extras.tgz; then
+        archives+=(extras.tgz)
+    fi
+    sha256sum "${archives[@]}" | cmp - archives.sha256
+)
+
+args=()
+refresh=("$repo")
+if (( $# == 4 )); then
+    previous=$(realpath "$4")
+    (cd "$previous"; sha256sum -c cache.sha256)
+    # Keep the absolute build path stable across reboots for Cargo.
+    root=$(cat "$previous/ramdir")
+    [[ $root =~ ^/tmp/mg-native\.[a-zA-Z0-9]{8}$ ]]
+    mkdir -m 700 -- "$root"
+    refresh+=("$(cat "$previous/revision")")
+    args=(--rebuild)
+else
+    root=$(mktemp -d /tmp/mg-native.XXXXXXXX)
+fi
+echo "$root" >"$out/ramdir"
+cd "$root"
+tar xzf "$kit/tools.tgz"
+if test -f "$kit/extras.tgz"; then
+    tar xzf "$kit/extras.tgz"
+fi
+tar xzf "$kit/source.tgz"
+if test -f toolroot/tools.sha256; then
+    (cd toolroot; sha256sum --quiet -c tools.sha256)
+fi
+bash "$repo/tools/riscv/tests/native/kernel/refresh" "${refresh[@]}"
+if (( $# == 4 )); then
+    test "$(cat revision)" != "$(cat "$previous/revision")"
+    tar --zstd -xf "$previous/cache.tar.zst" target image-tools cargo
+fi
+bash build "${args[@]}" 2>&1 | tee "$out/build.log"
+result=$(find . -maxdepth 1 -type d -name 'output.*')
+cp "$result"/{kernel.elf,kernel.Image,SHA256SUMS} \
+    revision compiler-commit rustc-version artifacts.jsonl sources.sha256 "$out/"
+(cd "$out"; sha256sum -c SHA256SUMS)
+cmp /proc/sys/kernel/random/boot_id "$out/parent.id"
+sync -f "$out"
+echo "Saved $out"

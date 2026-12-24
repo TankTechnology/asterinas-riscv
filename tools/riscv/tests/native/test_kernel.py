@@ -33,6 +33,24 @@ class KernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reused"):
             verify.check_artifacts(records)
 
+    def test_rebuild_requires_new_kernel_and_link(self):
+        names = {"aster_core", "asterinas", verify.BINARY}
+        records = [artifact(name, "lib") for name in verify.REQUIRED]
+        records += [artifact(verify.BINARY, "bin"), artifact("component_macro", "proc-macro")]
+        for record in records:
+            record["fresh"] = record["target"]["name"] not in names
+        records.append({"reason": "build-finished", "success": True})
+        self.assertEqual(verify.check_artifacts(records, rebuild=True), (7, 1))
+        with self.assertRaisesRegex(ValueError, "reused"):
+            verify.check_artifacts(records)
+        for record in records[:-1]:
+            name = record["target"]["name"]
+            if name in names:
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing kernel"):
+                    record["fresh"] = True
+                    verify.check_artifacts(records, rebuild=True)
+                record["fresh"] = False
+
     def test_image_identity_and_size(self):
         image = bytearray(64) + b"megrez-native-123456789"
         image[48:60] = b"RISCV\0\0\0RSC\x05"

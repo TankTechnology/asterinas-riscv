@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Update a freshly unpacked, verified kit from a local Git revision.
+set -euo pipefail
+umask 077
+(( $# == 1 || $# == 2 )) || { echo "usage: bash refresh CHECKOUT [CACHE_REVISION]" >&2; exit 2; }
+repo=$(git -C "$1" rev-parse --show-toplevel)
+rev=$(git -C "$repo" rev-parse --verify HEAD)
+test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+sha256sum --quiet -c sources.sha256
+old=$(cat revision)
+[[ $old =~ ^[0-9a-f]{40}$ ]]
+git -C "$repo" merge-base --is-ancestor "$old" "$rev"
+
+# Dependency, feature, linker and toolchain changes require a new export.
+# Only replace existing Rust sources. Leave untouched inputs at their
+# original mtimes so Cargo can reuse their release artifacts after a reboot.
+paths=(Cargo.toml Cargo.lock Components.toml kernel osdk ostd third_party
+       rust-toolchain.toml tools/riscv/ksym)
+changes=$(mktemp)
+trap 'rm -f -- "$changes"' EXIT
+git -C "$repo" diff --no-renames --name-only -z "$old" "$rev" -- "${paths[@]}" >"$changes"
+if (( $# == 2 )); then
+    [[ $2 =~ ^[0-9a-f]{40}$ ]]
+    git -C "$repo" merge-base --is-ancestor "$old" "$2"
+    git -C "$repo" merge-base --is-ancestor "$2" "$rev"
+    # Reverted sources still need a new mtime relative to the cache.
+    git -C "$repo" diff --no-renames --name-only -z "$old" "$2" -- "${paths[@]}" >>"$changes"
+    LC_ALL=C sort -zu -o "$changes" "$changes"
+fi
+while IFS= read -r -d '' path; do
+    case "$path" in
+        kernel/*.rs|ostd/*.rs) ;;
+        *) echo "new kit required for $path" >&2; exit 1 ;;
+    esac
+    test -f "src/$path" && test ! -L "src/$path" || exit 1
+    test "$(git -C "$repo" ls-tree "$rev" -- "$path" | cut -d' ' -f1)" = 100644
+    git -C "$repo" show "$old:$path" | cmp - "src/$path"
+    git -C "$repo" show "$rev:$path" >"src/$path"
+done <"$changes"
+
+# Recreate the entry point and linker script from OSDK's templates on
+# the board. Retain the exported manifest and lockfile for --frozen.
+templates=src/osdk/src/base_crate
+sed 's/#TARGET_NAME#/asterinas/g' "$templates/main.rs.template" >"$changes"
+cmp "$changes" src/boot/src/main.rs
+cmp "$templates/riscv64.ld.template" src/boot/riscv64.ld
+cp "$changes" src/boot/src/main.rs
+cp "$templates/riscv64.ld.template" src/boot/riscv64.ld
+
+for tool in build make-image verify.py; do
+    git -C "$repo" show "$rev:tools/riscv/tests/native/kernel/$tool" >"$tool"
+done
+printf '%s\n' "$rev" >revision
+find src toolroot build make-image verify.py revision compiler-commit -type f -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum >sources.sha256.new
+mv sources.sha256.new sources.sha256
+echo "Refreshed $old -> $rev"

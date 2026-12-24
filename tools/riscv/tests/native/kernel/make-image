@@ -22,5 +22,5 @@ python3 -IB "$src/tools/riscv/ksym/kallsyms.py" show "$out/kernel.Image" --limit
 cd "$out"
 sha256sum kernel.elf kernel.Image > SHA256SUMS
 sha256sum -c SHA256SUMS
-python3 -IB "$root/verify.py" "$root" "$out"
+python3 -IB "$root/verify.py" "$root" "$out" "$@"
 echo "OUTPUT=$out"

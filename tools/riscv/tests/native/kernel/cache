@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Snapshot a successful build for reuse on the same board after a normal reboot.
+set -euo pipefail
+umask 077
+test "$#" = 1 || { echo "usage: bash cache OUTPUT" >&2; exit 2; }
+out=$(realpath "$1")
+cd "$out"
+sha256sum -c SHA256SUMS
+cmp /proc/sys/kernel/random/boot_id parent.id
+root=$(cat ramdir)
+[[ $root =~ ^/tmp/mg-native\.[a-zA-Z0-9]{8}$ ]]
+test -O "$root"
+cmp revision "$root/revision"
+test ! -e cache.tar.zst
+tar -C "$root" --format=pax -cf - target image-tools cargo | zstd -T2 -1 -o cache.tar.zst
+zstd -t cache.tar.zst
+sha256sum cache.tar.zst >cache.sha256
+sync -f .
+echo CACHE_READY
