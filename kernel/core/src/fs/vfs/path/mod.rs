@@ -304,7 +304,8 @@ impl Path {
                     status_flags.contains(StatusFlags::O_NONBLOCK),
                 )?)
             };
-            self.resize_unchecked_access(0)?;
+            self.prepare_resize()?;
+            inode.truncate_on_open(&self.dentry)?;
         }
         if inode_type.is_device()
             && open_args.access_mode.is_readable()
@@ -1366,11 +1367,13 @@ impl Path {
 
     /// Resizes the file without inode access checks, but requires a writable mount.
     pub(in crate::fs) fn resize_unchecked_access(&self, size: usize) -> Result<()> {
-        self.check_mount_writable()?;
+        self.prepare_resize()?;
+        self.inode().resize(&self.dentry, size)
+    }
 
-        let inode = self.inode();
-        xattr::clear_file_priv(&self.dentry)?;
-        inode.resize(&self.dentry, size)
+    fn prepare_resize(&self) -> Result<()> {
+        self.check_mount_writable()?;
+        xattr::clear_file_priv(&self.dentry)
     }
 
     /// Sets an xattr of the file.

@@ -1036,7 +1036,7 @@ impl RamInode {
         Ok(new_inode)
     }
 
-    fn resize_impl(&self, new_size: usize) -> Result<()> {
+    fn resize_impl(&self, new_size: usize, truncate_on_open: bool) -> Result<()> {
         if self.typ == InodeType::Dir {
             return Err(errno!(EISDIR, "the inode is a directory"));
         }
@@ -1051,6 +1051,14 @@ impl RamInode {
         let mut inode_meta = self.metadata.lock();
         let file_size = inode_meta.size;
         if file_size == new_size {
+            // Linux tmpfs updates both timestamps even when O_TRUNC opens an
+            // empty file. Ninja uses repeated opens of its empty lock file
+            // to sample the filesystem clock before each build command.
+            if truncate_on_open {
+                let now = now();
+                inode_meta.set_mtime(now);
+                inode_meta.set_ctime(now);
+            }
             // A same-size truncate still discards KEEP_SIZE reservations.
             drop(inode_meta);
             if page_cache.as_vmo().is_mounted_tmpfs() {
@@ -1206,7 +1214,11 @@ impl Inode for RamInode {
     }
 
     fn resize(&self, _self_dentry: &Dentry, new_size: usize) -> Result<()> {
-        self.resize_impl(new_size)
+        self.resize_impl(new_size, false)
+    }
+
+    fn truncate_on_open(&self, _self_dentry: &Dentry) -> Result<()> {
+        self.resize_impl(0, true)
     }
 
     fn atime(&self) -> Duration {
@@ -1675,7 +1687,7 @@ impl Inode for RamInode {
             FallocMode::Allocate => {
                 let new_size = offset + len;
                 if new_size > self.size() {
-                    self.resize_impl(new_size)?;
+                    self.resize_impl(new_size, false)?;
                 }
                 Ok(())
             }

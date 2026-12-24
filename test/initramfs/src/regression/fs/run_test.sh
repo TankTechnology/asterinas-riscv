@@ -201,6 +201,7 @@ TEST_TMPDIR=/ext2 ./rename/replaced_link_count
 
 ./sync/sync
 ./tmpfs/pool_limits
+./tmpfs/truncate_on_open
 ./tmpfs/waiter_exit
 ./splice
 

@@ -385,6 +385,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Changes the size of the inode.
     fn resize(&self, self_dentry: &Dentry, new_size: usize) -> Result<()>;
 
+    /// Handles `O_TRUNC` on an existing regular file. Filesystems can distinguish
+    /// this from an explicit resize to zero when updating timestamps.
+    fn truncate_on_open(&self, self_dentry: &Dentry) -> Result<()> {
+        self.resize(self_dentry, 0)
+    }
+
     /// Returns all inode metadata.
     ///
     /// This method returns all metadata fields and is typically used to serve
