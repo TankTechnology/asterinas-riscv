@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+[workspace]
+
+[package]
+name = "megrez-image"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[bin]]
+name = "megrez-image"
+path = "image.rs"
+
+[dependencies]
+xmas-elf = "=0.10.0"

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Run in the persistent project container after make kernel for riscv64.
+set -euo pipefail
+umask 077
+test "$#" = 1 || { echo "usage: bash prepare NEW_DIRECTORY" >&2; exit 2; }
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+base=$(realpath "${CARGO_TARGET_DIR:-target}/osdk/asterinas-run-base")
+test -s "$base/Cargo.lock"
+test -s "$base/riscv64.ld"
+test -s "$VDSO_LIBRARY_DIR/vdso_riscv64.so"
+fixtures=tools/riscv/tests/native/kernel
+mkdir -- "$1"
+out=$(realpath "$1")
+git rev-parse HEAD >"$out/revision"
+rustc -Vv | sed -n 's/^commit-hash: //p' >"$out/compiler-commit"
+grep -Eq '^[0-9a-f]{40}$' "$out/compiler-commit"
+mkdir -p "$out/src/.cargo" "$out/src/image-tool"
+git archive HEAD Cargo.toml Cargo.lock Components.toml kernel osdk ostd third_party tools/riscv/ksym \
+    rust-toolchain.toml | tar xf - -C "$out/src"
+cp "$fixtures"/{build,make-image,verify.py} "$out/"
+cp "$fixtures/Cargo.toml.in" "$out/src/image-tool/Cargo.toml"
+cp "$fixtures/image.rs" "$out/src/image-tool/"
+cp "$VDSO_LIBRARY_DIR/vdso_riscv64.so" "$out/src/"
+mkdir "$out/src/boot"
+cp -r "$base"/{Cargo.toml,Cargo.lock,riscv64.ld,src} "$out/src/boot/"
+# OSDK emits absolute paths to the container's checkout. The portable workspace
+# is one level above the generated crate. Refuse leftover external dependencies.
+python3 - "$repo" "$out/src/boot/Cargo.toml" <<'PY'
+from pathlib import Path
+import sys, tomllib
+repo, manifest = map(Path, sys.argv[1:])
+text = manifest.read_text().replace(f'path = "{repo}/', 'path = "../')
+for dep in tomllib.loads(text)["dependencies"].values():
+    path = (manifest.parent / dep["path"]).resolve(strict=True)
+    if not path.is_relative_to(manifest.parent.parent):
+        raise SystemExit(f"external OSDK path: {path}")
+manifest.write_text(text)
+PY
+lib="$out/toolroot/lib/rustlib/src/rust"
+mkdir -p "$lib"
+cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" "$lib/"
+cd "$out/src"
+# The component macro also runs cargo metadata from the kernel workspace.
+cargo vendor --manifest-path boot/Cargo.toml --sync Cargo.toml \
+    --offline --locked --versioned-dirs vendor \
+    >.cargo/config.toml
+# The kernel lockfile does not cover the standard library's private dependencies.
+for path in "$lib"/library/vendor/*; do
+    [ -d "vendor/${path##*/}" ] || cp -r "$path" vendor/
+done
+export CARGO_HOME="$out/cargo"
+cargo metadata --format-version 1 --frozen >/dev/null
+cargo metadata --manifest-path boot/Cargo.toml --format-version 1 --frozen \
+    --features riscv_sv39_mode >/dev/null
+cargo generate-lockfile --offline --manifest-path image-tool/Cargo.toml
+cd "$out"
+find src toolroot build make-image verify.py revision compiler-commit -type f -print0 |
+    sort -z | xargs -0 sha256sum >sources.sha256

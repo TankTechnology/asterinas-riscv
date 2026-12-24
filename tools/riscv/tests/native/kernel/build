@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Build the OSDK base crate and its complete bare-metal dependency graph.
+set -euo pipefail
+umask 077
+test "$(uname -m)" = riscv64
+test "$(id -u)" != 0
+root=$PWD
+test ! -e target && test ! -e image-tools || { echo "need a clean build directory" >&2; exit 1; }
+unset RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTDOC CARGO_ENCODED_RUSTFLAGS
+sha256sum --quiet -c sources.sha256
+export PATH="$root/toolroot/bin:/usr/bin:/bin"
+export LD_LIBRARY_PATH="$root/toolroot/lib"
+export CARGO_HOME="$root/cargo" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR="$root/target" VDSO_LIBRARY_DIR="$root/src"
+export TMPDIR="$root/tmp"
+export LC_ALL=C.UTF-8
+mkdir -p "$CARGO_HOME" "$TMPDIR"
+test "$(rustc --print sysroot)" = "$root/toolroot"
+rustc -Vv | tee rustc-version
+grep -Fx 'host: riscv64gc-unknown-linux-gnu' rustc-version
+grep -Fx "commit-hash: $(cat compiler-commit)" rustc-version
+cargo -V
+
+# Mirror Makefile's four-core RISC-V release build and OSDK's build command.
+export OSDK_BUILD_USERNAME="$(id -un)"
+export OSDK_BUILD_HOSTNAME="megrez-native-$(cut -c1-9 revision)"
+export OSDK_BUILD_RUSTC="rustc $(rustc -V | cut -d' ' -f2)"
+export OSTD_TASK_STACK_SIZE_IN_PAGES=16 OSDK_TARGET_ARCH=riscv64 SMP=4
+export RUSTFLAGS='-C link-arg=-Triscv64.ld -C relocation-model=static -C relro-level=off -C force-unwind-tables=yes --check-cfg cfg(ktest) -C no-redzone=y -C target-feature=+zicbom'
+
+cd "$root/src"
+cargo metadata --format-version=1 --frozen >/dev/null
+cd boot
+cargo metadata --format-version=1 --frozen --features riscv_sv39_mode >"$root/metadata.json"
+cargo build --frozen --features riscv_sv39_mode --target riscv64imac-unknown-none-elf \
+    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem \
+    --release -j"${JOBS:-2}" --message-format=json-render-diagnostics >"$root/artifacts.jsonl"
+cd "$root"
+unset RUSTFLAGS
+bash make-image

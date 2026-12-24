@@ -93,3 +93,93 @@ CMake, CTest, Ninja, GCC, G++, and readelf.
 Use `NATIVE_TOOLS` for a private prefix with bin, lib and share directories.
 Run `bash run` in the copy. The test edits only the copy of answer.c.
 Check the executable architecture, both CTest runs, the no-op rebuild and the unchanged C++ object.
+
+## Build the full kernel in an Asterinas Debian session
+
+The kernel suite builds the OSDK boot crate, kernel, OSTD, their dependencies,
+procedural macros, target core and alloc, and the Image encoder on RISC-V.
+It uses a prebuilt RISC-V compiler, a host-prepared OSDK manifest and linker
+script, and the Linux vDSO. It does not build rustc, the OSDK CLI, firmware,
+the initial RAM disk or the Debian filesystem.
+
+### Export the inputs
+
+Start in the persistent project container with a clean kernel source tree,
+the pinned nightly, rust-src, the matching cargo-osdk and the vDSO directory.
+Use the same target directory and checkout for both commands.
+The exporter archives HEAD. Local kernel edits are excluded.
+An existing output directory is rejected.
+
+```sh
+set -eu
+make kernel TARGET_ARCH=riscv64 SMP=4 FEATURES=riscv_sv39_mode RELEASE=1
+stage=$(mktemp -d)
+bash tools/riscv/tests/native/kernel/prepare "$stage/kit"
+tar czf "$stage/source.tgz" -C "$stage/kit" .
+sha256sum "$stage/source.tgz"
+```
+
+The offline Cargo cache must cover the main and generated lockfiles.
+The component macro runs Cargo metadata against the kernel workspace.
+Omitting that workspace, Components.toml, or its dependencies can let a partial
+build start and then fail during macro expansion.
+
+Prepare a separate archive of the RISC-V Linux tools. Verify the cargo, rustc
+and rust-std archives against the trusted nightly manifest for the pinned date
+before extraction. Use the host triple `riscv64gc-unknown-linux-gnu`.
+For example, from the directory containing those three verified archives:
+
+```sh
+set -eu
+host=riscv64gc-unknown-linux-gnu
+stage=$(mktemp -d)
+mkdir "$stage/toolroot"
+for package in cargo rustc rust-std; do
+    tar -xJf "$package-nightly-$host.tar.xz" -C "$stage"
+done
+cd "$stage"
+cp -r "rustc-nightly-$host/rustc"/{bin,lib} toolroot/
+cp -r "rust-std-nightly-$host/rust-std-$host/lib/." toolroot/lib/
+cp "cargo-nightly-$host/cargo/bin/cargo" toolroot/bin/
+for name in rust-lld rust-objcopy; do
+    test -x "toolroot/lib/rustlib/$host/bin/$name"
+done
+tar czf tools.tgz toolroot
+sha256sum tools.tgz
+```
+
+### Compile and verify
+
+Use an unprivileged board account with Bash, GNU binutils, GCC, Python 3
+and enough executable temporary storage for the toolchain and a clean build.
+Finish file transfers and verify both archive hashes against the host records
+before starting the build. Keep the serial log running independently.
+
+```sh
+set -eu
+umask 077
+build=$(mktemp -d /tmp/asterinas-native.XXXXXXXX)
+tar xzf tools.tgz -C "$build"
+tar xzf source.tgz -C "$build"
+cd "$build"
+JOBS=2 bash build >build.log 2>&1 || { tail -60 build.log; exit 1; }
+set -- output.????????
+test "$#" = 1
+(cd "$1" && sha256sum -c SHA256SUMS)
+python3 -IB verify.py . "$1"
+```
+
+Preserve the output directory, build.log, artifacts.jsonl, revision,
+compiler-commit, rustc-version and the input hashes outside tmpfs before reboot.
+The verifier requires a successful Cargo build with no reused artifacts,
+the component procedural macro, target libraries, the linked boot binary,
+the matching compiler host and revision, and a valid Image size and build marker.
+The marker identifies the source revision. Check the full Image digest separately.
+
+Run the exact saved Image with the matching desktop initramfs on an isolated
+QEMU overlay first. For a one-time board trial, verify the recovery entry,
+boot files, filesystem checks and RAM transfer before booting. Check the new
+boot ID, trial argument, `/proc/version` marker, systemd, desktop, network and
+persistent files. Return through the normal shutdown path, recheck both
+unmounted filesystems and verify the default entry. These scripts neither
+install a kernel nor change the boot selection.
