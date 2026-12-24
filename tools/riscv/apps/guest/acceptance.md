@@ -156,3 +156,19 @@ Expect five successful exports and page counts of 1, 1, 3, 1 and 1.
 A zero process exit alone cannot confirm a conversion.
 Check file manager activation, input focus, clipboard and slideshow
 playback separately in a disposable graphical session.
+
+## Document portal
+
+On a system with FUSE, the desktop portal, its permission store,
+PyGObject, and D-Bus, run the following command as an ordinary user.
+
+```sh
+bash tools/riscv/apps/guest/check_document_portal.sh
+```
+
+The test runs two private D-Bus sessions using one temporary home.
+It adds a file, checks the per-application FUSE views, revokes access,
+grants access again, restarts the service, and deletes the document ID.
+It checks visibility through the portal. It does not establish that a sandboxed
+application cannot open the original host path by other means.
+Keep the log and inspect the temporary mount on failure.

@@ -17,3 +17,13 @@ The viewer loads documents in a sandboxed frame with scripting disabled.
 
 Stop the preview server with Ctrl+C and remove the private ticket from DSH.
 Run `python3 -B -m unittest` in this directory for the loopback tests.
+
+## Offline browser test
+
+Run `python3 -B check_firefox.py` as an ordinary user from this directory
+in the full checkout with Firefox, Python Pillow, and Node installed.
+The test creates a temporary profile and a private loopback preview server.
+It checks five revisions with relative CSS and a PNG, verifies their pixel
+colors, checks that a separate tab survives, and rejects an out-of-tree path
+and a symbolic link. It exercises the local publisher without invoking DSH
+or contacting a model provider.
