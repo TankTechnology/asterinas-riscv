@@ -16,6 +16,29 @@ from pathlib import Path
 
 
 class DesktopAbi(unittest.TestCase):
+    def test_statm(self):
+        def sample(path):
+            fields = list(map(int, Path(path).read_text().split()))
+            self.assertEqual(len(fields), 7)
+            size, resident, shared, text, lib, data, dirty = fields
+            self.assertGreaterEqual(resident, shared)
+            self.assertGreater(text, 0)
+            self.assertGreater(data, 0)
+            self.assertLessEqual(data, size)
+            self.assertEqual((lib, dirty), (0, 0))
+            return size, resident
+
+        sample(f"/proc/self/task/{os.getpid()}/statm")
+        path = "/proc/self/statm"
+        flags = mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE
+        with mmap.mmap(-1, 8 * 1024 * 1024, flags=flags) as mapping:
+            _, before = sample(path)
+            for offset in range(0, len(mapping), mmap.PAGESIZE):
+                mapping[offset] = 1
+            size, after = sample(path)
+            self.assertGreater(after, before)
+        self.assertLess(sample(path)[0], size)
+
     def test_limits_follow_process(self):
         key = resource.RLIMIT_NOFILE
         soft, hard = resource.getrlimit(key)

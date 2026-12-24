@@ -162,6 +162,7 @@ impl TidDirOps {
         ("limits", InodeType::File, status::LimitsFileOps::new_inode),
         ("setgroups", InodeType::File, SetgroupsFileOps::new_inode),
         ("stat", InodeType::File, StatFileOps::new_thread_inode),
+        ("statm", InodeType::File, status::StatmFileOps::new_inode),
         ("status", InodeType::File, StatusFileOps::new_inode),
         (
             "syscall",

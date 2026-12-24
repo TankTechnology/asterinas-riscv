@@ -17,7 +17,10 @@ use crate::{
         signal::{PollHandle, Pollable},
     },
     thread::Thread,
-    vm::vmar::RssType,
+    vm::{
+        perms::VmPerms,
+        vmar::{RssType, VMAR_CAP_ADDR, VMAR_LOWEST_ADDR},
+    },
 };
 
 /// Represents the inode at `/proc/[pid]/task/[tid]/status` (and also `/proc/[pid]/status`).
@@ -356,6 +359,61 @@ impl ProcFileOps for LimitsFileOps {
             }
             writeln!(out, "{unit:<10}")?;
         }
+        Ok(out.bytes_written())
+    }
+}
+
+/// Page counts shared by /proc/<pid>/statm and its per-thread counterpart.
+pub(super) struct StatmFileOps(TidDirOps);
+
+impl StatmFileOps {
+    pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r))
+    }
+}
+
+impl ProcFileOps for StatmFileOps {
+    fn owner_thread(&self) -> Option<Arc<Thread>> {
+        self.0.thread()
+    }
+
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let process = self.0.process().ok_or(Errno::ESRCH)?;
+        let mut out = VmPrinter::new_skip(writer, offset);
+        let (size, resident, shared, text, data) = {
+            let guard = process.lock_vmar();
+            let Some(vmar) = guard.as_ref() else {
+                drop(guard);
+                writeln!(out, "0 0 0 0 0 0 0")?;
+                return Ok(out.bytes_written());
+            };
+            let file = vmar.get_rss_counter(RssType::File);
+            let anon = vmar.get_rss_counter(RssType::Anon);
+            let code = vmar.process_vm().code_range();
+            let text = code
+                .end
+                .div_ceil(PAGE_SIZE)
+                .saturating_sub(code.start / PAGE_SIZE);
+
+            // Include the stack and private writable mappings in the data column.
+            // Use the same mapping snapshot for both virtual page counts.
+            let mappings = vmar.query(VMAR_LOWEST_ADDR..VMAR_CAP_ADDR);
+            let mut total = 0;
+            let mut data = 0;
+            for mapping in mappings.iter() {
+                let pages = mapping.map_size() / PAGE_SIZE;
+                total += pages;
+                if !mapping.is_shared()
+                    && mapping.perms().contains(VmPerms::WRITE)
+                    && !mapping.perms().contains(VmPerms::EXEC)
+                {
+                    data += pages;
+                }
+            }
+            (total, anon + file, file, text, data)
+        };
+        // Linux retains the obsolete library and dirty columns as zeros.
+        writeln!(out, "{size} {resident} {shared} {text} 0 {data} 0")?;
         Ok(out.bytes_written())
     }
 }
