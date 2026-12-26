@@ -293,7 +293,8 @@ impl CloneFlags {
             | CloneFlags::CLONE_NEWUTS
             | CloneFlags::CLONE_NEWTIME
             | CloneFlags::CLONE_PARENT;
-        let unsupported_flags = *self - supported_flags;
+        // CLONE_DETACHED is a legacy no-op flag that Linux silently ignores.
+        let unsupported_flags = (*self - supported_flags) & !CloneFlags::CLONE_DETACHED;
         if !unsupported_flags.is_empty() {
             warn!("contains unsupported clone flags: {:?}", unsupported_flags);
         }
