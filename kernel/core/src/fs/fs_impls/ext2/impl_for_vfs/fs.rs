@@ -36,6 +36,14 @@ impl FileSystem for Ext2 {
         Ok(())
     }
 
+    fn shutdown(&self) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
+        <Self as FileSystem>::sync(self)?;
+        self.mark_super_block_clean()
+    }
+
     fn error_record(&self) -> Option<&ErrorRecord> {
         Some(self.fs_error_record())
     }

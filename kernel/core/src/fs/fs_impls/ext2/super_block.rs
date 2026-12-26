@@ -650,6 +650,15 @@ impl SuperBlock {
         self.state
     }
 
+    pub(super) fn mark_unclean(&mut self) {
+        self.state.remove(FsState::VALID);
+    }
+
+    pub(super) fn mark_clean(&mut self) {
+        self.state.insert(FsState::VALID);
+        self.state.remove(FsState::ERROR);
+    }
+
     #[expect(dead_code)]
     const fn rev_level(&self) -> RevLevel {
         self.rev_level

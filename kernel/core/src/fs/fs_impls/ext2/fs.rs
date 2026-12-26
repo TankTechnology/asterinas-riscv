@@ -288,6 +288,10 @@ impl Ext2 {
             ext2.recover_journal(mount_options.noload_journal)?;
         }
 
+        if !flags.contains(FsFlags::RDONLY) {
+            ext2.mark_super_block_unclean()?;
+        }
+
         Ok(ext2)
     }
 
@@ -613,6 +617,51 @@ impl Ext2 {
         Ok(())
     }
 
+    fn write_super_block_copies(&self) -> Result<()> {
+        let (raw_sb, backups) = {
+            let mut sb_guard = self.super_block.write();
+            sb_guard.set_wtime(utils::now());
+            let raw_sb = RawSuperBlock::from(&**sb_guard);
+            let nr_block_groups = sb_guard.nr_block_groups() as usize;
+            let mut backups = Vec::new();
+            for group_idx in 1..nr_block_groups {
+                if sb_guard.is_backup_group(group_idx) {
+                    let mut backup_sb = raw_sb;
+                    backup_sb.block_group_idx = group_idx as u16;
+                    let offset = Bid::new(sb_guard.bid(group_idx) as u64).to_offset();
+                    backups.push((backup_sb, offset));
+                }
+            }
+            (raw_sb, backups)
+        };
+
+        self.write_device_bytes(SUPER_BLOCK_OFFSET, raw_sb.as_bytes())?;
+        for (backup_sb, offset) in backups {
+            self.write_device_bytes(offset, backup_sb.as_bytes())?;
+        }
+        self.flush_device()?;
+        self.super_block.write().clear_dirty();
+        Ok(())
+    }
+
+    pub(super) fn mark_super_block_unclean(&self) -> Result<()> {
+        let raw_sb = {
+            let mut sb_guard = self.super_block.write();
+            sb_guard.mark_unclean();
+            sb_guard.set_wtime(utils::now());
+            RawSuperBlock::from(&**sb_guard)
+        };
+        self.write_device_bytes(SUPER_BLOCK_OFFSET, raw_sb.as_bytes())?;
+        self.flush_device()?;
+        self.super_block.write().clear_dirty();
+        Ok(())
+    }
+
+    pub(super) fn mark_super_block_clean(&self) -> Result<()> {
+        self.super_block.write().mark_clean();
+        self.write_super_block_copies()
+    }
+
     /// Marks a previously published transaction checkpointed after all home
     /// blocks have reached stable storage.
     pub(super) fn checkpoint_journal(&self, sequence: u32) -> Result<()> {
@@ -711,6 +760,9 @@ impl Ext2 {
             }
         }
         self.flags.store(flags, Ordering::Relaxed);
+        if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
+            self.mark_super_block_clean()?;
+        }
         Ok(())
     }
 
@@ -1439,6 +1491,7 @@ mod test {
                     BlockBitmapInit, Ext2FixtureBuilder, Ext2MemoryDisk, InodeBitmapInit,
                     RawInodeBuilder, assert_errno, create_file, default_fixture,
                     make_valid_group_desc, make_valid_raw_super_block, make_valid_super_block,
+                    reset_disk_clean_state,
                 },
             },
             vfs::file_system::FileSystem as FileSystemTrait,
@@ -1475,6 +1528,7 @@ mod test {
     #[ktest]
     fn ext4_entry_point_reports_ext4_name() {
         let fixture = Ext2FixtureBuilder::new(1, 128).build().unwrap();
+        reset_disk_clean_state(&fixture.disk);
         let ext4 = Ext2::open(fixture.disk.clone(), FsFlags::empty(), None, true).unwrap();
         assert_eq!(fixture.ext2.name(), "ext2");
         assert_eq!(ext4.name(), "ext4");
@@ -1561,6 +1615,43 @@ mod test {
     }
 
     #[ktest]
+    fn writable_mount_marks_superblock_unclean_until_readonly_remount() {
+        clocks::init_for_ktest();
+        let fixture = Ext2FixtureBuilder::new(3, 512).build().unwrap();
+        let disk = fixture.disk.clone();
+
+        let mounted_sb = disk
+            .segment()
+            .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
+            .unwrap();
+        assert!(
+            !FsState::from_bits(mounted_sb.state)
+                .unwrap()
+                .contains(FsState::VALID)
+        );
+        assert_errno!(
+            Ext2::open(
+                disk.clone() as Arc<dyn BlockDevice>,
+                FsFlags::empty(),
+                None,
+                false,
+            ),
+            Errno::EUCLEAN
+        );
+
+        fixture.ext2.set_fs_flags(FsFlags::RDONLY).unwrap();
+        let ro_sb = disk
+            .segment()
+            .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
+            .unwrap();
+        assert!(
+            FsState::from_bits(ro_sb.state)
+                .unwrap()
+                .contains(FsState::VALID)
+        );
+    }
+
+    #[ktest]
     fn block_free_rejects_already_free_bit_without_partial_release() {
         clocks::init_for_ktest();
         let f = Ext2FixtureBuilder::new(1, 128)
@@ -1639,6 +1730,7 @@ mod test {
     #[ktest]
     fn stat_minixdf_reports_total() {
         let f = Ext2FixtureBuilder::new(3, 512).build().unwrap();
+        reset_disk_clean_state(&f.disk);
         let ext2 = Ext2::open(
             f.disk.clone() as Arc<dyn BlockDevice>,
             FsFlags::empty(),

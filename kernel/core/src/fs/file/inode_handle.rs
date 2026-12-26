@@ -462,6 +462,9 @@ impl InodeHandle {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
         if reader.remain() > 0 {
+            if self.path().type_() == InodeType::File {
+                self.path().check_mount_writable()?;
+            }
             clear_file_priv(self.path().dentry())?;
         }
 
@@ -511,6 +514,9 @@ impl FileLike for InodeHandle {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
         if reader.remain() > 0 {
+            if self.path().type_() == InodeType::File {
+                self.path().check_mount_writable()?;
+            }
             clear_file_priv(self.path().dentry())?;
         }
 

@@ -102,6 +102,15 @@ impl Ext2MemoryDisk {
     }
 }
 
+pub(super) fn reset_disk_clean_state(disk: &Ext2MemoryDisk) {
+    let mut raw = disk
+        .segment()
+        .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
+        .unwrap();
+    raw.state = FsState::VALID.bits();
+    disk.write_super_block(&raw);
+}
+
 impl Debug for Ext2MemoryDisk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ext2MemoryDisk")

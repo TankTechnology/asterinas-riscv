@@ -130,7 +130,7 @@ fn graceful_reboot() {
         return;
     }
     ostd::early_println!("ASTERINAS_SOFTWARE_REBOOT_SYNC_START");
-    if let Err(error) = MountNamespace::get_init_singleton().sync() {
+    if let Err(error) = MountNamespace::get_init_singleton().shutdown() {
         ostd::error!("software reboot filesystem sync failed: {:?}", error);
         return;
     }

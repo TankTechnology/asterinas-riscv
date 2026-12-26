@@ -23,6 +23,11 @@ pub(crate) trait FileSystem: Any + Sync + Send {
     /// Syncs the file system.
     fn sync(&self) -> Result<()>;
 
+    /// Syncs and marks the file system clean for an orderly shutdown or unmount.
+    fn shutdown(&self) -> Result<()> {
+        self.sync()
+    }
+
     /// Returns this filesystem's aggregate writeback error record, if exposed.
     ///
     /// The record's presence and identity must remain stable for the filesystem's lifetime.

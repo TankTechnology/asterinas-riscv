@@ -58,7 +58,9 @@ pub(super) fn sys_reboot(
 
     let cmd = RebootCmd::try_from(op)?;
 
-    // TODO: Perform any necessary cleanup before powering off or restarting.
+    let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
+    current_ns_proxy.mnt_ns().shutdown()?;
+
     match cmd {
         RebootCmd::Restart => restart(ExitCode::Success),
         RebootCmd::Halt | RebootCmd::PowerOff => poweroff(ExitCode::Success),

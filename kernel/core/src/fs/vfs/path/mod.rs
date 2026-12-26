@@ -600,7 +600,7 @@ impl Path {
     }
 
     /// Checks whether the path is on a writable mount and filesystem.
-    fn check_mount_writable(&self) -> Result<()> {
+    pub(crate) fn check_mount_writable(&self) -> Result<()> {
         if self.mount.flags().contains(PerMountFlags::RDONLY)
             || self.fs().flags().contains(FsFlags::RDONLY)
         {
@@ -880,6 +880,13 @@ impl Path {
         let child_mount = parent_mount.do_unmount(&mountpoint, &mut topology_guard)?;
         drop(topology_guard);
         current_mnt_ns.notify_mount_change();
+
+        if !current_mnt_ns.has_mount_of_fs(child_mount.fs())?
+            && Arc::strong_count(&child_mount) == 1
+            && let Err(error) = child_mount.fs().shutdown()
+        {
+            warn!("failed to finalize clean unmount state: {:?}", error);
+        }
 
         Ok(child_mount)
     }

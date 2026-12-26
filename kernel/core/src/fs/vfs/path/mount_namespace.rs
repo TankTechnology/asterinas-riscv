@@ -17,6 +17,7 @@ use crate::{
         fs_impls::ramfs::RamFs,
         pseudofs::{NsCommonOps, NsType, NullFs, StashedDentry},
         vfs::{
+            file_system::FileSystem,
             path::{Dentry, Mount, Path, PathResolver, PerMountFlags},
             registry::FsAndRoot,
         },
@@ -346,6 +347,35 @@ impl MountNamespace {
         })?;
 
         Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) -> Result<()> {
+        let mut visited_filesystems = hashbrown::HashSet::new();
+
+        self.root().try_walk_tree(|current_mount| {
+            let fs_ptr = Arc::as_ptr(current_mount.fs());
+            if visited_filesystems.insert(fs_ptr) {
+                current_mount.fs().shutdown()?;
+            }
+
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    pub(crate) fn has_mount_of_fs(&self, fs: &Arc<dyn FileSystem>) -> Result<bool> {
+        let target = Arc::as_ptr(fs) as *const ();
+        let mut found = false;
+
+        self.root().try_walk_tree(|current_mount| {
+            if Arc::as_ptr(current_mount.fs()) as *const () == target {
+                found = true;
+            }
+            Ok(())
+        })?;
+
+        Ok(found)
     }
 
     /// Checks whether a given mount belongs to this mount namespace.

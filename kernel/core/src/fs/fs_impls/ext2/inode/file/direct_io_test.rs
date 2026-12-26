@@ -16,7 +16,7 @@ use crate::{
     fs::{
         ext2::{
             fs::ROOT_INO,
-            test_utils::{Ext2FixtureBuilder, Ext2MemoryDisk, create_file},
+            test_utils::{Ext2FixtureBuilder, Ext2MemoryDisk, create_file, reset_disk_clean_state},
         },
         vfs::file_system::FsFlags,
     },
@@ -109,6 +109,7 @@ fn paused_fixture() -> (Arc<PausedWriteDisk>, Arc<Ext2>) {
         rejected: AtomicBool::new(false),
         pending: Mutex::new(None),
     });
+    reset_disk_clean_state(&fixture.disk);
     let fs = Ext2::open(disk.clone(), FsFlags::empty(), None, false).unwrap();
     (disk, fs)
 }
