@@ -159,7 +159,9 @@ mod tests {
             .expect("expected a queued diag message")
     }
 
-    fn parse_headers(buf: &[u8]) -> (Vec<(u32, u16, u16, u32, u32)>, i32) {
+    type RawSegHeader = (u32, u16, u16, u32, u32);
+
+    fn parse_headers(buf: &[u8]) -> (Vec<RawSegHeader>, i32) {
         let mut offset = 0;
         let mut headers = Vec::new();
         let mut error_code = 0i32;
