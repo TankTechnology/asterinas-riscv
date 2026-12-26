@@ -139,7 +139,11 @@ impl UtsName {
     pub(crate) const SYSNAME: &str = "Linux";
 
     /// The release name.
-    pub(crate) const RELEASE: &str = "6.18.71";
+    ///
+    /// Keep 5.13.0 for now: higher release values make util-linux/systemd select
+    /// the new mount API (`fsopen`/`fsconfig`), which currently fails on several
+    /// hardware mounts (`dev-mqueue`, `remount-fs`, tmpfs bind/tmpfs mounts).
+    pub(crate) const RELEASE: &str = "5.13.0";
 
     /// The version name.
     pub(crate) const VERSION: &str = {

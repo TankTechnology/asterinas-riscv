@@ -276,12 +276,20 @@ impl Clock for MonotonicClock {
 
 impl Clock for RealTimeCoarseClock {
     fn read_time(&self) -> Duration {
+        #[cfg(not(target_arch = "loongarch64"))]
+        if let Some((real, _)) = crate::vdso::coarse_times() {
+            return real;
+        }
         *Self::current_ref().get().unwrap().disable_irq().lock()
     }
 }
 
 impl Clock for MonotonicCoarseClock {
     fn read_time(&self) -> Duration {
+        #[cfg(not(target_arch = "loongarch64"))]
+        if let Some((_, mono)) = crate::vdso::coarse_times() {
+            return mono;
+        }
         *Self::current_ref().get().unwrap().disable_irq().lock()
     }
 }

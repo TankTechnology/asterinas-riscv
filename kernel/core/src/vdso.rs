@@ -403,6 +403,21 @@ pub(crate) fn on_coarse_clock_tick(real_time: Duration, mono_time: Duration) {
     }
 }
 
+/// Reads the coarse realtime and monotonic instants stored for vDSO userspace.
+///
+/// Syscall coarse clocks read these same fields so mixing syscall and vDSO reads
+/// never observes one copy one tick behind the other.
+pub(crate) fn coarse_times() -> Option<(Duration, Duration)> {
+    let vdso = VDSO.get()?;
+    let data = vdso.data.lock();
+    let real = data.basetime[ClockId::CLOCK_REALTIME_COARSE as usize];
+    let mono = data.basetime[ClockId::CLOCK_MONOTONIC_COARSE as usize];
+    Some((
+        Duration::new(real.secs, real.nanos_info as u32),
+        Duration::new(mono.secs, mono.nanos_info as u32),
+    ))
+}
+
 /// Initializes the vDSO singleton.
 /// The Linux vDSO interprets an odd sequence and VDSO_CLOCKMODE_TIMENS
 /// as immutable offsets, with the live host data one page before the text.
