@@ -10,7 +10,9 @@ use crate::{
         net_ns::NetNamespace,
         socket::netlink::{
             addr::PortNum,
-            message::{DoneSegment, ErrorSegment, ProtocolSegment, SegHdrCommonFlags},
+            message::{
+                CSegmentType, DoneSegment, ErrorSegment, ProtocolSegment, SegHdrCommonFlags,
+            },
             table::{NetlinkDiagProtocol, SupportedNetlinkProtocol},
         },
     },
@@ -25,6 +27,9 @@ pub(super) fn handle_request(ns: &NetNamespace, request: &DiagSegment, port: Por
     header.pid = port;
     let mut segments = Vec::new();
     let mut add = |local, sport, remote, dport, state: u8| {
+        if req.family() != CDiagMsg::AF_INET {
+            return;
+        }
         let (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) = (local, remote) else {
             return;
         };
@@ -69,9 +74,156 @@ pub(super) fn handle_request(ns: &NetNamespace, request: &DiagSegment, port: Por
     }
 }
 
-pub(super) fn report_error(ns: &NetNamespace, err: ErrorSegment, port: PortNum) {
+pub(super) fn report_error(ns: &NetNamespace, mut err: ErrorSegment, port: PortNum) {
+    err.header_mut().pid = port;
     let msg = DiagMessage::new(vec![DiagSegment::Error(err)]);
     if let Err(err) = NetlinkDiagProtocol::unicast(ns, port, msg) {
         debug!("failed to deliver socket diagnostic error: {:?}", err);
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::{super::message::SOCK_DIAG_BY_FAMILY, *};
+    use crate::{
+        net::socket::{
+            netlink::{
+                GroupIdSet, NetlinkSocketAddr,
+                options::NetlinkOptionSet,
+                receiver::{MessageQueue, QueueableMessage},
+            },
+            util::{SendFlags, datagram_common::Bound},
+        },
+        process::{UserNamespace, signal::Pollee},
+    };
+
+    type BoundDiag = super::super::bound::BoundNetlinkDiag;
+    type DiagQueue = Arc<Mutex<MessageQueue<DiagMessage>>>;
+
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLM_F_MULTI: u16 = 0x02;
+    const NLM_F_DUMP: u16 = 0x300;
+
+    fn bind_socket(port: u32) -> (BoundDiag, DiagQueue) {
+        crate::time::clocks::init_for_ktest();
+        let net_ns = NetNamespace::new_child(UserNamespace::get_init_singleton().clone());
+        let (queue, receiver) = MessageQueue::new_pair(Pollee::new(), None);
+        let handle = NetlinkDiagProtocol::bind(
+            &net_ns,
+            &NetlinkSocketAddr::new(port, GroupIdSet::new(0)),
+            receiver,
+        )
+        .unwrap();
+        let bound = BoundDiag {
+            net_ns,
+            handle,
+            remote_addr: NetlinkSocketAddr::new_unspecified(),
+            receive_queue: queue.clone(),
+        };
+        (bound, queue)
+    }
+
+    fn build_request(family: u8, protocol: u8, seq: u32) -> [u8; 72] {
+        let mut bytes = [0u8; 72];
+        bytes[0..4].copy_from_slice(&72u32.to_ne_bytes());
+        bytes[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        bytes[8..12].copy_from_slice(&seq.to_ne_bytes());
+        bytes[16] = family;
+        bytes[17] = protocol;
+        bytes
+    }
+
+    fn send_req(bound: &BoundDiag, req: &[u8]) {
+        bound
+            .try_send(
+                &mut VmReader::from(req).to_fallible(),
+                &NetlinkSocketAddr::new_unspecified(),
+                SendFlags::empty(),
+                NetlinkOptionSet::default(),
+            )
+            .unwrap();
+    }
+
+    fn dequeue_one(queue: &DiagQueue) -> Vec<u8> {
+        queue
+            .lock()
+            .dequeue_if(|msg, _| {
+                let mut out = vec![0u8; msg.total_len()];
+                let mut w = VmWriter::from(out.as_mut_slice()).to_fallible();
+                msg.write_to(&mut w).unwrap();
+                Ok((true, out))
+            })
+            .expect("expected a queued diag message")
+    }
+
+    fn parse_headers(buf: &[u8]) -> (Vec<(u32, u16, u16, u32, u32)>, i32) {
+        let mut offset = 0;
+        let mut headers = Vec::new();
+        let mut error_code = 0i32;
+        while offset + 16 <= buf.len() {
+            let seg_len = u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
+            let seg_type = u16::from_ne_bytes(buf[offset + 4..offset + 6].try_into().unwrap());
+            let flags = u16::from_ne_bytes(buf[offset + 6..offset + 8].try_into().unwrap());
+            let seq = u32::from_ne_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
+            let pid = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap());
+            headers.push((seg_len, seg_type, flags, seq, pid));
+            if seg_type == CSegmentType::ERROR as u16 {
+                error_code = i32::from_ne_bytes(buf[offset + 16..offset + 20].try_into().unwrap());
+            }
+            offset += (seg_len as usize + 3) & !3;
+        }
+        (headers, error_code)
+    }
+
+    #[ktest]
+    fn diag_ipv4_dump_and_error_headers_address_the_client_port() {
+        const PORT: u32 = 4242;
+        const SEQ_V4: u32 = 0x1234_0001;
+        const SEQ_BAD_PROTO: u32 = 0x1234_0003;
+        let (bound, queue) = bind_socket(PORT);
+
+        let v4 = build_request(CDiagMsg::AF_INET, CDiagMsg::PROTOCOL_TCP, SEQ_V4);
+        send_req(&bound, &v4);
+        let buf = dequeue_one(&queue);
+        assert!(queue.lock().is_empty());
+        let (headers, _) = parse_headers(&buf);
+        assert!(!headers.is_empty());
+        assert_eq!(headers.last().unwrap().1, CSegmentType::DONE as u16);
+        for &(_, _, flags, seq, pid) in &headers {
+            assert_eq!(seq, SEQ_V4);
+            assert_eq!(pid, PORT);
+            assert_ne!(flags & NLM_F_MULTI, 0);
+        }
+
+        let bad_proto = build_request(CDiagMsg::AF_INET, 132, SEQ_BAD_PROTO);
+        send_req(&bound, &bad_proto);
+        let buf = dequeue_one(&queue);
+        assert!(queue.lock().is_empty());
+        let (headers, error_code) = parse_headers(&buf);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].1, CSegmentType::ERROR as u16);
+        assert_eq!(headers[0].3, SEQ_BAD_PROTO);
+        assert_eq!(headers[0].4, PORT);
+        assert_eq!(error_code, -(Errno::EOPNOTSUPP as i32));
+    }
+
+    #[ktest]
+    fn diag_ipv6_tcp_dump_returns_empty_done() {
+        const PORT: u32 = 4243;
+        const SEQ_V6: u32 = 0x1234_0002;
+        let (bound, queue) = bind_socket(PORT);
+
+        let v6 = build_request(CDiagMsg::AF_INET6, CDiagMsg::PROTOCOL_TCP, SEQ_V6);
+        send_req(&bound, &v6);
+        let buf = dequeue_one(&queue);
+        assert!(queue.lock().is_empty());
+        let (headers, _) = parse_headers(&buf);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].1, CSegmentType::DONE as u16);
+        assert_eq!(headers[0].3, SEQ_V6);
+        assert_eq!(headers[0].4, PORT);
     }
 }

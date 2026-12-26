@@ -80,6 +80,7 @@ pub(crate) struct CDiagMsg {
 
 impl CDiagMsg {
     pub(crate) const AF_INET: u8 = 2;
+    pub(crate) const AF_INET6: u8 = 10;
     pub(crate) const PROTOCOL_TCP: u8 = 6;
     pub(crate) const PROTOCOL_UDP: u8 = 17;
 
@@ -203,7 +204,7 @@ impl ProtocolSegment for DiagSegment {
         // Any extension attributes after the body are ignored.
         reader.skip_some(payload_len - size_of::<CDiagReqV2>());
 
-        if request.family() != CDiagMsg::AF_INET
+        if !matches!(request.family(), CDiagMsg::AF_INET | CDiagMsg::AF_INET6)
             || !matches!(
                 request.protocol(),
                 CDiagMsg::PROTOCOL_TCP | CDiagMsg::PROTOCOL_UDP
