@@ -29,10 +29,10 @@ pub(crate) struct TimeOffsets {
 
 impl TimeOffsets {
     fn offset(self, clock: ClockId) -> i128 {
+        // Linux does not apply time namespace offsets to CLOCK_MONOTONIC_RAW.
+        // Reference: <https://elixir.bootlin.com/linux/v6.12/source/kernel/time/namespace.c#L19>.
         match clock {
-            ClockId::CLOCK_MONOTONIC
-            | ClockId::CLOCK_MONOTONIC_COARSE
-            | ClockId::CLOCK_MONOTONIC_RAW => self.monotonic,
+            ClockId::CLOCK_MONOTONIC | ClockId::CLOCK_MONOTONIC_COARSE => self.monotonic,
             ClockId::CLOCK_BOOTTIME => self.boottime,
             _ => 0,
         }
@@ -209,11 +209,13 @@ mod tests {
             .update(CLOCK_MONOTONIC, -2, 500_000_000, now)
             .unwrap();
         assert_eq!(offsets.parts(CLOCK_MONOTONIC), (-2, 500_000_000));
-        for clock in [CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW] {
+        for clock in [CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE] {
             let visible = offsets.visible_time(clock, now);
             assert_eq!(visible, Duration::from_millis(8500));
             assert_eq!(offsets.host_deadline(clock, visible), now);
         }
+        assert_eq!(offsets.visible_time(CLOCK_MONOTONIC_RAW, now), now);
+        assert_eq!(offsets.host_deadline(CLOCK_MONOTONIC_RAW, now), now);
         assert_eq!(offsets.visible_time(CLOCK_REALTIME, now), now);
         assert_eq!(offsets.visible_time(CLOCK_BOOTTIME, now), now);
     }

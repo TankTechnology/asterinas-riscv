@@ -62,6 +62,14 @@ fn do_sys_mmap(
         addr, len, vm_perms, option, raw_fd, offset
     );
 
+    // Linux resolves the file descriptor before validating length or offsets.
+    let file = if !option.flags().contains(MMapFlags::MAP_ANONYMOUS) {
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        Some(get_file_fast!(&mut file_table, raw_fd.try_into()?).into_owned())
+    } else {
+        None
+    };
+
     let len = check_len(len)?;
     let addr = if option.flags().is_fixed() {
         check_addr(addr, len)?;
@@ -106,28 +114,7 @@ fn do_sys_mmap(
             options = options.map_mode(MmapMode::Shared);
         }
 
-        if option.flags().contains(MMapFlags::MAP_ANONYMOUS) {
-            // Linux rejects MAP_SHARED_VALIDATE for anonymous mappings.
-            if option.typ() == MMapType::SharedValidate {
-                return Err(errno!(
-                    EINVAL,
-                    "MAP_SHARED_VALIDATE and MAP_ANONYMOUS cannot be used together"
-                ));
-            }
-            // Anonymous shared mappings should share the same memory pages.
-            if option.typ().is_shared() {
-                let shared_vmo = {
-                    let vmo_options = VmoOptions::new(len);
-                    vmo_options.alloc()?
-                };
-                options = options.vmo(shared_vmo);
-            }
-
-            options.build_with_lock_policy()?
-        } else {
-            let mut file_table = ctx.thread_local.borrow_file_table_mut();
-            let file = get_file_fast!(&mut file_table, raw_fd.try_into()?).into_owned();
-
+        if let Some(file) = file {
             if file.status_flags().contains(StatusFlags::O_PATH) {
                 return Err(errno!(EBADF, "the file is opened as a path"));
             }
@@ -161,6 +148,24 @@ fn do_sys_mmap(
                 .vmo_offset(offset)
                 .mappable(&file)?
                 .handle_page_faults_around();
+
+            options.build_with_lock_policy()?
+        } else {
+            // Linux rejects MAP_SHARED_VALIDATE for anonymous mappings.
+            if option.typ() == MMapType::SharedValidate {
+                return Err(errno!(
+                    EINVAL,
+                    "MAP_SHARED_VALIDATE and MAP_ANONYMOUS cannot be used together"
+                ));
+            }
+            // Anonymous shared mappings should share the same memory pages.
+            if option.typ().is_shared() {
+                let shared_vmo = {
+                    let vmo_options = VmoOptions::new(len);
+                    vmo_options.alloc()?
+                };
+                options = options.vmo(shared_vmo);
+            }
 
             options.build_with_lock_policy()?
         }

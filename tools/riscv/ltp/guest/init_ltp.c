@@ -10,9 +10,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef RUNNER_PATH
@@ -67,6 +69,23 @@ int main(void) {
     (void)mount("proc", "/proc", "proc", 0, NULL);
     (void)mount("sysfs", "/sys", "sysfs", 0, NULL);
     (void)mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+#endif
+
+#ifndef SKIP_PSEUDO_FS_MOUNTS
+    // LTP detects VMs via systemd-detect-virt or x86 CPU info, neither of which
+    // is available in this minimal RISC-V guest. Without VIRT_ANY detection,
+    // timing tests use bare-metal tolerances that TCG scheduling easily exceeds.
+    (void)setenv("LTP_VIRT_OVERRIDE", "qemu", 0);
+
+    // clock_gettime03 writes a -10s CLOCK_MONOTONIC offset, which Linux rejects
+    // with ERANGE while monotonic time is below 10 seconds since boot.
+    for (;;) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec >= 11)
+            break;
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+        (void)nanosleep(&delay, NULL);
+    }
 #endif
 
     say(">>> LTP init: running " RUNNER_PATH " <<<\n");

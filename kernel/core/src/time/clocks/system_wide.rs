@@ -7,7 +7,13 @@ use core::{
 };
 
 use aster_time::{read_monotonic_time, read_system_time};
-use ostd::{cpu::PinCurrentCpu, cpu_local, sync::SpinLock, task::disable_preempt, timer::Jiffies};
+use ostd::{
+    cpu::PinCurrentCpu,
+    cpu_local,
+    sync::SpinLock,
+    task::disable_preempt,
+    timer::{self, Jiffies},
+};
 use paste::paste;
 use spin::Once;
 
@@ -413,6 +419,8 @@ fn update_coarse_clock() {
     if let Some(current) = MonotonicCoarseClock::current_ref().get() {
         *current.disable_irq().lock() = mono_time;
     }
+    #[cfg(not(target_arch = "loongarch64"))]
+    crate::vdso::on_coarse_clock_tick(real_time, mono_time);
 }
 
 fn init_coarse_clock() {
@@ -420,7 +428,9 @@ fn init_coarse_clock() {
     RealTimeCoarseClock::current_ref().call_once(|| SpinLock::new(real_time));
     let mono_time = MonotonicClock::get().read_time();
     MonotonicCoarseClock::current_ref().call_once(|| SpinLock::new(mono_time));
-    time::softirq::register_callback(update_coarse_clock);
+    // Coarse clocks are defined to advance on each timer tick; updating them in
+    // hardirq avoids multi-tick stalls when timer softirqs are deferred.
+    timer::register_callback_on_cpu(update_coarse_clock);
 }
 
 pub(super) fn init() {
