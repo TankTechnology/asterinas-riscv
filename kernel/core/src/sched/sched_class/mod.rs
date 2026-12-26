@@ -366,16 +366,18 @@ impl ClassScheduler {
         let guard = disable_local();
         let current_cpu = guard.current_cpu();
 
-        // Choose a candidate order without excluding any eligible CPU. On spawn,
-        // ties favor the parent's current CPU since the parent is about to block
-        // or yield; on wake, ties favor the last CPU for cache locality.
-        let first_cpu = if flags == EnqueueFlags::Spawn {
+        // Only consider CPUs in the thread's affinity mask. On spawn, ties favor
+        // the parent's current CPU since the parent is about to block or yield;
+        // on wake, ties favor the last CPU for cache locality.
+        let first_cpu = if flags == EnqueueFlags::Spawn && affinity.contains(current_cpu) {
             current_cpu
         } else {
             thread
                 .sched_attr()
                 .last_cpu()
                 .filter(|cpu| affinity.contains(*cpu))
+                .or_else(|| affinity.contains(current_cpu).then_some(current_cpu))
+                .or_else(|| affinity.iter().next())
                 .unwrap_or(current_cpu)
         };
 
@@ -425,6 +427,13 @@ impl ClassScheduler {
                 continue;
             };
             let thread = task.as_thread().unwrap().clone();
+            if !thread
+                .atomic_cpu_affinity()
+                .load(Ordering::Relaxed)
+                .contains(local_cpu)
+            {
+                continue;
+            }
             remote.fair.leave_queue(thread.as_ref(), group_id);
             let cur_group = remote.current_fair_group;
             remote.fair.prune(group_id, cur_group);

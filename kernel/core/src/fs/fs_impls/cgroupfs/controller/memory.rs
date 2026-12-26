@@ -45,18 +45,6 @@ impl MemoryAccount {
         self.high_memory.store(u64::MAX, Ordering::Release);
     }
 
-    /// Only the unlimited root can preallocate speculative fault-around pages.
-    /// Descendants must check every limit on the single-page fault path.
-    pub(crate) fn is_root(&self) -> bool {
-        self.parent.is_none()
-    }
-
-    pub(crate) fn charge_root_page(self: &Arc<Self>) -> MemoryCharge {
-        assert!(self.is_root());
-        self.current.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed);
-        MemoryCharge(self.clone())
-    }
-
     pub(crate) fn charge_page(
         self: &Arc<Self>,
     ) -> core::result::Result<(MemoryCharge, bool), Arc<Self>> {
