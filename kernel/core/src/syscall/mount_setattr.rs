@@ -30,6 +30,7 @@ const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
 const MOUNT_ATTR__ATIME: u64 = 0x0000_0070;
 const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
 const MOUNT_ATTR_STRICTATIME: u64 = 0x0000_0020;
+const MOUNT_ATTR_RELATIME: u64 = 0x0000_0040;
 const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
 const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 const MOUNT_ATTR_NOSYMFOLLOW: u64 = 0x0020_0000;
@@ -102,11 +103,28 @@ pub(super) fn sys_mount_setattr(
     {
         return Err(errno!(EOPNOTSUPP, "id-mapped mounts are not supported"));
     }
-    // Only one atime mode may be requested at a time.
-    if (attr.attr_set & MOUNT_ATTR__ATIME).count_ones() > 1
-        || (attr.attr_clr & MOUNT_ATTR__ATIME).count_ones() > 1
-    {
-        return Err(errno!(EINVAL, "conflicting atime flags"));
+    let mut clr_flags = PerMountFlags::empty();
+    let set_atime = attr.attr_set & MOUNT_ATTR__ATIME;
+    let clr_atime = attr.attr_clr & MOUNT_ATTR__ATIME;
+    if clr_atime != 0 {
+        // Atime values in `attr_set` form an enum; changing atime mode requires
+        // clearing the full `MOUNT_ATTR__ATIME` mask in `attr_clr` (Linux
+        // `do_mount_setattr`). Clearing the full mask at once is valid.
+        if clr_atime != MOUNT_ATTR__ATIME {
+            return Err(errno!(EINVAL, "partial atime clear mask"));
+        }
+        if !matches!(
+            set_atime,
+            0 | MOUNT_ATTR_NOATIME | MOUNT_ATTR_STRICTATIME | MOUNT_ATTR_RELATIME
+        ) {
+            return Err(errno!(EINVAL, "invalid atime mode in attr_set"));
+        }
+        clr_flags |= PerMountFlags::RELATIME | PerMountFlags::NOATIME | PerMountFlags::STRICTATIME;
+    } else if set_atime != 0 {
+        return Err(errno!(
+            EINVAL,
+            "atime attr_set requires full atime attr_clr"
+        ));
     }
 
     let target_path = {
@@ -144,7 +162,7 @@ pub(super) fn sys_mount_setattr(
     if attr.attr_set != 0 || attr.attr_clr != 0 {
         let current = target_path.mount_node().flags();
         let set = mount_attr_to_per_mount_flags(attr.attr_set);
-        let clr = mount_attr_to_per_mount_flags(attr.attr_clr);
+        let clr = mount_attr_to_per_mount_flags(attr.attr_clr) | clr_flags;
         let new_flags = (current | set) & !clr;
         target_path.remount(new_flags, None, None, ctx)?;
     }
@@ -173,6 +191,9 @@ fn mount_attr_to_per_mount_flags(attrs: u64) -> PerMountFlags {
     }
     if attrs & MOUNT_ATTR_STRICTATIME != 0 {
         flags |= PerMountFlags::STRICTATIME;
+    }
+    if attrs & MOUNT_ATTR_RELATIME != 0 {
+        flags |= PerMountFlags::RELATIME;
     }
     if attrs & MOUNT_ATTR_NODIRATIME != 0 {
         flags |= PerMountFlags::NODIRATIME;
