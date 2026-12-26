@@ -714,6 +714,12 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     ///
     /// Similar to Linux, using "fsuid" here allows setting filesystem permissions
     /// without changing the "normal" uids for other tasks.
+    /// Returns `(mode, owner_uid)` for permission checks without building full metadata.
+    fn mode_and_uid(&self) -> Result<(InodeMode, Uid)> {
+        let meta = self.metadata()?;
+        Ok((meta.mode, meta.uid))
+    }
+
     fn check_permission(&self, mut perm: Permission) -> Result<()> {
         let Some(task) = Task::current() else {
             return Ok(());
@@ -723,6 +729,24 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
         };
 
         let creds = posix_thread.credentials();
+        {
+            // POSIX ACL_USER_OBJ is kept in sync with owner mode bits. When owner
+            // mode bits already grant the request, capability overrides and ACL
+            // lookups are unnecessary on the hot path.
+            let uid = if perm.contains(Permission::MAY_ACCESS) {
+                creds.ruid()
+            } else {
+                creds.fsuid()
+            };
+            let (mode, inode_uid) = self.mode_and_uid()?;
+            if inode_uid == uid
+                && (!perm.may_read() || mode.is_owner_readable())
+                && (!perm.may_write() || mode.is_owner_writable())
+                && (!perm.may_exec() || mode.is_owner_executable())
+            {
+                return Ok(());
+            }
+        }
         let metadata = self.metadata()?;
         let mode = metadata.mode;
 

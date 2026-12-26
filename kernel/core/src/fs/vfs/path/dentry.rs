@@ -585,6 +585,18 @@ impl DirDentry<'_> {
         debug_assert!(!is_dot_or_dotdot(name));
         self.validate_name_len(name)?;
 
+        // Fast path: with no revalidation policy, a shared read lock lets multiple
+        // CPUs hit the same directory's dentry cache concurrently.
+        if self.revalidation_policy.is_empty() {
+            let children = self.children.read();
+            if let Some(cached_entry) = children.find(name) {
+                return match cached_entry {
+                    CachedDentry::Positive { dentry } => Ok(dentry),
+                    CachedDentry::Negative => Err(errno!(ENOENT, "found a negative dentry")),
+                };
+            }
+        }
+
         let mut children = self.children.upread();
 
         // Looks up via the dentry cache.

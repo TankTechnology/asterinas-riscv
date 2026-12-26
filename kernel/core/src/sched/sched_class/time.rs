@@ -6,11 +6,11 @@ use spin::Once;
 
 /// Returns the numerator and denominator of the ratio R:
 ///
-///     R = 10^9 (ns in a sec) / TSC clock frequency
+///     R = 10^9 (ns in a sec) / scheduler cycle clock frequency
 fn tsc_factors() -> (u64, u64) {
     static FACTORS: Once<(u64, u64)> = Once::new();
     *FACTORS.call_once(|| {
-        let freq = ostd::arch::tsc_freq();
+        let freq = ostd::arch::cycle_freq();
         assert_ne!(freq, 0);
         let mut a = 1_000_000_000;
         let mut b = freq;

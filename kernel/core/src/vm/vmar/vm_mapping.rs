@@ -919,28 +919,56 @@ impl VmMapping {
             return false;
         }
 
-        let Some(account) = crate::fs::cgroupfs::current_memory_account() else {
-            return false;
-        };
-        if !account.is_root() {
-            return false;
+        let mut high_any = false;
+        let mut frames: Vec<UFrame> = Vec::with_capacity(empty_pages);
+        match crate::fs::cgroupfs::current_memory_account() {
+            Some(account) => {
+                for _ in 0..empty_pages {
+                    let Ok((charge, high)) = account.charge_page() else {
+                        drop(frames);
+                        return false;
+                    };
+                    high_any |= high;
+                    match FrameAllocOptions::new().alloc_frame_with(charge) {
+                        Ok(frame) => frames.push(frame.into()),
+                        Err(_) => {
+                            drop(frames);
+                            return false;
+                        }
+                    }
+                }
+            }
+            None => {
+                for _ in 0..empty_pages {
+                    let Ok(frame) = FrameAllocOptions::new().alloc_frame() else {
+                        drop(frames);
+                        return false;
+                    };
+                    frames.push(frame.into());
+                }
+            }
         }
-        let Ok(segment) = FrameAllocOptions::new()
-            .alloc_segment_with(empty_pages, |_| account.charge_root_page())
-        else {
-            return false;
-        };
         if cursor.jump(page_aligned_addr).is_err() {
+            drop(frames);
             return false;
         }
 
         let page_flags = PageFlags::from(self.perms) | PageFlags::ACCESSED | PageFlags::DIRTY;
         let map_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
 
-        for frame in segment {
-            cursor.map(frame.into(), map_prop);
+        for frame in frames {
+            cursor.map(frame, map_prop);
         }
+        TlbFlushOp::for_range(page_aligned_addr..page_aligned_addr + empty_pages * PAGE_SIZE)
+            .perform_on_current();
         rss_delta.add(self.rss_type(), empty_pages as isize);
+        if high_any
+            && let Some(task) = ostd::task::Task::current()
+            && let Some(thread) =
+                crate::process::posix_thread::AsPosixThread::as_posix_thread(&*task)
+        {
+            thread.request_memory_throttle();
+        }
         true
     }
 

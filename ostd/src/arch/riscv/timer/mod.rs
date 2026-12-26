@@ -59,6 +59,7 @@ pub(super) unsafe fn init_on_bsp() {
         (TIMEBASE_FREQ.load(Ordering::Relaxed) / TIMER_FREQ).max(1),
         Ordering::Relaxed,
     );
+    let _ = arch::cycle_freq();
     if is_sstc_enabled() {
         // SAFETY: Mutating the static variable `SET_TIMER_FN` is safe here
         // because we ensure that it is only modified during the initialization

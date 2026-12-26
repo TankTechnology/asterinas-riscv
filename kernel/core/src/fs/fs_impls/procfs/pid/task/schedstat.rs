@@ -62,7 +62,7 @@ impl SchedstatHandle {
             return Err(errno!(ESRCH, "the thread or the process does not exist"));
         };
 
-        let frequency = ostd::arch::tsc_freq();
+        let frequency = ostd::arch::cycle_freq();
         let Some(snapshot) = thread
             .sched_attr()
             .sched_info()

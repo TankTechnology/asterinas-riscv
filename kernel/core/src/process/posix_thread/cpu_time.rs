@@ -24,15 +24,15 @@ pub(crate) struct CpuTime {
 
 impl CpuTime {
     pub(crate) fn resume(&self, _guard: &DisabledLocalIrqGuard) {
-        self.start.store(ostd::arch::read_tsc(), Relaxed);
+        self.start.store(ostd::arch::read_cycle(), Relaxed);
     }
 
     pub(crate) fn enter_user(&self, _guard: &DisabledLocalIrqGuard) {
-        self.user_start.store(ostd::arch::read_tsc(), Relaxed);
+        self.user_start.store(ostd::arch::read_cycle(), Relaxed);
     }
 
     pub(crate) fn leave_user(&self, _guard: &DisabledLocalIrqGuard) {
-        let elapsed = ostd::arch::read_tsc().saturating_sub(self.user_start.load(Relaxed));
+        let elapsed = ostd::arch::read_cycle().saturating_sub(self.user_start.load(Relaxed));
         self.user_ticks.store(
             self.user_ticks.load(Relaxed).saturating_add(elapsed),
             Relaxed,
@@ -52,8 +52,8 @@ impl CpuTime {
     }
 
     pub(crate) fn flush(&self, _guard: &DisabledLocalIrqGuard, thread: &PosixThread) {
-        let (user, kernel) = self.split(ostd::arch::read_tsc());
-        let freq = ostd::arch::tsc_freq();
+        let (user, kernel) = self.split(ostd::arch::read_cycle());
+        let freq = ostd::arch::cycle_freq();
         let duration = |ticks: u64| {
             let ns = u128::from(ticks) * 1_000_000_000 / u128::from(freq);
             Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))

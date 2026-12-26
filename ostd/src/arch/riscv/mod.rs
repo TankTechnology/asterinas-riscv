@@ -184,6 +184,33 @@ pub fn read_tsc() -> u64 {
     riscv::register::time::read64()
 }
 
+/// Reads the hardware core `cycle` counter directly (`rdcycle`).
+///
+/// On platforms where the `time` CSR traps to firmware emulation, `rdcycle` is
+/// a fast direct CSR read with core-cycle resolution for internal accounting.
+#[inline(always)]
+pub fn read_cycle() -> u64 {
+    riscv::register::cycle::read64()
+}
+
+/// Returns the calibrated frequency of the `cycle` counter in Hz.
+pub fn cycle_freq() -> u64 {
+    static CYCLE_FREQ: spin::Once<u64> = spin::Once::new();
+    *CYCLE_FREQ.call_once(|| {
+        let time_hz = tsc_freq().max(1);
+        let sample_ticks = (time_hz / 100).max(1);
+        let c_start = riscv::register::cycle::read64();
+        let t_start = riscv::register::time::read64();
+        while riscv::register::time::read64().wrapping_sub(t_start) < sample_ticks {
+            core::hint::spin_loop();
+        }
+        let c_end = riscv::register::cycle::read64();
+        let t_end = riscv::register::time::read64();
+        let ticks = t_end.wrapping_sub(t_start).max(1);
+        (u128::from(c_end.wrapping_sub(c_start)) * u128::from(time_hz) / u128::from(ticks)) as u64
+    })
+}
+
 /// Reads a hardware generated 64-bit random value.
 ///
 /// Returns `None` if no random value was generated.

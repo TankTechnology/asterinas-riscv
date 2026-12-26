@@ -7,7 +7,7 @@ use alloc::{
 };
 
 use ostd::{
-    arch::read_tsc as sched_clock,
+    arch::read_cycle as sched_clock,
     cpu::CpuId,
     task::{
         Task,

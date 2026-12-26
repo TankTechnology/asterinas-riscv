@@ -79,6 +79,16 @@ pub fn read_tsc() -> u64 {
     loongArch64::time::Time::read() as _
 }
 
+/// Returns the frequency of the internal cycle accounting clock. The unit is Hz.
+pub fn cycle_freq() -> u64 {
+    tsc_freq()
+}
+
+/// Reads the counter used for internal cycle-based CPU/scheduler accounting.
+pub fn read_cycle() -> u64 {
+    read_tsc()
+}
+
 /// Reads a hardware generated 64-bit random value.
 ///
 /// Returns `None` if no random value was generated.

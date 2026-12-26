@@ -78,13 +78,13 @@ struct CpuBandwidth {
 static BANDWIDTH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn usec_to_clocks(usec: u64) -> u64 {
-    u64::try_from(u128::from(usec) * u128::from(ostd::arch::tsc_freq()) / 1_000_000)
+    u64::try_from(u128::from(usec) * u128::from(ostd::arch::cycle_freq()) / 1_000_000)
         .unwrap_or(u64::MAX)
         .max(1)
 }
 
 fn clocks_to_usec(clocks: u64) -> u64 {
-    u64::try_from(u128::from(clocks) * 1_000_000 / u128::from(ostd::arch::tsc_freq()))
+    u64::try_from(u128::from(clocks) * 1_000_000 / u128::from(ostd::arch::cycle_freq()))
         .unwrap_or(u64::MAX)
 }
 
@@ -288,7 +288,7 @@ impl CpuController {
                 let in_progress = bandwidth.throttle_start.map_or(0, |start| {
                     bandwidth
                         .deadline
-                        .min(ostd::arch::read_tsc())
+                        .min(ostd::arch::read_cycle())
                         .saturating_sub(start)
                 });
                 (
@@ -469,7 +469,7 @@ impl super::SubControl for CpuController {
                 let mut max = control.max.lock();
                 let period_usec = period_usec.unwrap_or(max.config.period_usec);
                 if max.config.quota_usec != quota_usec || max.config.period_usec != period_usec {
-                    let now = ostd::arch::read_tsc();
+                    let now = ostd::arch::read_cycle();
                     let throttle_end = now.min(max.deadline);
                     max.finish_throttle(throttle_end);
                     max.config = CpuMax {

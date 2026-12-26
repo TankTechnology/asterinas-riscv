@@ -434,7 +434,8 @@ impl PipeObj {
             }
 
             let mut producer = self.writer.producer.lock();
-            if reader.sum_lens() <= PIPE_BUF && producer.free_len() < reader.sum_lens() {
+            let total_len = reader.sum_lens();
+            if total_len <= PIPE_BUF && producer.free_len() < total_len {
                 // No sufficient space for an atomic write
                 return Ok(0);
             }

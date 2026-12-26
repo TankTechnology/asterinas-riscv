@@ -8,7 +8,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{fmt, ops::Bound, sync::atomic::Ordering};
 
 use ostd::{
-    arch::read_tsc as sched_clock,
+    arch::read_cycle as sched_clock,
     cpu::{CpuId, CpuSet, PinCurrentCpu, all_cpus},
     irq::disable_local,
     sync::{LocalIrqDisabled, SpinLock},
@@ -327,6 +327,7 @@ impl Scheduler for ClassScheduler {
         let guard = disable_local();
         let cpu = guard.current_cpu().as_usize();
         let mut lock = self.rqs[cpu].lock();
+        self.pull_fair_if_needed(guard.current_cpu(), &mut lock);
         let waiting = lock.load_stats().queue_len != 0;
         f(&mut *lock);
         let now_waiting = lock.load_stats().queue_len != 0;
@@ -360,56 +361,28 @@ impl ClassScheduler {
     }
 
     // TODO: Implement a better algorithm and replace the current naive implementation.
-    fn select_cpu(&self, thread: &Thread, _flags: EnqueueFlags) -> CpuId {
+    fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
         let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         let guard = disable_local();
+        let current_cpu = guard.current_cpu();
 
-        let last_cpu = thread
-            .sched_attr()
-            .last_cpu()
-            .filter(|cpu| affinity.contains(*cpu));
+        // Choose a candidate order without excluding any eligible CPU. On spawn,
+        // ties favor the parent's current CPU since the parent is about to block
+        // or yield; on wake, ties favor the last CPU for cache locality.
+        let first_cpu = if flags == EnqueueFlags::Spawn {
+            current_cpu
+        } else {
+            thread
+                .sched_attr()
+                .last_cpu()
+                .filter(|cpu| affinity.contains(*cpu))
+                .unwrap_or(current_cpu)
+        };
 
-        if let Some(last_cpu) = last_cpu {
-            let last_load = self.rqs[last_cpu.as_usize()]
-                .lock()
-                .load_stats()
-                .runnable_load();
-            if last_load == 0 {
-                return last_cpu;
-            }
-
-            let mut selected = last_cpu;
-            let mut minimum_load = last_load;
-            let start_after = self.last_chosen_cpu.get().unwrap_or(last_cpu);
-            for candidate in Self::cycle_after(start_after, &affinity) {
-                if candidate == last_cpu {
-                    continue;
-                }
-                let load = self.rqs[candidate.as_usize()]
-                    .lock()
-                    .load_stats()
-                    .runnable_load();
-                if load < minimum_load {
-                    minimum_load = load;
-                    selected = candidate;
-                    if minimum_load == 0 {
-                        break;
-                    }
-                }
-            }
-            if selected != last_cpu {
-                self.last_chosen_cpu.set_anyway(selected);
-            }
-            return selected;
-        }
-
-        let mut selected = guard.current_cpu();
+        let mut selected = first_cpu;
         let mut minimum_load = u32::MAX;
-
-        // Set `selected` as `candidate` if the candidate's load is smaller.
-        // Count the currently running non-idle task as well so busy CPUs with
-        // an empty wait queue are not mistaken for idle harts.
-        let test_candidate = |candidate: CpuId| {
+        for candidate in core::iter::once(first_cpu).chain(Self::cycle_after(first_cpu, &affinity))
+        {
             let load = self.rqs[candidate.as_usize()]
                 .lock()
                 .load_stats()
@@ -418,21 +391,52 @@ impl ClassScheduler {
                 minimum_load = load;
                 selected = candidate;
             }
-        };
-
-        match self.last_chosen_cpu.get() {
-            Some(cpu) => {
-                // Perform a round-robin selection starting after the last chosen CPU.
-                //
-                // It still checks every CPU in the affinity set to find the one with the
-                // minimum load, but avoids selecting the same CPU again in case of a tie.
-                Self::cycle_after(cpu, &affinity).for_each(test_candidate)
-            }
-            None => affinity.iter().for_each(test_candidate),
         }
 
         self.last_chosen_cpu.set_anyway(selected);
         selected
+    }
+
+    /// Pulls one queued fair task from another CPU when this CPU has no queued tasks.
+    ///
+    /// Remote runqueue locks are only acquired with `try_lock`, so holding the
+    /// local runqueue lock can never deadlock against another CPU's locks.
+    fn pull_fair_if_needed(&self, local_cpu: CpuId, local: &mut PerCpuClassRqSet) {
+        // Only genuinely idle CPUs pull work; busy CPUs never scan remote locks.
+        let local_stats = local.load_stats();
+        if local_stats.queue_len != 0 || !local_stats.is_idle {
+            return;
+        }
+        for src in all_cpus() {
+            if src == local_cpu {
+                continue;
+            }
+            let Some(mut remote) = self.rqs[src.as_usize()].try_lock() else {
+                continue;
+            };
+            let rstats = remote.load_stats();
+            if !remote.fair.is_empty()
+                || rstats.queue_len < 1
+                || (rstats.is_idle && rstats.queue_len < 2)
+            {
+                continue;
+            }
+            let Some((task, group_id)) = remote.fair.pick_next(None) else {
+                continue;
+            };
+            let thread = task.as_thread().unwrap().clone();
+            remote.fair.leave_queue(thread.as_ref(), group_id);
+            let cur_group = remote.current_fair_group;
+            remote.fair.prune(group_id, cur_group);
+            drop(remote);
+
+            task.cpu().set_to_none();
+            let _ = task.cpu().set_if_is_none(local_cpu);
+            thread.sched_attr().set_last_cpu(local_cpu);
+            let now = sched_clock();
+            let _ = local.enqueue_entity((task, thread), None, now);
+            break;
+        }
     }
 
     /// Returns a cycling iterator over the CPUs in the [`CpuSet`], starting *after*

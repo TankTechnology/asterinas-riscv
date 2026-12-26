@@ -1609,6 +1609,11 @@ impl Inode for RamInode {
         Ok(SymbolicLink::Plain(link.clone()))
     }
 
+    fn mode_and_uid(&self) -> Result<(InodeMode, Uid)> {
+        let meta = self.metadata.lock();
+        Ok((meta.mode, meta.uid))
+    }
+
     fn metadata(&self) -> Result<Metadata> {
         let rdev = self.inner.device_id().unwrap_or(0);
         let inode_metadata = self.metadata.lock();
