@@ -83,6 +83,7 @@ class StandardSystemdConfigTest(unittest.TestCase):
             confirm = root / "usr/local/libexec/asterinas-boot-confirm"
             self.assertTrue(confirm.stat().st_mode & 0o111)
             self.assertIn("megrez.slot_role=candidate", confirm.read_text())
+            self.assertIn("boot-ok", confirm.read_text())
 
             snapshot = sorted(
                 (
@@ -103,19 +104,23 @@ class StandardSystemdConfigTest(unittest.TestCase):
 
     def test_selector_uses_non_overlapping_addresses_and_safe_fallback(self) -> None:
         text = (REPO / "tools/riscv/board/megrez_boot_selector.cmd").read_text()
-        self.assertIn("ext4load mmc 1:2 0x87800000 /root/boot-pending", text)
-        self.assertIn("itest.l *0x87800000 == 0", text)
+        self.assertIn("ext4load mmc 1:2 0x87800000 /root/boot-ok", text)
+        self.assertIn("itest.l *0x87800000 != 0", text)
+        self.assertIn('setenv megrez_s "${megrez_uboot_state}"', text)
         self.assertIn("source 0x87b00000", text)
         code = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("#")
         )
         self.assertNotIn("0x87500000", code)
         self.assertNotIn("0x87000000", code)
-        for forbidden in ("saveenv", "ext4write", "format", "mmc erase"):
-            self.assertNotIn(forbidden, text)
-        active_pos = text.index("/root/boot.active.scr")
-        anchor_pos = text.index("/root/boot.anchor.scr")
-        legacy_pos = text.index("/root/boot.legacy-chain.scr")
+        for forbidden in ("ext4write", "format", "mmc erase"):
+            self.assertNotIn(forbidden, code)
+        # saveenv transitions must happen before sourcing active slot.
+        save_pos = code.index("saveenv")
+        active_pos = code.index("/root/boot.active.scr")
+        self.assertLess(save_pos, active_pos)
+        anchor_pos = code.index("/root/boot.anchor.scr")
+        legacy_pos = code.index("/root/boot.legacy-chain.scr")
         self.assertLess(active_pos, anchor_pos)
         self.assertLess(anchor_pos, legacy_pos)
         self.assertTrue(text.strip().endswith("exit 1"))

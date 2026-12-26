@@ -91,14 +91,14 @@ def apply_standard_systemd(root: Path, *, reload_systemd: bool = True) -> None:
         _ensure_symlink(etc_systemd / "timers.target.wants" / timer, f"../{timer}")
         _remove_symlink(etc_systemd / "sysinit.target.wants" / timer)
 
-    # Confirm healthy candidate boots so U-Boot's pending flag is cleared; anchor
-    # boots do not carry megrez.slot_role=candidate and never clear it.
+    # Confirm healthy candidate boots by writing /root/boot-ok nonzero; anchor
+    # boots do not carry megrez.slot_role=candidate and never write it.
     _write_text(
         root / "usr/local/libexec/asterinas-boot-confirm",
         "#!/bin/sh\n"
         "if tr ' ' '\\n' < /proc/cmdline | grep -Fxq 'megrez.slot_role=candidate'; then\n"
-        "    printf '\\000\\000\\000\\000' > /root/boot-pending.new\n"
-        "    mv -f /root/boot-pending.new /root/boot-pending\n"
+        "    printf '\\001\\000\\000\\000' > /root/boot-ok.new\n"
+        "    mv -f /root/boot-ok.new /root/boot-ok\n"
         "    sync\n"
         "    touch /run/asterinas-boot-confirmed\n"
         "fi\n",
@@ -107,10 +107,10 @@ def apply_standard_systemd(root: Path, *, reload_systemd: bool = True) -> None:
     _write_text(
         etc_systemd / "asterinas-boot-confirm.service",
         "[Unit]\n"
-        "Description=Confirm healthy candidate boot by clearing boot-pending flag\n"
+        "Description=Confirm healthy candidate boot by writing boot-ok flag\n"
         "After=local-fs.target asterinas-openssh.service\n"
         "Wants=asterinas-openssh.service\n"
-        "ConditionPathExists=/root/boot-pending\n\n"
+        "ConditionPathExists=/root/boot-ok\n\n"
         "[Service]\n"
         "Type=oneshot\n"
         "ExecStart=/usr/local/libexec/asterinas-boot-confirm\n"
