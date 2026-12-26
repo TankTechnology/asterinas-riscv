@@ -10,9 +10,7 @@ use crate::{
         net_ns::NetNamespace,
         socket::netlink::{
             addr::PortNum,
-            message::{
-                CSegmentType, DoneSegment, ErrorSegment, ProtocolSegment, SegHdrCommonFlags,
-            },
+            message::{DoneSegment, ErrorSegment, ProtocolSegment, SegHdrCommonFlags},
             table::{NetlinkDiagProtocol, SupportedNetlinkProtocol},
         },
     },
@@ -91,6 +89,7 @@ mod tests {
         net::socket::{
             netlink::{
                 GroupIdSet, NetlinkSocketAddr,
+                message::CSegmentType,
                 options::NetlinkOptionSet,
                 receiver::{MessageQueue, QueueableMessage},
             },
