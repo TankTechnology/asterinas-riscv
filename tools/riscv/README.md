@@ -77,6 +77,19 @@ tools/docker/run_dev_container.sh -- tools/riscv/rt reboot-sync \
 The output contains `qemu-serial.log`, `e2fsck.log`, `result.json`, and the
 scratch image for review.
 
+Two related fault-injection gates run on fresh scratch images in QEMU:
+
+```bash
+tools/riscv/rt journal-crash --kernel target/megrez-upstream/osdk/asterinas-osdk-bin.Image   --output-dir target/journal-crash-$(date +%Y%m%d-%H%M%S)
+tools/riscv/rt cgroup-oom --kernel target/megrez-upstream/osdk/asterinas-osdk-bin.Image   --output-dir target/cgroup-oom-$(date +%Y%m%d-%H%M%S)
+```
+
+`journal-crash` stops a journaled ext4 mount at four JBD2 stages via
+`asterinas.ext4_fault_stage` and kills QEMU at each stop marker to simulate
+power loss, then checks transaction replay atomicity and offline `e2fsck -fn`.
+`cgroup-oom` checks that exceeding cgroup `memory.max` SIGKILLs the over-limit
+process with real `oom`/`oom_kill` events while other processes keep allocating.
+
 For a short, clean-exit check of block flush errors, run one selected ext2
 case on a fresh QEMU image. `blkdebug` injects one `EIO`; the guest must report
 it from `fsync` or `msync(MS_SYNC)` and then shut down normally. These selected

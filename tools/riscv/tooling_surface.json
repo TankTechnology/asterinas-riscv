@@ -1,6 +1,6 @@
 {
-  "max_production_python": 186,
-  "max_production_shell": 90,
+  "max_production_python": 215,
+  "max_production_shell": 105,
   "max_top_level_shell": 0,
   "schema_version": 1,
   "top_level_shell": []

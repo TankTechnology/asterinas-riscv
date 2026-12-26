@@ -81,13 +81,15 @@ row here. The categories are:
 | `board/make_megrez_package.sh` | manual | board image packaging (`rt package`); see `docs/porting/megrez-board-session-commands.md` |
 | `board/paced_serial_bridge.py` | manual | serial file-transfer helper (`rt serial-bridge`); see `megrez-board-session-commands.md` |
 | `qemu/reboot_sync_gate.py` | manual | QEMU reboot writeback gate (`rt reboot-sync`); documented in the RISC-V README |
+| `qemu/ext4_journal_crash_gate.py` | manual | QEMU ext4 journal power-cut replay gate (`rt journal-crash`); documented in the RISC-V README |
+| `qemu/cgroup_oom_gate.py` | manual | QEMU cgroup memory.max OOM gate (`rt cgroup-oom`); documented in the RISC-V README |
 | `qemu/verify_megrez_sim.sh` | manual | boot-chain simulation check (`rt verify-sim`); see `drm/verify_megrez_drm_sim.sh` |
 | `megrez/board/megrez_recover.py` | manual | board recovery entry; see `docs/porting/board-addresses.md` |
 | `megrez/board/megrez_control_chain.py` | manual | RockOS control-chain protocol; no live caller or document reference — confirm before removal |
 | `megrez/desktop/megrez_desktop_baseline.py` | manual | one-shot desktop performance baseline |
 | `diagnostics/syscall_ipc_bench_guest.py` | manual | guest-side syscall/IPC benchmark pushed by `megrez_desktop_baseline.py` |
 
-Counts: 1 active, 10 manual, 0 legacy (11 scripts).
+Counts: 1 active, 12 manual, 0 legacy (13 scripts).
 
 The NixOS milestone entry points (`fm3-gate.sh`, `fm4-gate.sh`, `pm1-gate.sh`)
 and the `nixos/` milestone tree were removed on 2026-11-09; see

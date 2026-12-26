@@ -83,6 +83,8 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "qemu-desktop": ("script", "qemu/qemu_desktop_boot.py"),
     "qemu-dual-host": ("module", "tools.riscv.qemu.dual_host_qemu_probe"),
     "reboot-sync": ("module", "tools.riscv.qemu.reboot_sync_gate"),
+    "journal-crash": ("module", "tools.riscv.qemu.ext4_journal_crash_gate"),
+    "cgroup-oom": ("module", "tools.riscv.qemu.cgroup_oom_gate"),
     "verify-sim": ("script", "qemu/verify_megrez_sim.sh"),
     "isolation": ("script", "qemu/eic7700_isolation.sh"),
     # board and Megrez
