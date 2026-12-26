@@ -102,18 +102,15 @@ impl FsConfigFile {
     pub(crate) fn set_flag(&self, key: &str) -> Result<()> {
         let mut config = self.config.lock();
         match &config.state {
-            FsConfigState::Configuring | FsConfigState::Reconfiguring(_) => match key {
-                "ro" => {
-                    config.flags |= FsFlags::RDONLY;
-                    Ok(())
+            FsConfigState::Configuring | FsConfigState::Reconfiguring(_) => {
+                if parse_common_sb_flag(&mut config.flags, key) {
+                    return Ok(());
                 }
-                _ => {
-                    // TODO: Validate filesystem-specific mount options when filesystem APIs
-                    // expose their supported options.
-                    append_option(&mut config.extra_options, key, None);
-                    Ok(())
-                }
-            },
+                // TODO: Validate filesystem-specific mount options when filesystem APIs
+                // expose their supported options.
+                append_option(&mut config.extra_options, key, None);
+                Ok(())
+            }
             FsConfigState::AwaitingMount(_) => {
                 Err(errno!(EBUSY, "the file system is awaiting fsmount"))
             }
@@ -128,21 +125,24 @@ impl FsConfigFile {
     pub(crate) fn set_string(&self, key: &str, value: &str) -> Result<()> {
         let mut config = self.config.lock();
         match &config.state {
-            FsConfigState::Configuring => match key {
-                "source" => {
+            FsConfigState::Configuring => {
+                // Linux `vfs_parse_fs_param` handles common superblock flags for
+                // every parameter value kind before filesystem-specific parsing.
+                if parse_common_sb_flag(&mut config.flags, key) {
+                    return Ok(());
+                }
+                if key == "source" {
                     if config.source.is_some() {
                         return Err(errno!(EINVAL, "the source is already specified"));
                     }
                     config.source = Some(value.to_string());
-                    Ok(())
+                    return Ok(());
                 }
-                _ => {
-                    // TODO: Validate filesystem-specific mount options when filesystem APIs
-                    // expose their supported options.
-                    append_option(&mut config.extra_options, key, Some(value));
-                    Ok(())
-                }
-            },
+                // TODO: Validate filesystem-specific mount options when filesystem APIs
+                // expose their supported options.
+                append_option(&mut config.extra_options, key, Some(value));
+                Ok(())
+            }
             FsConfigState::Reconfiguring(_) => {
                 append_option(&mut config.extra_options, key, Some(value));
                 Ok(())
@@ -348,6 +348,26 @@ impl FileLike for DetachedMountFile {
             fd_flags,
         })
     }
+}
+
+/// Handles Linux's common superblock flag keys (`common_set_sb_flag` and
+/// `common_clear_sb_flag`). Returns `true` when `key` was consumed.
+///
+/// Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/fs_context.c#L43>.
+fn parse_common_sb_flag(flags: &mut FsFlags, key: &str) -> bool {
+    match key {
+        "dirsync" => *flags |= FsFlags::DIRSYNC,
+        "lazytime" => *flags |= FsFlags::LAZYTIME,
+        "mand" => *flags |= FsFlags::MANDLOCK,
+        "ro" => *flags |= FsFlags::RDONLY,
+        "sync" => *flags |= FsFlags::SYNCHRONOUS,
+        "async" => *flags -= FsFlags::SYNCHRONOUS,
+        "nolazytime" => *flags -= FsFlags::LAZYTIME,
+        "nomand" => *flags -= FsFlags::MANDLOCK,
+        "rw" => *flags -= FsFlags::RDONLY,
+        _ => return false,
+    }
+    true
 }
 
 fn append_option(options: &mut String, key: &str, value: Option<&str>) {

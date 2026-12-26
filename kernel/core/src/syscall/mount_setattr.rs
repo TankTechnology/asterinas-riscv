@@ -14,6 +14,12 @@ use crate::{
 
 /// `flags` bit: apply the change to the whole mount subtree.
 const AT_RECURSIVE: u32 = 0x8000;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_NO_AUTOMOUNT: u32 = 0x800;
+
+const MOUNT_SETATTR_VALID_FLAGS: u32 =
+    AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
 
 /// `mount_attr::attr_set` / `attr_clr` bits (`linux/mount.h`).
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
@@ -74,7 +80,7 @@ pub(super) fn sys_mount_setattr(
         dfd, path, flags, attr_addr, size,
     );
 
-    if flags & !AT_RECURSIVE != 0 {
+    if flags & !MOUNT_SETATTR_VALID_FLAGS != 0 {
         return Err(errno!(EINVAL, "invalid mount_setattr flags"));
     }
     let recursive = flags & AT_RECURSIVE != 0;
@@ -105,13 +111,15 @@ pub(super) fn sys_mount_setattr(
 
     let target_path = {
         let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dfd, &path, EmptyPathStr::Reject)?;
-        ctx.thread_local
-            .borrow_fs()
-            .resolver()
-            .read()
-            .lookup(&fs_path)?
-            .get_top_path()
+        let fs_path = FsPath::from_fd_at(dfd, &path, EmptyPathStr::AllowIfFlag(flags))?;
+        let fs_ref = ctx.thread_local.borrow_fs();
+        let resolver = fs_ref.resolver().read();
+        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            resolver.lookup_no_follow(&fs_path)?
+        } else {
+            resolver.lookup(&fs_path)?
+        };
+        resolved.get_top_path()
     };
 
     // There is no atomic recursive flag update yet. Reject combinations

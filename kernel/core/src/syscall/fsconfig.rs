@@ -4,9 +4,12 @@ use int_to_c_enum::TryFromInt;
 
 use super::{SyscallReturn, constants::MAX_FILENAME_LEN};
 use crate::{
-    fs::file::{
-        FsConfigFile,
-        file_table::{FileDesc, RawFileDesc, get_file_fast},
+    fs::{
+        file::{
+            FsConfigFile,
+            file_table::{FileDesc, RawFileDesc, get_file_fast},
+        },
+        vfs::path::AT_FDCWD,
     },
     prelude::*,
 };
@@ -22,6 +25,14 @@ pub(super) fn sys_fsconfig(
     let fs_fd = FileDesc::try_from(fs_fd).map_err(|_| errno!(EINVAL, "invalid fsconfig fd"))?;
     let cmd = FsConfigOps::try_from(cmd)
         .map_err(|_| errno!(EOPNOTSUPP, "unsupported fsconfig command"))?;
+
+    if matches!(cmd, FsConfigOps::SetFd) {
+        ensure_valid_args(key_addr != 0 && value_addr == 0 && aux >= 0)?;
+        // Linux resolves the parameter fd with `fget_raw` before touching the
+        // filesystem context, so an invalid fd reports EBADF first.
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        drop(get_file_fast!(&mut table, FileDesc::try_from(aux)?));
+    }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, fs_fd);
@@ -47,13 +58,31 @@ pub(super) fn sys_fsconfig(
             ensure_valid_args(key_addr != 0 && value_addr != 0 && aux > 0)?;
             return Err(errno!(EOPNOTSUPP, "unsupported fsconfig command"));
         }
-        FsConfigOps::SetPath | FsConfigOps::SetPathEmpty => {
-            ensure_valid_args(key_addr != 0 && value_addr != 0 && aux >= 0)?;
-            return Err(errno!(EOPNOTSUPP, "unsupported fsconfig command"));
+        FsConfigOps::SetPath => {
+            ensure_valid_args(key_addr != 0 && value_addr != 0 && (aux == AT_FDCWD || aux >= 0))?;
+            let key = ctx.user_space().read_cstring(key_addr, MAX_FILENAME_LEN)?;
+            let value = ctx
+                .user_space()
+                .read_cstring(value_addr, MAX_FILENAME_LEN)?;
+            if value.is_empty() {
+                return Err(errno!(ENOENT, "empty path for FSCONFIG_SET_PATH"));
+            }
+            fs_config.set_string(key.to_str()?, value.to_str()?)?;
+        }
+        FsConfigOps::SetPathEmpty => {
+            ensure_valid_args(key_addr != 0 && value_addr != 0 && (aux == AT_FDCWD || aux >= 0))?;
+            let key = ctx.user_space().read_cstring(key_addr, MAX_FILENAME_LEN)?;
+            let value = ctx
+                .user_space()
+                .read_cstring(value_addr, MAX_FILENAME_LEN)?;
+            fs_config.set_string(key.to_str()?, value.to_str()?)?;
         }
         FsConfigOps::SetFd => {
             ensure_valid_args(key_addr != 0 && value_addr == 0 && aux >= 0)?;
-            return Err(errno!(EOPNOTSUPP, "unsupported fsconfig command"));
+            let key = ctx.user_space().read_cstring(key_addr, MAX_FILENAME_LEN)?;
+            // Represent non-common fd parameters by fd number; common sb flags
+            // such as "sync" are consumed directly in `set_string`.
+            fs_config.set_string(key.to_str()?, &aux.to_string())?;
         }
         FsConfigOps::Create => {
             ensure_valid_args(key_addr == 0 && value_addr == 0 && aux == 0)?;
