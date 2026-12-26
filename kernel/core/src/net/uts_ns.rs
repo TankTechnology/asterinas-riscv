@@ -139,7 +139,7 @@ impl UtsName {
     pub(crate) const SYSNAME: &str = "Linux";
 
     /// The release name.
-    pub(crate) const RELEASE: &str = "5.13.0";
+    pub(crate) const RELEASE: &str = "6.18.71";
 
     /// The version name.
     pub(crate) const VERSION: &str = {

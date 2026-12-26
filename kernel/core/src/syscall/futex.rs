@@ -217,7 +217,9 @@ pub(super) fn sys_futex_waitv(
         let addr = usize::try_from(entry.uaddr)
             .map_err(|_| errno!(EINVAL, "invalid futex_waitv uaddr"))?;
         if addr == 0 {
-            return Err(errno!(EINVAL, "null futex_waitv uaddr"));
+            // Linux futex_waitv reports NULL futex addresses as EFAULT during
+            // futex parsing (unlike a NULL `waiters` array, which is EINVAL).
+            return Err(errno!(EFAULT, "null futex_waitv uaddr"));
         }
         let visibility = if entry.flags & FUTEX2_PRIVATE != 0 {
             FutexVisibility::Private
