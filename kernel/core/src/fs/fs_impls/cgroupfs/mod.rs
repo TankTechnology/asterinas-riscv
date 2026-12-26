@@ -30,6 +30,28 @@ pub(crate) fn current_memory_account() -> Option<Arc<MemoryAccount>> {
     Some(account)
 }
 
+/// Handles a `memory.max` charge failure from the page fault path.
+///
+/// Page fault handling cannot sleep or wait for reclaim. Kill the faulting
+/// process group with an uncatchable SIGKILL and return immediately: its pages
+/// (and `MemoryCharge`s) are released during process exit, which lets surviving
+/// processes sharing the limit allocate again on their next fault.
+pub(crate) fn handle_cgroup_oom(failing: &Arc<MemoryAccount>) {
+    let Some(process) = crate::process::Process::current() else {
+        return;
+    };
+    // Never OOM-kill the global init from a cgroup limit.
+    if process.pid() == 1 {
+        return;
+    }
+    failing.record_oom(true);
+    process.enqueue_signal(Box::new(
+        crate::process::signal::signals::kernel::KernelSignal::new(
+            crate::process::signal::constants::SIGKILL,
+        ),
+    ));
+}
+
 /// Resolves a cgroup-v2 directory file descriptor (as passed to `clone3`'s
 /// `CLONE_INTO_CGROUP` via its `cgroup` field) to the corresponding
 /// [`CgroupNode`], or `Ok(None)` when the descriptor refers to the root

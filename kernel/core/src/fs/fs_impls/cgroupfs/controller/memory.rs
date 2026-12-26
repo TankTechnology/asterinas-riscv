@@ -22,6 +22,8 @@ pub(crate) struct MemoryAccount {
     high_memory: AtomicU64,
     high_events: AtomicU64,
     max_events: AtomicU64,
+    oom_events: AtomicU64,
+    oom_kill_events: AtomicU64,
 }
 
 impl MemoryAccount {
@@ -33,6 +35,8 @@ impl MemoryAccount {
             high_memory: AtomicU64::new(u64::MAX),
             high_events: AtomicU64::new(0),
             max_events: AtomicU64::new(0),
+            oom_events: AtomicU64::new(0),
+            oom_kill_events: AtomicU64::new(0),
         })
     }
 
@@ -53,10 +57,12 @@ impl MemoryAccount {
         MemoryCharge(self.clone())
     }
 
-    pub(crate) fn charge_page(self: &Arc<Self>) -> Option<(MemoryCharge, bool)> {
+    pub(crate) fn charge_page(
+        self: &Arc<Self>,
+    ) -> core::result::Result<(MemoryCharge, bool), Arc<Self>> {
         let bytes = PAGE_SIZE as u64;
         let mut throttled = false;
-        let mut next = Some(self.as_ref());
+        let mut next = Some(self);
         while let Some(account) = next {
             let charged =
                 account
@@ -69,13 +75,13 @@ impl MemoryAccount {
             if charged.is_err() {
                 account.max_events.fetch_add(1, Ordering::Relaxed);
                 let mut rollback = self.as_ref();
-                while !core::ptr::eq(rollback, account) {
+                while !core::ptr::eq(rollback, account.as_ref()) {
                     rollback.current.fetch_sub(bytes, Ordering::Release);
                     rollback = rollback.parent.as_deref().unwrap();
                 }
-                return None;
+                return Err(account.clone());
             }
-            next = account.parent.as_deref();
+            next = account.parent.as_ref();
         }
 
         let mut next = Some(self.as_ref());
@@ -87,7 +93,18 @@ impl MemoryAccount {
             }
             next = account.parent.as_deref();
         }
-        Some((MemoryCharge(self.clone()), throttled))
+        Ok((MemoryCharge(self.clone()), throttled))
+    }
+
+    pub(crate) fn record_oom(&self, killed: bool) {
+        let mut next = Some(self);
+        while let Some(account) = next {
+            account.oom_events.fetch_add(1, Ordering::Relaxed);
+            if killed {
+                account.oom_kill_events.fetch_add(1, Ordering::Relaxed);
+            }
+            next = account.parent.as_deref();
+        }
     }
 }
 
@@ -207,9 +224,11 @@ impl super::SubControl for MemoryController {
             "memory.events" => {
                 let high = self.account.high_events.load(Ordering::Relaxed);
                 let max = self.account.max_events.load(Ordering::Relaxed);
+                let oom = self.account.oom_events.load(Ordering::Relaxed);
+                let oom_kill = self.account.oom_kill_events.load(Ordering::Relaxed);
                 writeln!(
                     printer,
-                    "low 0\nhigh {high}\nmax {max}\noom 0\noom_kill 0\noom_group_kill 0"
+                    "low 0\nhigh {high}\nmax {max}\noom {oom}\noom_kill {oom_kill}\noom_group_kill 0"
                 )?;
             }
             "memory.stat" => {
@@ -297,5 +316,54 @@ impl super::SubControlStatic for MemoryController {
 
     fn read_from(controller: &super::Controller) -> Arc<super::SubController<Self>> {
         controller.memory.read().get().clone()
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn memory_max_charge_reports_limit_account_and_recovers_on_drop() {
+        let parent = MemoryAccount::new(None);
+        let child = MemoryAccount::new(Some(parent.clone()));
+        let grandchild = MemoryAccount::new(Some(child.clone()));
+        parent
+            .max_memory
+            .store(4 * PAGE_SIZE as u64, Ordering::Relaxed);
+        child
+            .max_memory
+            .store(2 * PAGE_SIZE as u64, Ordering::Relaxed);
+
+        let (c1, _) = grandchild.charge_page().ok().unwrap();
+        let (c2, _) = grandchild.charge_page().ok().unwrap();
+        assert_eq!(child.current.load(Ordering::Relaxed), 2 * PAGE_SIZE as u64);
+        let failed = grandchild.charge_page().err().unwrap();
+        assert!(Arc::ptr_eq(&failed, &child));
+        assert_eq!(
+            grandchild.current.load(Ordering::Relaxed),
+            2 * PAGE_SIZE as u64
+        );
+
+        child.max_memory.store(u64::MAX, Ordering::Relaxed);
+        let (c3, _) = grandchild.charge_page().ok().unwrap();
+        let (c4, _) = grandchild.charge_page().ok().unwrap();
+        assert_eq!(parent.current.load(Ordering::Relaxed), 4 * PAGE_SIZE as u64);
+        let failed_parent = grandchild.charge_page().err().unwrap();
+        assert!(Arc::ptr_eq(&failed_parent, &parent));
+
+        failed_parent.record_oom(true);
+        failed_parent.record_oom(true);
+        assert_eq!(parent.oom_events.load(Ordering::Relaxed), 2);
+        assert_eq!(parent.oom_kill_events.load(Ordering::Relaxed), 2);
+
+        drop((c1, c2, c3, c4));
+        assert_eq!(grandchild.current.load(Ordering::Relaxed), 0);
+        assert_eq!(parent.current.load(Ordering::Relaxed), 0);
+        let (again, _) = grandchild.charge_page().ok().unwrap();
+        drop(again);
+        assert_eq!(parent.current.load(Ordering::Relaxed), 0);
     }
 }

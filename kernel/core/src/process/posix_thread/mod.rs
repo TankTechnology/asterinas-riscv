@@ -226,6 +226,12 @@ impl PosixThread {
         self.memory_throttle_pending.swap(false, Ordering::Relaxed)
     }
 
+    pub(crate) fn has_pending_sigkill(&self) -> bool {
+        let sigkill = crate::process::signal::constants::SIGKILL;
+        self.sig_queues().has_pending_signal(sigkill)
+            || self.process().sig_queues().has_pending_signal(sigkill)
+    }
+
     pub(crate) fn seccomp_mode(&self) -> u32 {
         self.seccomp_mode.load(Ordering::Acquire)
     }

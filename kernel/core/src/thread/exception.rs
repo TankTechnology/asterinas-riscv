@@ -33,7 +33,14 @@ pub(super) fn handle_exception(ctx: &Context, user_ctx: &UserContext, exception:
                 ctx.posix_thread.enqueue_signal(Box::new(signal));
                 return;
             }
-            Err(PageFaultError::Access(_)) => {}
+            Err(PageFaultError::Access(_)) => {
+                // A fatal SIGKILL (e.g., from a cgroup OOM kill) is already
+                // queued for this thread group; deliver it at user return
+                // instead of replacing the death status with SIGSEGV.
+                if ctx.posix_thread.has_pending_sigkill() {
+                    return;
+                }
+            }
         }
     }
 

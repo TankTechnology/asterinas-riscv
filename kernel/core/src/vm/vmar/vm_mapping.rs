@@ -1473,9 +1473,10 @@ fn allocate_private_frame(options: &FrameAllocOptions) -> Result<UFrame> {
     let Some(account) = crate::fs::cgroupfs::current_memory_account() else {
         return Ok(options.alloc_frame()?.into());
     };
-    let (charge, high) = account
-        .charge_page()
-        .ok_or_else(|| errno!(ENOMEM, "private page exceeds the cgroup memory.max"))?;
+    let (charge, high) = account.charge_page().map_err(|limit_account| {
+        crate::fs::cgroupfs::handle_cgroup_oom(&limit_account);
+        errno!(ENOMEM, "private page exceeds the cgroup memory.max")
+    })?;
     let frame = options.alloc_frame_with(charge)?;
     if high
         && let Some(task) = ostd::task::Task::current()
