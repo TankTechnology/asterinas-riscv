@@ -248,31 +248,40 @@ impl dyn BlockDevice {
     }
 
     fn read_sector_for_write(&self, sector_offset: usize) -> ostd::Result<BioSegment> {
-        // The segment will be submitted by the later write bio, so keep it writable
-        // from the CPU side and read the preserved sector directly into it.
-        let write_segment = alloc_write_segment(sector_offset, SECTOR_SIZE);
+        // Drivers fill read bios only through FromDevice segments, whereas the
+        // caller later mutates and writes a ToDevice segment back. Use separate
+        // segments and copy the preserved bytes between them.
+        let read_segment = alloc_bio_segment(sector_offset, SECTOR_SIZE, BioDirection::FromDevice);
         let read_bio = Bio::new(
             BioType::Read,
             Sid::from_offset(sector_offset),
-            vec![write_segment.clone()],
+            vec![read_segment.clone()],
             None,
         );
         if read_bio.submit_and_wait(self)? != BioStatus::Complete {
             return Err(ostd::Error::IoError);
         }
 
+        let write_segment = alloc_write_segment(sector_offset, SECTOR_SIZE);
+        let mut sector = [0u8; SECTOR_SIZE];
+        read_segment.read(0, &mut VmWriter::from(&mut sector[..]).to_fallible())?;
+        write_segment.write(0, &mut VmReader::from(&sector[..]).to_fallible())?;
         Ok(write_segment)
     }
 }
 
-fn alloc_write_segment(offset: usize, len: usize) -> BioSegment {
+fn alloc_bio_segment(offset: usize, len: usize, direction: BioDirection) -> BioSegment {
     let num_blocks = {
         let first = Bid::from_offset(offset).to_raw();
         let last = Bid::from_offset(offset + len - 1).to_raw();
         (last - first + 1) as usize
     };
 
-    BioSegment::alloc_inner(num_blocks, offset % BLOCK_SIZE, len, BioDirection::ToDevice)
+    BioSegment::alloc_inner(num_blocks, offset % BLOCK_SIZE, len, direction)
+}
+
+fn alloc_write_segment(offset: usize, len: usize) -> BioSegment {
+    alloc_bio_segment(offset, len, BioDirection::ToDevice)
 }
 
 pub(super) fn general_complete_fn(

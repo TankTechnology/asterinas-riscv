@@ -142,3 +142,82 @@ fn recycled_device_id_does_not_inherit_pending_io() {
     assert_eq!(old.counters()[15], 1);
     assert_eq!(new.counters()[15], 0);
 }
+
+#[derive(Debug)]
+struct RmwMemDisk {
+    data: Mutex<Vec<u8>>,
+}
+
+impl BlockDevice for RmwMemDisk {
+    fn enqueue(&self, bio: SubmittedBio) -> core::result::Result<(), BioEnqueueError> {
+        let mut data = self.data.lock();
+        let mut offset = bio.sid_range().start.to_raw() as usize * 512;
+        let mut status = BioStatus::Complete;
+        for segment in bio.segments() {
+            let mut pos = 0;
+            while pos < segment.nbytes() {
+                let n = 512.min(segment.nbytes() - pos);
+                let slice = &mut data[offset..offset + n];
+                let ok = match bio.type_() {
+                    BioType::Read => segment.write_from_device(pos, slice),
+                    BioType::Write => segment.read_for_device(pos, slice),
+                    _ => {
+                        status = BioStatus::NotSupported;
+                        break;
+                    }
+                };
+                if ok.is_err() {
+                    status = BioStatus::IoError;
+                    break;
+                }
+                offset += n;
+                pos += n;
+            }
+            if status != BioStatus::Complete {
+                break;
+            }
+        }
+        bio.complete(status);
+        Ok(())
+    }
+
+    fn metadata(&self) -> BlockDeviceMeta {
+        BlockDeviceMeta {
+            max_nr_segments_per_bio: 16,
+            nr_sectors: self.data.lock().len() / 512,
+        }
+    }
+
+    fn name(&self) -> &str {
+        "rmw-mem-disk"
+    }
+
+    fn id(&self) -> DeviceId {
+        DeviceId::new(MajorId::new(0), MinorId::new(99))
+    }
+}
+
+#[ktest]
+fn partial_sector_write_rmw_preserves_neighbors_and_writes_target() {
+    use ostd::mm::{VmIo, VmReader, VmWriter};
+
+    let initial: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+    let disk: Arc<dyn BlockDevice> = Arc::new(RmwMemDisk {
+        data: Mutex::new(initial.clone()),
+    });
+    let mut expected = initial.clone();
+
+    for (offset, payload) in [
+        (1082usize, &[0xdeu8, 0xad, 0xbe, 0xef][..]),
+        (1022usize, &[0xaa, 0xbb, 0xcc, 0xdd][..]),
+    ] {
+        let mut reader = VmReader::from(payload).to_fallible();
+        VmIo::write(disk.as_ref(), offset, &mut reader).unwrap();
+        expected[offset..offset + payload.len()].copy_from_slice(payload);
+
+        let mut read_back = vec![0u8; 8192];
+        let mut w = VmWriter::from(read_back.as_mut_slice()).to_fallible();
+        VmIo::read(disk.as_ref(), 0, &mut w).unwrap();
+        assert_eq!(read_back, expected);
+    }
+}
