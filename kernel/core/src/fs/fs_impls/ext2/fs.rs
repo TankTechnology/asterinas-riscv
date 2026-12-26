@@ -198,10 +198,18 @@ impl Ext2 {
             let raw_super_block = device.read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)?;
             SuperBlock::try_from_with_journal(raw_super_block, allow_journal)?
         };
+        let mount_options = Ext2MountOptions::parse(data);
+        // A journaled volume that crashed dirty is recovered by journal replay
+        // below; non-journal volumes and `noload` mounts still require fsck.
+        let journaled_recovery = allow_journal
+            && !mount_options.noload_journal
+            && super_block
+                .feature_compat()
+                .contains(FeatureCompatSet::HAS_JOURNAL);
         let state = super_block.state();
-        if !flags.contains(FsFlags::RDONLY)
-            && (!state.contains(FsState::VALID) || state.contains(FsState::ERROR))
-        {
+        let needs_fsck = state.contains(FsState::ERROR)
+            || (!state.contains(FsState::VALID) && !journaled_recovery);
+        if !flags.contains(FsFlags::RDONLY) && needs_fsck {
             return Err(errno!(
                 EUCLEAN,
                 "ext2 requires repair before writable mount"
@@ -211,8 +219,6 @@ impl Ext2 {
         if block_size != BLOCK_SIZE {
             return Err(errno!(EINVAL, "currently only 4096-byte block size"));
         }
-
-        let mount_options = Ext2MountOptions::parse(data);
 
         let nr_inodes_per_group = super_block.nr_inodes_per_group();
 
@@ -1648,6 +1654,25 @@ mod test {
             FsState::from_bits(ro_sb.state)
                 .unwrap()
                 .contains(FsState::VALID)
+        );
+    }
+
+    #[ktest]
+    fn journaled_mount_still_rejects_error_flag_before_replay() {
+        clocks::init_for_ktest();
+        let fixture = Ext2FixtureBuilder::new(1, 128).build().unwrap();
+        let disk = fixture.disk.clone();
+        let mut raw = disk
+            .segment()
+            .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
+            .unwrap();
+        raw.feature_compat |= FeatureCompatSet::HAS_JOURNAL.bits();
+        raw.journal_ino = 8;
+        raw.state = (FsState::VALID | FsState::ERROR).bits();
+        disk.write_super_block(&raw);
+        assert_errno!(
+            Ext2::open(disk as Arc<dyn BlockDevice>, FsFlags::empty(), None, true),
+            Errno::EUCLEAN
         );
     }
 
