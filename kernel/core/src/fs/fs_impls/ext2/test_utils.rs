@@ -102,12 +102,17 @@ impl Ext2MemoryDisk {
     }
 }
 
+/// Marks the on-disk superblock clean after `Ext2FixtureBuilder` mounted it writable.
+///
+/// `Ext2FixtureBuilder::build()` opens `fixture.ext2` writable and clears `VALID`
+/// on disk. Tests that open a fresh `Ext2` instance from the same disk must
+/// restore `VALID` first; this bypasses the still-live fixture's in-memory state.
 pub(super) fn reset_disk_clean_state(disk: &Ext2MemoryDisk) {
     let mut raw = disk
         .segment()
         .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
         .unwrap();
-    raw.state = FsState::VALID.bits();
+    raw.state |= FsState::VALID.bits();
     disk.write_super_block(&raw);
 }
 

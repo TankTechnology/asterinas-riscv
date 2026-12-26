@@ -885,10 +885,10 @@ impl Path {
         // each hold one Arc to the unmounted mount. A count of exactly two means
         // no open handles, working directories, or other namespaces still
         // reference it, so no post-unmount writes can dirty it behind us.
-        let only_caller_refs =
+        let has_only_caller_refs =
             Arc::ptr_eq(&self.mount, &child_mount) && Arc::strong_count(&child_mount) == 2;
-        if !current_mnt_ns.has_mount_of_fs(child_mount.fs())?
-            && only_caller_refs
+        if has_only_caller_refs
+            && !MountNamespace::any_namespace_has_mount_of_fs(child_mount.fs())
             && let Err(error) = child_mount.fs().shutdown()
         {
             warn!("failed to finalize clean unmount state: {:?}", error);

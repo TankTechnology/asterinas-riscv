@@ -40,8 +40,11 @@ impl FileSystem for Ext2 {
         if self.fs_flags().contains(FsFlags::RDONLY) {
             return Ok(());
         }
-        <Self as FileSystem>::sync(self)?;
-        self.mark_super_block_clean()
+        // set_fs_flags(RDONLY) flushes data, sets the RDONLY flag to reject new
+        // writes, and only then persists the clean superblock state.
+        let mut flags = self.fs_flags();
+        flags.insert(FsFlags::RDONLY);
+        self.set_fs_flags(flags)
     }
 
     fn error_record(&self) -> Option<&ErrorRecord> {

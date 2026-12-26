@@ -59,7 +59,12 @@ pub(super) fn sys_reboot(
     let cmd = RebootCmd::try_from(op)?;
 
     let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
-    current_ns_proxy.mnt_ns().shutdown()?;
+    if let Err(error) = current_ns_proxy.mnt_ns().shutdown() {
+        warn!(
+            "filesystem sync before reboot failed, continuing reboot: {:?}",
+            error
+        );
+    }
 
     match cmd {
         RebootCmd::Restart => restart(ExitCode::Success),

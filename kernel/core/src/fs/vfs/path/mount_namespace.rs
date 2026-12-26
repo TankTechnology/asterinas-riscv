@@ -351,17 +351,43 @@ impl MountNamespace {
 
     pub(crate) fn shutdown(&self) -> Result<()> {
         let mut visited_filesystems = hashbrown::HashSet::new();
+        let mut first_error = None;
 
         self.root().try_walk_tree(|current_mount| {
             let fs_ptr = Arc::as_ptr(current_mount.fs());
-            if visited_filesystems.insert(fs_ptr) {
-                current_mount.fs().shutdown()?;
+            if visited_filesystems.insert(fs_ptr)
+                && let Err(error) = current_mount.fs().shutdown()
+            {
+                warn!("failed to finalize filesystem before shutdown: {:?}", error);
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
 
             Ok(())
         })?;
 
-        Ok(())
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Returns whether any live mount namespace still mounts `fs`.
+    ///
+    /// Conservative on walk errors: an error counts as still mounted.
+    pub(crate) fn any_namespace_has_mount_of_fs(fs: &Arc<dyn FileSystem>) -> bool {
+        let namespaces: Vec<Arc<Self>> = {
+            MOUNT_NAMESPACES
+                .lock()
+                .values()
+                .filter_map(Weak::upgrade)
+                .collect()
+        };
+        namespaces
+            .iter()
+            .any(|ns| ns.has_mount_of_fs(fs).unwrap_or(true))
     }
 
     pub(crate) fn has_mount_of_fs(&self, fs: &Arc<dyn FileSystem>) -> Result<bool> {

@@ -32,11 +32,12 @@ pub(crate) fn current_memory_account() -> Option<Arc<MemoryAccount>> {
 
 /// Handles a `memory.max` charge failure from the page fault path.
 ///
-/// Page fault handling cannot sleep or wait for reclaim. Kill the faulting
-/// process group with an uncatchable SIGKILL and return immediately: its pages
-/// (and `MemoryCharge`s) are released during process exit, which lets surviving
-/// processes sharing the limit allocate again on their next fault.
+/// Page fault handling cannot sleep or wait for reclaim. Queue an uncatchable
+/// SIGKILL on the faulting process (its thread group) and return immediately:
+/// its pages (and `MemoryCharge`s) are released during process exit, which lets
+/// surviving processes sharing the limit allocate again on their next fault.
 pub(crate) fn handle_cgroup_oom(failing: &Arc<MemoryAccount>) {
+    failing.record_oom();
     let Some(process) = crate::process::Process::current() else {
         return;
     };
@@ -44,9 +45,9 @@ pub(crate) fn handle_cgroup_oom(failing: &Arc<MemoryAccount>) {
     if process.pid() == 1 {
         return;
     }
-    failing.record_oom(true);
+    failing.record_oom_kill();
     process.enqueue_signal(Box::new(
-        crate::process::signal::signals::kernel::KernelSignal::new(
+        crate::process::signal::signals::kernel::KernelSignal::forced(
             crate::process::signal::constants::SIGKILL,
         ),
     ));

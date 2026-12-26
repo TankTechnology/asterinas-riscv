@@ -764,11 +764,14 @@ impl Ext2 {
             if self.block_device.sync()? != BioStatus::Complete {
                 return Err(errno!(EIO, "failed to flush block device"));
             }
+            self.flags.store(flags, Ordering::Relaxed);
+            self.mark_super_block_clean()?;
+            return Ok(());
+        }
+        if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
+            self.mark_super_block_unclean()?;
         }
         self.flags.store(flags, Ordering::Relaxed);
-        if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
-            self.mark_super_block_clean()?;
-        }
         Ok(())
     }
 
@@ -1652,6 +1655,18 @@ mod test {
             .unwrap();
         assert!(
             FsState::from_bits(ro_sb.state)
+                .unwrap()
+                .contains(FsState::VALID)
+        );
+
+        // Remounting read-write again must clear VALID on disk before writes.
+        fixture.ext2.set_fs_flags(FsFlags::empty()).unwrap();
+        let rw_sb = disk
+            .segment()
+            .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)
+            .unwrap();
+        assert!(
+            !FsState::from_bits(rw_sb.state)
                 .unwrap()
                 .contains(FsState::VALID)
         );

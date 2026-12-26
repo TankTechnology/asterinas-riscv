@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use aster_block::{
-    BlockDevice, BlockDeviceMeta, IoStats,
+    BlockDevice, BlockDeviceMeta, IoStats, SECTOR_SIZE,
     bio::{Bio, BioEnqueueError, BioStatus, BioType, SubmittedBio},
     id::Sid,
 };
@@ -151,12 +151,12 @@ struct RmwMemDisk {
 impl BlockDevice for RmwMemDisk {
     fn enqueue(&self, bio: SubmittedBio) -> core::result::Result<(), BioEnqueueError> {
         let mut data = self.data.lock();
-        let mut offset = bio.sid_range().start.to_raw() as usize * 512;
+        let mut offset = bio.sid_range().start.to_offset();
         let mut status = BioStatus::Complete;
         for segment in bio.segments() {
             let mut pos = 0;
             while pos < segment.nbytes() {
-                let n = 512.min(segment.nbytes() - pos);
+                let n = SECTOR_SIZE.min(segment.nbytes() - pos);
                 let slice = &mut data[offset..offset + n];
                 let ok = match bio.type_() {
                     BioType::Read => segment.write_from_device(pos, slice),
@@ -184,7 +184,7 @@ impl BlockDevice for RmwMemDisk {
     fn metadata(&self) -> BlockDeviceMeta {
         BlockDeviceMeta {
             max_nr_segments_per_bio: 16,
-            nr_sectors: self.data.lock().len() / 512,
+            nr_sectors: self.data.lock().len() / SECTOR_SIZE,
         }
     }
 

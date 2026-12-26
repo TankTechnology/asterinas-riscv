@@ -25,9 +25,6 @@ pub(super) fn handle_request(ns: &NetNamespace, request: &DiagSegment, port: Por
     header.pid = port;
     let mut segments = Vec::new();
     let mut add = |local, sport, remote, dport, state: u8| {
-        if req.family() != CDiagMsg::AF_INET {
-            return;
-        }
         let (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) = (local, remote) else {
             return;
         };
@@ -40,25 +37,27 @@ pub(super) fn handle_request(ns: &NetNamespace, request: &DiagSegment, port: Por
         let msg = CDiagMsg::new(state, sport, dport, src.octets(), dst.octets());
         segments.push(DiagSegment::new_reply(&header, msg));
     };
-    if req.protocol() == CDiagMsg::PROTOCOL_TCP {
-        for socket in crate::net::tcp_socket_snapshots(ns) {
-            add(
-                socket.local_address,
-                socket.local_port,
-                socket.remote_address,
-                socket.remote_port,
-                socket.state,
-            );
-        }
-    } else {
-        for socket in crate::net::udp_socket_snapshots(ns) {
-            add(
-                socket.local_address,
-                socket.local_port,
-                socket.remote_address,
-                socket.remote_port,
-                7,
-            );
+    if req.family() == CDiagMsg::AF_INET {
+        if req.protocol() == CDiagMsg::PROTOCOL_TCP {
+            for socket in crate::net::tcp_socket_snapshots(ns) {
+                add(
+                    socket.local_address,
+                    socket.local_port,
+                    socket.remote_address,
+                    socket.remote_port,
+                    socket.state,
+                );
+            }
+        } else {
+            for socket in crate::net::udp_socket_snapshots(ns) {
+                add(
+                    socket.local_address,
+                    socket.local_port,
+                    socket.remote_address,
+                    socket.remote_port,
+                    7,
+                );
+            }
         }
     }
     segments.push(DiagSegment::Done(DoneSegment::new_from_request(
@@ -89,7 +88,7 @@ mod tests {
         net::socket::{
             netlink::{
                 GroupIdSet, NetlinkSocketAddr,
-                message::CSegmentType,
+                message::{CSegmentType, GetRequestFlags},
                 options::NetlinkOptionSet,
                 receiver::{MessageQueue, QueueableMessage},
             },
@@ -100,10 +99,6 @@ mod tests {
 
     type BoundDiag = super::super::bound::BoundNetlinkDiag;
     type DiagQueue = Arc<Mutex<MessageQueue<DiagMessage>>>;
-
-    const NLM_F_REQUEST: u16 = 0x01;
-    const NLM_F_MULTI: u16 = 0x02;
-    const NLM_F_DUMP: u16 = 0x300;
 
     fn bind_socket(port: u32) -> (BoundDiag, DiagQueue) {
         crate::time::clocks::init_for_ktest();
@@ -128,7 +123,8 @@ mod tests {
         let mut bytes = [0u8; 72];
         bytes[0..4].copy_from_slice(&72u32.to_ne_bytes());
         bytes[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
-        bytes[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        let flags = SegHdrCommonFlags::REQUEST.bits() | GetRequestFlags::DUMP.bits();
+        bytes[6..8].copy_from_slice(&flags.to_ne_bytes());
         bytes[8..12].copy_from_slice(&seq.to_ne_bytes());
         bytes[16] = family;
         bytes[17] = protocol;
@@ -158,7 +154,12 @@ mod tests {
             .expect("expected a queued diag message")
     }
 
-    type RawSegHeader = (u32, u16, u16, u32, u32);
+    struct RawSegHeader {
+        seg_type: u16,
+        flags: u16,
+        seq: u32,
+        pid: u32,
+    }
 
     fn parse_headers(buf: &[u8]) -> (Vec<RawSegHeader>, i32) {
         let mut offset = 0;
@@ -170,7 +171,12 @@ mod tests {
             let flags = u16::from_ne_bytes(buf[offset + 6..offset + 8].try_into().unwrap());
             let seq = u32::from_ne_bytes(buf[offset + 8..offset + 12].try_into().unwrap());
             let pid = u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap());
-            headers.push((seg_len, seg_type, flags, seq, pid));
+            headers.push(RawSegHeader {
+                seg_type,
+                flags,
+                seq,
+                pid,
+            });
             if seg_type == CSegmentType::ERROR as u16 {
                 error_code = i32::from_ne_bytes(buf[offset + 16..offset + 20].try_into().unwrap());
             }
@@ -192,11 +198,11 @@ mod tests {
         assert!(queue.lock().is_empty());
         let (headers, _) = parse_headers(&buf);
         assert!(!headers.is_empty());
-        assert_eq!(headers.last().unwrap().1, CSegmentType::DONE as u16);
-        for &(_, _, flags, seq, pid) in &headers {
-            assert_eq!(seq, SEQ_V4);
-            assert_eq!(pid, PORT);
-            assert_ne!(flags & NLM_F_MULTI, 0);
+        assert_eq!(headers.last().unwrap().seg_type, CSegmentType::DONE as u16);
+        for header in &headers {
+            assert_eq!(header.seq, SEQ_V4);
+            assert_eq!(header.pid, PORT);
+            assert_ne!(header.flags & SegHdrCommonFlags::MULTI.bits(), 0);
         }
 
         let bad_proto = build_request(CDiagMsg::AF_INET, 132, SEQ_BAD_PROTO);
@@ -205,9 +211,9 @@ mod tests {
         assert!(queue.lock().is_empty());
         let (headers, error_code) = parse_headers(&buf);
         assert_eq!(headers.len(), 1);
-        assert_eq!(headers[0].1, CSegmentType::ERROR as u16);
-        assert_eq!(headers[0].3, SEQ_BAD_PROTO);
-        assert_eq!(headers[0].4, PORT);
+        assert_eq!(headers[0].seg_type, CSegmentType::ERROR as u16);
+        assert_eq!(headers[0].seq, SEQ_BAD_PROTO);
+        assert_eq!(headers[0].pid, PORT);
         assert_eq!(error_code, -(Errno::EOPNOTSUPP as i32));
     }
 
@@ -223,8 +229,8 @@ mod tests {
         assert!(queue.lock().is_empty());
         let (headers, _) = parse_headers(&buf);
         assert_eq!(headers.len(), 1);
-        assert_eq!(headers[0].1, CSegmentType::DONE as u16);
-        assert_eq!(headers[0].3, SEQ_V6);
-        assert_eq!(headers[0].4, PORT);
+        assert_eq!(headers[0].seg_type, CSegmentType::DONE as u16);
+        assert_eq!(headers[0].seq, SEQ_V6);
+        assert_eq!(headers[0].pid, PORT);
     }
 }

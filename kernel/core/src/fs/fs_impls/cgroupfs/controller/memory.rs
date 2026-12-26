@@ -96,13 +96,18 @@ impl MemoryAccount {
         Ok((MemoryCharge(self.clone()), throttled))
     }
 
-    pub(crate) fn record_oom(&self, killed: bool) {
+    pub(crate) fn record_oom(&self) {
         let mut next = Some(self);
         while let Some(account) = next {
             account.oom_events.fetch_add(1, Ordering::Relaxed);
-            if killed {
-                account.oom_kill_events.fetch_add(1, Ordering::Relaxed);
-            }
+            next = account.parent.as_deref();
+        }
+    }
+
+    pub(crate) fn record_oom_kill(&self) {
+        let mut next = Some(self);
+        while let Some(account) = next {
+            account.oom_kill_events.fetch_add(1, Ordering::Relaxed);
             next = account.parent.as_deref();
         }
     }
@@ -354,10 +359,13 @@ mod tests {
         let failed_parent = grandchild.charge_page().err().unwrap();
         assert!(Arc::ptr_eq(&failed_parent, &parent));
 
-        failed_parent.record_oom(true);
-        failed_parent.record_oom(true);
+        failed_parent.record_oom();
+        assert_eq!(parent.oom_events.load(Ordering::Relaxed), 1);
+        assert_eq!(parent.oom_kill_events.load(Ordering::Relaxed), 0);
+        failed_parent.record_oom();
+        failed_parent.record_oom_kill();
         assert_eq!(parent.oom_events.load(Ordering::Relaxed), 2);
-        assert_eq!(parent.oom_kill_events.load(Ordering::Relaxed), 2);
+        assert_eq!(parent.oom_kill_events.load(Ordering::Relaxed), 1);
 
         drop((c1, c2, c3, c4));
         assert_eq!(grandchild.current.load(Ordering::Relaxed), 0);
