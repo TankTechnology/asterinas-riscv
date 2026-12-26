@@ -208,17 +208,19 @@ def _jsonp(body: str) -> dict:
     return json.loads(body[body.find("(") + 1 : body.rfind(")")])
 
 
-def login(username: str, password: str, expected_ip: str | None, ac_id: str) -> str:
+def login(username: str, password: str, expected_ip: str | None, ac_id: str, fetch=None) -> str:
     """Log in the address this request comes from.
 
     The portal signs the exchange with the address it sees as the client, so
     the only address that can be logged in is the one the request originates
     from. `expected_ip` is a check, not a target: passing an address this host
     does not own produces `sign_error`, which is why the login has to run on the
-    machine whose address needs to be online.
+    machine whose address needs to be online. Optional `fetch` overrides the
+    HTTP transport for board callers that pin a specific portal IPv4 address.
     """
+    fetch_fn = fetch if fetch is not None else _fetch
 
-    body = _fetch(
+    body = fetch_fn(
         f"{HOST}/cgi-bin/get_challenge?callback={CALLBACK}"
         f"&username={urllib.parse.quote(username)}"
         f"&_={int(time.time() * 1000)}"
@@ -263,12 +265,13 @@ def login(username: str, password: str, expected_ip: str | None, ac_id: str) -> 
         ac_id,
         urllib.parse.quote(client_ip),
     )
-    reply = _fetch(f"{HOST}/cgi-bin/srun_portal?" + query + f"&_={int(time.time() * 1000)}")
+    reply = fetch_fn(f"{HOST}/cgi-bin/srun_portal?" + query + f"&_={int(time.time() * 1000)}")
     return _result(reply)
 
 
-def logout(username: str, ip: str, ac_id: str) -> str:
-    reply = _fetch(
+def logout(username: str, ip: str, ac_id: str, fetch=None) -> str:
+    fetch_fn = fetch if fetch is not None else _fetch
+    reply = fetch_fn(
         f"{HOST}/cgi-bin/srun_portal?callback={CALLBACK}&action=logout"
         f"&username={urllib.parse.quote(username)}&ip={urllib.parse.quote(ip)}"
         f"&ac_id={ac_id}&_={int(time.time() * 1000)}"

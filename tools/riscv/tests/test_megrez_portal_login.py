@@ -71,3 +71,21 @@ class AddressRuleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FetchOverrideTests(unittest.TestCase):
+    def test_login_uses_explicit_fetch_hook_without_touching_global_fetch(self) -> None:
+        replies = iter([
+            'cb({"challenge":"0123456789abcdef","client_ip":"1.2.3.4"})',
+            'cb({"client_ip":"1.2.3.4","ecode":0,"error":"ok","res":"login_ok"})',
+        ])
+        urls = []
+
+        def custom_fetch(url: str) -> str:
+            urls.append(url)
+            return next(replies)
+
+        with mock.patch.object(portal, "_fetch", side_effect=AssertionError("global fetch used")):
+            result = portal.login("u", "p", "1.2.3.4", "1", fetch=custom_fetch)
+        self.assertEqual(result, "login_ok")
+        self.assertEqual(len(urls), 2)

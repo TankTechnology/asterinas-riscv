@@ -6,7 +6,6 @@
 import http.client
 import importlib.util
 import ipaddress
-import json
 import re
 import shlex
 import socket
@@ -21,6 +20,20 @@ BOARD_LIB = Path("/usr/lib/asterinas/srun_board.py")
 PORTAL_HOST = "auth.zgclab.edu.cn"
 FALLBACK_PORTAL_IP = "58.206.248.10"
 ACCEPT_OK = {"ok", "login_ok", "ip_already_online_error"}
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection to a fixed IPv4 with normal SNI and CA verification."""
+
+    def __init__(self, host, portal_ip, timeout=8):
+        super().__init__(host, timeout=timeout, context=ssl.create_default_context())
+        self._portal_ip = portal_ip
+
+    def connect(self):
+        sock = socket.create_connection(
+            (self._portal_ip, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def load_creds():
@@ -63,20 +76,14 @@ def resolve_portal_ip():
     return FALLBACK_PORTAL_IP
 
 
-def load_portal_module(portal_ip):
-    spec = importlib.util.spec_from_file_location("srun_board", str(BOARD_LIB))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def make_fetch(portal_ip):
+    """Fetch portal HTTPS pinned to `portal_ip` instead of intercepted DNS/proxy."""
 
     def fetch(url):
         dest = urllib.parse.urlsplit(url)
         if (dest.scheme, dest.hostname, dest.port) != ("https", PORTAL_HOST, None):
             raise ValueError("unexpected portal destination")
-        context = ssl.create_default_context()
-        conn = http.client.HTTPSConnection(dest.hostname, timeout=8, context=context)
-        conn._create_connection = lambda address, timeout, source: socket.create_connection(
-            (portal_ip, address[1]), timeout, source
-        )
+        conn = PinnedHTTPSConnection(dest.hostname, portal_ip)
         try:
             path = dest.path + ("?" + dest.query if dest.query else "")
             conn.request("GET", path)
@@ -87,7 +94,13 @@ def load_portal_module(portal_ip):
         finally:
             conn.close()
 
-    module._fetch = fetch
+    return fetch
+
+
+def load_portal_module():
+    spec = importlib.util.spec_from_file_location("srun_board", str(BOARD_LIB))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     return module
 
 
@@ -104,13 +117,14 @@ def sync_clock():
 def main():
     board_ip = board_ipv4()
     portal_ip = resolve_portal_ip()
+    fetch = make_fetch(portal_ip)
     user, password = load_creds()
-    module = load_portal_module(portal_ip)
+    module = load_portal_module()
     sync_clock()
-    result = module.login(user, password, board_ip, "1")
+    result = module.login(user, password, board_ip, "1", fetch=fetch)
     if result not in ACCEPT_OK and result in {"challenge_expire_error", "sign_error"}:
         sync_clock()
-        result = module.login(user, password, board_ip, "1")
+        result = module.login(user, password, board_ip, "1", fetch=fetch)
     safe = result if re.fullmatch(r"[a-zA-Z0-9_]{1,40}", str(result)) else "other"
     if result in ACCEPT_OK:
         print(f"PORTAL_LOGIN_OK result={safe} ip={board_ip}", flush=True)

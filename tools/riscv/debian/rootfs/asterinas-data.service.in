@@ -10,6 +10,7 @@ RemainAfterExit=yes
 TimeoutStartSec=600
 TimeoutStopSec=30
 ExecCondition=/bin/sh -ec 'test "$(/usr/sbin/blkid -p -s UUID -o value /dev/mmcblk0p3)" = "@DATA_UUID@"'
+# e2fsck(8) exit codes: bit 0 (1) = errors corrected, bit 2 (4) = errors left uncorrected.
 ExecStartPre=/bin/sh -ec 'rc=0; /usr/sbin/e2fsck -p /dev/mmcblk0p3 || rc=$?; if [ $((rc & 4)) -ne 0 ]; then rc=0; /usr/sbin/e2fsck -y /dev/mmcblk0p3 || rc=$?; fi; [ "$rc" -le 1 ]'
 ExecStart=/bin/mount -t ext2 -o rw,nosuid,nodev /dev/mmcblk0p3 /data
 ExecStop=/bin/umount /data

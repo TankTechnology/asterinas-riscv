@@ -1163,11 +1163,19 @@ tools/riscv/debian/rootfs/build_rootfs.sh --profile browser-web --megrez
 
 The board variant also starts the desktop from the isolated debug-console
 target. It installs a console monitor, boot clock seed, persistent clock
-timer, and the firmware DHCP lease client. Systemd starts the client only
+timer, the firmware DHCP lease client, and an optional SRUN portal auto-login
+service. Systemd starts the client only
 when the firmware supplies `megrez.dhcp_handoff=1`. The boot script template
 sets this flag after a successful DHCP exchange with an address, netmask and
 gateway. The lease client renews the existing configuration and rejects
 changes to the address or default route.
+
+The portal service `asterinas-srun-portal.service` stays inactive unless
+`/etc/asterinas/srun-portal.env` exists on the board. To enable it,
+create that file with root-only permissions (`0600`) and set `SRUN_USER`
+and `SRUN_PASS`. Once active, the service checks two HTTPS mirrors every
+minute and runs an SRUN portal login whenever both probes fail. Password
+values may be quoted; unquoted `#` characters are treated literally.
 
 The console monitor restarts a stopped console. Automatic machine reboot
 defaults to off. On an unattended machine, setting
@@ -1185,7 +1193,12 @@ For a board with an existing ext2 data partition, append
 `--megrez-data-uuid UUID` to the build command using its lowercase UUID.
 The resulting unit checks the UUID of `/dev/mmcblk0p3` and requires the
 kernel flag `asterinas.mmc_write_partition3` before mounting it on `/data`
-with `nosuid,nodev`. Omitting the UUID leaves data mounting unconfigured.
+with `nosuid,nodev`. Before mounting, it runs `/usr/sbin/e2fsck -p` offline
+and, when preen mode leaves errors uncorrected (exit code bit `4`), retries
+with `e2fsck -y`; it tolerates clean or already-corrected exit codes `0` or `1`.
+Because an offline check on an unclean data partition can modify it and take
+more than the default 20 seconds, `TimeoutStartSec` is set to 600 seconds.
+Omitting the UUID leaves data mounting unconfigured.
 The builder does not format the partition or install boot files on the board.
 
 ## Desktop user services
