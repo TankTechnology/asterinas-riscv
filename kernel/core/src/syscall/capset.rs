@@ -7,7 +7,10 @@ use crate::{
     prelude::*,
     process::{
         credentials::{
-            c_types::{CUserCapData, CUserCapHeader, LINUX_CAPABILITY_VERSION_3},
+            c_types::{
+                CUserCapData, CUserCapHeader, LINUX_CAPABILITY_VERSION_1,
+                LINUX_CAPABILITY_VERSION_2, LINUX_CAPABILITY_VERSION_3,
+            },
             capabilities::CapSet,
         },
         posix_thread::ContextPthreadAdminApi,
@@ -23,13 +26,16 @@ pub(super) fn sys_capset(
     let user_space = ctx.user_space();
     let cap_user_header = user_space.read_val::<CUserCapHeader>(cap_user_header_addr)?;
 
-    if cap_user_header.version != LINUX_CAPABILITY_VERSION_3 {
-        // Write the supported version back to userspace.
-        user_space.write_val(cap_user_header_addr, &LINUX_CAPABILITY_VERSION_3)?;
-        return Err(errno!(
-            EINVAL,
-            "capability versions other than v3 are not supported"
-        ));
+    // Reference: Linux `cap_validate_magic` and `capset`.
+    // <https://elixir.bootlin.com/linux/v6.12/source/kernel/capability.c>
+    let two_words = match cap_user_header.version {
+        LINUX_CAPABILITY_VERSION_1 => false,
+        LINUX_CAPABILITY_VERSION_2 | LINUX_CAPABILITY_VERSION_3 => true,
+        _ => {
+            // Write the supported version back to userspace.
+            user_space.write_val(cap_user_header_addr, &LINUX_CAPABILITY_VERSION_3)?;
+            return Err(errno!(EINVAL, "unsupported capability header version"));
+        }
     };
 
     // The ability to set capabilities of any other thread has been deprecated.
@@ -44,8 +50,16 @@ pub(super) fn sys_capset(
     }
 
     let caps_lo = user_space.read_val::<CUserCapData>(cap_user_data_addr)?;
-    let caps_hi =
-        user_space.read_val::<CUserCapData>(cap_user_data_addr + size_of::<CUserCapData>())?;
+    // For V1 headers Linux zeroes the upper 32 bits of each capability set.
+    let caps_hi = if two_words {
+        user_space.read_val::<CUserCapData>(cap_user_data_addr + size_of::<CUserCapData>())?
+    } else {
+        CUserCapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }
+    };
 
     // Convert the 32-bit capability fields to the 64-bit capability value.
     let permitted_capset = CapSet::from_lo_hi(caps_lo.permitted, caps_hi.permitted);

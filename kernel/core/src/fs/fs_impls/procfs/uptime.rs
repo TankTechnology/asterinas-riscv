@@ -16,7 +16,9 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    time::{NSEC_PER_SEC, cpu_time_stats::CpuTimeStatsManager},
+    process::posix_thread::AsPosixThread,
+    syscall::ClockId,
+    time::{Clock, NSEC_PER_SEC, clocks::BootTimeClock, cpu_time_stats::CpuTimeStatsManager},
 };
 
 /// Represents the inode at `/proc/uptime`.
@@ -31,8 +33,18 @@ impl UptimeFileOps {
     }
 
     fn print_uptime(printer: &mut VmPrinter) -> Result<()> {
-        let (uptime_secs, uptime_centis) =
-            duration_to_seconds_and_centiseconds(aster_time::read_monotonic_time());
+        // Linux `/proc/uptime` adds the reader's time namespace boottime offset.
+        let offsets = {
+            let current = current_thread!();
+            let proxy = current.as_posix_thread().unwrap().ns_proxy().lock();
+            proxy.as_ref().map(|p| p.time_ns().offsets())
+        };
+        let boot_time = BootTimeClock::get().read_time();
+        let uptime = match offsets {
+            Some(offsets) => offsets.visible_time(ClockId::CLOCK_BOOTTIME, boot_time),
+            None => boot_time,
+        };
+        let (uptime_secs, uptime_centis) = duration_to_seconds_and_centiseconds(uptime);
 
         let cpustat = CpuTimeStatsManager::singleton();
         let (idle_secs, idle_centis) = duration_to_seconds_and_centiseconds(

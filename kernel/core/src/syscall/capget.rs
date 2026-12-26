@@ -6,7 +6,10 @@ use super::SyscallReturn;
 use crate::{
     prelude::*,
     process::{
-        credentials::c_types::{CUserCapData, CUserCapHeader, LINUX_CAPABILITY_VERSION_3},
+        credentials::c_types::{
+            CUserCapData, CUserCapHeader, LINUX_CAPABILITY_VERSION_1, LINUX_CAPABILITY_VERSION_2,
+            LINUX_CAPABILITY_VERSION_3,
+        },
         pid_table,
         posix_thread::AsPosixThread,
     },
@@ -20,17 +23,20 @@ pub(super) fn sys_capget(
     let user_space = ctx.user_space();
     let cap_user_header = user_space.read_val::<CUserCapHeader>(cap_user_header_addr)?;
 
-    if cap_user_header.version != LINUX_CAPABILITY_VERSION_3 {
-        // Write the supported version back to userspace.
-        user_space.write_val(cap_user_header_addr, &LINUX_CAPABILITY_VERSION_3)?;
-        // If the data pointer is null, return success per Linux behavior.
-        if cap_user_data_addr == 0 {
-            return Ok(SyscallReturn::Return(0));
+    // Reference: Linux `cap_validate_magic` and `capget`.
+    // <https://elixir.bootlin.com/linux/v6.12/source/kernel/capability.c>
+    let words_per_field = match cap_user_header.version {
+        LINUX_CAPABILITY_VERSION_1 => 1,
+        LINUX_CAPABILITY_VERSION_2 | LINUX_CAPABILITY_VERSION_3 => 2,
+        _ => {
+            // Write the supported version back to userspace.
+            user_space.write_val(cap_user_header_addr, &LINUX_CAPABILITY_VERSION_3)?;
+            // If the data pointer is null, return success per Linux behavior.
+            if cap_user_data_addr == 0 {
+                return Ok(SyscallReturn::Return(0));
+            }
+            return Err(errno!(EINVAL, "unsupported capability header version"));
         }
-        return Err(errno!(
-            EINVAL,
-            "capability versions other than v3 are not supported"
-        ));
     };
 
     if cap_user_data_addr == 0 {
@@ -70,7 +76,9 @@ pub(super) fn sys_capget(
     };
 
     user_space.write_val(cap_user_data_addr, &caps_lo)?;
-    user_space.write_val(cap_user_data_addr + size_of::<CUserCapData>(), &caps_hi)?;
+    if words_per_field == 2 {
+        user_space.write_val(cap_user_data_addr + size_of::<CUserCapData>(), &caps_hi)?;
+    }
 
     Ok(SyscallReturn::Return(0))
 }

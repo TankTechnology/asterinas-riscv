@@ -17,6 +17,8 @@ use crate::{
         },
     },
     prelude::*,
+    process::credentials::capabilities::CapSet,
+    security::lsm::hooks as lsm_hooks,
     syscall::constants::MAX_FILENAME_LEN,
 };
 
@@ -52,7 +54,7 @@ pub(super) fn openat_with_policy(
         let umask = fs_ref.umask().get();
 
         let path_resolver = fs_ref.resolver().read();
-        do_open(&path_resolver, &fs_path, flags, mode, umask, policy)?
+        do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
     };
 
     let fd = {
@@ -91,6 +93,7 @@ fn do_open(
     raw_mode: u16,
     umask: u16,
     policy: SymlinkPolicy,
+    ctx: &Context,
 ) -> Result<Arc<dyn FileLike>> {
     let masked_mode = InodeMode::from_bits_truncate(raw_mode & !umask);
     let open_args = OpenArgs::from_flags_and_mode(flags, masked_mode)?;
@@ -102,7 +105,14 @@ fn do_open(
     }
 
     let file_handle: Arc<dyn FileLike> = match lookup_res {
-        LookupResult::Resolved(path) => Arc::new(path.open(open_args)?),
+        LookupResult::Resolved(path) => {
+            if open_args.status_flags.contains(StatusFlags::O_NOATIME)
+                && !open_args.status_flags.contains(StatusFlags::O_PATH)
+            {
+                check_o_noatime_permission(&path, ctx)?;
+            }
+            Arc::new(path.open(open_args)?)
+        }
         LookupResult::AtParent(result) => {
             if !open_args.creation_flags.contains(CreationFlags::O_CREAT)
                 || open_args.status_flags.contains(StatusFlags::O_PATH)
@@ -132,6 +142,28 @@ fn do_open(
     };
 
     Ok(file_handle)
+}
+
+fn check_o_noatime_permission(path: &Path, ctx: &Context) -> Result<()> {
+    // Linux `may_open` requires ownership or `CAP_FOWNER` for `O_NOATIME`.
+    // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/namei.c#L3591>.
+    let metadata = path.metadata()?;
+    let credentials = ctx.posix_thread.credentials();
+    if credentials.fsuid() == metadata.uid {
+        return Ok(());
+    }
+    let current_user_ns = ctx.thread_local.borrow_user_ns();
+    let has_fowner = lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+        current_user_ns.as_ref(),
+        ctx.posix_thread,
+        CapSet::FOWNER,
+    ))
+    .is_ok();
+    if has_fowner {
+        Ok(())
+    } else {
+        Err(errno!(EPERM, "O_NOATIME requires ownership or CAP_FOWNER"))
+    }
 }
 
 fn do_open_tmpfile(
@@ -173,5 +205,6 @@ pub(crate) fn create_core(ctx: &Context, name: &str) -> Result<Arc<dyn FileLike>
         0o600,
         fs.umask().get(),
         SymlinkPolicy::NoSymlinks,
+        ctx,
     )
 }

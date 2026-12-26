@@ -25,6 +25,12 @@ use crate::{
     util::ioctl::RawIoctl,
 };
 
+/// Serializes nested epoll topology checks and additions.
+static EP_NESTED_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Linux `EP_MAX_NESTS` (maximum epoll-to-epoll edges in a nested chain).
+const EP_MAX_NESTS: usize = 4;
+
 /// A file-like object that provides epoll API.
 ///
 /// Conceptually, we maintain two lists: one consists of all interesting files,
@@ -92,6 +98,10 @@ impl EpollFile {
 
         match *cmd {
             EpollCtl::Add(fd, ep_event, ep_flags) => {
+                let _nest_guard = EP_NESTED_MUTEX.lock();
+                if let Some(target_ep) = file.downcast_ref::<EpollFile>() {
+                    check_nested_epoll_add(self, target_ep)?;
+                }
                 self.add_interest(fd, file, ep_event, ep_flags)
             }
             EpollCtl::Del(fd) => self.del_interest(fd, Arc::downgrade(&file).into()),
@@ -313,6 +323,60 @@ impl FileLike for EpollFile {
             fd_flags,
         })
     }
+}
+
+/// Checks whether adding `target` under `origin` would create an epoll loop or
+/// exceed Linux's `EP_MAX_NESTS` nesting limit.
+///
+/// Reference: Linux `ep_loop_check` and `ep_loop_check_proc`.
+/// <https://elixir.bootlin.com/linux/v6.18/source/fs/eventpoll.c#L2360>
+fn check_nested_epoll_add(origin: &EpollFile, target: &EpollFile) -> Result<()> {
+    let mut path = Vec::new();
+    check_nested_epoll_proc(origin, target, 0, &mut path)
+}
+
+fn check_nested_epoll_proc(
+    origin: &EpollFile,
+    ep: &EpollFile,
+    edges: usize,
+    path: &mut Vec<usize>,
+) -> Result<()> {
+    // A chain of up to five stacked epoll nodes (four epoll-to-epoll edges) is
+    // allowed; adding another node above it exceeds `EP_MAX_NESTS`.
+    if edges >= EP_MAX_NESTS {
+        return Err(errno!(ELOOP, "epoll nesting depth limit exceeded"));
+    }
+
+    let ep_addr = ep as *const EpollFile as usize;
+    if path.contains(&ep_addr) {
+        return Err(errno!(ELOOP, "circular epoll nesting"));
+    }
+    path.push(ep_addr);
+
+    // Release each `interest` lock before recursing to avoid nested lock cycles.
+    let child_files: Vec<Arc<dyn FileLike>> = {
+        let interest = ep.interest.lock();
+        interest
+            .iter()
+            .filter_map(|holder| holder.0.file())
+            .collect()
+    };
+
+    for child_file in child_files {
+        if let Some(child_ep) = child_file.downcast_ref::<EpollFile>() {
+            if core::ptr::eq(child_ep, origin) {
+                path.pop();
+                return Err(errno!(ELOOP, "epoll loop would be created"));
+            }
+            if let Err(err) = check_nested_epoll_proc(origin, child_ep, edges + 1, path) {
+                path.pop();
+                return Err(err);
+            }
+        }
+    }
+
+    path.pop();
+    Ok(())
 }
 
 struct EntryHolder(Arc<Entry>);

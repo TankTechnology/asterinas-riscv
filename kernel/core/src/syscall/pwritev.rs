@@ -53,6 +53,13 @@ pub(super) fn sys_pwritev2(
     flags: u32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
+    // Linux looks up the file descriptor before validating flags, so invalid
+    // fds report EBADF rather than EOPNOTSUPP.
+    {
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    }
+
     // On 64-bit platforms, Linux assumes the `offset_low` contains the full
     // 64-bit offset.
     // Reference: <https://elixir.bootlin.com/linux/v6.16.9/source/fs/read_write.c#L1114-L1118>.
@@ -218,9 +225,10 @@ fn do_sys_writev(
 bitflags! {
     #[derive(Clone, Copy, Debug)]
     struct RWFFlag: u32 {
-        const RWF_DSYNC  = 0x00000001;
-        const RWF_HIPRI  = 0x00000002;
-        const RWF_SYNC   = 0x00000004;
-        const RWF_NOWAIT = 0x00000008;
+        const RWF_HIPRI    = 0x00000001;
+        const RWF_DSYNC    = 0x00000002;
+        const RWF_SYNC     = 0x00000004;
+        const RWF_NOWAIT   = 0x00000008;
+        const RWF_NOAPPEND = 0x00000020;
     }
 }

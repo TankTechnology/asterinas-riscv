@@ -2,12 +2,17 @@
 
 use core::time::Duration;
 
-use aster_time::read_monotonic_time;
 use aster_util::fixed_point::FixedU64;
 use ostd::mm::VmIo;
 
 use super::SyscallReturn;
-use crate::{prelude::*, process::pid_table, sched::loadavg};
+use crate::{
+    prelude::*,
+    process::pid_table,
+    sched::loadavg,
+    syscall::ClockId,
+    time::{Clock, clocks::BootTimeClock},
+};
 
 #[padding_struct]
 #[repr(C)]
@@ -31,8 +36,12 @@ pub(super) fn sys_sysinfo(sysinfo_addr: Vaddr, ctx: &Context) -> Result<SyscallR
     type SysinfoLoadAvg = FixedU64<16>;
 
     let loadavg = loadavg::get_loadavg();
+    // Linux sysinfo reports boottime with the caller's time namespace offset.
+    let boot_time = BootTimeClock::get().read_time();
+    let offsets = ctx.thread_local.borrow_ns_proxy().time_ns().offsets();
+    let uptime = offsets.visible_time(ClockId::CLOCK_BOOTTIME, boot_time);
     let info = SysInfo {
-        uptime: read_monotonic_time().as_secs_round_up() as i64,
+        uptime: uptime.as_secs_round_up() as i64,
         loads: [
             SysinfoLoadAvg::from(loadavg[0]).raw(),
             SysinfoLoadAvg::from(loadavg[1]).raw(),
