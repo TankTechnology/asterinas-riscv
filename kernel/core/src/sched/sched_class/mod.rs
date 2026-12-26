@@ -417,9 +417,9 @@ impl ClassScheduler {
                 continue;
             };
             let rstats = remote.load_stats();
-            if !remote.fair.is_empty()
-                || rstats.queue_len < 1
+            if rstats.queue_len < 1
                 || (rstats.is_idle && rstats.queue_len < 2)
+                || remote.fair.len() == 0
             {
                 continue;
             }
