@@ -36,6 +36,7 @@ BUSYBOX="${REPO_ROOT}/target/nixos/busybox"
 PACKAGE_IDENTITY="${REPO_ROOT}/target/ltp/package.json"
 SCHED_VARIANT_PATCH="${SRC_DIR}/sched_setscheduler04-variant-getters.patch"
 CLONE_RAW_PATCH="${SRC_DIR}/cloner-riscv-raw-clone.patch"
+SCHED_LIBC_SYSCALL_PATCH="${SRC_DIR}/sched-libc-direct-syscall.patch"
 
 CC="riscv64-linux-musl-gcc"
 STRIP="riscv64-linux-gnu-strip"
@@ -117,7 +118,7 @@ if [[ "${SKIP_COMPILE}" -eq 0 ]]; then
     # Musl's legacy scheduler wrappers are ENOSYS stubs, and its public
     # clone() rejects thread-management flags before entering the kernel.
     # Keep these LTP cases on raw syscalls so they test Asterinas itself.
-    for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}"; do
+    for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}" "${SCHED_LIBC_SYSCALL_PATCH}"; do
         patch_name="$(basename "${patch}")"
         if git -C "${LTP_SRC}" apply --unidiff-zero --check "${patch}"; then
             git -C "${LTP_SRC}" apply --unidiff-zero "${patch}"

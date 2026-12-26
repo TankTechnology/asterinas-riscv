@@ -1,0 +1,5 @@
+--- a/include/tst_sched.h
++++ b/include/tst_sched.h
+@@ -14 +14 @@
+-	int tst_ret = SCALL(__VA_ARGS__); \
++	int tst_ret = tst_syscall(__NR_ ## SCALL, ##__VA_ARGS__); \

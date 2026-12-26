@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::sync::Weak;
 use core::{
     fmt::Display,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
+use ostd::sync::Mutex;
+use spin::Once;
 
 use crate::{
     events::IoEvents,
@@ -18,10 +21,43 @@ use crate::{
     process::signal::{PollHandle, Pollable, Pollee},
     syscall::{ClockId, create_timer_for_clock},
     time::{
-        Timer, clockid_t,
+        Clock, Timer, clockid_t,
+        clocks::{MonotonicClock, RealTimeClock},
         timer::{Timeout, TimerGuard},
     },
 };
+
+/// Sentinel offset marking a timerfd canceled by a wall-clock change (`KTIME_MAX`).
+const MOFFS_CANCELED: i64 = i64::MAX;
+
+static CANCEL_LIST: Once<Mutex<Vec<Weak<TimerfdFile>>>> = Once::new();
+
+fn cancel_list() -> &'static Mutex<Vec<Weak<TimerfdFile>>> {
+    CANCEL_LIST.call_once(|| Mutex::new(Vec::new()))
+}
+
+/// Monotonic-to-realtime offset (`ktime_mono_to_real(0)` equivalent).
+fn current_moffs_ns() -> i64 {
+    let real_ns = RealTimeClock::get().read_time().as_nanos() as i128;
+    let mono_ns = MonotonicClock::get().read_time().as_nanos() as i128;
+    (real_ns - mono_ns).clamp(i64::MIN as i128 + 1, i64::MAX as i128 - 1) as i64
+}
+
+/// Notifies cancelable timerfds after the wall clock was set (`timerfd_clock_was_set`).
+pub(crate) fn on_clock_was_set() {
+    let moffs_now = current_moffs_ns();
+    let list = cancel_list().lock();
+    for weak in list.iter() {
+        if let Some(file) = weak.upgrade() {
+            file.notify_clock_change(moffs_now);
+        }
+    }
+    drop(list);
+
+    // Prune dead weak references outside the iteration above's borrow scope.
+    let mut list = cancel_list().lock();
+    list.retain(|weak| weak.upgrade().is_some());
+}
 
 /// A file-like object representing a timer that can be used with file descriptors.
 pub(crate) struct TimerfdFile {
@@ -30,6 +66,9 @@ pub(crate) struct TimerfdFile {
     ticks: Arc<AtomicU64>,
     pollee: Pollee,
     settime_flags: AtomicTFDSetTimeFlags,
+    might_cancel: AtomicBool,
+    moffs_ns: AtomicI64,
+    self_ref: Once<Weak<TimerfdFile>>,
     common: FileCommon,
 }
 
@@ -127,9 +166,46 @@ impl TimerfdFile {
             ticks,
             pollee,
             settime_flags: AtomicTFDSetTimeFlags::default(),
+            might_cancel: AtomicBool::new(false),
+            moffs_ns: AtomicI64::new(current_moffs_ns()),
+            self_ref: Once::new(),
             // Reference: <https://elixir.bootlin.com/linux/v7.0/source/fs/timerfd.c#L436>.
             common: FileCommon::new(pseudo_path, AccessMode::O_RDWR, status_flags),
         })
+    }
+
+    pub(crate) fn init_self_ref(self: &Arc<Self>) {
+        self.self_ref.call_once(|| Arc::downgrade(self));
+    }
+
+    fn take_canceled(&self) -> bool {
+        if !self.might_cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let moffs = self.moffs_ns.load(Ordering::Relaxed);
+        if moffs != MOFFS_CANCELED {
+            return false;
+        }
+        self.moffs_ns.store(current_moffs_ns(), Ordering::Relaxed);
+        true
+    }
+
+    fn notify_clock_change(&self, moffs_now: i64) {
+        if !self.might_cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let moffs = self.moffs_ns.load(Ordering::Relaxed);
+        if moffs == MOFFS_CANCELED || moffs == moffs_now {
+            return;
+        }
+        if self
+            .moffs_ns
+            .compare_exchange(moffs, MOFFS_CANCELED, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.ticks.fetch_add(1, Ordering::Relaxed);
+            self.pollee.notify(IoEvents::IN);
+        }
     }
 
     // Sets the timer's timeout and interval.
@@ -142,7 +218,22 @@ impl TimerfdFile {
         interval: Duration,
         flags: TFDSetTimeFlags,
         ctx: &Context,
-    ) -> (Duration, Duration) {
+    ) -> Result<(Duration, Duration)> {
+        let cancelable = self.clockid == ClockId::CLOCK_REALTIME as clockid_t
+            && flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME)
+            && flags.contains(TFDSetTimeFlags::TFD_TIMER_CANCEL_ON_SET);
+        self.might_cancel.store(cancelable, Ordering::Relaxed);
+        if cancelable {
+            if let Some(self_weak) = self.self_ref.get() {
+                let mut list = cancel_list().lock();
+                list.retain(|w| w.upgrade().is_some());
+                let ptr = Weak::as_ptr(self_weak);
+                if !list.iter().any(|w| Weak::as_ptr(w) == ptr) {
+                    list.push(self_weak.clone());
+                }
+            }
+        }
+
         let mut timer_guard = self.timer.lock();
 
         let (old_interval, remain) = (timer_guard.interval(), timer_guard.remain());
@@ -154,14 +245,8 @@ impl TimerfdFile {
         self.ticks.store(0, Ordering::Relaxed);
         self.pollee.invalidate();
 
+        self.settime_flags.store(flags, Ordering::Relaxed);
         if expire_time != Duration::ZERO {
-            if flags.contains(TFDSetTimeFlags::TFD_TIMER_CANCEL_ON_SET) {
-                // TODO: Currently this flag has no effect since the system time cannot be changed.
-                // Once add the support for modifying the system time, the corresponding logics for
-                // this flag need to be implemented.
-                warn!("TFD_TIMER_CANCEL_ON_SET is not implemented yet and has no effect");
-            }
-
             let timeout = if flags.contains(TFDSetTimeFlags::TFD_TIMER_ABSTIME) {
                 Timeout::When(
                     ctx.thread_local
@@ -175,10 +260,15 @@ impl TimerfdFile {
             };
 
             timer_guard.set_timeout(timeout);
-            self.settime_flags.store(flags, Ordering::Relaxed);
+            drop(timer_guard);
+
+            if self.take_canceled() {
+                self.timer.lock().cancel();
+                return Err(errno!(ECANCELED, "timer canceled by wall clock change"));
+            }
         }
 
-        (old_interval, remain)
+        Ok((old_interval, remain))
     }
 
     /// Gets the timer's remaining time and interval.
@@ -192,6 +282,13 @@ impl TimerfdFile {
     }
 
     fn try_read(&self, writer: &mut VmWriter) -> Result<()> {
+        if self.take_canceled() {
+            self.ticks.store(0, Ordering::Relaxed);
+            self.timer.lock().cancel();
+            self.pollee.invalidate();
+            return Err(errno!(ECANCELED, "timerfd canceled by wall clock change"));
+        }
+
         let ticks = self.ticks.fetch_and(0, Ordering::Relaxed);
         self.pollee.invalidate();
 

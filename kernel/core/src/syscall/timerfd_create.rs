@@ -19,7 +19,8 @@ pub(super) fn sys_timerfd_create(
 
     let clock_id = ClockId::try_from(clockid).map_err(|_| errno!(EINVAL, "invalid clock ID"))?;
 
-    let timerfd_file = TimerfdFile::new(clock_id, flags, ctx)?;
+    let timerfd_file = Arc::new(TimerfdFile::new(clock_id, flags, ctx)?);
+    timerfd_file.init_self_ref();
 
     let fd = {
         let file_table = ctx.thread_local.borrow_file_table();
@@ -28,7 +29,7 @@ pub(super) fn sys_timerfd_create(
         } else {
             FdFlags::empty()
         };
-        file_table.lock_and_insert(Arc::new(timerfd_file), fd_flags)?
+        file_table.lock_and_insert(timerfd_file, fd_flags)?
     };
 
     Ok(SyscallReturn::Return(fd.into()))

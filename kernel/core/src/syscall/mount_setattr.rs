@@ -140,11 +140,6 @@ pub(super) fn sys_mount_setattr(
         resolved.get_top_path()
     };
 
-    // There is no atomic recursive flag update yet. Reject combinations
-    // that would otherwise leave a partially applied mount change.
-    if (recursive || attr.propagation != 0) && (attr.attr_set | attr.attr_clr) != 0 {
-        return Err(errno!(EOPNOTSUPP));
-    }
     if attr.propagation != 0 {
         if attr.propagation & !MS_PROPAGATION != 0 || attr.propagation.count_ones() != 1 {
             return Err(errno!(EINVAL, "invalid mount propagation value"));
@@ -160,11 +155,15 @@ pub(super) fn sys_mount_setattr(
     }
 
     if attr.attr_set != 0 || attr.attr_clr != 0 {
-        let current = target_path.mount_node().flags();
         let set = mount_attr_to_per_mount_flags(attr.attr_set);
         let clr = mount_attr_to_per_mount_flags(attr.attr_clr) | clr_flags;
-        let new_flags = (current | set) & !clr;
-        target_path.remount(new_flags, None, None, ctx)?;
+        if recursive {
+            target_path.remount_subtree(set, clr, None, None, ctx)?;
+        } else {
+            let current = target_path.mount_node().flags();
+            let new_flags = (current | set) & !clr;
+            target_path.remount(new_flags, None, None, ctx)?;
+        }
     }
 
     Ok(SyscallReturn::Return(0))

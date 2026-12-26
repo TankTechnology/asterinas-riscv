@@ -932,6 +932,43 @@ impl Path {
         Ok(())
     }
 
+    /// Recursively remounts this mount and all mounts in its subtree with
+    /// `set` and `clr` `PerMountFlags` applied per mount's current flags.
+    ///
+    /// Like Linux recursive `mount_setattr`, application is sequential and
+    /// stops at the first mount that rejects the change.
+    pub(crate) fn remount_subtree(
+        &self,
+        set: PerMountFlags,
+        clr: PerMountFlags,
+        fs_flags: Option<FsFlags>,
+        data: Option<&str>,
+        ctx: &Context,
+    ) -> Result<()> {
+        if !self.is_mount_root() {
+            return Err(errno!(EINVAL, "the path is not a mount root"));
+        }
+
+        let current_ns_proxy = ctx.thread_local.borrow_ns_proxy();
+        let current_mnt_ns = current_ns_proxy.mnt_ns();
+        if !current_mnt_ns.owns(&self.mount) {
+            return Err(errno!(EINVAL, "the path is not in this mount namespace"));
+        }
+
+        let mut mounts = Vec::new();
+        self.mount.try_walk_tree(|m| {
+            mounts.push(m);
+            Ok(())
+        })?;
+        for mount in mounts {
+            let new_flags = (mount.flags() | set) & !clr;
+            Self::new_root(mount).remount(new_flags, fs_flags.clone(), data, ctx)?;
+        }
+
+        current_mnt_ns.notify_mount_change();
+        Ok(())
+    }
+
     /// Creates a bind mount from the current path to the destination path.
     ///
     /// Creates a new mount tree that mirrors either the root mount (non-recursive)

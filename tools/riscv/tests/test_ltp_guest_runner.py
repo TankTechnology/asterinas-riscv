@@ -373,12 +373,16 @@ class LtpBuildScriptContractTests(unittest.TestCase):
     def test_builder_applies_musl_syscall_adaptations_idempotently(self) -> None:
         source = BUILD_SCRIPT.read_text()
         clone_patch = (LTP / "cloner-riscv-raw-clone.patch").read_text()
+        sched_libc_patch = (LTP / "sched-libc-direct-syscall.patch").read_text()
 
         self.assertIn('SCHED_VARIANT_PATCH="${SRC_DIR}/', source)
         self.assertIn('CLONE_RAW_PATCH="${SRC_DIR}/', source)
+        self.assertIn('SCHED_LIBC_SYSCALL_PATCH="${SRC_DIR}/', source)
         self.assertIn(
-            'for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}"', source
+            'for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}" "${SCHED_LIBC_SYSCALL_PATCH}"',
+            source,
         )
+        self.assertIn("__NR_ ## SCALL", sched_libc_patch)
         self.assertIn("--reverse --check", source)
         self.assertIn("ltp_riscv_raw_clone", clone_patch)
         self.assertIn('"mv a3, a5\\n"', clone_patch)

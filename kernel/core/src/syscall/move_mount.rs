@@ -20,10 +20,21 @@ pub(super) fn sys_move_mount(
     flags: u32,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let flags = MoveMountFlags::try_from(flags)?;
-    let supported_flags = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
-    if !(flags - supported_flags).is_empty() {
+    let flags =
+        MoveMountFlags::try_from(flags).map_err(|_| errno!(EINVAL, "unknown move_mount flags"))?;
+    let supported_flags = MoveMountFlags::MOVE_MOUNT_F_SYMLINKS
+        .union(MoveMountFlags::MOVE_MOUNT_F_AUTOMOUNTS)
+        .union(MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH)
+        .union(MoveMountFlags::MOVE_MOUNT_T_SYMLINKS)
+        .union(MoveMountFlags::MOVE_MOUNT_T_AUTOMOUNTS)
+        .union(MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH);
+    if flags.contains(MoveMountFlags::MOVE_MOUNT_SET_GROUP)
+        || flags.contains(MoveMountFlags::MOVE_MOUNT_BENEATH)
+    {
         return Err(errno!(EOPNOTSUPP, "unsupported move_mount flags"));
+    }
+    if !(flags - supported_flags).is_empty() {
+        return Err(errno!(EINVAL, "invalid move_mount flags"));
     }
     super::mount::check_mount_api_capability(ctx)?;
 
@@ -46,7 +57,12 @@ pub(super) fn sys_move_mount(
     let fs_ref = ctx.thread_local.borrow_fs();
     let path_resolver = fs_ref.resolver().read();
     let to_path = to_path.to_string_lossy();
-    let to_fs_path = FsPath::from_fd_at(to_dfd, &to_path, EmptyPathStr::Reject)?;
+    let to_empty_policy = if flags.contains(MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH) {
+        EmptyPathStr::Allow
+    } else {
+        EmptyPathStr::Reject
+    };
+    let to_fs_path = FsPath::from_fd_at(to_dfd, &to_path, to_empty_policy)?;
     let target_path = path_resolver.lookup(&to_fs_path)?;
     match source {
         MoveMountSource::Detached(detached_mount) => {

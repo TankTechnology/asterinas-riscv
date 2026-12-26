@@ -57,6 +57,7 @@ impl RealTimeClock {
             i64::try_from(adjust).map_err(|_| errno!(EINVAL, "wall clock adjustment overflows"))?;
         WALL_CLOCK_ADJUST_NANOS.store(adjust_i64, Ordering::Release);
 
+        crate::time::timerfd::on_clock_was_set();
         update_coarse_clock();
         #[cfg(not(target_arch = "loongarch64"))]
         crate::vdso::on_wall_clock_change();
