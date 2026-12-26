@@ -414,7 +414,7 @@ LTP_SYSCALL_GATE = ValidationScenario(
         ),
         MilestoneExpectation(
             BootMilestone.ROOTFS_READY,
-            b"[kernel] rootfs is ready",
+            b"[kernel] initramfs is ready",
         ),
         MilestoneExpectation(
             BootMilestone.USERSPACE_READY,
