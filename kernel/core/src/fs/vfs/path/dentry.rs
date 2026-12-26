@@ -699,7 +699,17 @@ impl DirDentry<'_> {
         }
 
         let dir_inode = self.inode();
-        let child_dentry = self.remove_child(name, |dir_inode, child| dir_inode.unlink(child))?;
+        let child_dentry = self.remove_child(name, |dir_inode, child| {
+            use crate::fs::vfs::inode::{FS_APPEND_FL, FS_IMMUTABLE_FL};
+
+            if dir_inode.inode_fs_flags() & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+                return Err(errno!(EPERM, "directory is immutable or append-only"));
+            }
+            if child.inode().inode_fs_flags() & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+                return Err(errno!(EPERM, "inode is immutable or append-only"));
+            }
+            dir_inode.unlink(child)
+        })?;
         let child_inode = child_dentry.inode();
 
         // Removal has committed. A remote server may already have retired

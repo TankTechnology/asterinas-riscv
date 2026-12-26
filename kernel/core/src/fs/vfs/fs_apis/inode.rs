@@ -378,6 +378,10 @@ pub trait FileOps {
 /// When a method accepts `self_dentry`, it should be the [`Dentry`] corresponding to this inode;
 /// it provides additional VFS context, such as the parent of the dentry from which the operation
 /// originated, which can be useful to some filesystem implementations such as overlayfs.
+pub(crate) const FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+pub(crate) const FS_APPEND_FL: u32 = 0x0000_0020;
+pub(crate) const FS_NODUMP_FL: u32 = 0x0000_0040;
+
 pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Returns the current size of the inode.
     fn size(&self) -> usize;
@@ -419,6 +423,21 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     /// Whether the inode provides poll events when there is no per-open file object.
     fn supports_poll_events(&self) -> bool {
         false
+    }
+
+    /// Whether the inode supports Linux `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` flags.
+    fn supports_inode_fs_flags(&self) -> bool {
+        false
+    }
+
+    /// Returns stored `FS_*_FL` inode flags.
+    fn inode_fs_flags(&self) -> u32 {
+        0
+    }
+
+    /// Updates stored `FS_*_FL` inode flags.
+    fn set_inode_fs_flags(&self, _flags: u32) -> Result<()> {
+        Err(errno!(ENOTTY, "inode flags are not supported"))
     }
 
     /// Returns the inode's permission mode.

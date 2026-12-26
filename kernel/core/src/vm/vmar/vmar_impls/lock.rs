@@ -98,6 +98,15 @@ impl Vmar {
         }
     }
 
+    /// Sets or clears the wipe-on-fork flag on private anonymous mappings in `range`.
+    pub(crate) fn set_wipe_on_fork(&self, range: Range<Vaddr>, wipe: bool) {
+        debug_assert!(range.start.is_multiple_of(PAGE_SIZE));
+        debug_assert!(range.end.is_multiple_of(PAGE_SIZE));
+
+        let mut inner = self.inner.write();
+        inner.set_mapping_wipe_on_fork(self, &range, wipe);
+    }
+
     /// Unlocks every mapped page in `range`.
     pub(crate) fn unlock_memory(&self, range: Range<Vaddr>) -> Result<()> {
         debug_assert!(range.start.is_multiple_of(PAGE_SIZE));
@@ -242,6 +251,36 @@ impl VmarInner {
             last_mapping_end = mapping.map_end().min(range.end);
         }
         last_mapping_end
+    }
+
+    fn set_mapping_wipe_on_fork(&mut self, vmar: &Vmar, range: &Range<Vaddr>, wipe: bool) {
+        if range.is_empty() {
+            return;
+        }
+
+        let mapping_addresses: Vec<_> = self
+            .vm_mappings
+            .find(range)
+            .map(|mapping| mapping.map_to_addr())
+            .collect();
+
+        for mapping_addr in mapping_addresses {
+            let Some((mapping, mut removal)) = self.remove(&mapping_addr) else {
+                // A preceding update may have merged this mapping into its neighbor.
+                continue;
+            };
+            let mut rmap = removal.remove(vmar, mapping_addr);
+            let intersected_range = get_intersected_range(range, &mapping.range());
+            let (left, within, right) = mapping.split_range(&intersected_range);
+
+            if let Some(left) = left {
+                self.insert_without_try_merge(vmar, left, rmap.as_deref_mut());
+            }
+            if let Some(right) = right {
+                self.insert_without_try_merge(vmar, right, rmap.as_deref_mut());
+            }
+            self.insert_try_merge(vmar, within.set_wipe_on_fork(wipe), rmap.as_deref_mut());
+        }
     }
 
     fn set_mapping_lock(&mut self, vmar: &Vmar, range: &Range<Vaddr>, memory_lock: MemoryLock) {

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use ostd::mm::VmIo;
+
 use super::SyscallReturn;
 use crate::{
     dispatch_ioctl,
     fs::file::{
-        FileLike,
+        FileLike, InodeHandle, StatusFlags,
         file_table::{FdFlags, RawFileDesc, WithFileTable, get_file_fast},
     },
     prelude::*,
-    process::posix_thread::FileTableRefMut,
+    process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::FileTableRefMut},
+    security::lsm::hooks as lsm_hooks,
     util::ioctl::RawIoctl,
 };
 
@@ -31,6 +34,65 @@ pub(super) fn sys_ioctl(
 
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
 
+    if matches!(cmd, FS_IOC_GETFLAGS | FS_IOC32_GETFLAGS) {
+        if file.status_flags().contains(StatusFlags::O_PATH) {
+            return Err(errno!(EBADF, "the file is opened as a path"));
+        }
+        let inode_handle = file
+            .downcast_ref::<InodeHandle>()
+            .ok_or_else(|| errno!(ENOTTY, "inode flags are not supported"))?;
+        let inode = inode_handle.path().inode();
+        if !inode.supports_inode_fs_flags() {
+            return Err(errno!(ENOTTY, "inode flags are not supported"));
+        }
+        ctx.user_space().write_val(arg, &inode.inode_fs_flags())?;
+        return Ok(SyscallReturn::Return(0));
+    }
+    if matches!(cmd, FS_IOC_SETFLAGS | FS_IOC32_SETFLAGS) {
+        if file.status_flags().contains(StatusFlags::O_PATH) {
+            return Err(errno!(EBADF, "the file is opened as a path"));
+        }
+        let inode_handle = file
+            .downcast_ref::<InodeHandle>()
+            .ok_or_else(|| errno!(ENOTTY, "inode flags are not supported"))?;
+        let inode = inode_handle.path().inode();
+        if !inode.supports_inode_fs_flags() {
+            return Err(errno!(ENOTTY, "inode flags are not supported"));
+        }
+        let new_flags = ctx.user_space().read_val::<u32>(arg)?;
+        let has_immutable_cap = || {
+            lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                UserNamespace::get_init_singleton().as_ref(),
+                ctx.posix_thread,
+                CapSet::LINUX_IMMUTABLE,
+            ))
+            .is_ok()
+        };
+        let is_owner_or_fowner = || {
+            inode
+                .owner()
+                .is_ok_and(|uid| uid == ctx.posix_thread.credentials().fsuid())
+                || lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                    UserNamespace::get_init_singleton().as_ref(),
+                    ctx.posix_thread,
+                    CapSet::FOWNER,
+                ))
+                .is_ok()
+        };
+        let immutable_changed =
+            (inode.inode_fs_flags() ^ new_flags) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0;
+        let permitted = if immutable_changed {
+            has_immutable_cap()
+        } else {
+            is_owner_or_fowner()
+        };
+        if !permitted {
+            return Err(errno!(EPERM, "permission denied for FS_IOC_SETFLAGS"));
+        }
+        inode.set_inode_fs_flags(new_flags)?;
+        return Ok(SyscallReturn::Return(0));
+    }
+
     // Then, handle the ioctl command the affects the file description.
     let res = if let Some(res) = handle_file_ioctl(&**file, raw_ioctl) {
         res?;
@@ -48,6 +110,13 @@ pub(super) fn sys_ioctl(
 
     Ok(SyscallReturn::Return(res as _))
 }
+
+const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+const FS_IOC32_GETFLAGS: u32 = 0x8004_6601;
+const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+const FS_IOC32_SETFLAGS: u32 = 0x4004_6602;
+const FS_IMMUTABLE_FL: u32 = 0x10;
+const FS_APPEND_FL: u32 = 0x20;
 
 mod ioctl_defs {
     use crate::{

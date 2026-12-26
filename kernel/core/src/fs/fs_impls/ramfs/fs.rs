@@ -23,8 +23,9 @@ use crate::{
         vfs::{
             file_system::{FileSystem, FsEventSubscriberStats, SuperBlock},
             inode::{
-                Extension, FallocMode, FileOps, HardLinkability, Inode, Metadata, MknodType,
-                RenameMode, RevalidationPolicy, SymbolicLink,
+                Extension, FS_APPEND_FL, FS_IMMUTABLE_FL, FS_NODUMP_FL, FallocMode, FileOps,
+                HardLinkability, Inode, Metadata, MknodType, RenameMode, RevalidationPolicy,
+                SymbolicLink,
             },
             path::{Dentry, is_dot, is_dot_or_dotdot, is_dotdot},
             registry::{FsCreationCtx, FsProperties, FsType},
@@ -328,6 +329,7 @@ struct InodeMeta {
     linkable_without_links: bool,
     uid: Uid,
     gid: Gid,
+    inode_flags: u32,
 }
 
 impl InodeMeta {
@@ -344,6 +346,7 @@ impl InodeMeta {
             linkable_without_links: false,
             uid,
             gid,
+            inode_flags: 0,
         }
     }
 
@@ -360,6 +363,7 @@ impl InodeMeta {
             linkable_without_links: false,
             uid,
             gid,
+            inode_flags: 0,
         }
     }
 
@@ -1202,6 +1206,19 @@ impl FileOps for RamInode {
 }
 
 impl Inode for RamInode {
+    fn supports_inode_fs_flags(&self) -> bool {
+        true
+    }
+
+    fn inode_fs_flags(&self) -> u32 {
+        self.metadata.lock().inode_flags
+    }
+
+    fn set_inode_fs_flags(&self, flags: u32) -> Result<()> {
+        self.metadata.lock().inode_flags = flags & (FS_APPEND_FL | FS_IMMUTABLE_FL | FS_NODUMP_FL);
+        Ok(())
+    }
+
     fn page_cache(&self) -> Option<Arc<Vmo>> {
         match &self.inner {
             Inner::File { vmo, .. } => Some(vmo.clone()),

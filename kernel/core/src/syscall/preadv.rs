@@ -82,7 +82,7 @@ fn do_sys_preadv(
     io_vec_ptr: Vaddr,
     io_vec_count: usize,
     offset: i64,
-    _flags: RWFFlag,
+    flags: RWFFlag,
     ctx: &Context,
 ) -> Result<usize> {
     debug!(
@@ -96,6 +96,11 @@ fn do_sys_preadv(
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
+    // Non-blocking I/O is not supported by our file systems; reject RWF_NOWAIT
+    // explicitly rather than silently performing a blocking I/O operation.
+    if flags.contains(RWFFlag::RWF_NOWAIT) {
+        return Err(errno!(EOPNOTSUPP, "RWF_NOWAIT is not supported"));
+    }
 
     let user_space = ctx.user_space();
     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;

@@ -85,6 +85,7 @@ pub(crate) struct VmMapping {
     handle_page_faults_around: bool,
     /// Whether the mapping is locked in memory.
     memory_lock: MemoryLock,
+    wipe_on_fork: bool,
     shm_attachment: Option<crate::ipc::shared_memory::shm_set::ShmAttachment>,
     /// The permissions of pages in the mapping.
     ///
@@ -165,6 +166,7 @@ impl VmMapping {
             map_mode,
             handle_page_faults_around,
             memory_lock,
+            wipe_on_fork: false,
             shm_attachment: None,
             perms,
         }
@@ -1069,6 +1071,17 @@ impl VmMapping {
     }
 
     /// Changes whether the mapping is locked in memory.
+    pub(super) fn set_wipe_on_fork(self, wipe_on_fork: bool) -> Self {
+        Self {
+            wipe_on_fork,
+            ..self
+        }
+    }
+
+    pub(super) fn wipe_on_fork(&self) -> bool {
+        self.wipe_on_fork
+    }
+
     pub(super) fn set_locked(self, memory_lock: MemoryLock) -> Self {
         Self {
             memory_lock,
@@ -1423,6 +1436,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
     let is_type_equal = left.map_mode == right.map_mode
         && left.handle_page_faults_around == right.handle_page_faults_around
         && left.memory_lock == right.memory_lock
+        && left.wipe_on_fork == right.wipe_on_fork
         && left.perms == right.perms
         && match (&left.file, &right.file) {
             (Some(left_file), Some(right_file)) => Arc::ptr_eq(left_file, right_file),

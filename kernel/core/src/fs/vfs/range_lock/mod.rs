@@ -11,7 +11,7 @@ use crate::{prelude::*, process::Pid};
 mod range;
 
 /// Identifies the file table that owns a [`RangeLock`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct RangeLockOwner(usize);
 
 impl RangeLockOwner {
@@ -216,12 +216,16 @@ impl Clone for RangeLockItem {
 /// if they have same owner.
 pub(crate) struct RangeLockList {
     inner: RwMutex<Vec<RangeLockItem>>,
+    // Lock ordering: `inner` before `wait_graph`; never acquire `inner` while
+    // holding `wait_graph`.
+    wait_graph: Mutex<BTreeMap<RangeLockOwner, BTreeSet<RangeLockOwner>>>,
 }
 
 impl RangeLockList {
     pub(crate) fn new() -> Self {
         Self {
             inner: RwMutex::new(Vec::new()),
+            wait_graph: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -256,6 +260,14 @@ impl RangeLockList {
         let mut list = self.inner.write();
         if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {
             if let Some(waker) = waker {
+                let requester = req_lock.owner();
+                let blocker = conflict_lock.owner();
+                let mut graph = self.wait_graph.lock();
+                if owners_reach(&graph, &blocker, &requester) {
+                    graph.remove(&requester);
+                    return Err(errno!(EDEADLK, "file lock request would cause a deadlock"));
+                }
+                graph.entry(requester).or_default().insert(blocker);
                 conflict_lock.waitqueue.enqueue(waker.clone());
             }
             Err(errno!(EAGAIN, "the file is locked"))
@@ -277,6 +289,10 @@ impl RangeLockList {
         if is_nonblocking {
             self.try_set_lock(req_lock, None)
         } else {
+            let _wait_guard = WaitGraphGuard {
+                list: self,
+                owner: req_lock.owner(),
+            };
             let (waiter, waker) = Waiter::new_pair();
             waiter.pause_until(|| {
                 let result = self.try_set_lock(req_lock, Some(&waker));
@@ -443,6 +459,50 @@ impl Default for RangeLockList {
     fn default() -> Self {
         Self::new()
     }
+}
+
+struct WaitGraphGuard<'a> {
+    list: &'a RangeLockList,
+    owner: RangeLockOwner,
+}
+
+impl Drop for WaitGraphGuard<'_> {
+    fn drop(&mut self) {
+        let mut graph = self.list.wait_graph.lock();
+        graph.remove(&self.owner);
+        for targets in graph.values_mut() {
+            targets.remove(&self.owner);
+        }
+        graph.retain(|_, targets| !targets.is_empty());
+    }
+}
+
+fn owners_reach(
+    graph: &BTreeMap<RangeLockOwner, BTreeSet<RangeLockOwner>>,
+    start: &RangeLockOwner,
+    goal: &RangeLockOwner,
+) -> bool {
+    if start == goal {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = alloc::vec![*start];
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if let Some(targets) = graph.get(&current) {
+            for next in targets {
+                if next == goal {
+                    return true;
+                }
+                if !visited.contains(next) {
+                    stack.push(*next);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Type of file range lock, aligned with Linux kernel.

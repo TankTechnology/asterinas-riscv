@@ -14,6 +14,9 @@ use crate::{
     syscall::constants::MAX_FILENAME_LEN,
 };
 
+const STATX_ATTR_IMMUTABLE: u64 = 0x0000_0010;
+const STATX_ATTR_APPEND: u64 = 0x0000_0020;
+const STATX_ATTR_NODUMP: u64 = 0x0000_0040;
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 pub(super) fn sys_statx(
@@ -132,11 +135,27 @@ impl Statx {
             device_id::decode_device_numbers(info.self_dev_id.map_or(0, |id| id.as_encoded_u64()));
 
         // TODO: Support more `stx_attributes` flags.
-        let stx_attributes_mask = STATX_ATTR_MOUNT_ROOT;
-
+        let mut stx_attributes_mask = STATX_ATTR_MOUNT_ROOT;
         let mut stx_attributes = 0;
         if path.is_mount_root() {
             stx_attributes |= STATX_ATTR_MOUNT_ROOT;
+        }
+
+        let inode = path.inode();
+        if inode.supports_inode_fs_flags() {
+            use crate::fs::vfs::inode::{FS_APPEND_FL, FS_IMMUTABLE_FL, FS_NODUMP_FL};
+
+            stx_attributes_mask |= STATX_ATTR_APPEND | STATX_ATTR_IMMUTABLE | STATX_ATTR_NODUMP;
+            let fs_flags = inode.inode_fs_flags();
+            if fs_flags & FS_APPEND_FL != 0 {
+                stx_attributes |= STATX_ATTR_APPEND;
+            }
+            if fs_flags & FS_IMMUTABLE_FL != 0 {
+                stx_attributes |= STATX_ATTR_IMMUTABLE;
+            }
+            if fs_flags & FS_NODUMP_FL != 0 {
+                stx_attributes |= STATX_ATTR_NODUMP;
+            }
         }
 
         // If `STATX_MNT_ID_UNIQUE` is specified, a 64-bit unique ID is provided

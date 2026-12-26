@@ -56,8 +56,13 @@ impl Vmar {
                 cur_cursor.jump(base).unwrap();
                 new_cursor.jump(base).unwrap();
 
-                let num_copied =
-                    cow_copy_pt(&mut cur_cursor, &mut new_cursor, vm_mapping.map_size());
+                // Leaving wipe-on-fork pages unmapped in the child lets the first
+                // page fault allocate fresh zero pages while the flag is inherited.
+                let num_copied = if vm_mapping.wipe_on_fork() {
+                    0
+                } else {
+                    cow_copy_pt(&mut cur_cursor, &mut new_cursor, vm_mapping.map_size())
+                };
 
                 // We need to ensure that no writes can be performed to COW
                 // pages only after `fork()` returns. So we can perform a full

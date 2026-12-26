@@ -37,6 +37,28 @@ pub(super) fn sys_madvise(
         MadviseBehavior::MADV_DONTNEED => {
             vmar.discard_pages(addr_range)?;
         }
+        MadviseBehavior::MADV_WIPEONFORK | MadviseBehavior::MADV_KEEPONFORK => {
+            let wipe = behavior == MadviseBehavior::MADV_WIPEONFORK;
+            {
+                let query_guard = vmar.query(addr_range.clone());
+                if !query_guard.is_fully_mapped() {
+                    return Err(errno!(
+                        ENOMEM,
+                        "the range contains pages that are not mapped"
+                    ));
+                }
+                if query_guard
+                    .iter()
+                    .any(|mapping| !mapping.is_private_anonymous())
+                {
+                    return Err(errno!(
+                        EINVAL,
+                        "wipe-on-fork requires private anonymous memory"
+                    ));
+                }
+            }
+            vmar.set_wipe_on_fork(addr_range, wipe);
+        }
         _ if DUMMY_MADVISE.contains(&behavior) => {
             let query_guard = vmar.query(addr_range);
             if !query_guard.is_fully_mapped() {
@@ -118,8 +140,8 @@ const DUMMY_MADVISE: &[MadviseBehavior] = &[
     MadviseBehavior::MADV_SEQUENTIAL,
     MadviseBehavior::MADV_WILLNEED,
     MadviseBehavior::MADV_FREE,
-    MadviseBehavior::MADV_MERGEABLE,
-    MadviseBehavior::MADV_UNMERGEABLE,
+    // MADV_MERGEABLE and MADV_UNMERGEABLE require KSM, which is not implemented;
+    // like Linux without CONFIG_KSM, they fall through to EINVAL.
     MadviseBehavior::MADV_HUGEPAGE,
     MadviseBehavior::MADV_NOHUGEPAGE,
 ];
