@@ -1,0 +1,17 @@
+[Unit]
+Description=Campus SRUN portal auto-login and keepalive
+After=local-fs.target asterinas-clock-http.service
+ConditionPathExists=/etc/asterinas/srun-portal.env
+Wants=asterinas-clock-http.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/asterinas/srun-portal-watch
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target asterinas-debug-console.target

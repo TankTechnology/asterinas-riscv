@@ -43,8 +43,11 @@ class BoardImageTests(unittest.TestCase):
         self.assertEqual(board.returncode, 0, board.stderr)
         self.assertNotEqual(plain.stdout, board.stdout)
         self.assertFalse((self.units / "asterinas-data.service").exists())
-        for name in ("dhcp-lease", "console-watchdog", "asterinas-clock-http"):
+        for name in ("dhcp-lease", "console-watchdog", "asterinas-clock-http",
+                     "srun-portal-login.py", "srun-portal-watch"):
             self.assertEqual((self.root / "usr/lib/asterinas" / name).stat().st_mode & 0o777, 0o755)
+        self.assertTrue((self.root / "usr/lib/asterinas/srun_board.py").is_file())
+        self.assertFalse((self.root / "etc/asterinas/srun-portal.env").exists())
         for name in ("asterinas-clock-http", "asterinas-clock-persist"):
             timer = self.units / f"sysinit.target.wants/{name}.timer"
             self.assertTrue(timer.is_symlink())
@@ -64,6 +67,7 @@ class BoardImageTests(unittest.TestCase):
             wants = self.units / f"{target}.target.wants"
             self.assertIn("ConditionKernelCommandLine=megrez.dhcp_handoff=1",
                           (wants / "asterinas-dhcp-lease.service").read_text())
+            self.assertTrue((wants / "asterinas-srun-portal.service").is_symlink())
             service = (wants / "asterinas-data.service").read_text()
             self.assertIn(UUID, service)
             self.assertIn("ConditionKernelCommandLine=asterinas.mmc_write_partition3", service)
@@ -130,3 +134,30 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual([call.args[2:] for call in exchange.call_args_list],
                          [(self.server, 145), (None, 175)])
         report.assert_called_once_with(self.config, infinite, "rebind")
+
+class SrunPortalAutoLoginTests(unittest.TestCase):
+    def load_helper(self):
+        import importlib.util
+
+        path = ROOTFS / "asterinas_srun_portal_login.py"
+        spec = importlib.util.spec_from_file_location("srun_portal_login", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_credential_file_must_have_both_fields_and_service_never_bakes_secrets(self):
+        module = self.load_helper()
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "srun-portal.env"
+            with patch.object(module, "ENV_FILE", env_file):
+                env_file.write_text('# comment\nSRUN_USER=campususer\nSRUN_PASS=pw#123\n')
+                self.assertEqual(module.load_creds(), ("campususer", "pw#123"))
+                env_file.write_text('SRUN_USER="campus user"\nSRUN_PASS=\'pw # 123\'\n')
+                self.assertEqual(module.load_creds(), ("campus user", "pw # 123"))
+                env_file.write_text('SRUN_USER=campususer\n')
+                with self.assertRaises(RuntimeError):
+                    module.load_creds()
+
+        unit = (ROOTFS / "asterinas-srun-portal.service").read_text()
+        self.assertIn("ConditionPathExists=/etc/asterinas/srun-portal.env", unit)
+        self.assertNotIn("SRUN_PASS=", unit)

@@ -1850,6 +1850,16 @@ configure_megrez_services() {
         "$stage/usr/lib/asterinas/console-watchdog"
     install -D -m 0755 -- "$source_directory/asterinas_clock_http.sh" \
         "$stage/usr/lib/asterinas/asterinas-clock-http"
+    local board_directory srun_board_module
+    board_directory="$(cd -- "$source_directory/../../board" && pwd -P)"
+    srun_board_module="$board_directory/megrez_portal_login.py"
+    install -D -m 0755 -- "$source_directory/asterinas_srun_portal_login.py" \
+        "$stage/usr/lib/asterinas/srun-portal-login.py"
+    install -m 0755 -- "$source_directory/asterinas_srun_portal_watch.sh" \
+        "$stage/usr/lib/asterinas/srun-portal-watch"
+    install -m 0644 -- "$srun_board_module" "$stage/usr/lib/asterinas/srun_board.py"
+    install -D -m 0644 -- "$source_directory/asterinas-srun-portal.service" \
+        "$system/asterinas-srun-portal.service"
     install -D -m 0644 -- "$source_directory/systemd-console-budget.conf" \
         "$stage/etc/systemd/system.conf.d/10-console-budget.conf"
     install -d -m 0755 -- "$stage/var/lib/asterinas" "$system"
@@ -1884,6 +1894,7 @@ UNIT
     fi
     for target in asterinas-debug-console multi-user; do
         ln -sfn ../asterinas-dhcp-lease.service "$system/$target.target.wants/asterinas-dhcp-lease.service"
+        ln -sfn ../asterinas-srun-portal.service "$system/$target.target.wants/asterinas-srun-portal.service"
         if [[ -n "$MEGREZ_DATA_UUID" ]]; then
             ln -sfn ../asterinas-data.service "$system/$target.target.wants/asterinas-data.service"
         fi
