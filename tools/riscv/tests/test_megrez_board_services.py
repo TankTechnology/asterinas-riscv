@@ -68,6 +68,10 @@ class BoardImageTests(unittest.TestCase):
             self.assertIn(UUID, service)
             self.assertIn("ConditionKernelCommandLine=asterinas.mmc_write_partition3", service)
             self.assertIn("rw,nosuid,nodev", service)
+            self.assertIn("ExecStartPre=", service)
+            self.assertIn("/usr/sbin/e2fsck -p /dev/mmcblk0p3", service)
+            self.assertIn("/usr/sbin/e2fsck -y /dev/mmcblk0p3", service)
+            self.assertIn("TimeoutStartSec=600", service)
             self.assertFalse((wants / "p3-data.service").is_symlink())
 
     def test_reject_invalid_combinations_before_install(self):
