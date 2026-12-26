@@ -305,6 +305,54 @@ class LtpGuestRunnerTests(unittest.TestCase):
             result.stdout,
         )
 
+    def test_runner_accepts_legacy_tinfo_exit_zero_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binaries = directory / "bin"
+            logs = directory / "logs"
+            manifest = directory / "syscalls"
+            runner = directory / "ltp-runner"
+            binaries.mkdir()
+            write_executable(
+                binaries / "legacy",
+                "#!/bin/sh\necho 'legacy01     0  TINFO  :  Enter block 1'\nexit 0\n",
+            )
+            write_executable(
+                binaries / "silent",
+                "#!/bin/sh\nexit 0\n",
+            )
+            manifest.write_text("legacy01 legacy\nsilent01 silent\n")
+            subprocess.run(
+                [
+                    CC,
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f'-DBIN_DIR="{binaries}"',
+                    f'-DLOG_DIR="{logs}"',
+                    "-o",
+                    str(runner),
+                    str(RUNNER_SOURCE),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            result = subprocess.run(
+                [str(runner), str(manifest)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertIn("[PASS] legacy01", result.stdout)
+            self.assertIn("[FAIL] silent01", result.stdout)
+            self.assertIn(
+                "[summary] total=2 pass=1 fail=1 conf=0 crash=0 timeout=0",
+                result.stdout,
+            )
+
     def test_init_source_compiles_without_warnings(self) -> None:
         subprocess.run(
             [

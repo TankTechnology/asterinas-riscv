@@ -71,7 +71,7 @@ static int classify(const char *log_path, int status, int timed_out) {
     if (!log)
         return -1;
 
-    int failed = 0, passed = 0, skipped = 0;
+    int failed = 0, passed = 0, skipped = 0, tinfo = 0;
     char *line = NULL;
     size_t capacity = 0;
     while (getline(&line, &capacity, log) >= 0) {
@@ -79,6 +79,7 @@ static int classify(const char *log_path, int status, int timed_out) {
                   line_has_result(line, "TWARN");
         passed |= line_has_result(line, "TPASS");
         skipped |= line_has_result(line, "TCONF");
+        tinfo |= line_has_result(line, "TINFO");
     }
     free(line);
     int complete = feof(log) && !ferror(log);
@@ -95,7 +96,11 @@ static int classify(const char *log_path, int status, int timed_out) {
         return WEXITSTATUS(status) == 32 && skipped ? R_CONF : R_FAIL;
     if (skipped)
         return R_CONF;
-    return passed ? R_PASS : R_FAIL;
+    // Legacy LTP tests report progress with TINFO and exit with tst_exit()
+    // (0 when no failures/warnings/conf occurred) without emitting TPASS lines.
+    // Only treat a non-empty TINFO log or explicit TPASS as pass; truly empty
+    // exit-0 logs still fail.
+    return (passed || tinfo) ? R_PASS : R_FAIL;
 }
 
 static const char *verdict_name(int r) {
@@ -202,6 +207,8 @@ int main(int argc, char **argv) {
                 setenv("LTP_TIMEOUT_MUL", timeout_mul_buf, 1);
                 setenv("LTP_COLORIZE_OUTPUT", "0", 1);
                 setenv("KCONFIG_SKIP_CHECK", "1", 1);
+                if (access("/opt/ltp/asterinas-kconfig", F_OK) == 0)
+                    setenv("KCONFIG_PATH", "/opt/ltp/asterinas-kconfig", 1);
                 // Dynamic test binaries resolve libltp.so / libc.so here.
                 setenv("LD_LIBRARY_PATH", "/opt/ltp/lib", 1);
                 execv(binpath, args);

@@ -37,6 +37,11 @@ PACKAGE_IDENTITY="${REPO_ROOT}/target/ltp/package.json"
 SCHED_VARIANT_PATCH="${SRC_DIR}/sched_setscheduler04-variant-getters.patch"
 CLONE_RAW_PATCH="${SRC_DIR}/cloner-riscv-raw-clone.patch"
 SCHED_LIBC_SYSCALL_PATCH="${SRC_DIR}/sched-libc-direct-syscall.patch"
+READLINK_SYSCALL_PATCH="${SRC_DIR}/readlink-musl-direct-syscall.patch"
+READLINKAT_SYSCALL_PATCH="${SRC_DIR}/readlinkat-musl-direct-syscall.patch"
+SBRK_BRK_PATCH="${SRC_DIR}/sbrk-musl-direct-brk.patch"
+SENDMSG_SYSCALL_PATCH="${SRC_DIR}/sendmsg-musl-direct-syscall.patch"
+MQ_OPEN_SYSCALL_PATCH="${SRC_DIR}/mq-open-musl-direct-syscall.patch"
 
 CC="riscv64-linux-musl-gcc"
 STRIP="riscv64-linux-gnu-strip"
@@ -118,7 +123,9 @@ if [[ "${SKIP_COMPILE}" -eq 0 ]]; then
     # Musl's legacy scheduler wrappers are ENOSYS stubs, and its public
     # clone() rejects thread-management flags before entering the kernel.
     # Keep these LTP cases on raw syscalls so they test Asterinas itself.
-    for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}" "${SCHED_LIBC_SYSCALL_PATCH}"; do
+    for patch in "${SCHED_VARIANT_PATCH}" "${CLONE_RAW_PATCH}" "${SCHED_LIBC_SYSCALL_PATCH}" \
+        "${READLINK_SYSCALL_PATCH}" "${READLINKAT_SYSCALL_PATCH}" "${SBRK_BRK_PATCH}" \
+        "${SENDMSG_SYSCALL_PATCH}" "${MQ_OPEN_SYSCALL_PATCH}"; do
         patch_name="$(basename "${patch}")"
         if git -C "${LTP_SRC}" apply --unidiff-zero --check "${patch}"; then
             git -C "${LTP_SRC}" apply --unidiff-zero "${patch}"
@@ -183,6 +190,7 @@ mkdir -p "${ROOTFS}/opt/ltp/testcases/bin" \
 # lookups fail with ENOENT and break most tests.
 install -m 0644 "${SRC_DIR}/etc-passwd" "${ROOTFS}/etc/passwd"
 install -m 0644 "${SRC_DIR}/etc-group" "${ROOTFS}/etc/group"
+install -m 0644 "${SRC_DIR}/asterinas-kconfig" "${ROOTFS}/opt/ltp/asterinas-kconfig"
 
 # Select the complete validated manifest first. The selector records every
 # unavailable test instead of silently dropping it from the runtime evidence.

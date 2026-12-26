@@ -1,0 +1,2 @@
+CONFIG_SYSVIPC=y
+# CONFIG_HUGETLBFS is not set

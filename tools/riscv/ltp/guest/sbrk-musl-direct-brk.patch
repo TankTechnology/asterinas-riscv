@@ -1,0 +1,40 @@
+--- a/testcases/kernel/syscalls/sbrk/sbrk01.c
++++ b/testcases/kernel/syscalls/sbrk/sbrk01.c
+@@ -10,7 +10,28 @@
+  * data break.
+  */
+ 
++#include <errno.h>
++#include <sys/syscall.h>
++
+ #include "tst_test.h"
++
++/* musl's sbrk() is an ENOMEM stub for nonzero increments; use raw brk(2). */
++static void *raw_sbrk(long increment)
++{
++	void *cur = (void *)syscall(SYS_brk, 0);
++	void *want;
++	void *res;
++
++	if (increment == 0)
++		return cur;
++	want = (char *)cur + increment;
++	res = (void *)syscall(SYS_brk, want);
++	if (res != want) {
++		errno = ENOMEM;
++		return (void *)-1;
++	}
++	return cur;
++}
+ 
+ static struct tcase {
+ 	long increment;
+@@ -24,7 +45,7 @@
+ {
+ 	struct tcase *tc = &tcases[i];
+ 
+-	TST_EXP_PASS_PTR_VOID(sbrk(tc->increment),
++	TST_EXP_PASS_PTR_VOID(raw_sbrk(tc->increment),
+ 		"sbrk(%ld) returned %p", tc->increment, TST_RET_PTR);
+ }
+ 

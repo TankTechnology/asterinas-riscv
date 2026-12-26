@@ -1,0 +1,20 @@
+--- a/testcases/kernel/syscalls/readlinkat/readlinkat02.c
++++ b/testcases/kernel/syscalls/readlinkat/readlinkat02.c
+@@ -20,6 +20,8 @@
+  *
+  * - readlinkat() fails with ENOENT when the pathname does not exists.
+  */
++
++#include <sys/syscall.h>
+ 
+ #include "tst_test.h"
+ 
+@@ -51,7 +53,7 @@
+ 
+ 	memset(buf, 0, sizeof(buf));
+ 
+-	TST_EXP_FAIL(readlinkat(*tc->fd, tc->pathname, buf, tc->bufsiz),
++	TST_EXP_FAIL(syscall(SYS_readlinkat, *tc->fd, tc->pathname, buf, tc->bufsiz),
+ 		     tc->exp_errno, "readlinkat(%d, %s, NULL, %ld)",
+ 		     *tc->fd, tc->pathname, tc->bufsiz);
+ }

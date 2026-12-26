@@ -1,0 +1,19 @@
+--- a/testcases/kernel/syscalls/sendmsg/sendmsg01.c
++++ b/testcases/kernel/syscalls/sendmsg/sendmsg01.c
+@@ -44,6 +44,7 @@
+ #include <sys/un.h>
+ #include <sys/file.h>
+ #include <sys/wait.h>
++#include <sys/syscall.h>
+ 
+ #include <netinet/in.h>
+ 
+@@ -383,7 +384,7 @@
+ 			msgdat.msg_controllen = controllen;
+ 			msgdat.msg_flags = 0;
+ 
+-			TEST(sendmsg(s, tdat[testno].msg, tdat[testno].flags));
++			TEST(syscall(SYS_sendmsg, s, tdat[testno].msg, tdat[testno].flags));
+ 
+ 			if (TEST_RETURN > 0)
+ 				TEST_RETURN = 0;

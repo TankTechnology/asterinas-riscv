@@ -1,0 +1,37 @@
+--- a/testcases/kernel/syscalls/mq_open/mq_open01.c
++++ b/testcases/kernel/syscalls/mq_open/mq_open01.c
+@@ -10,6 +10,7 @@
+ #include <errno.h>
+ #include <mqueue.h>
+ #include <pwd.h>
++#include <sys/syscall.h>
+ 
+ #include "tst_test.h"
+ #include "tst_safe_file_ops.h"
+@@ -215,6 +216,17 @@
+ 	mq_unlink(qname);
+ }
+ 
++/* glibc checks POSIX leading '/' and passes name+1 to raw SYS_mq_open. */
++static int raw_mq_open(const char *name, int oflag, mode_t mode,
++		       struct mq_attr *attr)
++{
++	if (name[0] != '/') {
++		errno = EINVAL;
++		return -1;
++	}
++	return (int)syscall(SYS_mq_open, name + 1, oflag, mode, attr);
++}
++
+ static void do_test(unsigned int i)
+ {
+ 	struct test_case *tc = &tcase[i];
+@@ -228,7 +240,7 @@
+ 	if (tc->setup)
+ 		tc->setup();
+ 
+-	TEST(fd = mq_open(qname, tc->oflag, S_IRWXU, tc->rq));
++	TEST(fd = raw_mq_open(qname, tc->oflag, S_IRWXU, tc->rq));
+ 
+ 	if (fd > 0 && tc->rq) {
+ 		if (mq_getattr(fd, &oldattr) < 0) {
