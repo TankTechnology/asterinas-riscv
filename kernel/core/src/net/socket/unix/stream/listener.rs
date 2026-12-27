@@ -210,7 +210,7 @@ impl Backlog {
         let incoming_sockets = if is_shutdown {
             None
         } else {
-            Some(VecDeque::with_capacity(backlog))
+            Some(VecDeque::new())
         };
 
         Self {
