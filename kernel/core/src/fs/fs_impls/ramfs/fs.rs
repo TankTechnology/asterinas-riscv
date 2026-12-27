@@ -1753,25 +1753,25 @@ impl Inode for RamInode {
         value_reader: &mut VmReader,
         flags: XattrSetFlags,
     ) -> Result<()> {
-        RamXattr::check_file_type_for_xattr(self.typ)?;
+        RamXattr::check_file_type_for_xattr(self.typ, name.namespace())?;
         self.xattr.set(name, value_reader, flags)
     }
 
     fn get_xattr(&self, name: XattrName, value_writer: &mut VmWriter) -> Result<usize> {
-        RamXattr::check_file_type_for_xattr(self.typ)
+        RamXattr::check_file_type_for_xattr(self.typ, name.namespace())
             .map_err(|_| errno!(ENODATA, "no available xattrs"))?;
         self.xattr.get(name, value_writer)
     }
 
     fn list_xattr(&self, namespace: XattrNamespace, list_writer: &mut VmWriter) -> Result<usize> {
-        if RamXattr::check_file_type_for_xattr(self.typ).is_err() {
+        if RamXattr::check_file_type_for_xattr(self.typ, namespace).is_err() {
             return Ok(0);
         }
         self.xattr.list(namespace, list_writer)
     }
 
     fn remove_xattr(&self, _self_dentry: &Dentry, name: XattrName) -> Result<()> {
-        RamXattr::check_file_type_for_xattr(self.typ)?;
+        RamXattr::check_file_type_for_xattr(self.typ, name.namespace())?;
         self.xattr.remove(name)
     }
 }

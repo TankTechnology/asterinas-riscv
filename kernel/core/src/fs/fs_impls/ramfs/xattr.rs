@@ -171,9 +171,12 @@ impl RamXattr {
     }
 
     /// Checks if the file type is valid for xattr support.
-    pub(crate) fn check_file_type_for_xattr(file_type: InodeType) -> Result<()> {
+    pub(crate) fn check_file_type_for_xattr(file_type: InodeType, namespace: XattrNamespace) -> Result<()> {
         match file_type {
             InodeType::File | InodeType::Dir => Ok(()),
+            // Linux permits security/trusted/system xattrs on symlinks and
+            // special files; user.* xattrs are restricted to regular files/dirs.
+            _ if namespace != XattrNamespace::User => Ok(()),
             _ => Err(errno!(EPERM, "xattr is not supported on the file type",)),
         }
     }

@@ -126,15 +126,33 @@ impl Path {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
         self.check_dir_entry_mutation()?;
         let parent_meta = self.inode().metadata()?;
-        // S_ISGID is only inherited or honored on directory creation; regular
-        // file creation ignores a caller-supplied S_ISGID bit (Linux open/creat).
-        let mode = if type_ != InodeType::Dir {
-            mode & !InodeMode::S_ISGID
-        } else if parent_meta.mode.has_set_gid() {
+        // S_ISGID inheritance is for directories. On non-directories Linux
+        // keeps a requested S_ISGID only when the file's group belongs to the
+        // creator's groups or the creator has CAP_FSETID (CVE-2018-13405).
+        let mut mode = if parent_meta.mode.has_set_gid() && type_ == InodeType::Dir {
             mode | InodeMode::S_ISGID
         } else {
             mode
         };
+        if type_ != InodeType::Dir && mode.has_set_gid()
+            && let Some(posix_thread) = current_thread!().as_posix_thread()
+        {
+            let creds = posix_thread.credentials();
+            let file_gid = if parent_meta.mode.has_set_gid() {
+                parent_meta.gid
+            } else {
+                creds.fsgid()
+            };
+            let has_cap_fsetid = lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+                UserNamespace::get_init_singleton().as_ref(),
+                posix_thread,
+                CapSet::FSETID,
+            ))
+            .is_ok();
+            if !creds.has_group_for_fs_access(file_gid) && !has_cap_fsetid {
+                mode.remove(InodeMode::S_ISGID);
+            }
+        }
         let (effective_mode, inherited_acls) =
             xattr::prepare_child_creation_acls(self.inode(), type_, mode);
         let new_child_dentry = dir_dentry.create_child(name, || {

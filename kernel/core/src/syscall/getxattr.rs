@@ -97,6 +97,12 @@ fn getxattr(
     let xattr_name = parse_xattr_name(name_str.as_ref())?;
     check_xattr_namespace(xattr_name.namespace(), ctx).map_err(|_| errno!(ENODATA))?;
 
+    if let XattrFileCtx::FileHandle(file) = &file_ctx
+        && file.as_inode_handle_or_err().is_err()
+    {
+        return Err(errno!(ENODATA, "no xattrs available on this file descriptor"));
+    }
+
     let path = lookup_path_for_xattr(&file_ctx, ctx)?;
     if xattr_name.full_name() == xattr::SECURITY_CAPABILITY_XATTR_NAME {
         let mut raw_value = [0u8; FileCapabilities::MAX_XATTR_SIZE];
