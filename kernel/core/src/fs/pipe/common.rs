@@ -137,6 +137,31 @@ impl PipeHandle {
         nonblocking: bool,
         write: impl FnOnce(&[u8]) -> Result<usize>,
     ) -> Result<usize> {
+        self.transfer_prefix_to(buffer, nonblocking, true, write)
+    }
+
+    /// Duplicates a prefix into the destination without consuming it from the
+    /// source pipe (Linux `tee(2)`).
+    pub(crate) fn tee_to(
+        &self,
+        buffer: &mut [u8],
+        nonblocking: bool,
+        write: impl FnOnce(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        self.transfer_prefix_to(buffer, nonblocking, false, write)
+    }
+
+    pub(crate) fn same_pipe(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn transfer_prefix_to(
+        &self,
+        buffer: &mut [u8],
+        nonblocking: bool,
+        consume: bool,
+        write: impl FnOnce(&[u8]) -> Result<usize>,
+    ) -> Result<usize> {
         let reader = &self.inner.reader;
         let mut reserve = || {
             reader.state.read_with(|| {
@@ -173,12 +198,12 @@ impl PipeHandle {
 
         let result = write(&buffer[..len]);
         let mut consumer = reader.consumer.lock();
-        if let Ok(written) = result {
+        if consume && let Ok(written) = result {
             consumer.commit_splice(written);
         }
         consumer.reserved = false;
         drop(consumer);
-        if result.is_ok_and(|n| n > 0) {
+        if consume && result.is_ok_and(|n| n > 0) {
             reader.state.notify_read();
         }
         // Wake readers that could not inspect the reserved prefix.

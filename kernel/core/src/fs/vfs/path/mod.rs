@@ -126,7 +126,11 @@ impl Path {
         let dir_dentry = self.dentry.as_dir_dentry_or_err()?;
         self.check_dir_entry_mutation()?;
         let parent_meta = self.inode().metadata()?;
-        let mode = if parent_meta.mode.has_set_gid() && type_ == InodeType::Dir {
+        // S_ISGID is only inherited or honored on directory creation; regular
+        // file creation ignores a caller-supplied S_ISGID bit (Linux open/creat).
+        let mode = if type_ != InodeType::Dir {
+            mode & !InodeMode::S_ISGID
+        } else if parent_meta.mode.has_set_gid() {
             mode | InodeMode::S_ISGID
         } else {
             mode
@@ -1456,6 +1460,7 @@ impl Path {
 
         let inode = self.inode();
         check_xattr_modify_permission(self, inode.as_ref(), name, ctx)?;
+        check_inode_fs_flags_xattr_allowed(inode.as_ref())?;
 
         if name.full_name() == xattr::POSIX_ACL_ACCESS_XATTR_NAME {
             let value_len = value_reader.remain();
@@ -1492,11 +1497,21 @@ impl Path {
 
         let inode = self.inode();
         check_xattr_modify_permission(self, inode.as_ref(), name, ctx)?;
+        check_inode_fs_flags_xattr_allowed(inode.as_ref())?;
         inode.remove_xattr(&self.dentry, name)
     }
 
     // This `impl` block should only contain methods that are inherited from `Inode`.
     // Do not add any unrelated methods.
+}
+
+fn check_inode_fs_flags_xattr_allowed(inode: &dyn Inode) -> Result<()> {
+    const FS_IMMUTABLE_FL: u32 = 0x10;
+    const FS_APPEND_FL: u32 = 0x20;
+    if inode.inode_fs_flags() & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+        return Err(errno!(EPERM, "inode is immutable or append-only"));
+    }
+    Ok(())
 }
 
 fn check_xattr_modify_permission(

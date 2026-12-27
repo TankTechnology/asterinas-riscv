@@ -40,7 +40,13 @@ pub(super) fn sys_clock_getres(
     timespec_addr: Vaddr,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let _ = read_clock(clockid, ctx)?;
+    // Linux reports the high-resolution timer granularity for alarm clocks
+    // without requiring an active timer.
+    const CLOCK_REALTIME_ALARM_ID: i32 = 8;
+    const CLOCK_BOOTTIME_ALARM_ID: i32 = 9;
+    if clockid != CLOCK_REALTIME_ALARM_ID && clockid != CLOCK_BOOTTIME_ALARM_ID {
+        let _ = read_clock(clockid, ctx)?;
+    }
     if timespec_addr != 0 {
         let res = match ClockId::try_from(clockid) {
             Err(_) if clockid < 0 && clockid & 3 != 2 => {

@@ -188,3 +188,114 @@ pub(super) fn sys_splice(
     }
     Ok(SyscallReturn::Return(moved as _))
 }
+
+/// Duplicates pipe bytes from `fd_in` to `fd_out` without consuming `fd_in`.
+pub(super) fn sys_tee(
+    fd_in: RawFileDesc,
+    fd_out: RawFileDesc,
+    len: usize,
+    flags: u32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    const VALID_FLAGS: u32 = 0xf;
+    const SPLICE_F_NONBLOCK: u32 = 0x2;
+    if flags & !VALID_FLAGS != 0 {
+        return Err(errno!(EINVAL));
+    }
+
+    let (in_file, out_file) = ctx
+        .thread_local
+        .borrow_file_table_mut()
+        .read_with(|inner| {
+            let in_file = inner.get_file(fd_in.try_into()?)?.clone();
+            let out_file = inner.get_file(fd_out.try_into()?)?.clone();
+            Ok::<_, Error>((in_file, out_file))
+        })?;
+    if !in_file.access_mode().is_readable() || !out_file.access_mode().is_writable() {
+        return Err(errno!(EBADF, "tee endpoint access mode mismatch"));
+    }
+
+    let input = in_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EINVAL))?;
+    let output = out_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EINVAL))?;
+    let in_pipe = input
+        .downcast_open_file::<PipeHandle>()?
+        .ok_or_else(|| errno!(EINVAL, "tee input must be a pipe"))?;
+    let out_pipe = output
+        .downcast_open_file::<PipeHandle>()?
+        .ok_or_else(|| errno!(EINVAL, "tee output must be a pipe"))?;
+    if in_pipe.same_pipe(out_pipe) {
+        return Err(errno!(EINVAL, "tee requires distinct pipes"));
+    }
+    if len == 0 {
+        return Ok(SyscallReturn::Return(0));
+    }
+
+    let size = len.min(PAGE_SIZE);
+    let mut buffer = vec![0u8; size].into_boxed_slice();
+    let nonblocking = flags & SPLICE_F_NONBLOCK != 0
+        || in_file.status_flags().contains(StatusFlags::O_NONBLOCK)
+        || out_file.status_flags().contains(StatusFlags::O_NONBLOCK);
+    let out_flags = out_file.status_flags() | StatusFlags::O_NONBLOCK;
+
+    let mut transfer = || in_pipe.tee_to(&mut buffer, nonblocking, |bytes| {
+        let mut reader = VmReader::from(bytes).to_fallible();
+        out_pipe.write(&mut reader, out_flags)
+    });
+    let moved = if !nonblocking {
+        out_pipe.wait_events(IoEvents::OUT, None, transfer)?
+    } else {
+        transfer()?
+    };
+    if moved != 0 {
+        fs::vfs::notify::on_access(&in_file);
+        fs::vfs::notify::on_modify(&out_file);
+    }
+    Ok(SyscallReturn::Return(moved as _))
+}
+
+/// Splices user pages into a pipe (copying into pipe buffers is standard Linux
+/// behavior when pages are not gifted).
+pub(super) fn sys_vmsplice(
+    fd_out: RawFileDesc,
+    io_vec_ptr: Vaddr,
+    io_vec_count: usize,
+    flags: u32,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    const VALID_FLAGS: u32 = 0xf;
+    const SPLICE_F_NONBLOCK: u32 = 0x2;
+    const IOV_MAX: usize = 1024;
+    if flags & !VALID_FLAGS != 0 {
+        return Err(errno!(EINVAL));
+    }
+
+    let out_file = ctx
+        .thread_local
+        .borrow_file_table_mut()
+        .read_with(|inner| inner.get_file(fd_out.try_into()?).map(|f| f.clone()))?;
+    if !out_file.access_mode().is_writable() {
+        return Err(errno!(EBADF, "vmsplice fd is not open for writing"));
+    }
+    let output = out_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EBADF))?;
+    let out_pipe = output
+        .downcast_open_file::<PipeHandle>()?
+        .ok_or_else(|| errno!(EBADF, "vmsplice target must be a pipe"))?;
+    if io_vec_count == 0 {
+        return Ok(SyscallReturn::Return(0));
+    }
+    if io_vec_count > IOV_MAX {
+        return Err(errno!(EINVAL, "vmsplice iovec count exceeds IOV_MAX"));
+    }
+
+    let user_space = ctx.user_space();
+    let mut reader_array = crate::util::VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    let mut write_flags = out_file.status_flags();
+    if flags & SPLICE_F_NONBLOCK != 0 {
+        write_flags.insert(StatusFlags::O_NONBLOCK);
+    }
+    let n = out_pipe.write(&mut reader_array, write_flags)?;
+    if n != 0 {
+        fs::vfs::notify::on_modify(&out_file);
+    }
+    Ok(SyscallReturn::Return(n as _))
+}

@@ -195,7 +195,7 @@ macro_rules! import_generic_syscall_entries {
             sigqueueinfo::{sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo},
             socket::sys_socket,
             socketpair::sys_socketpair,
-            splice::sys_splice,
+            splice::{sys_splice, sys_tee, sys_vmsplice},
             stat::{sys_fstat, sys_fstatat},
             statfs::{sys_fstatfs, sys_statfs},
             statmount::sys_statmount,
@@ -318,7 +318,9 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_PSELECT6 = 72                => sys_pselect6(args[..6]);
             SYS_PPOLL = 73                   => sys_ppoll(args[..5]);
             SYS_SIGNALFD4 = 74               => sys_signalfd4(args[..4]);
+            SYS_VMSPLICE = 75                => sys_vmsplice(args[..4]);
             SYS_SPLICE = 76                  => sys_splice(args[..6]);
+            SYS_TEE = 77                     => sys_tee(args[..4]);
             SYS_READLINKAT = 78              => sys_readlinkat(args[..4]);
             SYS_NEWFSTATAT = 79              => sys_fstatat(args[..4]);
             SYS_NEWFSTAT = 80                => sys_fstat(args[..2]);
