@@ -2,11 +2,7 @@
 
 //! The implementation of CPU-local variables that have inner mutability.
 
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use core::{cell::UnsafeCell, fmt};
 
 use super::{__cpu_local_end, __cpu_local_start, single_instr::*};
 use crate::{arch, mm::PAGE_SIZE};
@@ -140,49 +136,6 @@ impl<T: 'static> CpuLocalCell<T> {
         debug_assert_eq!(local_va % align_of::<T>(), 0);
 
         local_va as *mut T
-    }
-}
-
-impl CpuLocalCell<AtomicU32> {
-    #[inline]
-    fn atomic_ref(&'static self) -> &'static AtomicU32 {
-        let offset = self as *const _ as usize - __cpu_local_start as *const () as usize;
-        let base = arch::cpu::local::get_base() as usize;
-        let ptr = (base + offset) as *const AtomicU32;
-        // SAFETY: `self` lives in `.cpu_local`, so `base + offset` points to the
-        // current CPU's `AtomicU32` of the same type and alignment. Atomic RMW
-        // operations are safe against interrupt reentry without toggling IRQs.
-        unsafe { &*ptr }
-    }
-
-    /// Loads the per-CPU `AtomicU32` without disabling local interrupts.
-    #[inline]
-    pub fn atomic_load(&'static self, order: Ordering) -> u32 {
-        self.atomic_ref().load(order)
-    }
-
-    /// Atomically adds `val` to the per-CPU `AtomicU32` without disabling local interrupts.
-    #[inline]
-    pub fn atomic_fetch_add(&'static self, val: u32, order: Ordering) -> u32 {
-        self.atomic_ref().fetch_add(val, order)
-    }
-
-    /// Atomically subtracts `val` from the per-CPU `AtomicU32` without disabling local interrupts.
-    #[inline]
-    pub fn atomic_fetch_sub(&'static self, val: u32, order: Ordering) -> u32 {
-        self.atomic_ref().fetch_sub(val, order)
-    }
-
-    /// Atomically bitwise-ANDs `val` with the per-CPU `AtomicU32` without disabling local interrupts.
-    #[inline]
-    pub fn atomic_fetch_and(&'static self, val: u32, order: Ordering) -> u32 {
-        self.atomic_ref().fetch_and(val, order)
-    }
-
-    /// Atomically bitwise-ORs `val` with the per-CPU `AtomicU32` without disabling local interrupts.
-    #[inline]
-    pub fn atomic_fetch_or(&'static self, val: u32, order: Ordering) -> u32 {
-        self.atomic_ref().fetch_or(val, order)
     }
 }
 

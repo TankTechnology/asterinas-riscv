@@ -448,7 +448,6 @@ fn account_switch(cause: SwitchCause) {
 }
 
 /// Preempts the current task.
-#[inline]
 #[track_caller]
 pub(crate) fn might_preempt() {
     if !cpu_local::should_preempt() {
