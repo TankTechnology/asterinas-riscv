@@ -85,14 +85,22 @@ impl CommonSizeClass {
 /// Get the type of the slot from the layout.
 ///
 /// It should be used to define [`ostd::global_heap_allocator_slot_map`].
+/// Computes the page-rounded power-of-two slot size for large heap allocations.
+///
+/// Keeping every large slot an exact power-of-two number of pages makes each
+/// allocation and free correspond to one aligned buddy block, avoiding the
+/// odd-sized tail splits that otherwise erode high-order free blocks under
+/// sustained allocation churn.
+const fn large_slot_size(size: usize) -> usize {
+    size.div_ceil(PAGE_SIZE).next_power_of_two() * PAGE_SIZE
+}
+
 pub const fn type_from_layout(layout: Layout) -> Option<SlotInfo> {
     if let Some(class) = CommonSizeClass::from_layout(layout) {
         return Some(SlotInfo::SlabSlot(class as usize));
     }
     if layout.size() > PAGE_SIZE / 2 && layout.align() <= PAGE_SIZE {
-        return Some(SlotInfo::LargeSlot(
-            layout.size().div_ceil(PAGE_SIZE) * PAGE_SIZE,
-        ));
+        return Some(SlotInfo::LargeSlot(large_slot_size(layout.size())));
     }
     None
 }
@@ -292,8 +300,7 @@ pub struct HeapAllocator;
 impl GlobalHeapAllocator for HeapAllocator {
     fn alloc(&self, layout: Layout) -> Result<HeapSlot, AllocError> {
         let Some(class) = CommonSizeClass::from_layout(layout) else {
-            let size = layout.size().div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            return HeapSlot::alloc_large(size);
+            return HeapSlot::alloc_large(large_slot_size(layout.size()));
         };
 
         let irq_guard = irq::disable_local();
