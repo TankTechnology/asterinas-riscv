@@ -189,6 +189,32 @@ impl IpcNamespace {
         })
     }
 
+    pub(crate) fn proc_sem_snapshot(&self) -> String {
+        use core::fmt::Write;
+        self.sem_ids.with_objects(|sets| {
+            let mut out = String::from("key shmid perms nsems uid gid cuid cgid otime ctime
+");
+            for (id, set) in sets.iter() {
+                let p = set.permission();
+                let _ = writeln!(
+                    out,
+                    "{} {} {} {} {} {} {} {} {} {}",
+                    p.key(),
+                    id.get(),
+                    p.mode(),
+                    set.num_sems(),
+                    u32::from(p.uid()),
+                    u32::from(p.gid()),
+                    u32::from(p.cuid()),
+                    u32::from(p.cguid()),
+                    set.otime_secs(),
+                    set.ctime_secs()
+                );
+            }
+            out
+        })
+    }
+
     pub(crate) fn sem_info(&self, usage: bool) -> (i32, SemInfo) {
         self.sem_ids.with_objects(|sets| {
             let highest = sets.last_key_value().map_or(0, |(id, _)| id.get() as i32);

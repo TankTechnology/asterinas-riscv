@@ -178,6 +178,14 @@ impl SemaphoreSet {
         self.num_sems
     }
 
+    pub(in crate::ipc) fn otime_secs(&self) -> u64 {
+        self.sem_otime.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(in crate::ipc) fn ctime_secs(&self) -> u64 {
+        self.sem_ctime.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: SavedPid) -> Result<()> {
         if !(0..=SEMVMX).contains(&val) {
             return Err(errno!(ERANGE, "the semaphore value exceeds SEMVMX"));

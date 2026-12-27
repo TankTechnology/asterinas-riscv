@@ -31,6 +31,9 @@ impl SysvipcDirOps {
         ("msg", InodeType::File, |parent| {
             ProcFile::new(MessageFileOps, parent, mkmod!(a+r))
         }),
+        ("sem", InodeType::File, |parent| {
+            ProcFile::new(SemFileOps, parent, mkmod!(a+r))
+        }),
     ];
 }
 
@@ -71,6 +74,17 @@ impl ProcFileOps for MessageFileOps {
         let local = task.as_thread_local().unwrap();
         let queues = local.borrow_ns_proxy().ipc_ns().message_queues().clone();
         read_snapshot(&queues.proc_snapshot()?, offset, writer)
+    }
+}
+
+struct SemFileOps;
+
+impl ProcFileOps for SemFileOps {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let task = ostd::task::Task::current().unwrap();
+        let local = task.as_thread_local().unwrap();
+        let snapshot = local.borrow_ns_proxy().ipc_ns().proc_sem_snapshot();
+        read_snapshot(&snapshot, offset, writer)
     }
 }
 
