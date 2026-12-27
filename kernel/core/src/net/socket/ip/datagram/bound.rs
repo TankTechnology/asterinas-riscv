@@ -75,20 +75,19 @@ impl datagram_common::Bound for BoundDatagram {
         let result = self
             .bound_socket
             .recv(flags.receive_behavior(), |packet, udp_metadata| {
-                let message_len = packet.len();
-                let copied_res = writer
-                    .write(&mut VmReader::from(packet))
-                    .map_err(Into::into);
-                let endpoint = udp_metadata.endpoint;
-                (copied_res, endpoint, message_len)
+                (packet.to_vec(), udp_metadata.endpoint, packet.len())
             });
 
         match result {
-            Ok((Ok(copied_len), endpoint, message_len)) => {
+            Ok((packet_copy, endpoint, message_len)) => {
+                // Write to user memory after releasing the smoltcp socket spinlock
+                // so that destination page faults can be resolved normally.
+                let copied_len = writer
+                    .write(&mut VmReader::from(packet_copy.as_slice()))
+                    .map_err(|(e, _)| e)?;
                 let output = RecvOutput::new_for_packet(flags, copied_len, message_len);
                 Ok((output, endpoint))
             }
-            Ok((Err(e), _, _)) => Err(e),
             Err(RecvError::Exhausted) => Err(errno!(EAGAIN, "the receive buffer is empty")),
             Err(RecvError::Truncated) => {
                 unreachable!("`recv` should never fail with `RecvError::Truncated`")
