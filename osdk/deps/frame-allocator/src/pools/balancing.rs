@@ -2,7 +2,7 @@
 
 //! Controlling the balancing between CPU-local free pools and the global free pool.
 
-use ostd::cpu::num_cpus;
+use ostd::{cpu::num_cpus, mm::PAGE_SIZE};
 
 use super::{BuddyOrder, BuddySet, MAX_LOCAL_BUDDY_ORDER, OnDemandGlobalLock, lesser_order_of};
 use crate::chunk::{size_of_order, split_to_order};
@@ -73,26 +73,35 @@ pub(super) fn balance(
     let local_size = local.total_size();
 
     if local_size >= maximal_local_size {
-        // Move local frames to the global pool.
+        // Move local frames to the global pool, but skip sub-page deltas:
+        // expected sizes are integer-divided byte counts and need not be
+        // page-aligned while local pool sizes are page multiples.
         if local_size == 0 {
             return;
         }
 
-        let expected_removal = local_size - expected_local_size;
-        let lesser_order = lesser_order_of(expected_removal);
-
-        balance_to(local, &mut *global.get(), lesser_order);
+        if let Some(lesser_order) = lesser_page_order(local_size - expected_local_size) {
+            balance_to(local, &mut *global.get(), lesser_order);
+        }
     } else if local_size < minimal_local_size {
         // Move global frames to the local pool.
         if global_size == 0 {
             return;
         }
 
-        let expected_allocation = expected_local_size - local_size;
-        let lesser_order = lesser_order_of(expected_allocation);
-
-        balance_to(&mut *global.get(), local, lesser_order);
+        if let Some(lesser_order) = lesser_page_order(expected_local_size - local_size) {
+            balance_to(&mut *global.get(), local, lesser_order);
+        }
     }
+}
+
+/// Returns the lesser buddy order for a byte size, or `None` if the size cannot
+/// fit a single page chunk.
+fn lesser_page_order(size: usize) -> Option<BuddyOrder> {
+    if size < PAGE_SIZE {
+        return None;
+    }
+    Some(lesser_order_of(size))
 }
 
 /// Balances from `a` to `b`.
@@ -144,6 +153,17 @@ mod test {
 
     use super::*;
     use crate::test::MockMemoryRegion;
+
+    #[ktest]
+    fn lesser_page_order_rejects_sub_page_sizes() {
+        assert_eq!(lesser_page_order(0), None);
+        assert_eq!(lesser_page_order(1), None);
+        assert_eq!(lesser_page_order(PAGE_SIZE - 1), None);
+        assert_eq!(lesser_page_order(PAGE_SIZE), Some(0));
+        assert_eq!(lesser_page_order(PAGE_SIZE + 1), Some(0));
+        assert_eq!(lesser_page_order(2 * PAGE_SIZE), Some(1));
+        assert_eq!(lesser_page_order(8 * 1024 * 1024 + 123), Some(11));
+    }
 
     #[ktest]
     fn cpu_local_cache_target_is_bounded() {
