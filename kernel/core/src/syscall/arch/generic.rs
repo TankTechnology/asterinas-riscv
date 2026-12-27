@@ -122,6 +122,7 @@ macro_rules! import_generic_syscall_entries {
             preadv::{sys_preadv, sys_preadv2, sys_readv},
             prlimit64::{sys_getrlimit, sys_prlimit64, sys_setrlimit},
             process_madvise::{sys_process_madvise, sys_process_mrelease},
+            process_vm::{sys_process_vm_readv, sys_process_vm_writev},
             pselect6::sys_pselect6,
             ptrace::sys_ptrace,
             pwrite64::sys_pwrite64,
@@ -513,6 +514,8 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_OPENAT2 = 437                => sys_openat2(args[..4]);
             SYS_PIDFD_GETFD = 438            => sys_pidfd_getfd(args[..3]);
             SYS_FACCESSAT2 = 439             => sys_faccessat2(args[..4]);
+            SYS_PROCESS_VM_READV = 270       => sys_process_vm_readv(args[..6]);
+            SYS_PROCESS_VM_WRITEV = 271      => sys_process_vm_writev(args[..6]);
             SYS_PROCESS_MADVISE = 440        => sys_process_madvise(args[..5]);
             SYS_EPOLL_PWAIT2 = 441           => sys_epoll_pwait2(args[..6]);
             SYS_MOUNT_SETATTR = 442          => sys_mount_setattr(args[..5]);

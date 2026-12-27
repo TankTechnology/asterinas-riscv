@@ -141,6 +141,7 @@ mod pread64;
 mod preadv;
 mod prlimit64;
 mod process_madvise;
+mod process_vm;
 mod pselect6;
 mod ptrace;
 mod pwrite64;

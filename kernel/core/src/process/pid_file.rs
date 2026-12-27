@@ -1,6 +1,9 @@
+use ostd::mm::VmIo;
+
 // SPDX-License-Identifier: MPL-2.0
 
 use core::fmt::Display;
+
 
 use crate::{
     events::IoEvents,
@@ -8,9 +11,11 @@ use crate::{
         file::{AccessMode, CreationFlags, FileCommon, FileLike, StatusFlags, file_table::FdFlags},
         pseudofs::PidfdFs,
     },
+    util::ioctl::RawIoctl,
     prelude::*,
     process::{
         Process,
+        posix_thread::AsPosixThread,
         signal::{PollHandle, Pollable},
     },
 };
@@ -71,6 +76,33 @@ impl PidFile {
     }
 }
 
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod)]
+struct PidfdInfo {
+    mask: u64,
+    cgroupid: u64,
+    pid: u32,
+    tgid: u32,
+    ppid: u32,
+    ruid: u32,
+    rgid: u32,
+    euid: u32,
+    egid: u32,
+    suid: u32,
+    sgid: u32,
+    fsuid: u32,
+    fsgid: u32,
+    exit_code: i32,
+    coredump_mask: u32,
+    spare1: u32,
+}
+
+const _: () = assert!(size_of::<PidfdInfo>() == 72);
+const PIDFD_GET_INFO: u32 =
+    (3u32 << 30) | ((size_of::<PidfdInfo>() as u32) << 16) | (0xFFu32 << 8) | 11u32;
+const PIDFD_INFO_EXIT: u64 = 1u64 << 3;
+
 impl FileLike for PidFile {
     fn read_at(&self, _offset: usize, _writer: &mut VmWriter) -> Result<usize> {
         Err(errno!(
@@ -88,6 +120,52 @@ impl FileLike for PidFile {
 
     fn common(&self) -> &FileCommon {
         &self.common
+    }
+
+    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        if raw_ioctl.cmd() != PIDFD_GET_INFO {
+            return Err(errno!(ENOTTY, "unknown pidfd ioctl command"));
+        }
+        let arg = raw_ioctl.arg() as Vaddr;
+        if arg == 0 {
+            return Err(errno!(EINVAL, "pidfd_info argument is NULL"));
+        }
+        let task = ostd::task::Task::current().unwrap();
+        let user = crate::context::CurrentUserSpace::new(
+            crate::process::posix_thread::AsThreadLocal::as_thread_local(&task).unwrap(),
+        );
+        let input: PidfdInfo = user.read_val(arg)?;
+        if input.mask & PIDFD_INFO_EXIT != 0 {
+            return Err(errno!(EINVAL, "PIDFD_INFO_EXIT is not supported"));
+        }
+        let Some(process) = self.process.upgrade() else {
+            return Err(errno!(ESRCH, "target process no longer exists"));
+        };
+        let main_thread = process.main_thread();
+        let posix_thread = main_thread
+            .as_posix_thread()
+            .ok_or_else(|| errno!(ESRCH, "target process has no main thread"))?;
+        let creds = posix_thread.credentials();
+        let out = PidfdInfo {
+            mask: 0,
+            cgroupid: 0,
+            pid: process.pid(),
+            tgid: process.pid(),
+            ppid: process.ppid_in(&current!().pid_ns()),
+            ruid: u32::from(creds.ruid()),
+            rgid: u32::from(creds.rgid()),
+            euid: u32::from(creds.euid()),
+            egid: u32::from(creds.egid()),
+            suid: u32::from(creds.suid()),
+            sgid: u32::from(creds.sgid()),
+            fsuid: u32::from(creds.fsuid()),
+            fsgid: u32::from(creds.fsgid()),
+            exit_code: 0,
+            coredump_mask: 0,
+            spare1: 0,
+        };
+        user.write_val(arg, &out)?;
+        Ok(0)
     }
 
     fn dump_proc_fdinfo(self: Arc<Self>, fd_flags: FdFlags) -> Box<dyn Display> {
