@@ -39,7 +39,7 @@ mod stop;
 
 use self::policy::{SchedPolicyKind, SchedPolicyState};
 pub(crate) use self::{
-    policy::{LinuxSchedPolicy, SchedPolicy},
+    policy::{DeadlineParams, LinuxSchedPolicy, SchedPolicy},
     real_time::{RealTimePolicy, RealTimePriority},
 };
 
@@ -250,6 +250,9 @@ impl SchedAttr {
             SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
                 self.nice.store(nice, Ordering::Relaxed);
                 self.fair.update(nice);
+            }
+            SchedPolicy::Deadline(_) => {
+                self.fair.update(self.nice());
             }
             _ => {}
         })

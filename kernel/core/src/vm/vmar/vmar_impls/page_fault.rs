@@ -30,9 +30,12 @@ impl Vmar {
         &self,
         page_fault_info: &PageFaultInfo,
     ) -> Result<bool, PageFaultError> {
-        let inner = self.inner.read();
-
         let address = page_fault_info.address;
+        if self.inner.read().vm_mappings.find_one(&address).is_none() {
+            self.try_grow_stack_down(address);
+        }
+
+        let inner = self.inner.read();
         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {
             debug_assert!(vm_mapping.range().contains(&address));
 
@@ -70,6 +73,54 @@ impl Vmar {
             EACCES,
             "no VM mappings contain the page fault address"
         )))
+    }
+
+    /// Expands a `MAP_GROWSDOWN` anonymous mapping downwards to cover a fault in
+    /// the hole immediately below it, honoring the Linux `stack_guard_gap` of
+    /// 256 pages against both the mapping below and oversized jumps.
+    fn try_grow_stack_down(&self, address: Vaddr) {
+        const STACK_GUARD_GAP: usize = 256 * PAGE_SIZE;
+
+        let new_start = address.align_down(PAGE_SIZE);
+        if new_start < crate::vm::vmar::VMAR_LOWEST_ADDR {
+            return;
+        }
+
+        let mut inner = self.inner.write();
+        if inner.vm_mappings.find_one(&address).is_some() {
+            return;
+        }
+        let Some(candidate) = inner.vm_mappings.find_next(&address) else {
+            return;
+        };
+        if candidate.map_to_addr() <= address || !candidate.can_grow_down() {
+            return;
+        }
+
+        let old_start = candidate.map_to_addr();
+        let Some(growth) = old_start.checked_sub(new_start) else {
+            return;
+        };
+        if growth == 0
+            || growth > STACK_GUARD_GAP
+            || inner.query(&(new_start..old_start)).next().is_some()
+        {
+            return;
+        }
+        if let Some(prev) = inner.vm_mappings.find_prev(&new_start)
+            && (prev.map_end() > new_start || new_start - prev.map_end() < STACK_GUARD_GAP)
+        {
+            return;
+        }
+        if inner.check_extra_size_fits_rlimit(growth).is_err() {
+            return;
+        }
+
+        let Some((mapping, _)) = inner.remove(&old_start) else {
+            return;
+        };
+        let mapping = mapping.expand_downwards(new_start);
+        inner.insert_without_try_merge(self, mapping, None);
     }
 }
 

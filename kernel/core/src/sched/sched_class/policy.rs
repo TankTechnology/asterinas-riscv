@@ -22,7 +22,19 @@ pub(crate) enum SchedPolicy {
     },
     Fair(Nice),
     Batch(Nice),
+    Deadline(DeadlineParams),
     Idle,
+}
+
+/// User-specified parameters for `SCHED_DEADLINE`.
+///
+/// Parameter validation and get/set round-trips are supported at the UAPI
+/// boundary; dispatch currently runs on the fair scheduling class (`kind`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DeadlineParams {
+    pub(crate) runtime: u64,
+    pub(crate) period: u64,
+    pub(crate) deadline: u64,
 }
 
 impl Default for SchedPolicy {
@@ -64,6 +76,7 @@ impl From<SchedPolicy> for LinuxSchedPolicy {
                 ..
             } => LinuxSchedPolicy::RoundRobin,
             SchedPolicy::Batch(_) => LinuxSchedPolicy::Batch,
+            SchedPolicy::Deadline(_) => LinuxSchedPolicy::Deadline,
             SchedPolicy::Fair(_) | SchedPolicy::Idle => LinuxSchedPolicy::Normal,
         }
     }
@@ -83,7 +96,9 @@ impl SchedPolicy {
         match self {
             SchedPolicy::Stop => SchedPolicyKind::Stop,
             SchedPolicy::RealTime { .. } => SchedPolicyKind::RealTime,
-            SchedPolicy::Fair(_) | SchedPolicy::Batch(_) => SchedPolicyKind::Fair,
+            SchedPolicy::Fair(_) | SchedPolicy::Batch(_) | SchedPolicy::Deadline(_) => {
+                SchedPolicyKind::Fair
+            }
             SchedPolicy::Idle => SchedPolicyKind::Idle,
         }
     }

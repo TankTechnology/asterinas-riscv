@@ -86,6 +86,9 @@ fn do_sys_mmap(
 
     let (map_addr, eager) = {
         let mut options = vmar.new_map(len, vm_perms);
+        if option.flags().contains(MMapFlags::MAP_GROWSDOWN) {
+            options = options.grow_down();
+        }
         if option.flags().contains(MMapFlags::MAP_LOCKED) {
             options = options.lock(super::mlock::locked_memory_limit(ctx)?);
         }

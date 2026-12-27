@@ -91,6 +91,8 @@ pub(crate) struct VmMapping {
     ///
     /// All pages within the same `VmMapping` have the same permissions.
     perms: VmPerms,
+    /// Whether this mapping can expand downwards on stack page faults (`MAP_GROWSDOWN`).
+    grow_down: bool,
 }
 
 impl Debug for VmMapping {
@@ -169,6 +171,24 @@ impl VmMapping {
             wipe_on_fork: false,
             shm_attachment: None,
             perms,
+            grow_down: false,
+        }
+    }
+
+    pub(super) fn set_grow_down(self, grow_down: bool) -> Self {
+        Self { grow_down, ..self }
+    }
+
+    pub(super) fn can_grow_down(&self) -> bool {
+        self.grow_down && matches!(self.mapped_mem, MappedMemory::Anonymous)
+    }
+
+    pub(super) fn expand_downwards(self, new_start: Vaddr) -> Self {
+        debug_assert!(new_start < self.map_to_addr && new_start.is_multiple_of(PAGE_SIZE));
+        Self {
+            map_size: NonZeroUsize::new(self.map_end() - new_start).unwrap(),
+            map_to_addr: new_start,
+            ..self
         }
     }
 
@@ -1466,6 +1486,7 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
         && left.memory_lock == right.memory_lock
         && left.wipe_on_fork == right.wipe_on_fork
         && left.perms == right.perms
+        && left.grow_down == right.grow_down
         && match (&left.file, &right.file) {
             (Some(left_file), Some(right_file)) => Arc::ptr_eq(left_file, right_file),
             (None, None) => true,

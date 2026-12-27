@@ -372,6 +372,7 @@ fn sched_values(thread: &Thread) -> (i32, u8, i32) {
         SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
             (NICE_TO_PRIORITY_OFFSET + nice.value().get() as i32, 0)
         }
+        SchedPolicy::Deadline(_) => (NICE_TO_PRIORITY_OFFSET, 0),
         SchedPolicy::Idle => (NICE_TO_PRIORITY_OFFSET, 0),
     };
     let linux_policy = LinuxSchedPolicy::from(policy);

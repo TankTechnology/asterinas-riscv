@@ -303,6 +303,7 @@ impl WaitList {
             SchedPolicy::Fair(nice) | SchedPolicy::Batch(nice) => {
                 i32::from(nice.value().get()) + 20
             }
+            SchedPolicy::Deadline(_) => 40,
             SchedPolicy::Idle => 40,
         };
         let pending = Arc::new(Pending {

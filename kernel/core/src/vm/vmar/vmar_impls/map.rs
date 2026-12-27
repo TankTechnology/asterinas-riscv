@@ -75,6 +75,7 @@ pub(crate) struct VmarMapOptions<'a, 'b> {
     handle_page_faults_around: bool,
     // Outer None means no MAP_LOCKED request. Inner None bypasses RLIMIT_MEMLOCK.
     explicit_lock_limit: Option<Option<usize>>,
+    grow_down: bool,
 }
 
 /// An offset within a VMAR where a new mapping will reside.
@@ -126,7 +127,13 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             map_mode: MmapMode::Private,
             handle_page_faults_around: false,
             explicit_lock_limit: None,
+            grow_down: false,
         }
+    }
+
+    pub(crate) fn grow_down(mut self) -> Self {
+        self.grow_down = true;
+        self
     }
     pub(crate) fn shm_attachment(
         mut self,
@@ -302,6 +309,7 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             map_mode,
             handle_page_faults_around,
             explicit_lock_limit,
+            grow_down,
         } = self;
 
         // Each shared /dev/zero mmap has a distinct object inherited by fork.
@@ -448,6 +456,9 @@ impl<'a, 'b> VmarMapOptions<'a, 'b> {
             perms | may_perms,
         );
 
+        if grow_down {
+            vm_mapping = vm_mapping.set_grow_down(true);
+        }
         vm_mapping.set_shm_attachment(shm_attachment);
         let vmo_for_rmap = vm_mapping.vmo_for_rmap().cloned();
         let mut rmap = vmo_for_rmap.as_ref().map(|vmo| vmo.rmap().lock());

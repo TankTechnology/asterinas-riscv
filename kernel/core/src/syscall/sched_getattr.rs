@@ -83,6 +83,14 @@ impl TryFrom<SchedPolicy> for LinuxSchedAttr {
                 sched_nice: nice.value().get().into(),
                 ..Default::default()
             },
+
+            SchedPolicy::Deadline(params) => LinuxSchedAttr {
+                sched_policy: LinuxSchedPolicy::Deadline as u32,
+                sched_runtime: params.runtime,
+                sched_deadline: params.deadline,
+                sched_period: params.period,
+                ..Default::default()
+            },
             SchedPolicy::Fair(nice) => LinuxSchedAttr {
                 sched_policy: LinuxSchedPolicy::Normal as u32,
                 sched_nice: nice.value().get().into(),
@@ -140,7 +148,28 @@ impl TryFrom<LinuxSchedAttr> for SchedPolicy {
             // latter policy are invisible to the user API.
             LinuxSchedPolicy::Idle => SchedPolicy::Fair(Nice::MAX),
 
-            LinuxSchedPolicy::Iso | LinuxSchedPolicy::Deadline | LinuxSchedPolicy::Ext => {
+            LinuxSchedPolicy::Deadline => {
+                let deadline = value.sched_deadline;
+                let period = if value.sched_period == 0 {
+                    deadline
+                } else {
+                    value.sched_period
+                };
+                if deadline == 0
+                    || value.sched_runtime == 0
+                    || value.sched_runtime > deadline
+                    || deadline > period
+                {
+                    return Err(errno!(EINVAL, "invalid deadline scheduling parameters"));
+                }
+                SchedPolicy::Deadline(crate::sched::DeadlineParams {
+                    runtime: value.sched_runtime,
+                    period,
+                    deadline,
+                })
+            }
+
+            LinuxSchedPolicy::Iso | LinuxSchedPolicy::Ext => {
                 return Err(errno!(EINVAL, "invalid scheduling policy"));
             }
         })
