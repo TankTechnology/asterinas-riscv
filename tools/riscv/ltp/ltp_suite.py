@@ -34,6 +34,12 @@ _SUITE_SPECS = (
         158,
         0,
     ),
+    (
+        "syscalls1024",
+        Path("tools/riscv/ltp/manifests/syscalls1024-t1a.txt"),
+        1024,
+        0,
+    ),
 )
 
 
