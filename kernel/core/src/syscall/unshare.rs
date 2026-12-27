@@ -20,6 +20,17 @@ pub(super) fn sys_unshare(unshare_flags: u32, ctx: &Context) -> Result<SyscallRe
     }
 
     if flags.contains(CloneFlags::CLONE_FILES) {
+        let nr_open = crate::process::rlimit::SYSCTL_NR_OPEN
+            .load(core::sync::atomic::Ordering::Relaxed) as usize;
+        let mut table = ctx.thread_local.borrow_file_table_mut();
+        let has_excess =
+            crate::fs::file::file_table::WithFileTable::read_with(&mut table, |t| {
+                t.has_fd_at_or_above(nr_open)
+            });
+        drop(table);
+        if has_excess {
+            return Err(errno!(EMFILE, "open file descriptors exceed nr_open limit"));
+        }
         ctx.unshare_files();
     }
 

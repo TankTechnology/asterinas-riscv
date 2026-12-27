@@ -237,8 +237,15 @@ for applet in sh cat true echo test cp; do
 done
 echo "busybox applets: $(ls "${ROOTFS}/bin")"
 
-# Copy LTP resource files (helper binaries) that the Makefile install
-# target doesn't include but tests need at runtime.
+# Copy LTP resource files (helper binaries) that tests need at runtime.
+for helper in \
+    creat07_child getrusage03_child pipe2_02_child setpgid03_child \
+    execl01_child execv01_child execve01_child execve06_child; do
+    src="${STAGE}/opt/ltp/testcases/bin/${helper}"
+    if [ -f "${src}" ]; then
+        cp -f "${src}" "${ROOTFS}/opt/ltp/testcases/bin/${helper}"
+    fi
+done
 for pair in \
     "execve/execve_child" \
     "execveat/execveat_child" \

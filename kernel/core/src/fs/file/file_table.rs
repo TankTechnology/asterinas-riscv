@@ -260,6 +260,10 @@ impl FileTable {
         ))
     }
 
+    pub(crate) fn has_fd_at_or_above(&self, limit: usize) -> bool {
+        self.table.idxes_and_items().any(|(idx, _)| idx >= limit)
+    }
+
     pub(crate) fn close_files_on_exec(&mut self) -> Vec<ClosedFile> {
         self.close_files(|entry| entry.flags().contains(FdFlags::CLOEXEC))
     }

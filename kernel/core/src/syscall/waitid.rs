@@ -11,7 +11,8 @@ use crate::{
         signal::{
             c_types::siginfo_t,
             constants::{
-                CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, SIGCHLD, SIGCONT,
+                CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, SIGCHLD,
+                SIGCONT,
             },
         },
     },
@@ -77,19 +78,21 @@ pub(super) fn sys_waitid(
 
 fn calculate_si_code_and_si_status(wait_status: &WaitStatus) -> (i32, i32) {
     let parse_exit_code = |exit_code: u32| {
-        const NORMAL_EXIT_MASK: u32 = 0xff;
-
-        // If the process exits normally, the lowest 8 bits of `status_code`
-        // will be zero. In this case, we return the actual exit code by
-        // shifting the `status_code` right by 8 bits.
-        if (exit_code & NORMAL_EXIT_MASK) == 0 {
-            (CLD_EXITED, (exit_code >> 8) as i32)
+        // Linux wait status stores the terminating signal in bits 0..=6 and
+        // the core-dump flag in bit 7 (0x80); normal exit codes sit in bits
+        // 8..=15. `siginfo.si_status` is the signal number for signal deaths.
+        let signum = exit_code & 0x7f;
+        if signum != 0 {
+            let code = if exit_code & 0x80 != 0 {
+                CLD_DUMPED
+            } else {
+                CLD_KILLED
+            };
+            (code, signum as i32)
         } else {
-            (CLD_KILLED, exit_code as i32)
+            (CLD_EXITED, (exit_code >> 8) as i32)
         }
     };
-
-    // TODO: Add supports for `CLD_DUMPED`.
     match wait_status {
         WaitStatus::Zombie(process) => {
             let exit_code = process.status().exit_code();

@@ -79,18 +79,23 @@ pub(super) fn sys_name_to_handle_at(
     };
 
     let ino = path.inode().ino();
-    path.inode().fs().directory_by_id(ino)?;
     let handle = ino.to_le_bytes();
 
-    // `struct file_handle` starts with `handle_bytes`, then `handle_type`, then
-    // the `f_handle` payload. If the user buffer is too small, report the
-    // required size via `EOVERFLOW` and update `handle_bytes` so the caller can
-    // retry with a larger buffer.
+    // Validate user buffers and handle_bytes bounds before filesystem handle
+    // encoding (matching Linux's do_name_to_handle ordering): handle pointer
+    // read access, mount_id write access, MAX_HANDLE_SZ upper bound, and finally
+    // EOVERFLOW for an undersized buffer.
+    const MAX_HANDLE_SZ: u32 = 128;
     let handle_bytes: u32 = user_space.read_val(handle_ptr)?;
+    user_space.write_val(mount_id_ptr, &0i32)?;
+    if handle_bytes > MAX_HANDLE_SZ {
+        return Err(errno!(EINVAL, "file handle bytes exceeds MAX_HANDLE_SZ"));
+    }
     if handle_bytes < FILE_HANDLE_SIZE {
         user_space.write_val(handle_ptr, &FILE_HANDLE_SIZE)?;
         return Err(errno!(EOVERFLOW, "file handle buffer too small"));
     }
+    path.inode().fs().directory_by_id(ino)?;
     user_space.write_val(handle_ptr, &FILE_HANDLE_SIZE)?;
     user_space.write_val(handle_ptr + 4, &FILE_HANDLE_TYPE_INO64)?;
     user_space.write_bytes(handle_ptr + 8, handle.as_slice())?;
