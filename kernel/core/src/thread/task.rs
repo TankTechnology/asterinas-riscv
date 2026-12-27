@@ -32,7 +32,7 @@ pub(crate) fn create_new_user_task(
     user_ctx: Box<UserContext>,
     thread_ref: Arc<Thread>,
     thread_local: ThreadLocal,
-) -> Task {
+) -> Result<Task> {
     let user_task_entry = move |user_ctx: UserContext| {
         let current_task = Task::current().unwrap();
         let current_thread = current_task.as_thread().unwrap();
@@ -180,7 +180,7 @@ pub(crate) fn create_new_user_task(
     .data(thread_ref)
     .local_data(thread_local)
     .build()
-    .expect("spawn task failed")
+    .map_err(Error::from)
 }
 
 impl UserModeHooks for Context<'_> {

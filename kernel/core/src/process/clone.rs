@@ -560,7 +560,7 @@ fn clone_child_task(
         thread_builder = clone_child_cleartid(thread_builder, clone_args.child_tid, clone_flags);
         thread_builder = clone_child_settid(thread_builder, clone_args.child_tid, clone_flags);
 
-        thread_builder.build()
+        thread_builder.build()?
     };
 
     // Serialize the snapshot and publication with filter synchronization.
@@ -755,7 +755,9 @@ fn clone_child_process(
             &reservation,
         );
         child.set_dumpable(ctx.process.dumpable());
-        let child_task = child_thread_builder.process(Arc::downgrade(&child)).build();
+        let child_task = child_thread_builder
+            .process(Arc::downgrade(&child))
+            .build()?;
         {
             let _parent_tasks = ctx.process.tasks().lock();
             child_task

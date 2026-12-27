@@ -110,7 +110,7 @@ impl ThreadOptions {
                 let cpu_affinity = self.cpu_affinity;
                 let sched_policy = self.sched_policy;
                 Arc::new(Thread::new(
-                    weak_task.clone(),
+                    Some(weak_task.clone()),
                     kernel_thread,
                     cpu_affinity,
                     SchedAttr::new(sched_policy, Nice::default()),

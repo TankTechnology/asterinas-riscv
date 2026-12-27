@@ -10,6 +10,7 @@ use ostd::{
     irq::DisabledLocalIrqGuard,
     task::Task,
 };
+use spin::Once;
 
 use self::{kernel_thread::AsKernelThread, stats::CONTEXT_SWITCH_COUNTER};
 use crate::{prelude::*, process::posix_thread::AsPosixThread, sched::SchedAttr};
@@ -83,7 +84,7 @@ pub(crate) struct Thread {
     // Immutable part:
     //
     /// Low-level task.
-    task: Weak<Task>,
+    task: Once<Weak<Task>>,
     /// POSIX thread information or kernel thread information.
     data: Box<dyn Send + Sync + Any>,
 
@@ -100,13 +101,19 @@ pub(crate) struct Thread {
 impl Thread {
     /// Never call these function directly
     pub(crate) fn new(
-        task: Weak<Task>,
+        task: Option<Weak<Task>>,
         data: impl Send + Sync + Any,
         cpu_affinity: CpuSet,
         sched_attr: SchedAttr,
     ) -> Self {
         Thread {
-            task,
+            task: {
+                let cell = Once::new();
+                if let Some(weak) = task {
+                    cell.call_once(|| weak);
+                }
+                cell
+            },
             data: Box::new(data),
             is_exited: AtomicBool::new(false),
             cpu_affinity: AtomicCpuSet::new(cpu_affinity),
@@ -123,15 +130,26 @@ impl Thread {
     }
 
     /// Returns the task associated with this thread.
-    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(crate) fn task(&self) -> Arc<Task> {
-        self.task.upgrade().unwrap()
+        self.task
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .expect("thread task must be bound before use")
     }
 
     /// Runs this thread at once.
     #[track_caller]
     pub(crate) fn run(&self) {
-        self.task.upgrade().unwrap().start();
+        self.task().start();
+    }
+
+    pub(crate) fn bind_weak_task(&self, task: &Arc<Task>) {
+        let weak = Arc::downgrade(task);
+        let posix_weak = weak.clone();
+        self.task.call_once(|| weak);
+        if let Some(posix_thread) = self.as_posix_thread() {
+            posix_thread.bind_weak_task(posix_weak);
+        }
     }
 
     /// Returns whether the thread is exited.

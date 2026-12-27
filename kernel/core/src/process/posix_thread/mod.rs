@@ -142,7 +142,7 @@ impl Drop for SeccompFilter {
 pub struct PosixThread {
     // Immutable part
     process: Weak<Process>,
-    task: Weak<Task>,
+    task: Once<Weak<Task>>,
 
     // Mutable part
     tid: AtomicU32,
@@ -215,6 +215,10 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    pub(crate) fn bind_weak_task(&self, task: Weak<Task>) {
+        self.task.call_once(|| task);
+    }
+
     pub(crate) fn syscall_diagnostics(&self) -> &crate::syscall::diagnostics::ThreadDiagnostics {
         &self.syscall_diagnostics
     }
@@ -476,7 +480,11 @@ impl PosixThread {
         // does not fully resolve it and has some drawbacks. For more details, see
         // <https://github.com/asterinas/asterinas/pull/2491#issuecomment-3527958970>.
         let signalled_waker = self.signalled_waker.lock();
-        let task = self.task.upgrade().unwrap();
+        let task = self
+            .task
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .expect("posix thread task must be bound before use");
         match (
             signalled_waker.as_ref(),
             task.schedule_info().cpu.get().is_none(),

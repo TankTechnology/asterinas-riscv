@@ -184,7 +184,7 @@ impl PosixThreadBuilder {
         self
     }
 
-    pub(crate) fn build(self) -> Arc<Task> {
+    pub(crate) fn build(self) -> Result<Arc<Task>> {
         let Self {
             tid,
             local_tids,
@@ -218,73 +218,74 @@ impl PosixThreadBuilder {
         let fs = fs
             .unwrap_or_else(|| Arc::new(ThreadFsInfo::new(ns_proxy.mnt_ns().new_path_resolver())));
 
-        Arc::new_cyclic(|weak_task| {
-            let posix_thread = {
-                let prof_clock = ProfClock::new();
-                let virtual_timer_manager = TimerManager::new(prof_clock.user_clock().clone());
-                let prof_timer_manager = TimerManager::new(prof_clock.clone());
+        let posix_thread = {
+            let prof_clock = ProfClock::new();
+            let virtual_timer_manager = TimerManager::new(prof_clock.user_clock().clone());
+            let prof_timer_manager = TimerManager::new(prof_clock.clone());
 
-                PosixThread {
-                    process,
-                    task: weak_task.clone(),
-                    tid: AtomicU32::new(tid),
-                    local_tids,
-                    name: Mutex::new(thread_name),
-                    credentials,
-                    seccomp_filter: Mutex::new(None),
-                    memory_throttle_pending: AtomicBool::new(false),
-                    seccomp_mode: AtomicU32::new(0),
-                    fs: RwMutex::new(Some(fs.clone())),
-                    file_table: Mutex::new(Some(file_table.clone_ro())),
-                    sig_mask,
-                    sig_queues,
-                    selected_stop: Mutex::new(Default::default()),
-                    group_stop_participant: Mutex::new(Default::default()),
-                    signalled_waker: SpinLock::new(None),
-                    cpu_time: Default::default(),
-                    prof_clock,
-                    usage: Default::default(),
-                    perf_counters: crate::perf::TaskCounters::new(),
-                    virtual_timer_manager,
-                    prof_timer_manager,
-                    robust_list_head: AtomicUsize::new(0),
-                    syscall_diagnostics: Default::default(),
-                    blocked_stack: STACK_CAPTURE
-                        .get()
-                        .is_some_and(|value| value == "1")
-                        .then(|| Box::new(SpinLock::new([0; 16]))),
-                    io_context,
-                    sem_undo,
-                    ns_proxy: Mutex::new(Some(ns_proxy.clone())),
-                    timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
-                    default_timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
-                    tracee_status: Once::new(),
-                    tracees: Once::new(),
-                    exit_code: AtomicU32::new(0),
-                    personality: AtomicU32::new(personality),
-                }
-            };
+            PosixThread {
+                process,
+                task: Once::new(),
+                tid: AtomicU32::new(tid),
+                local_tids,
+                name: Mutex::new(thread_name),
+                credentials,
+                seccomp_filter: Mutex::new(None),
+                memory_throttle_pending: AtomicBool::new(false),
+                seccomp_mode: AtomicU32::new(0),
+                fs: RwMutex::new(Some(fs.clone())),
+                file_table: Mutex::new(Some(file_table.clone_ro())),
+                sig_mask,
+                sig_queues,
+                selected_stop: Mutex::new(Default::default()),
+                group_stop_participant: Mutex::new(Default::default()),
+                signalled_waker: SpinLock::new(None),
+                cpu_time: Default::default(),
+                prof_clock,
+                usage: Default::default(),
+                perf_counters: crate::perf::TaskCounters::new(),
+                virtual_timer_manager,
+                prof_timer_manager,
+                robust_list_head: AtomicUsize::new(0),
+                syscall_diagnostics: Default::default(),
+                blocked_stack: STACK_CAPTURE
+                    .get()
+                    .is_some_and(|value| value == "1")
+                    .then(|| Box::new(SpinLock::new([0; 16]))),
+                io_context,
+                sem_undo,
+                ns_proxy: Mutex::new(Some(ns_proxy.clone())),
+                timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
+                default_timer_slack_ns: AtomicU64::new(default_timer_slack_ns),
+                tracee_status: Once::new(),
+                tracees: Once::new(),
+                exit_code: AtomicU32::new(0),
+                personality: AtomicU32::new(personality),
+            }
+        };
 
-            let cpu_affinity = CpuSet::new_full();
-            let thread = Arc::new(Thread::new(
-                weak_task.clone(),
-                posix_thread,
-                cpu_affinity,
-                SchedAttr::new(policy, nice),
-            ));
+        let cpu_affinity = CpuSet::new_full();
+        let thread = Arc::new(Thread::new(
+            None,
+            posix_thread,
+            cpu_affinity,
+            SchedAttr::new(policy, nice),
+        ));
 
-            let thread_local = ThreadLocal::new(
-                set_child_tid,
-                clear_child_tid,
-                vmar,
-                file_table,
-                fs,
-                supp_user_context,
-                user_ns,
-                ns_proxy,
-            );
+        let thread_local = ThreadLocal::new(
+            set_child_tid,
+            clear_child_tid,
+            vmar,
+            file_table,
+            fs,
+            supp_user_context,
+            user_ns,
+            ns_proxy,
+        );
 
-            task::create_new_user_task(user_ctx, thread, thread_local)
-        })
+        let task = task::create_new_user_task(user_ctx, thread.clone(), thread_local)?;
+        let task_arc = Arc::new(task);
+        thread.bind_weak_task(&task_arc);
+        Ok(task_arc)
     }
 }
