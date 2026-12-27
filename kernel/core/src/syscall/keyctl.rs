@@ -68,14 +68,25 @@ pub(super) fn sys_request_key(
 
 pub(super) fn sys_keyctl(
     option: i32,
-    _arg2: u64,
+    arg2: u64,
     _arg3: u64,
     _arg4: u64,
     _arg5: u64,
-    _ctx: &Context,
+    ctx: &Context,
 ) -> Result<SyscallReturn> {
     match option {
-        KEYCTL_GET_KEYRING_ID | KEYCTL_JOIN_SESSION_KEYRING => {
+        KEYCTL_GET_KEYRING_ID => Ok(SyscallReturn::Return(session_keyring_serial() as isize)),
+        KEYCTL_JOIN_SESSION_KEYRING => {
+            // Linux CVE-2016-9604: keyrings with names starting with '.' are
+            // reserved and cannot be joined as session keyrings.
+            if arg2 != 0 {
+                let name = ctx
+                    .user_space()
+                    .read_cstring(arg2 as Vaddr, MAX_FILENAME_LEN)?;
+                if name.as_bytes().first() == Some(&b'.') {
+                    return Err(errno!(EPERM, "session keyring name is reserved"));
+                }
+            }
             Ok(SyscallReturn::Return(session_keyring_serial() as isize))
         }
         KEYCTL_REVOKE
