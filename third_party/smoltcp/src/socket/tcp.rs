@@ -267,6 +267,7 @@ enum Timer {
 
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
+const TIME_WAIT_BUFFER_CAPACITY: usize = 4096;
 
 impl Timer {
     fn new() -> Timer {
@@ -1505,6 +1506,28 @@ impl<'a> Socket<'a> {
     }
 
     pub fn process<P: crate::storage::SliceLike<Item = u8>>(
+        &mut self,
+        cx: &mut Context,
+        ip_repr: &IpRepr,
+        repr: &TcpRepr,
+        repr_payload: P,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        let reply = self.process_inner(cx, ip_repr, repr, repr_payload);
+        if self.state == State::TimeWait
+            && self.rx_buffer.capacity() > TIME_WAIT_BUFFER_CAPACITY
+        {
+            // TIME-WAIT sockets only reply with pure ACKs and never deliver
+            // more data to userspace. Release the large stream buffers after
+            // the segment's TX/RX bookkeeping is complete, keeping the receive
+            // window edge and ACK number unchanged.
+            self.remote_seq_no += self.rx_buffer.len();
+            self.rx_buffer = SocketBuffer::new(alloc::vec![0u8; TIME_WAIT_BUFFER_CAPACITY]);
+            self.tx_buffer = SocketBuffer::new(alloc::vec![0u8; TIME_WAIT_BUFFER_CAPACITY]);
+        }
+        reply
+    }
+
+    fn process_inner<P: crate::storage::SliceLike<Item = u8>>(
         &mut self,
         cx: &mut Context,
         ip_repr: &IpRepr,
