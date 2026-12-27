@@ -51,6 +51,9 @@ pub(crate) fn init() {
     // Inject the scheduler into the ostd for actual scheduling work.
     inject_scheduler(scheduler);
 
+    // Start large-slot heap reclamation only after the scheduler is injected.
+    ostd::mm::heap::start_large_slot_reclaim_worker();
+
     // Set the scheduler into the system for statistics.
     // We set this after injecting the scheduler into ostd,
     // so that the loadavg statistics are updated after the scheduler is used.

@@ -2,8 +2,12 @@
 
 //! Heap slots for allocations.
 
-use alloc::{collections::btree_map::BTreeMap, vec::Vec};
-use core::{alloc::AllocError, ptr::NonNull};
+use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
+use core::{
+    alloc::AllocError,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     cpu::{AtomicCpuSet, CpuSet},
@@ -15,7 +19,7 @@ use crate::{
         paddr_to_vaddr,
         tlb::{TlbFlushOp, TlbFlusher},
     },
-    sync::{LocalIrqDisabled, SpinLock},
+    sync::{LocalIrqDisabled, SpinLock, Waker},
     task::disable_preempt,
 };
 
@@ -26,14 +30,23 @@ const LARGE_SLOT_CACHE_MAX_SLOTS_PER_SIZE: usize = 8;
 /// The maximum number of distinct slot sizes tracked by the cache.
 const LARGE_SLOT_CACHE_MAX_BUCKETS: usize = 256;
 
+struct RetiredKvaNode {
+    kva: Option<KVirtArea>,
+    next: Option<Box<RetiredKvaNode>>,
+}
+
 /// Caches freed `KVirtArea` large slots with their page mappings intact.
 ///
 /// Keeping mappings unchanged on cache hits means every CPU's TLB entries for
 /// those addresses remain valid without cross-CPU TLB shootdowns or IRQ-enable
-/// assumptions on the hot path.
+/// assumptions on the hot path. Slots that are not cached are handed to a kernel
+/// worker thread for unmapping instead of dropping `KVirtArea` (and its `RcuDrop`
+/// callbacks) inline inside the global heap allocator.
 struct LargeSlotCache {
     buckets: BTreeMap<usize, Vec<KVirtArea>>,
     cached_pages: usize,
+    retired_head: Option<Box<RetiredKvaNode>>,
+    worker_waker: Option<Arc<Waker>>,
 }
 
 impl LargeSlotCache {
@@ -41,12 +54,57 @@ impl LargeSlotCache {
         Self {
             buckets: BTreeMap::new(),
             cached_pages: 0,
+            retired_head: None,
+            worker_waker: None,
         }
     }
 }
 
 static LARGE_SLOT_CACHE: SpinLock<LargeSlotCache, LocalIrqDisabled> =
     SpinLock::new(LargeSlotCache::new());
+static LARGE_SLOT_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn start_large_slot_reclaim_worker() {
+    if LARGE_SLOT_WORKER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if crate::task::TaskOptions::new(large_slot_reclaim_worker)
+        .data(())
+        .spawn()
+        .is_err()
+    {
+        LARGE_SLOT_WORKER_STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn large_slot_reclaim_worker() {
+    let (waiter, waker) = crate::sync::Waiter::new_pair();
+    {
+        let mut cache = LARGE_SLOT_CACHE.lock();
+        cache.worker_waker = Some(waker);
+    }
+
+    loop {
+        let node = {
+            let mut cache = LARGE_SLOT_CACHE.lock();
+            match cache.retired_head.take() {
+                Some(mut head) => {
+                    cache.retired_head = head.next.take();
+                    Some(head)
+                }
+                None => None,
+            }
+        };
+        match node {
+            // Unmap and release the `KVirtArea` outside all allocator/RCU locks.
+            Some(node) => drop(node),
+            None => waiter.wait(),
+        }
+    }
+}
 
 /// A slot that will become or has been turned from a heap allocation.
 ///
@@ -134,24 +192,12 @@ impl HeapSlot {
         }
 
         if crate::arch::irq::is_local_enabled() {
-            match Self::alloc_large_mapped(size, nframes) {
-                Ok(slot) => Ok(slot),
-                Err(_) => {
-                    Self::drain_large_slot_cache();
-                    Self::alloc_large_mapped(size, nframes)
-                }
-            }
+            Self::alloc_large_mapped(size, nframes)
         } else {
             // A fresh `KVirtArea` mapping needs a synchronous cross-CPU TLB flush
             // before its address is published, which cannot wait with IRQs off.
             // In that context use a contiguous linear-mapping segment instead.
-            match Self::alloc_large_contig(size, nframes) {
-                Ok(slot) => Ok(slot),
-                Err(_) => {
-                    Self::drain_large_slot_cache();
-                    Self::alloc_large_contig(size, nframes)
-                }
-            }
+            Self::alloc_large_contig(size, nframes)
         }
     }
 
@@ -209,19 +255,6 @@ impl HeapSlot {
         })
     }
 
-    fn drain_large_slot_cache() {
-        let drained: Vec<KVirtArea> = {
-            let mut cache = LARGE_SLOT_CACHE.lock();
-            cache.cached_pages = 0;
-            let mut all = Vec::new();
-            for (_, list) in core::mem::take(&mut cache.buckets).into_iter() {
-                all.extend(list);
-            }
-            all
-        };
-        drop(drained);
-    }
-
     /// Deallocates a large slot.
     ///
     /// # Panics
@@ -242,7 +275,15 @@ impl HeapSlot {
         if VMALLOC_VADDR_RANGE.contains(&vaddr) {
             // SAFETY: The range came from `alloc_large_mapped` via `from_mapped_kva`,
             // which forgot the `KVirtArea` and kept every page mapped.
-            let mut kva = Some(unsafe { KVirtArea::from_raw_mapped_range(vaddr..vaddr + size) });
+            let kva = unsafe { KVirtArea::from_raw_mapped_range(vaddr..vaddr + size) };
+            // Allocate the list node before taking the cache lock, and never
+            // drop `KVirtArea` or register RCU callbacks inside the lock or inside
+            // the caller's context (which may already hold the RCU monitor lock).
+            let mut node_box = Some(Box::new(RetiredKvaNode {
+                kva: Some(kva),
+                next: None,
+            }));
+            let mut waker_to_wake = None;
             {
                 let mut cache = LARGE_SLOT_CACHE.lock();
                 let nframes = size / PAGE_SIZE;
@@ -252,14 +293,21 @@ impl HeapSlot {
                 {
                     let list = cache.buckets.entry(size).or_default();
                     if list.len() < LARGE_SLOT_CACHE_MAX_SLOTS_PER_SIZE {
-                        list.push(kva.take().unwrap());
+                        list.push(node_box.as_mut().unwrap().kva.take().unwrap());
                         cache.cached_pages += nframes;
                     }
                 }
+                if node_box.as_ref().unwrap().kva.is_some() {
+                    let mut node = node_box.take().unwrap();
+                    node.next = cache.retired_head.take();
+                    cache.retired_head = Some(node);
+                    waker_to_wake = cache.worker_waker.clone();
+                }
             }
-            // Dropped outside the cache lock so page-table unmapping and frame
-            // release can acquire their own locks safely.
-            drop(kva);
+            drop(node_box);
+            if let Some(w) = waker_to_wake {
+                w.wake_up();
+            }
             return;
         }
 

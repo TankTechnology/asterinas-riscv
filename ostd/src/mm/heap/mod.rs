@@ -19,6 +19,13 @@ pub use self::{
     slot_list::SlabSlotList,
 };
 
+/// Starts the background worker that unmaps uncached virtual large slots.
+///
+/// Must be called after a task scheduler has been injected into OSTD.
+pub fn start_large_slot_reclaim_worker() {
+    slot::start_large_slot_reclaim_worker();
+}
+
 /// The trait for the global heap allocator.
 ///
 /// By providing the slab ([`Slab`]) and heap slot ([`HeapSlot`])
