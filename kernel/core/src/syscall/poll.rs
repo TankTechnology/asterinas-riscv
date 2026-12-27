@@ -225,6 +225,15 @@ enum PollerResult {
 impl PollFiles<'_> {
     /// Registers the files with a poller, or exits early if some events are detected.
     fn register_poller(&self, timeout: Option<&Duration>) -> PollerResult {
+        // Fast path: check readiness without allocating a Poller or registering observers.
+        let num_ready = self.count_events();
+        if num_ready > 0 {
+            return PollerResult::FoundEvents(num_ready);
+        }
+        if timeout.is_some_and(|duration| duration.is_zero()) {
+            return PollerResult::FoundEvents(0);
+        }
+
         let mut poller = Poller::new_monotonic(timeout);
 
         for (index, poll_fd) in self.poll_fds.iter().enumerate() {

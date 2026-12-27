@@ -264,7 +264,7 @@ impl EpollFile {
 
             // Add the entry back to the ready list, if necessary.
             if is_still_ready {
-                self.ready.push(entry.observer());
+                self.ready.requeue(&entry);
             }
         }
     }

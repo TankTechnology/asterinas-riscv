@@ -333,6 +333,23 @@ impl ReadySet {
         self.pollee.notify(IoEvents::IN);
     }
 
+    /// Puts a level-triggered ready entry back after `pop_multi_ready` re-checks it.
+    ///
+    /// Unlike [`Self::push`], this does not notify the `Pollee`: the caller is
+    /// already returning these events to a caller and no new event happened.
+    pub(super) fn requeue(&self, entry: &Entry) {
+        let observer = entry.observer();
+        if !observer.is_enabled() {
+            return;
+        }
+
+        let mut entries = self.entries.lock();
+        if !observer.is_ready(&entries) {
+            observer.set_ready(&entries);
+            entries.push_back(observer.weak_entry().clone());
+        }
+    }
+
     pub(super) fn lock_pop(&self) -> ReadySetPopIter<'_> {
         ReadySetPopIter {
             ready_set: self,
