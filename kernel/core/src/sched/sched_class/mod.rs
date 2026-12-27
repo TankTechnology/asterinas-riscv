@@ -432,6 +432,9 @@ impl ClassScheduler {
                 .load(Ordering::Relaxed)
                 .contains(local_cpu)
             {
+                // pick_next already removed the task from remote.fair; put it
+                // back before skipping so it is never dropped from all queues.
+                remote.fair.enqueue(task, None);
                 continue;
             }
             remote.fair.leave_queue(thread.as_ref(), group_id);
