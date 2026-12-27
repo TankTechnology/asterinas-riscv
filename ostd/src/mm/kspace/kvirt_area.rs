@@ -110,6 +110,20 @@ impl KVirtArea {
         cursor.query().unwrap().1
     }
 
+    /// Wraps a previously allocated, still-fully-mapped virtual range back into
+    /// a `KVirtArea` so that its mappings can be kept intact and reused.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that `range` was obtained from `KVirtArea`
+    /// mapping functions, has not been freed or unmapped, and that the original
+    /// `KVirtArea` ownership was forgotten so it will never be dropped twice.
+    pub(crate) unsafe fn from_raw_mapped_range(range: Range<Vaddr>) -> Self {
+        debug_assert!(range.start.is_multiple_of(PAGE_SIZE));
+        debug_assert!(range.end.is_multiple_of(PAGE_SIZE));
+        Self { range }
+    }
+
     /// Create a kernel virtual area and map tracked pages into it.
     ///
     /// The created virtual area will have a size of `area_size`, and the pages

@@ -2,15 +2,51 @@
 
 //! Heap slots for allocations.
 
+use alloc::{collections::btree_map::BTreeMap, vec::Vec};
 use core::{alloc::AllocError, ptr::NonNull};
 
 use crate::{
+    cpu::{AtomicCpuSet, CpuSet},
     impl_frame_meta_for,
     mm::{
-        FrameAllocOptions, PAGE_SIZE, Paddr, Segment, Vaddr, kspace::LINEAR_MAPPING_BASE_VADDR,
+        CachePolicy, FrameAllocOptions, PAGE_SIZE, Paddr, PageFlags, PageProperty,
+        PrivilegedPageFlags, Segment, Vaddr,
+        kspace::{LINEAR_MAPPING_BASE_VADDR, VMALLOC_VADDR_RANGE, kvirt_area::KVirtArea},
         paddr_to_vaddr,
+        tlb::{TlbFlushOp, TlbFlusher},
     },
+    sync::{LocalIrqDisabled, SpinLock},
+    task::disable_preempt,
 };
+
+/// The maximum number of cached large-slot pages across all sizes (32 MiB).
+const LARGE_SLOT_CACHE_MAX_PAGES: usize = 8192;
+/// The maximum number of cached large slots for each page count.
+const LARGE_SLOT_CACHE_MAX_SLOTS_PER_SIZE: usize = 8;
+/// The maximum number of distinct slot sizes tracked by the cache.
+const LARGE_SLOT_CACHE_MAX_BUCKETS: usize = 256;
+
+/// Caches freed `KVirtArea` large slots with their page mappings intact.
+///
+/// Keeping mappings unchanged on cache hits means every CPU's TLB entries for
+/// those addresses remain valid without cross-CPU TLB shootdowns or IRQ-enable
+/// assumptions on the hot path.
+struct LargeSlotCache {
+    buckets: BTreeMap<usize, Vec<KVirtArea>>,
+    cached_pages: usize,
+}
+
+impl LargeSlotCache {
+    const fn new() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            cached_pages: 0,
+        }
+    }
+}
+
+static LARGE_SLOT_CACHE: SpinLock<LargeSlotCache, LocalIrqDisabled> =
+    SpinLock::new(LargeSlotCache::new());
 
 /// A slot that will become or has been turned from a heap allocation.
 ///
@@ -86,21 +122,104 @@ impl HeapSlot {
     pub fn alloc_large(size: usize) -> Result<Self, AllocError> {
         assert_eq!(size % PAGE_SIZE, 0);
         let nframes = size / PAGE_SIZE;
+
+        {
+            let mut cache = LARGE_SLOT_CACHE.lock();
+            if let Some(list) = cache.buckets.get_mut(&size)
+                && let Some(kva) = list.pop()
+            {
+                cache.cached_pages -= nframes;
+                return Ok(Self::from_mapped_kva(kva));
+            }
+        }
+
+        if crate::arch::irq::is_local_enabled() {
+            match Self::alloc_large_mapped(size, nframes) {
+                Ok(slot) => Ok(slot),
+                Err(_) => {
+                    Self::drain_large_slot_cache();
+                    Self::alloc_large_mapped(size, nframes)
+                }
+            }
+        } else {
+            // A fresh `KVirtArea` mapping needs a synchronous cross-CPU TLB flush
+            // before its address is published, which cannot wait with IRQs off.
+            // In that context use a contiguous linear-mapping segment instead.
+            match Self::alloc_large_contig(size, nframes) {
+                Ok(slot) => Ok(slot),
+                Err(_) => {
+                    Self::drain_large_slot_cache();
+                    Self::alloc_large_contig(size, nframes)
+                }
+            }
+        }
+    }
+
+    fn from_mapped_kva(kva: KVirtArea) -> Self {
+        let size = kva.range().len();
+        let addr = NonNull::new(kva.start() as *mut u8).unwrap();
+        core::mem::forget(kva);
+        Self {
+            addr,
+            info: SlotInfo::LargeSlot(size),
+        }
+    }
+
+    fn alloc_large_mapped(size: usize, nframes: usize) -> Result<Self, AllocError> {
+        debug_assert!(crate::arch::irq::is_local_enabled());
+        let mut alloc_opts = FrameAllocOptions::new();
+        alloc_opts.zeroed(false);
+        let mut pages = Vec::with_capacity(nframes);
+        for _ in 0..nframes {
+            match alloc_opts.alloc_frame_with(LargeAllocFrameMeta) {
+                Ok(frame) => pages.push(frame),
+                Err(_) => return Err(AllocError),
+            }
+        }
+        let kva = KVirtArea::map_frames(
+            size,
+            0,
+            pages.into_iter(),
+            PageProperty {
+                flags: PageFlags::RW,
+                cache: CachePolicy::Writeback,
+                priv_flags: PrivilegedPageFlags::empty(),
+            },
+        );
+
+        let target_cpus = AtomicCpuSet::new(CpuSet::new_full());
+        let mut flusher = TlbFlusher::new(&target_cpus, disable_preempt());
+        flusher.issue_tlb_flush(TlbFlushOp::for_range(kva.range()));
+        flusher.dispatch_tlb_flush();
+        flusher.sync_tlb_flush();
+
+        Ok(Self::from_mapped_kva(kva))
+    }
+
+    fn alloc_large_contig(size: usize, nframes: usize) -> Result<Self, AllocError> {
         let segment = FrameAllocOptions::new()
             .zeroed(false)
             .alloc_segment_with(nframes, |_| LargeAllocFrameMeta)
-            .map_err(|_| {
-                crate::error!("Failed to allocate a large slot");
-                AllocError
-            })?;
-
+            .map_err(|_| AllocError)?;
         let paddr_range = segment.into_raw();
         let vaddr = paddr_to_vaddr(paddr_range.start);
-
         Ok(Self {
             addr: NonNull::new(vaddr as *mut u8).unwrap(),
             info: SlotInfo::LargeSlot(size),
         })
+    }
+
+    fn drain_large_slot_cache() {
+        let drained: Vec<KVirtArea> = {
+            let mut cache = LARGE_SLOT_CACHE.lock();
+            cache.cached_pages = 0;
+            let mut all = Vec::new();
+            for (_, list) in core::mem::take(&mut cache.buckets).into_iter() {
+                all.extend(list);
+            }
+            all
+        };
+        drop(drained);
     }
 
     /// Deallocates a large slot.
@@ -119,6 +238,31 @@ impl HeapSlot {
         };
 
         debug_assert_eq!(size % PAGE_SIZE, 0);
+        let vaddr = self.addr.as_ptr() as Vaddr;
+        if VMALLOC_VADDR_RANGE.contains(&vaddr) {
+            // SAFETY: The range came from `alloc_large_mapped` via `from_mapped_kva`,
+            // which forgot the `KVirtArea` and kept every page mapped.
+            let mut kva = Some(unsafe { KVirtArea::from_raw_mapped_range(vaddr..vaddr + size) });
+            {
+                let mut cache = LARGE_SLOT_CACHE.lock();
+                let nframes = size / PAGE_SIZE;
+                if (cache.buckets.len() < LARGE_SLOT_CACHE_MAX_BUCKETS
+                    || cache.buckets.contains_key(&size))
+                    && cache.cached_pages + nframes <= LARGE_SLOT_CACHE_MAX_PAGES
+                {
+                    let list = cache.buckets.entry(size).or_default();
+                    if list.len() < LARGE_SLOT_CACHE_MAX_SLOTS_PER_SIZE {
+                        list.push(kva.take().unwrap());
+                        cache.cached_pages += nframes;
+                    }
+                }
+            }
+            // Dropped outside the cache lock so page-table unmapping and frame
+            // release can acquire their own locks safely.
+            drop(kva);
+            return;
+        }
+
         debug_assert_eq!(self.paddr() % PAGE_SIZE, 0);
         let range = self.paddr()..self.paddr() + size;
 
