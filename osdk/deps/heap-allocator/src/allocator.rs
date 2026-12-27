@@ -85,9 +85,9 @@ impl CommonSizeClass {
 /// Get the type of the slot from the layout.
 ///
 /// It should be used to define [`ostd::global_heap_allocator_slot_map`].
-/// Computes the page-rounded slot size for large heap allocations.
+/// Computes the power-of-two page-rounded slot size for large heap allocations.
 const fn large_slot_size(size: usize) -> usize {
-    size.div_ceil(PAGE_SIZE) * PAGE_SIZE
+    size.div_ceil(PAGE_SIZE).next_power_of_two() * PAGE_SIZE
 }
 
 pub const fn type_from_layout(layout: Layout) -> Option<SlotInfo> {

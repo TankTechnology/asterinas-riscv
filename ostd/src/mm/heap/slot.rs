@@ -9,6 +9,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use spin::Once;
+
 use crate::{
     cpu::{AtomicCpuSet, CpuSet},
     impl_frame_meta_for,
@@ -64,7 +66,82 @@ static LARGE_SLOT_CACHE: SpinLock<LargeSlotCache, LocalIrqDisabled> =
     SpinLock::new(LargeSlotCache::new());
 static LARGE_SLOT_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Power-of-two page shifts of the permanently mapped slot pools (4 KiB to 1 MiB).
+const PREMAPPED_SHIFTS: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+/// Number of pre-mapped slots per size class (~96 MiB physical total).
+const PREMAPPED_COUNTS: [usize; 9] = [4096, 1024, 512, 256, 128, 64, 32, 32, 16];
+
+/// Fixed-size virtual-continuous slots mapped once at boot and never unmapped.
+///
+/// Since page table entries in these ranges never change, slot allocation and
+/// return are pure `usize` stack push/pop operations that are safe with IRQs off
+/// or inside arbitrary locks and need no TLB shootdowns.
+struct PremappedPool {
+    ranges: [(usize, usize); 9],
+    free_stacks: [SpinLock<Vec<usize>, LocalIrqDisabled>; 9],
+}
+
+static PREMAPPED_POOL: Once<PremappedPool> = Once::new();
+
+fn pool_class_for_size(size: usize) -> Option<usize> {
+    if size >= PAGE_SIZE && size <= (PAGE_SIZE << 8) && size.is_power_of_two() {
+        let shift = size.trailing_zeros() as usize - PAGE_SIZE.trailing_zeros() as usize;
+        Some(shift)
+    } else {
+        None
+    }
+}
+
+fn init_premapped_pool() {
+    if PREMAPPED_POOL.get().is_some() {
+        return;
+    }
+    let prop = PageProperty {
+        flags: PageFlags::RW,
+        cache: CachePolicy::Writeback,
+        priv_flags: PrivilegedPageFlags::empty(),
+    };
+    let mut opts = FrameAllocOptions::new();
+    opts.zeroed(false);
+    let mut ranges = [(0usize, 0usize); 9];
+    let mut free_vecs = Vec::with_capacity(9);
+    for (idx, &shift) in PREMAPPED_SHIFTS.iter().enumerate() {
+        let slot_size = PAGE_SIZE << shift;
+        let nslots = PREMAPPED_COUNTS[idx];
+        let area_size = slot_size * nslots;
+        let nframes = area_size / PAGE_SIZE;
+        let frames = core::iter::repeat_with(|| {
+            opts.alloc_frame_with(LargeAllocFrameMeta)
+                .expect("failed to pre-map large slot pool frame")
+        })
+        .take(nframes);
+        let kva = KVirtArea::map_frames(area_size, 0, frames, prop);
+        let base = kva.start();
+
+        let target_cpus = AtomicCpuSet::new(CpuSet::new_full());
+        let mut flusher = TlbFlusher::new(&target_cpus, disable_preempt());
+        flusher.issue_tlb_flush(TlbFlushOp::for_range(kva.range()));
+        flusher.dispatch_tlb_flush();
+        flusher.sync_tlb_flush();
+
+        core::mem::forget(kva);
+        ranges[idx] = (base, base + area_size);
+        let mut stack = Vec::with_capacity(nslots);
+        for i in 0..nslots {
+            stack.push(base + i * slot_size);
+        }
+        free_vecs.push(stack);
+    }
+    let mut it = free_vecs.into_iter();
+    let free_stacks = core::array::from_fn(|_| SpinLock::new(it.next().unwrap()));
+    PREMAPPED_POOL.call_once(|| PremappedPool {
+        ranges,
+        free_stacks,
+    });
+}
+
 pub(super) fn start_large_slot_reclaim_worker() {
+    init_premapped_pool();
     if LARGE_SLOT_WORKER_STARTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -181,6 +258,16 @@ impl HeapSlot {
         assert_eq!(size % PAGE_SIZE, 0);
         let nframes = size / PAGE_SIZE;
 
+        if let (Some(pool), Some(idx)) = (PREMAPPED_POOL.get(), pool_class_for_size(size)) {
+            let va = { pool.free_stacks[idx].lock().pop() };
+            if let Some(va) = va {
+                return Ok(Self {
+                    addr: NonNull::new(va as *mut u8).unwrap(),
+                    info: SlotInfo::LargeSlot(size),
+                });
+            }
+        }
+
         {
             let mut cache = LARGE_SLOT_CACHE.lock();
             if let Some(list) = cache.buckets.get_mut(&size)
@@ -272,6 +359,16 @@ impl HeapSlot {
 
         debug_assert_eq!(size % PAGE_SIZE, 0);
         let vaddr = self.addr.as_ptr() as Vaddr;
+        if let Some(pool) = PREMAPPED_POOL.get() {
+            for (i, &(start, end)) in pool.ranges.iter().enumerate() {
+                if vaddr >= start && vaddr < end {
+                    debug_assert!(vaddr + size <= end);
+                    debug_assert_eq!((vaddr - start) % size, 0);
+                    pool.free_stacks[i].lock().push(vaddr);
+                    return;
+                }
+            }
+        }
         if VMALLOC_VADDR_RANGE.contains(&vaddr) {
             // SAFETY: The range came from `alloc_large_mapped` via `from_mapped_kva`,
             // which forgot the `KVirtArea` and kept every page mapped.
