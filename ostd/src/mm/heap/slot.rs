@@ -68,7 +68,7 @@ static LARGE_SLOT_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Power-of-two page shifts of the permanently mapped slot pools (4 KiB to 1 MiB).
 const PREMAPPED_SHIFTS: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-/// Number of pre-mapped slots per size class (~96 MiB physical total).
+/// Number of pre-mapped slots per size class (96 MiB physical total).
 const PREMAPPED_COUNTS: [usize; 9] = [4096, 1024, 512, 256, 128, 64, 32, 32, 16];
 
 /// Fixed-size virtual-continuous slots mapped once at boot and never unmapped.
@@ -189,13 +189,8 @@ fn large_slot_reclaim_worker() {
 /// The address of a slot from a [`Slab`] is guaranteed to be aligned to its size.
 /// The address of a slot from a [`Segment`] is guaranteed to be aligned to [`PAGE_SIZE`].
 ///
-/// Heap slots can come from [`Slab`] or directly from a typed [`Segment`].
-///
-/// Heap slots can be used to fulfill heap allocations requested by the allocator.
-/// Upon deallocation, the deallocated memory also becomes a heap slot.
-///
-/// The size of the heap slot must match the slot size of the [`Slab`] or the
-/// size of the [`Segment`].
+/// Heap slots can come from a [`Slab`] or from a page-rounded large allocation
+/// (backed by a pre-mapped pool slot, a mapped `KVirtArea`, or a [`Segment`]).
 ///
 /// [`Slab`]: super::Slab
 pub struct HeapSlot {
@@ -213,10 +208,10 @@ pub enum SlotInfo {
     /// The size of the slot and the corresponding slab are provided.
     /// Both values are identical.
     SlabSlot(usize),
-    /// The slot is from a [`Segment`].
+    /// A large slot whose size is a multiple of [`PAGE_SIZE`].
     ///
-    /// The size of the slot and the corresponding segment are provided.
-    /// Both values are identical.
+    /// The size of the slot is provided and may differ from the requested layout
+    /// size up to page or power-of-two page rounding.
     LargeSlot(usize),
 }
 
@@ -235,12 +230,10 @@ impl HeapSlot {
     ///
     /// # Safety
     ///
-    /// The pointer to the slot must either:
-    ///  - be a free slot in a [`super::Slab`], or
-    ///  - be a free slot in a [`Segment`].
-    ///
-    /// If the pointer is from a [`super::Slab`] or [`Segment`], the slot must
-    /// have a size that matches the slot size of the slab or segment respectively.
+    /// The pointer to the slot must be either:
+    ///  - a free slot in a [`super::Slab`], or
+    ///  - a live pointer within a large heap allocation whose `info` size matches
+    ///    the size used when allocating that slot.
     pub(super) unsafe fn new(addr: NonNull<u8>, info: SlotInfo) -> Self {
         Self { addr, info }
     }
