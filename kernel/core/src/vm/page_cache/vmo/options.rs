@@ -5,14 +5,14 @@
 use core::{ops::Range, sync::atomic::AtomicUsize};
 
 use align_ext::AlignExt;
-use ostd::mm::{FrameAllocOptions, Paddr, Segment};
+use ostd::mm::{FrameAllocOptions, Paddr, frame::linked_list::Link};
 use xarray::XArray;
 
-use super::{TmpfsPagePool, TmpfsPages, Vmo, VmoFlags, WritableMappingStatus};
+use super::{TmpfsPagePool, TmpfsPages, Vmo, VmoFlags, VmoHandle, WritableMappingStatus};
 use crate::{
     prelude::*,
     vm::{
-        page_cache::{CachePage, CachePageMeta, PageCacheBackend},
+        page_cache::{CachePageExt, CachePageMeta, PageCacheBackend, cache_page::PageFlags},
         vmar::Rmap,
     },
 };
@@ -47,10 +47,17 @@ pub(crate) struct VmoOptions {
 }
 
 impl VmoOptions {
-    pub(in crate::vm::page_cache) fn alloc_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<Arc<Vmo>> {
-        let mut vmo = alloc_vmo(0, VmoFlags::RESIZABLE, None, None)?;
-        vmo.tmpfs = Some(TmpfsPages::new(pool));
-        Ok(Arc::new(vmo))
+    pub(in crate::vm::page_cache) fn alloc_tmpfs(pool: Arc<TmpfsPagePool>) -> Result<VmoHandle> {
+        Ok(VmoHandle::new(Arc::new(Vmo {
+            backend: None,
+            flags: VmoFlags::RESIZABLE,
+            pages: XArray::new(),
+            size: AtomicUsize::new(0),
+            writable_mapping_status: WritableMappingStatus::default(),
+            rmap: Mutex::new(Rmap::new()),
+            tmpfs: Some(TmpfsPages::new(pool)),
+            num_handles: AtomicUsize::new(1),
+        })))
     }
 
     /// Creates a default set of options with the specified size of the VMO
@@ -98,84 +105,80 @@ impl VmoOptions {
 
 impl VmoOptions {
     /// Allocates the VMO according to the specified options.
-    pub(crate) fn alloc(self) -> Result<Arc<Vmo>> {
+    pub(crate) fn alloc(self) -> Result<VmoHandle> {
         let VmoOptions {
             size,
             flags,
             backend,
             ..
         } = self;
-        let vmo = alloc_vmo(size, flags, backend, None)?;
-        Ok(Arc::new(vmo))
+        let size = size.align_up(PAGE_SIZE);
+        let vmo = VmoHandle::new(Arc::new(Vmo {
+            backend,
+            flags,
+            pages: XArray::new(),
+            size: AtomicUsize::new(size),
+            writable_mapping_status: WritableMappingStatus::default(),
+            rmap: Mutex::new(Rmap::new()),
+            tmpfs: None,
+            num_handles: AtomicUsize::new(1),
+        }));
+        if flags.contains(VmoFlags::CONTIGUOUS) {
+            commit_contiguous_pages(&vmo, size, None)?;
+        }
+        Ok(vmo)
     }
 
     /// Allocates a physically contiguous VMO wholly inside `paddr_range`.
-    pub(crate) fn alloc_contiguous_in(self, paddr_range: Range<Paddr>) -> Result<Arc<Vmo>> {
+    pub(crate) fn alloc_contiguous_in(self, paddr_range: Range<Paddr>) -> Result<VmoHandle> {
         if self.flags.contains(VmoFlags::RESIZABLE) || self.backend.is_some() {
             return Err(errno!(EINVAL, "bounded VMO must be fixed and anonymous"));
         }
-        let vmo = alloc_vmo(
-            self.size,
-            self.flags | VmoFlags::CONTIGUOUS,
-            self.backend,
-            Some(paddr_range),
-        )?;
-        Ok(Arc::new(vmo))
+        let size = self.size.align_up(PAGE_SIZE);
+        let vmo = VmoHandle::new(Arc::new(Vmo {
+            backend: None,
+            flags: self.flags | VmoFlags::CONTIGUOUS,
+            pages: XArray::new(),
+            size: AtomicUsize::new(size),
+            writable_mapping_status: WritableMappingStatus::default(),
+            rmap: Mutex::new(Rmap::new()),
+            tmpfs: None,
+            num_handles: AtomicUsize::new(1),
+        }));
+        commit_contiguous_pages(&vmo, size, Some(paddr_range))?;
+        Ok(vmo)
     }
 }
 
-fn alloc_vmo(
-    size: usize,
-    flags: VmoFlags,
-    backend: Option<Weak<dyn PageCacheBackend>>,
-    paddr_range: Option<Range<Paddr>>,
-) -> Result<Vmo> {
-    let size = size.align_up(PAGE_SIZE);
-    let pages = committed_pages_if_continuous(flags, size, paddr_range)?;
-    let writable_mapping_status = WritableMappingStatus::default();
-    let rmap = Rmap::new();
-    Ok(Vmo {
-        backend,
-        flags,
-        pages,
-        size: AtomicUsize::new(size),
-        writable_mapping_status,
-        rmap: Mutex::new(rmap),
-        tmpfs: None,
-    })
-}
-
-fn committed_pages_if_continuous(
-    flags: VmoFlags,
+fn commit_contiguous_pages(
+    vmo: &VmoHandle,
     size: usize,
     paddr_range: Option<Range<Paddr>>,
-) -> Result<XArray<CachePage>> {
-    if flags.contains(VmoFlags::CONTIGUOUS) {
-        // if the vmo is continuous, we need to allocate frames for the vmo
-        let frames_num = size / PAGE_SIZE;
-        // `FrameAllocOptions::new()` zeroes every allocated frame, so pre-populated
-        // contiguous VMO pages start out `UpToDate` rather than `Uninit`.
-        let segment: Segment<CachePageMeta> = match paddr_range {
-            Some(range) => {
-                FrameAllocOptions::new()
-                    .alloc_segment_with_in(frames_num, range, |_| CachePageMeta::new_uptodate())?
-            }
-            None => FrameAllocOptions::new()
-                .alloc_segment_with(frames_num, |_| CachePageMeta::new_uptodate())?,
-        };
-        let committed_pages = XArray::new();
-        let mut locked_pages = committed_pages.lock();
-        let mut cursor = locked_pages.cursor_mut(0);
-        for frame in segment {
-            cursor.store(frame);
-            cursor.next();
+) -> Result<()> {
+    let mut index = 0;
+    let frames_num = size / PAGE_SIZE;
+    let segment = match paddr_range {
+        Some(range) => FrameAllocOptions::new().alloc_segment_with_in(frames_num, range, |_| {
+            let meta = CachePageMeta::new(vmo.clone_weak(), index, PageFlags::empty());
+            index += 1;
+            Link::new(meta)
+        })?,
+        None => FrameAllocOptions::new().alloc_segment_with(frames_num, |_| {
+            let meta = CachePageMeta::new(vmo.clone_weak(), index, PageFlags::empty());
+            index += 1;
+            Link::new(meta)
+        })?,
+    };
+    let mut locked_pages = vmo.pages.lock();
+    let mut cursor = locked_pages.cursor_mut(0);
+    for frame in segment {
+        if !vmo.has_backend() {
+            frame.try_lock_guard().unwrap().set_initialized();
         }
-        drop(locked_pages);
-        Ok(committed_pages)
-    } else {
-        // otherwise, we wait for the page is read or write
-        Ok(XArray::new())
+        cursor.store(frame);
+        cursor.next();
     }
+    Ok(())
 }
 
 #[cfg(ktest)]

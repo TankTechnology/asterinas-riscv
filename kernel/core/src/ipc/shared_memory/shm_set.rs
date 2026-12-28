@@ -15,7 +15,7 @@ use crate::{
     },
     security::lsm::hooks as lsm_hooks,
     time::clocks::RealTimeCoarseClock,
-    vm::page_cache::{Vmo, VmoOptions},
+    vm::page_cache::{VmoHandle, VmoOptions},
 };
 
 pub(crate) const SHMMNI: usize = 4096;
@@ -70,7 +70,7 @@ struct ShmSet {
     id: i32,
     map_key: IpcKey,
     size: usize,
-    vmo: Arc<Vmo>,
+    vmo: VmoHandle,
     permission: IpcPerm,
     cpid: SavedPid,
     lpid: SavedPid,
@@ -464,7 +464,7 @@ impl ShmRegistry {
         requested: u16,
         pid: SavedPid,
         thread: &PosixThread,
-    ) -> Result<(Arc<Vmo>, ShmAttachment)> {
+    ) -> Result<(VmoHandle, ShmAttachment)> {
         let mut inner = self.inner.lock();
         let segment = inner.get_mut(id)?;
         self.check_access(segment, requested, thread)?;
@@ -476,7 +476,7 @@ impl ShmRegistry {
         segment.atime = now();
         segment.lpid = pid.clone();
         Ok((
-            segment.vmo.clone(),
+            segment.vmo.clone_handle(),
             ShmAttachment {
                 registry: self.clone(),
                 id,
@@ -556,7 +556,7 @@ impl ShmRegistry {
                 inner
                     .segments
                     .values()
-                    .map(|s| s.vmo.clone())
+                    .map(|s| s.vmo.clone_handle())
                     .collect::<Vec<_>>(),
             )
         };
@@ -574,7 +574,7 @@ impl ShmRegistry {
             .lock()
             .segments
             .values()
-            .map(|s| (s.id, s.descriptor(), s.vmo.clone()))
+            .map(|s| (s.id, s.descriptor(), s.vmo.clone_handle()))
             .collect();
         let mut output = String::from(
             "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",

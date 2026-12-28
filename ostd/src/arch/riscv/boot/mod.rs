@@ -19,13 +19,10 @@ use crate::{
     mm::paddr_to_vaddr,
 };
 
-pub(super) const BOOT_SATP_MODE: usize = if cfg!(feature = "riscv_sv39_mode") {
-    8 << 60
-} else {
-    9 << 60
-};
-
-global_asm!(include_str!("bsp_boot.S"), SATP_MODE = const BOOT_SATP_MODE);
+global_asm!(
+    include_str!("bsp_boot.S"),
+    sv39_mode = const cfg!(feature = "riscv_sv39_mode") as usize,
+);
 
 /// The Flattened Device Tree of the platform.
 pub static DEVICE_TREE: Once<Fdt> = Once::new();

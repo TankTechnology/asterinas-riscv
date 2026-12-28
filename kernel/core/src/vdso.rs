@@ -9,7 +9,7 @@
 //!
 //! This module manages the vDSO mechanism through the [`Vdso`] structure, which contains a
 //! [`VdsoData`] instance with necessary time-related information, and a Virtual Memory Object
-//! ([`Vmo`]) that encapsulates both the data and the vDSO routines. The VMO is intended to be
+//! ([`VmoHandle`]) that encapsulates both the data and the vDSO routines. The VMO is intended to be
 //! mapped into the address space of every user space process for efficient access.
 
 use alloc::sync::Arc;
@@ -29,7 +29,7 @@ use crate::{
     syscall::ClockId,
     time::namespace::TimeNamespace,
     vm::{
-        page_cache::{Vmo, VmoMapMode, VmoOptions},
+        page_cache::{VmoHandle, VmoMapMode, VmoOptions},
         perms::VmPerms,
         vmar::{Vmar, VmarMapOffset},
     },
@@ -238,7 +238,7 @@ struct Vdso {
     /// A `VdsoData` instance.
     data: SpinLock<VdsoData, LocalIrqDisabled>,
     /// A VMO that contains the entire vDSO, including the library text and the vDSO data.
-    vmo: Arc<Vmo>,
+    vmo: VmoHandle,
     /// A frame that contains the vDSO data. This frame is contained in and will not be removed
     /// from the vDSO VMO.
     ///
@@ -424,13 +424,13 @@ pub(crate) fn coarse_times() -> Option<(Duration, Duration)> {
 /// The initial namespace keeps the original mapping and update path.
 fn time_namespace_page(
     ns: &Arc<TimeNamespace>,
-    host: &Arc<Vmo>,
-) -> crate::prelude::Result<Arc<Vmo>> {
+    host: &VmoHandle,
+) -> crate::prelude::Result<VmoHandle> {
     if Arc::ptr_eq(ns, TimeNamespace::initial()) {
-        return Ok(host.clone());
+        return Ok(host.clone_handle());
     }
     if let Some(vmo) = ns.vvar.get() {
-        return Ok(vmo.clone());
+        return Ok(vmo.clone_handle());
     }
     let offsets = ns.offsets();
     let mut data = VdsoData::empty();
@@ -454,7 +454,7 @@ fn time_namespace_page(
         VDSO_VMO_LAYOUT.data_offset,
         &mut VmReader::from(data.as_bytes()).to_fallible(),
     )?;
-    Ok(ns.vvar.call_once(|| vmo).clone())
+    Ok(ns.vvar.call_once(|| vmo).clone_handle())
 }
 
 pub(crate) fn install_time_namespace(
@@ -474,7 +474,7 @@ pub(crate) fn install_time_namespace(
     let live = text - PAGE_SIZE;
     let previous = time_namespace_page(old, &host)?;
     let page = time_namespace_page(new, &host)?;
-    let matches = |addr, vmo: &Arc<Vmo>, offset| {
+    let matches = |addr, vmo: &VmoHandle, offset| {
         vmar.query(addr..addr + PAGE_SIZE)
             .iter()
             .any(|m| m.maps_vmo_at(addr, vmo, offset))
@@ -513,8 +513,8 @@ pub(super) fn init_in_first_kthread() {
 /// Returns the vDSO VMO.
 ///
 /// This function will return `None` if vDSO does not exist (e.g., if it has not been initialized).
-pub(crate) fn vdso_vmo() -> Option<Arc<Vmo>> {
-    VDSO.get().map(|vdso| vdso.vmo.clone())
+pub(crate) fn vdso_vmo() -> Option<VmoHandle> {
+    VDSO.get().map(|vdso| vdso.vmo.clone_handle())
 }
 
 #[cfg(target_arch = "x86_64")]

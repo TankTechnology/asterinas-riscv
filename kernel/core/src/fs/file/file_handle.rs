@@ -17,7 +17,7 @@ use crate::{
     process::signal::Pollable,
     util::ioctl::RawIoctl,
     vm::{
-        page_cache::{Readahead, Vmo},
+        page_cache::{Readahead, VmoHandle},
         vmar::{FileMmapRequest, MapHandle},
     },
 };
@@ -374,7 +374,7 @@ pub enum MappableObject<'a> {
     /// Allocate anonymous memory for this mapping (e.g., /dev/zero).
     Anonymous,
     /// A VMO (i.e., page cache).
-    Vmo(Arc<Vmo>),
+    Vmo(VmoHandle),
     /// A device mapping.
     Device(&'a dyn Mappable),
 }

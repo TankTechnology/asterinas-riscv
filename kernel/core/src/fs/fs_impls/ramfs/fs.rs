@@ -35,7 +35,7 @@ use crate::{
     prelude::*,
     process::{Gid, Uid},
     time::clocks::RealTimeCoarseClock,
-    vm::page_cache::{PageCache, TmpfsPagePool, Vmo},
+    vm::page_cache::{PageCache, TmpfsPagePool, VmoHandle},
 };
 
 /// A volatile file system whose data and metadata exists only in memory.
@@ -205,7 +205,7 @@ enum Inner {
         cache: Mutex<PageCache>,
         // Faults and metadata queries must not take the cache mutex while
         // a buffered user copy may fault on a mapping of this same file.
-        vmo: Arc<Vmo>,
+        vmo: VmoHandle,
     },
     SymLink(Mutex<String>),
     BlockDevice(u64),
@@ -237,7 +237,7 @@ impl Inner {
         }
         .expect("creating an empty page cache requires no data pages");
         Self::File {
-            vmo: cache.as_vmo().clone(),
+            vmo: cache.as_vmo().clone_handle(),
             cache: Mutex::new(cache),
         }
     }
@@ -1235,9 +1235,9 @@ impl Inode for RamInode {
         Ok(())
     }
 
-    fn page_cache(&self) -> Option<Arc<Vmo>> {
+    fn page_cache(&self) -> Option<VmoHandle> {
         match &self.inner {
-            Inner::File { vmo, .. } => Some(vmo.clone()),
+            Inner::File { vmo, .. } => Some(vmo.clone_handle()),
             _ => None,
         }
     }

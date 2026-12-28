@@ -36,7 +36,10 @@ use ostd::mm::{HasSize, VmIo, io::util::HasVmReaderWriter};
 use spin::Once;
 
 use super::cursor::CursorPosition;
-use crate::{prelude::*, vm::page_cache::Vmo};
+use crate::{
+    prelude::*,
+    vm::page_cache::{Vmo, VmoHandle},
+};
 
 /// Bytes per pixel of the `BgrReserved8888` format the firmware path requires.
 const BGRX8888_BYTES_PER_PIXEL: usize = 4;
@@ -64,7 +67,7 @@ aster_cmdline::define_flag_param!("asterinas.drm_direct_copy", DIRECT_COPY);
 /// the object's offset within it, so the two together name one GEM object's
 /// pixels without copying them.
 pub(super) struct ScanoutBuffer {
-    source: Arc<Vmo>,
+    source: VmoHandle,
     source_offset_bytes: usize,
     pitch_bytes: usize,
     size_bytes: u32,
@@ -74,7 +77,7 @@ pub(super) struct ScanoutBuffer {
 
 impl ScanoutBuffer {
     pub(super) fn new(
-        source: Arc<Vmo>,
+        source: VmoHandle,
         source_offset_bytes: usize,
         pitch_bytes: usize,
         size_bytes: u32,
@@ -119,7 +122,7 @@ impl ScanoutBuffer {
 
 /// A cursor image and position ready for presentation.
 pub(super) struct CursorScanoutBuffer {
-    source: Arc<Vmo>,
+    source: VmoHandle,
     source_offset_bytes: usize,
     size_bytes: u32,
     width: u32,
@@ -141,7 +144,7 @@ pub(super) struct CursorGeometry {
 
 impl CursorScanoutBuffer {
     pub(super) fn new(
-        source: Arc<Vmo>,
+        source: VmoHandle,
         source_offset_bytes: usize,
         size_bytes: u32,
         geometry: CursorGeometry,
@@ -598,7 +601,7 @@ impl FirmwareFramebufferBackend {
 
     fn copy_row(
         &self,
-        source: &Vmo,
+        source: &Arc<Vmo>,
         source_offset: usize,
         destination_offset: usize,
         scratch: &mut [u8],
@@ -639,7 +642,7 @@ impl FirmwareFramebufferBackend {
 
     fn copy_row_direct(
         &self,
-        source: &Vmo,
+        source: &Arc<Vmo>,
         source_offset: usize,
         destination_offset: usize,
         length: usize,
@@ -687,7 +690,7 @@ impl FirmwareFramebufferBackend {
 
     fn copy_history_span(
         &self,
-        source: &Vmo,
+        source: &Arc<Vmo>,
         source_offset: usize,
         destination_offset: usize,
         row: &mut [u8],

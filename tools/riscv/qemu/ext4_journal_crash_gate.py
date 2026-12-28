@@ -109,7 +109,9 @@ def compile_init(work: Path) -> Path:
     return out
 
 
-def make_initramfs(work: Path, init_bin: Path, mode: str) -> Path:
+def make_initramfs(
+    work: Path, init_bin: Path, mode: str, fs_type: str = "ext4"
+) -> Path:
     root = work / f"root-{mode}"
     if root.exists():
         shutil.rmtree(root)
@@ -117,6 +119,7 @@ def make_initramfs(work: Path, init_bin: Path, mode: str) -> Path:
         (root / sub).mkdir(parents=True, exist_ok=True)
     shutil.copy2(init_bin, root / "init")
     (root / "mode").write_text(mode)
+    (root / "fstype").write_text(fs_type)
     names = b"\0".join(
         str(p.relative_to(root)).encode() for p in sorted(root.rglob("*"))
     ) + b"\0"
@@ -167,17 +170,27 @@ def boot_guest(
             proc.wait(timeout=10)
 
 
-def run_gate(kernel: Path, output: Path, timeout: int, loglevel: int) -> dict[str, object]:
+def run_gate(
+    kernel: Path,
+    output: Path,
+    timeout: int,
+    loglevel: int,
+    fs_type: str = "ext4",
+    extents: bool = False,
+) -> dict[str, object]:
     kernel = kernel.resolve(strict=True)
     output.mkdir(parents=True, exist_ok=False)
     init_bin = compile_init(output)
     base_img = output / "clean-template.img"
     with base_img.open("wb") as f:
         f.truncate(128 * 1024 * 1024)
+    features = "^ext_attr,^resize_inode,^dir_index"
+    if extents:
+        features = "extent," + features
     subprocess.run(
         [
             "mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-O",
-            "^ext_attr,^resize_inode,^dir_index", str(base_img),
+            features, str(base_img),
         ],
         check=True, timeout=30,
     )
@@ -188,7 +201,7 @@ def run_gate(kernel: Path, output: Path, timeout: int, loglevel: int) -> dict[st
     if fsck0.returncode != 0:
         raise GateError(f"fresh tuned journal image failed e2fsck: {fsck0.returncode}")
 
-    base_cpio = make_initramfs(output / "baseline", init_bin, "base")
+    base_cpio = make_initramfs(output / "baseline", init_bin, "base", fs_type)
     base_serial = output / "baseline-serial.log"
     base_rc = boot_guest(kernel, base_img, base_cpio, base_serial, timeout, loglevel=loglevel)
     base_log = base_serial.read_text(errors="replace")
@@ -201,13 +214,13 @@ def run_gate(kernel: Path, output: Path, timeout: int, loglevel: int) -> dict[st
         case_dir.mkdir()
         img = case_dir / "disk.img"
         shutil.copy2(base_img, img)
-        run_cpio = make_initramfs(case_dir / "run", init_bin, "run")
+        run_cpio = make_initramfs(case_dir / "run", init_bin, "run", fs_type)
         cut_serial = case_dir / "cut-serial.log"
         cut = boot_guest(kernel, img, run_cpio, cut_serial, timeout, fault_stage=stage, loglevel=loglevel)
         if cut != "CUT":
             raise GateError(f"stage {stage}: fault stage marker never fired (rc={cut})")
 
-        ver_cpio = make_initramfs(case_dir / "verify", init_bin, f"verify{stage}")
+        ver_cpio = make_initramfs(case_dir / "verify", init_bin, f"verify{stage}", fs_type)
         ver_serial = case_dir / "verify-serial.log"
         ver_rc = boot_guest(kernel, img, ver_cpio, ver_serial, timeout, loglevel=loglevel)
         ver_log = ver_serial.read_text(errors="replace")
@@ -233,6 +246,8 @@ def run_gate(kernel: Path, output: Path, timeout: int, loglevel: int) -> dict[st
 
     result: dict[str, object] = {
         "status": "passed",
+        "fs_type": fs_type,
+        "extents": extents,
         "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest(),
         "loglevel": loglevel,
         "stages": stage_results,
@@ -251,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--loglevel", type=int, default=4)
+    parser.add_argument("--fs-type", default="ext4")
+    parser.add_argument("--extents", action="store_true")
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -259,7 +276,12 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = run_gate(
-            args.kernel, args.output_dir.resolve(), args.timeout, args.loglevel
+            args.kernel,
+            args.output_dir.resolve(),
+            args.timeout,
+            args.loglevel,
+            args.fs_type,
+            args.extents,
         )
     except (GateError, OSError, subprocess.SubprocessError) as error:
         print(f"journal-crash: FAIL: {error}", file=sys.stderr)
