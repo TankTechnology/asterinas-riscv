@@ -57,6 +57,13 @@ impl<E: Ext> PollableIface<E> {
         })
     }
 
+    pub(super) fn set_ipv4_cidr(&mut self, cidr: smoltcp::wire::Ipv4Cidr) {
+        self.interface.update_ip_addrs(|ip_addrs| {
+            ip_addrs.retain(|existing| !matches!(existing, smoltcp::wire::IpCidr::Ipv4(_)));
+            ip_addrs.push(smoltcp::wire::IpCidr::Ipv4(cidr)).unwrap();
+        });
+    }
+
     pub(super) fn ipv6_cidr(&self) -> Option<smoltcp::wire::Ipv6Cidr> {
         self.interface.ip_addrs().iter().find_map(|cidr| {
             if let smoltcp::wire::IpCidr::Ipv6(ipv6_cidr) = cidr {

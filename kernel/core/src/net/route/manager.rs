@@ -75,6 +75,13 @@ impl<A: RouteAddressFamily> RouteManager<A> {
         Ok(())
     }
 
+    /// Removes all routes pointing to `iface`.
+    pub(super) fn remove_iface(&mut self, iface: &Arc<crate::net::iface::Iface>) {
+        for table in self.tables.values_mut() {
+            table.remove_iface(iface);
+        }
+    }
+
     /// Returns every route currently installed in this manager.
     pub(super) fn snapshots(&self) -> Vec<RouteEntry<A>> {
         self.tables

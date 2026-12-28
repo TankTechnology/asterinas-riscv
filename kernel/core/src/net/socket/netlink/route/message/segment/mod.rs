@@ -52,6 +52,7 @@ use crate::{
 #[derive(Debug)]
 pub(crate) enum RtnlSegment {
     NewLink(LinkSegment),
+    DelLink(LinkSegment),
     SetLink(LinkSegment),
     GetLink(LinkSegment),
     NewAddr(AddrSegment),
@@ -66,6 +67,7 @@ impl ProtocolSegment for RtnlSegment {
     fn header(&self) -> &CMsgSegHdr {
         match self {
             RtnlSegment::NewLink(link_segment)
+            | RtnlSegment::DelLink(link_segment)
             | RtnlSegment::SetLink(link_segment)
             | RtnlSegment::GetLink(link_segment) => link_segment.header(),
             RtnlSegment::NewAddr(addr_segment) | RtnlSegment::GetAddr(addr_segment) => {
@@ -82,6 +84,7 @@ impl ProtocolSegment for RtnlSegment {
     fn header_mut(&mut self) -> &mut CMsgSegHdr {
         match self {
             RtnlSegment::NewLink(link_segment)
+            | RtnlSegment::DelLink(link_segment)
             | RtnlSegment::SetLink(link_segment)
             | RtnlSegment::GetLink(link_segment) => link_segment.header_mut(),
             RtnlSegment::NewAddr(addr_segment) | RtnlSegment::GetAddr(addr_segment) => {
@@ -109,6 +112,9 @@ impl ProtocolSegment for RtnlSegment {
             }
             Ok(CSegmentType::NEWLINK) => {
                 LinkSegment::read_from(&header, reader, strict_check)?.map(RtnlSegment::NewLink)
+            }
+            Ok(CSegmentType::DELLINK) => {
+                LinkSegment::read_from(&header, reader, strict_check)?.map(RtnlSegment::DelLink)
             }
             Ok(CSegmentType::SETLINK) => {
                 LinkSegment::read_from(&header, reader, strict_check)?.map(RtnlSegment::SetLink)
@@ -145,7 +151,8 @@ impl ProtocolSegment for RtnlSegment {
             RtnlSegment::NewRoute(route_segment) => route_segment.write_to(writer)?,
             RtnlSegment::Done(done_segment) => done_segment.write_to(writer)?,
             RtnlSegment::Error(error_segment) => error_segment.write_to(writer)?,
-            RtnlSegment::SetLink(_)
+            RtnlSegment::DelLink(_)
+            | RtnlSegment::SetLink(_)
             | RtnlSegment::GetAddr(_)
             | RtnlSegment::GetLink(_)
             | RtnlSegment::GetRoute(_) => {

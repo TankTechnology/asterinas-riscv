@@ -96,6 +96,9 @@ pub(crate) enum LinkAttr {
     Mtu(u32),
     TxqLen(u32),
     LinkMode(u8),
+    LinkInfo(Vec<u8>),
+    NetNsPid(u32),
+    NetNsFd(u32),
     ExtMask(RtExtFilter),
 }
 
@@ -108,6 +111,9 @@ impl LinkAttr {
             LinkAttr::Mtu(_) => LinkAttrClass::MTU,
             LinkAttr::TxqLen(_) => LinkAttrClass::TXQLEN,
             LinkAttr::LinkMode(_) => LinkAttrClass::LINKMODE,
+            LinkAttr::LinkInfo(_) => LinkAttrClass::LINKINFO,
+            LinkAttr::NetNsPid(_) => LinkAttrClass::NET_NS_PID,
+            LinkAttr::NetNsFd(_) => LinkAttrClass::NET_NS_FD,
             LinkAttr::ExtMask(_) => LinkAttrClass::EXT_MASK,
         }
     }
@@ -126,6 +132,9 @@ impl Attribute for LinkAttr {
             LinkAttr::Mtu(mtu) => mtu.as_bytes(),
             LinkAttr::TxqLen(txq_len) => txq_len.as_bytes(),
             LinkAttr::LinkMode(link_mode) => link_mode.as_bytes(),
+            LinkAttr::LinkInfo(bytes) => bytes.as_slice(),
+            LinkAttr::NetNsPid(pid) => pid.as_bytes(),
+            LinkAttr::NetNsFd(fd) => fd.as_bytes(),
             LinkAttr::ExtMask(ext_filter) => ext_filter.as_bytes(),
         }
     }
@@ -164,6 +173,16 @@ impl Attribute for LinkAttr {
             (LinkAttrClass::MTU, 4) => Self::Mtu(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::TXQLEN, 4) => Self::TxqLen(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::LINKMODE, 1) => Self::LinkMode(reader.read_val_opt::<u8>()?.unwrap()),
+            (LinkAttrClass::NET_NS_PID, 4) => {
+                Self::NetNsPid(reader.read_val_opt::<u32>()?.unwrap())
+            }
+            (LinkAttrClass::NET_NS_FD, 4) => Self::NetNsFd(reader.read_val_opt::<u32>()?.unwrap()),
+            (LinkAttrClass::LINKINFO, len) if len <= 4096 => {
+                let mut bytes = vec![0u8; len];
+                let mut writer = VmWriter::from(bytes.as_mut_slice());
+                reader.read(&mut writer)?;
+                Self::LinkInfo(bytes)
+            }
             (LinkAttrClass::EXT_MASK, 4) => {
                 const { assert!(size_of::<RtExtFilter>() == 4) };
                 Self::ExtMask(reader.read_val_opt::<RtExtFilter>()?.unwrap())
@@ -174,6 +193,9 @@ impl Attribute for LinkAttr {
                 | LinkAttrClass::MTU
                 | LinkAttrClass::TXQLEN
                 | LinkAttrClass::LINKMODE
+                | LinkAttrClass::NET_NS_PID
+                | LinkAttrClass::NET_NS_FD
+                | LinkAttrClass::LINKINFO
                 | LinkAttrClass::EXT_MASK,
                 _,
             ) => {

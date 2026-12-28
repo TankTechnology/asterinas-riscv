@@ -33,7 +33,7 @@ impl NetlinkRouteKernelSocket {
 
     pub(super) fn handle_request(
         &self,
-        net_ns: &crate::net::net_ns::NetNamespace,
+        net_ns: &Arc<crate::net::net_ns::NetNamespace>,
         request: &RtnlSegment,
         dst_port: PortNum,
         strict_check: bool,
@@ -48,6 +48,7 @@ impl NetlinkRouteKernelSocket {
             request,
             RtnlSegment::SetLink(_)
                 | RtnlSegment::NewLink(_)
+                | RtnlSegment::DelLink(_)
                 | RtnlSegment::NewAddr(_)
                 | RtnlSegment::NewRoute(_)
         ) && (!opener_net_admin
@@ -63,6 +64,7 @@ impl NetlinkRouteKernelSocket {
         }
         let response_segments = match request {
             RtnlSegment::NewLink(request_segment) => link::do_new_link(net_ns, request_segment),
+            RtnlSegment::DelLink(request_segment) => link::do_del_link(net_ns, request_segment),
             RtnlSegment::SetLink(request_segment) => link::do_set_link(net_ns, request_segment),
             RtnlSegment::GetLink(request_segment) => {
                 link::do_get_link(net_ns, request_segment, strict_check)

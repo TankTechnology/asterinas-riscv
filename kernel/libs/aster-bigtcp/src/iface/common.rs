@@ -262,6 +262,11 @@ impl<E: Ext> IfaceCommon<E> {
         self.interface.lock().ipv4_cidr()
     }
 
+    pub(super) fn set_ipv4_cidr(&self, cidr: Ipv4Cidr) {
+        self.interface.lock().set_ipv4_cidr(cidr);
+        self.ipv4_activated.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn ipv6_cidr(&self) -> Option<Ipv6Cidr> {
         self.interface.lock().ipv6_cidr()
     }

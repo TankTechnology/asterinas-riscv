@@ -2,18 +2,28 @@
 
 //! Handle link-related requests.
 
-use aster_bigtcp::{iface::InterfaceFlags, wire::EthernetAddress};
+use align_ext::AlignExt;
+use aster_bigtcp::{
+    iface::{InterfaceFlags, InterfaceName},
+    wire::EthernetAddress,
+};
 
 use super::util::{self, ResponseMode};
 use crate::{
+    fs::{
+        file::{InodeHandle, file_table::RawFileDesc},
+        pseudofs::NsFile,
+    },
     net::{
-        iface::{DEFAULT_TX_QUEUE_LEN, Iface},
+        iface::{DEFAULT_TX_QUEUE_LEN, Iface, veth},
+        net_ns::NetNamespace,
         socket::netlink::{
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
             route::message::{CIfinfoMsg, LinkAttr, LinkAttrClass, LinkSegment, RtnlSegment},
         },
     },
     prelude::*,
+    process::{pid_table, posix_thread::AsPosixThread},
     util::net::CSocketAddrFamily,
 };
 
@@ -21,7 +31,7 @@ use crate::{
 const UNSPECIFIED_LINK_ADDR: EthernetAddress = EthernetAddress([0; 6]);
 
 pub(super) fn do_get_link(
-    net_ns: &crate::net::net_ns::NetNamespace,
+    net_ns: &NetNamespace,
     request_segment: &LinkSegment,
     strict_check: bool,
 ) -> Result<Vec<RtnlSegment>> {
@@ -61,42 +71,142 @@ pub(super) fn do_get_link(
 }
 
 /// Handles an `RTM_SETLINK` request.
-///
-/// `RTM_NEWLINK` and `RTM_SETLINK` only differ in that the latter cannot
-/// create interfaces, which is unsupported anyway.
 pub(super) fn do_set_link(
-    net_ns: &crate::net::net_ns::NetNamespace,
+    net_ns: &Arc<NetNamespace>,
     request_segment: &LinkSegment,
 ) -> Result<Vec<RtnlSegment>> {
-    do_new_link(net_ns, request_segment)
+    modify_existing_link(net_ns, request_segment, false)
 }
 
-/// Handles an `RTM_NEWLINK` request that changes interface flags.
-///
-/// Only flag changes via `ifi_flags`/`ifi_change` are supported; this is what
-/// `ip link set <dev> up|down` uses. Creating, deleting, or reconfiguring an
-/// interface is not supported.
+/// Handles an `RTM_NEWLINK` request (create `veth` or modify/move an existing link).
 pub(super) fn do_new_link(
-    net_ns: &crate::net::net_ns::NetNamespace,
+    net_ns: &Arc<NetNamespace>,
     request_segment: &LinkSegment,
 ) -> Result<Vec<RtnlSegment>> {
-    let body = request_segment.body();
-    if body.index == 0 {
-        return Err(errno!(ENODEV, "the interface index is not specified"));
+    const NLM_F_CREATE: u16 = 0x400;
+    let is_create = request_segment.header().flags & NLM_F_CREATE != 0;
+    let has_link_info = request_segment
+        .attrs()
+        .iter()
+        .any(|attr| matches!(attr, LinkAttr::LinkInfo(_)));
+
+    if is_create && has_link_info && request_segment.body().index == 0 {
+        return create_link(net_ns, request_segment);
     }
 
-    let iface = net_ns
-        .ifaces()
-        .iter()
-        .find(|iface| iface.index() == body.index)
-        .ok_or_else(|| errno!(ENODEV, "no link found"))?;
+    modify_existing_link(net_ns, request_segment, true)
+}
+
+/// Handles an `RTM_DELLINK` request (delete a `veth` pair).
+pub(super) fn do_del_link(
+    net_ns: &Arc<NetNamespace>,
+    request_segment: &LinkSegment,
+) -> Result<Vec<RtnlSegment>> {
+    let iface = find_target_iface(net_ns, request_segment)?;
+    veth::delete_veth(net_ns, &iface)?;
+    Ok(Vec::new())
+}
+
+fn find_target_iface(net_ns: &NetNamespace, request_segment: &LinkSegment) -> Result<Arc<Iface>> {
+    let body = request_segment.body();
+    if body.index != 0 {
+        return net_ns
+            .find_iface_by_index(body.index)
+            .ok_or_else(|| errno!(ENODEV, "no link found"));
+    }
+    if let Some(name) = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::Name(name) => Some(name.as_cstr()),
+        _ => None,
+    }) {
+        return net_ns
+            .find_iface_by_name(name)
+            .ok_or_else(|| errno!(ENODEV, "no link found"));
+    }
+    Err(errno!(ENODEV, "the interface index is not specified"))
+}
+
+fn resolve_target_net_ns(pid: Option<u32>, fd: Option<u32>) -> Result<Option<Arc<NetNamespace>>> {
+    if let Some(fd) = fd {
+        let current_thread = current_thread!();
+        let posix_thread = current_thread
+            .as_posix_thread()
+            .ok_or_else(|| errno!(EINVAL, "current thread has no file table"))?;
+        let file = {
+            let file_table = posix_thread.file_table().lock();
+            let file_table = file_table
+                .as_ref()
+                .ok_or_else(|| errno!(EBADF, "file table is closed"))?;
+            file_table
+                .read()
+                .get_file((fd as RawFileDesc).try_into()?)?
+                .clone()
+        };
+        let inode_handle = file
+            .downcast_ref::<InodeHandle>()
+            .ok_or_else(|| errno!(EINVAL, "netns fd is not an inode handle"))?;
+        let ns_file = inode_handle
+            .downcast_open_file::<NsFile<NetNamespace>>()?
+            .ok_or_else(|| errno!(EINVAL, "netns fd is not a network namespace"))?;
+        return Ok(Some(ns_file.ns().clone()));
+    }
+
+    if let Some(pid) = pid {
+        let process = pid_table::pid_table_mut()
+            .get_process(pid)
+            .ok_or_else(|| errno!(ESRCH, "no process with the requested netns pid"))?;
+        let main_thread = process.main_thread();
+        let posix_thread = main_thread
+            .as_posix_thread()
+            .ok_or_else(|| errno!(ESRCH, "target process has no POSIX thread"))?;
+        let net_ns = posix_thread
+            .ns_proxy()
+            .lock()
+            .as_ref()
+            .map(|proxy| proxy.net_ns().clone())
+            .ok_or_else(|| errno!(ESRCH, "target process has exited"))?;
+        return Ok(Some(net_ns));
+    }
+
+    Ok(None)
+}
+
+fn modify_existing_link(
+    net_ns: &Arc<NetNamespace>,
+    request_segment: &LinkSegment,
+    check_excl: bool,
+) -> Result<Vec<RtnlSegment>> {
+    let mut iface = find_target_iface(net_ns, request_segment)?;
 
     const NLM_F_EXCL: u16 = 0x200;
-    if request_segment.header().type_ == CSegmentType::NEWLINK as u16
+    if check_excl
+        && request_segment.header().type_ == CSegmentType::NEWLINK as u16
         && request_segment.header().flags & NLM_F_EXCL != 0
     {
         return Err(errno!(EEXIST, "the interface already exists"));
     }
+
+    let net_ns_pid = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::NetNsPid(pid) => Some(*pid),
+        _ => None,
+    });
+    let net_ns_fd = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::NetNsFd(fd) => Some(*fd),
+        _ => None,
+    });
+    let new_name = if request_segment.body().index != 0 {
+        request_segment.attrs().iter().find_map(|attr| match attr {
+            LinkAttr::Name(name) => Some(*name),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    if let Some(target_ns) = resolve_target_net_ns(net_ns_pid, net_ns_fd)? {
+        iface = veth::move_veth_to_ns(net_ns, &iface, &target_ns, new_name)?;
+    }
+
+    let body = request_segment.body();
     if body.flags == 0 && body.change == 0 {
         return Ok(Vec::new());
     }
@@ -105,6 +215,115 @@ pub(super) fn do_new_link(
     let change = InterfaceFlags::from_bits_truncate(body.change);
     let new_flags = updated_link_flags(iface.flags(), requested_flags, change);
     iface.set_flags(new_flags);
+    veth::sync_veth_carrier(&iface);
+
+    Ok(Vec::new())
+}
+
+fn iter_nested_tlvs(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    core::iter::from_fn(move || {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
+        let attr_type = u16::from_ne_bytes([bytes[2], bytes[3]]) & 0x3fff;
+        if len < 4 || len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[4..len];
+        let step = len.align_up(4).min(bytes.len());
+        bytes = &bytes[step..];
+        Some((attr_type, payload))
+    })
+}
+
+fn create_link(
+    net_ns: &Arc<NetNamespace>,
+    request_segment: &LinkSegment,
+) -> Result<Vec<RtnlSegment>> {
+    const IFLA_INFO_KIND: u16 = 1;
+    const IFLA_INFO_DATA: u16 = 2;
+    const VETH_INFO_PEER: u16 = 1;
+
+    let Some(link_info) = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::LinkInfo(bytes) => Some(bytes.as_slice()),
+        _ => None,
+    }) else {
+        return Err(errno!(EINVAL, "missing IFLA_LINKINFO"));
+    };
+
+    let mut kind: Option<&[u8]> = None;
+    let mut info_data: Option<&[u8]> = None;
+    for (attr_type, payload) in iter_nested_tlvs(link_info) {
+        match attr_type {
+            IFLA_INFO_KIND => kind = Some(payload),
+            IFLA_INFO_DATA => info_data = Some(payload),
+            _ => {}
+        }
+    }
+
+    let kind_trimmed = kind
+        .map(|k| k.split(|&b| b == 0).next().unwrap_or(k))
+        .unwrap_or(&[]);
+    if kind_trimmed != b"veth" {
+        return Err(errno!(EOPNOTSUPP, "unsupported link kind"));
+    }
+
+    let primary_name = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::Name(name) => Some(*name),
+        _ => None,
+    });
+    let primary_ns_pid = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::NetNsPid(pid) => Some(*pid),
+        _ => None,
+    });
+    let primary_ns_fd = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::NetNsFd(fd) => Some(*fd),
+        _ => None,
+    });
+
+    let mut peer_name: Option<InterfaceName> = None;
+    let mut peer_ns_pid: Option<u32> = None;
+    let mut peer_ns_fd: Option<u32> = None;
+
+    if let Some(data) = info_data {
+        for (attr_type, payload) in iter_nested_tlvs(data) {
+            if attr_type == VETH_INFO_PEER && payload.len() >= size_of::<CIfinfoMsg>() {
+                let peer_attrs = &payload[size_of::<CIfinfoMsg>()..];
+                for (p_type, p_val) in iter_nested_tlvs(peer_attrs) {
+                    if p_type == LinkAttrClass::IFNAME as u16 && !p_val.is_empty() {
+                        let mut buf = [0u8; InterfaceName::MAX_BYTES_WITH_NUL];
+                        let n = p_val.len().min(buf.len() - 1);
+                        buf[..n].copy_from_slice(&p_val[..n]);
+                        peer_name = Some(InterfaceName::from_bytes_until_nul(&buf));
+                    } else if p_type == LinkAttrClass::NET_NS_PID as u16 && p_val.len() == 4 {
+                        peer_ns_pid =
+                            Some(u32::from_ne_bytes([p_val[0], p_val[1], p_val[2], p_val[3]]));
+                    } else if p_type == LinkAttrClass::NET_NS_FD as u16 && p_val.len() == 4 {
+                        peer_ns_fd =
+                            Some(u32::from_ne_bytes([p_val[0], p_val[1], p_val[2], p_val[3]]));
+                    }
+                }
+            }
+        }
+    }
+
+    let primary_target_ns =
+        resolve_target_net_ns(primary_ns_pid, primary_ns_fd)?.unwrap_or_else(|| net_ns.clone());
+    let peer_target_ns =
+        resolve_target_net_ns(peer_ns_pid, peer_ns_fd)?.unwrap_or_else(|| net_ns.clone());
+
+    let (iface_a, _iface_b) =
+        veth::create_veth_pair(&primary_target_ns, primary_name, &peer_target_ns, peer_name)?;
+
+    let body = request_segment.body();
+    if body.flags != 0 || body.change != 0 {
+        let requested_flags = InterfaceFlags::from_bits_truncate(body.flags);
+        let change = InterfaceFlags::from_bits_truncate(body.change);
+        let new_flags = updated_link_flags(iface_a.flags(), requested_flags, change);
+        iface_a.set_flags(new_flags);
+        veth::sync_veth_carrier(&iface_a);
+    }
 
     Ok(Vec::new())
 }

@@ -51,7 +51,7 @@ pub(crate) fn udp_socket_snapshots(
 pub(crate) fn iface_stats(
     net_ns: &net_ns::NetNamespace,
 ) -> impl Iterator<Item = (String, IfaceStatsSnapshot)> {
-    net_ns.ifaces().iter().map(|iface| {
+    net_ns.ifaces().into_iter().map(|iface| {
         let name = iface.name().as_str().unwrap_or("?").to_string();
         (name, iface.stats())
     })

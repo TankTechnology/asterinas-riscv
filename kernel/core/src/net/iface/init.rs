@@ -16,6 +16,7 @@ use super::{Iface, poll::poll_ifaces};
 use crate::{net::iface::sched::PollScheduler, prelude::*};
 
 static IFACES: Once<Vec<Arc<Iface>>> = Once::new();
+static INIT_BINDINGS: Once<Arc<SocketBindings>> = Once::new();
 static NETWORK_PROFILES: Once<Vec<BootNetworkProfile>> = Once::new();
 static NEIGHBOR_PROFILES: Once<Vec<BootNeighborProfile>> = Once::new();
 
@@ -255,7 +256,9 @@ pub(crate) fn init() {
         let mut ifaces = Vec::with_capacity(devices.len() + 1);
 
         // Keep loopback first so physical interface indexes are deterministic.
-        let bindings = aster_bigtcp::iface::SocketBindings::new();
+        let bindings = INIT_BINDINGS
+            .call_once(aster_bigtcp::iface::SocketBindings::new)
+            .clone();
         ifaces.push(new_loopback(bindings.clone(), true));
 
         for (index, (key, is_link_up, device)) in devices.into_iter().enumerate() {
@@ -299,10 +302,16 @@ pub(crate) fn init() {
     poll_ifaces();
 }
 
-type SocketBindings = aster_bigtcp::iface::SocketBindings<super::ext::BigtcpExt>;
+pub(in crate::net) type SocketBindings = aster_bigtcp::iface::SocketBindings<super::ext::BigtcpExt>;
 
-pub(in crate::net) fn new_ns_loopback() -> Arc<Iface> {
-    new_loopback(SocketBindings::new(), false)
+pub(in crate::net) fn init_bindings() -> Arc<SocketBindings> {
+    INIT_BINDINGS
+        .call_once(aster_bigtcp::iface::SocketBindings::new)
+        .clone()
+}
+
+pub(in crate::net) fn new_ns_loopback(bindings: Arc<SocketBindings>) -> Arc<Iface> {
+    new_loopback(bindings, false)
 }
 
 fn new_loopback(bindings: Arc<SocketBindings>, up: bool) -> Arc<Iface> {

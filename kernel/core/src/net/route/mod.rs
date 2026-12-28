@@ -115,6 +115,20 @@ pub(crate) fn lookup_ipv4_route(
         .map(route_snapshot)
 }
 
+/// Synchronizes the IPv4 local and connected-subnet routes for `iface`.
+pub(crate) fn sync_iface_ipv4_routes(net_ns: &NetNamespace, iface: &Arc<Iface>) {
+    let mut table = net_ns.routes().ipv4.write();
+    table.remove_iface(iface);
+    for entry in iface_ipv4_routes(iface) {
+        let _ = table.insert(entry);
+    }
+}
+
+/// Removes all IPv4 routes pointing to `iface`.
+pub(crate) fn remove_iface_routes(net_ns: &NetNamespace, iface: &Arc<Iface>) {
+    net_ns.routes().ipv4.write().remove_iface(iface);
+}
+
 /// Inserts one IPv4 route into a supported routing table.
 pub(crate) fn add_ipv4_route(
     net_ns: &NetNamespace,
@@ -291,13 +305,12 @@ pub(super) fn lookup_iface(net_ns: &NetNamespace, dst: IpAddress) -> Result<Arc<
 
 /// Returns the default IPv4 interface for wildcard (`0.0.0.0`) binds.
 pub(in crate::net) fn lookup_wildcard_ipv4_iface(net_ns: &NetNamespace) -> Option<Arc<Iface>> {
-    net_ns
-        .ifaces()
+    let ifaces = net_ns.ifaces();
+    ifaces
         .iter()
         .find(|iface| iface.type_() != InterfaceType::LOOPBACK && iface.ipv4_cidr().is_some())
         .or_else(|| {
-            net_ns
-                .ifaces()
+            ifaces
                 .iter()
                 .find(|iface| iface.configured_ipv4_cidr().is_some())
         })
@@ -306,16 +319,11 @@ pub(in crate::net) fn lookup_wildcard_ipv4_iface(net_ns: &NetNamespace) -> Optio
 
 /// Returns the default IPv6 interface for wildcard (`::`) binds.
 pub(in crate::net) fn lookup_wildcard_ipv6_iface(net_ns: &NetNamespace) -> Option<Arc<Iface>> {
-    net_ns
-        .ifaces()
+    let ifaces = net_ns.ifaces();
+    ifaces
         .iter()
         .find(|iface| iface.type_() != InterfaceType::LOOPBACK && iface.ipv6_cidr().is_some())
-        .or_else(|| {
-            net_ns
-                .ifaces()
-                .iter()
-                .find(|iface| iface.ipv6_cidr().is_some())
-        })
+        .or_else(|| ifaces.iter().find(|iface| iface.ipv6_cidr().is_some()))
         .cloned()
 }
 

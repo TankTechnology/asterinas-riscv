@@ -26,6 +26,11 @@ impl<A: RouteAddressFamily> RouteTable<A> {
         self.entries.insert((*entry.dst(), entry.metric()), entry);
     }
 
+    pub(super) fn remove_iface(&mut self, iface: &Arc<crate::net::iface::Iface>) {
+        self.entries
+            .retain(|_, entry| !Arc::ptr_eq(entry.output_iface(), iface));
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = &RouteEntry<A>> {
         self.entries.values()
     }

@@ -48,7 +48,7 @@ pub(super) fn do_get_addr(
         .flatten();
     let mut ifaces = net_ns
         .ifaces()
-        .iter()
+        .into_iter()
         .filter(|iface| requested_index.is_none_or(|index| index.get() == iface.index()))
         .peekable();
     if requested_index.is_some() && ifaces.peek().is_none() {
@@ -56,7 +56,7 @@ pub(super) fn do_get_addr(
     }
 
     let mut addr_segments: Vec<AddrSegment> = ifaces
-        .flat_map(|iface| iface_to_new_addrs(request_segment.header(), requested_family, iface))
+        .flat_map(|iface| iface_to_new_addrs(request_segment.header(), requested_family, &iface))
         .collect();
 
     // Linux dumps IPv4 addresses before IPv6 addresses
@@ -129,9 +129,7 @@ pub(super) fn do_new_addr(
     }
 
     let iface = net_ns
-        .ifaces()
-        .iter()
-        .find(|iface| iface.index() == body.index)
+        .find_iface_by_index(body.index)
         .ok_or_else(|| errno!(ENODEV, "no link found"))?;
 
     let Some(requested) = request_segment.attrs().iter().find_map(|attr| match attr {
@@ -155,17 +153,30 @@ pub(super) fn do_new_addr(
         return Err(errno!(EEXIST, "the address already exists"));
     }
 
-    Err(errno!(
-        EOPNOTSUPP,
-        "adding addresses to an interface is not supported"
-    ))
+    match requested {
+        IpAddr::V4(ipv4) if body.prefix_len <= 32 => {
+            let [a, b, c, d] = ipv4.octets();
+            let cidr = aster_bigtcp::wire::Ipv4Cidr::new(
+                aster_bigtcp::wire::Ipv4Address::new(a, b, c, d),
+                body.prefix_len,
+            );
+            iface.set_ipv4_cidr(cidr);
+            crate::net::route::sync_iface_ipv4_routes(net_ns, &iface);
+            Ok(Vec::new())
+        }
+        IpAddr::V4(_) => Err(errno!(EINVAL, "invalid IPv4 prefix length")),
+        IpAddr::V6(_) => Err(errno!(
+            EOPNOTSUPP,
+            "adding IPv6 addresses to an interface is not supported"
+        )),
+    }
 }
 
 fn iface_to_new_addrs(
     request_header: &CMsgSegHdr,
     requested_family: u8,
     iface: &Arc<Iface>,
-) -> impl IntoIterator<Item = AddrSegment> {
+) -> impl IntoIterator<Item = AddrSegment> + use<> {
     let mut addr_segments = [None, None];
 
     // Linux dumps addresses for all families

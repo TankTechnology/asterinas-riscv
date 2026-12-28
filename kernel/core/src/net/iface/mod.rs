@@ -4,8 +4,9 @@ mod ext;
 mod init;
 mod poll;
 mod sched;
+pub(in crate::net) mod veth;
 
-pub(in crate::net) use init::new_ns_loopback;
+pub(in crate::net) use init::{SocketBindings, init_bindings, new_ns_loopback};
 pub(crate) use init::{init, iter_all_ifaces};
 pub(super) use poll::init_in_first_kthread;
 pub(in crate::net) use poll::spawn_poll_thread;

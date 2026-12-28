@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use spin::Once;
 
-use super::iface::{self, Iface};
+use super::iface::{self, Iface, SocketBindings};
 use crate::{
     fs::pseudofs::{NsCommonOps, NsType, StashedDentry},
     prelude::*,
@@ -29,7 +29,9 @@ static INIT: Once<Arc<NetNamespace>> = Once::new();
 /// A network namespace.
 pub(crate) struct NetNamespace {
     /// The network interfaces visible in this namespace.
-    ifaces: Vec<Arc<Iface>>,
+    ifaces: RwLock<Vec<Arc<Iface>>>,
+    loopback: Arc<Iface>,
+    bindings: Arc<SocketBindings>,
     default_ipv4_tag: AtomicI32,
     loopback_ipv4_tag: AtomicI32,
     routes: Once<super::route::RoutingTables>,
@@ -64,8 +66,12 @@ impl NetNamespace {
     /// Returns a reference to the singleton initial network namespace.
     pub(crate) fn get_init_singleton() -> &'static Arc<NetNamespace> {
         INIT.call_once(|| {
+            let init_ifaces: Vec<Arc<Iface>> = iface::iter_all_ifaces().cloned().collect();
+            let loopback = init_ifaces[0].clone();
             Arc::new(Self {
-                ifaces: iface::iter_all_ifaces().cloned().collect(),
+                ifaces: RwLock::new(init_ifaces),
+                loopback,
+                bindings: iface::init_bindings(),
                 owner: UserNamespace::get_init_singleton().clone(),
                 stashed_dentry: StashedDentry::new(),
                 routes: Once::new(),
@@ -83,11 +89,14 @@ impl NetNamespace {
 
     /// Creates a private loopback with independent address and port bindings.
     pub(crate) fn new_child(owner: Arc<UserNamespace>) -> Arc<Self> {
-        let loopback = iface::new_ns_loopback();
+        let bindings = aster_bigtcp::iface::SocketBindings::new();
+        let loopback = iface::new_ns_loopback(bindings.clone());
         iface::spawn_poll_thread(loopback.clone());
 
         Arc::new(Self {
-            ifaces: vec![loopback],
+            ifaces: RwLock::new(vec![loopback.clone()]),
+            loopback,
+            bindings,
             owner,
             stashed_dentry: StashedDentry::new(),
             routes: Once::new(),
@@ -99,12 +108,44 @@ impl NetNamespace {
     }
 
     pub(super) fn routes(&self) -> &super::route::RoutingTables {
-        self.routes
-            .call_once(|| super::route::RoutingTables::new(&self.ifaces))
+        self.routes.call_once(|| {
+            let ifaces = self.ifaces();
+            super::route::RoutingTables::new(&ifaces)
+        })
     }
 
-    pub(crate) fn ifaces(&self) -> &[Arc<Iface>] {
-        &self.ifaces
+    pub(crate) fn ifaces(&self) -> Vec<Arc<Iface>> {
+        self.ifaces.read().clone()
+    }
+
+    pub(in crate::net) fn bindings(&self) -> &Arc<SocketBindings> {
+        &self.bindings
+    }
+
+    pub(in crate::net) fn add_iface(&self, iface: Arc<Iface>) {
+        self.ifaces.write().push(iface);
+    }
+
+    pub(in crate::net) fn remove_iface(&self, index: u32) -> Option<Arc<Iface>> {
+        let mut ifaces = self.ifaces.write();
+        let pos = ifaces.iter().position(|iface| iface.index() == index)?;
+        Some(ifaces.remove(pos))
+    }
+
+    pub(in crate::net) fn find_iface_by_index(&self, index: u32) -> Option<Arc<Iface>> {
+        self.ifaces
+            .read()
+            .iter()
+            .find(|iface| iface.index() == index)
+            .cloned()
+    }
+
+    pub(in crate::net) fn find_iface_by_name(&self, name: &CStr) -> Option<Arc<Iface>> {
+        self.ifaces
+            .read()
+            .iter()
+            .find(|iface| iface.name().as_cstr() == name)
+            .cloned()
     }
 
     pub(crate) fn owner(&self) -> &Arc<UserNamespace> {
@@ -113,7 +154,7 @@ impl NetNamespace {
 
     /// Returns the loopback interface of this namespace.
     pub(crate) fn loopback(&self) -> &Arc<Iface> {
-        &self.ifaces[0]
+        &self.loopback
     }
 }
 
@@ -136,8 +177,10 @@ pub(crate) fn current_net_ns() -> Arc<NetNamespace> {
 
 impl Drop for NetNamespace {
     fn drop(&mut self) {
-        // The initial namespace is static; each child owns its loopback poll thread.
-        self.loopback().sched_poll().stop();
+        // The initial namespace is static; each child owns its loopback and veth poll threads.
+        for iface in self.ifaces.get_mut().iter() {
+            iface.sched_poll().stop();
+        }
     }
 }
 

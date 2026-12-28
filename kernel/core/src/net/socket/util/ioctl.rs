@@ -159,7 +159,7 @@ struct CIfConf {
 
 impl CIfConf {
     fn write_ifreqs(&mut self, net_ns: &NetNamespace) -> Result<()> {
-        let ifreqs = net_ns.ifaces().iter().filter_map(|iface| {
+        let ifreqs = net_ns.ifaces().into_iter().filter_map(|iface| {
             let address = {
                 let ipv4_addr = iface.ipv4_cidr()?.address();
                 CSocketAddr::new_ipv4(ipv4_addr)
@@ -289,22 +289,22 @@ impl CIfReq {
         self.data = CIfReqData::new_addr(socket_addr);
     }
 
-    pub(in crate::net::socket) fn get_iface_by_name<'a>(
+    pub(in crate::net::socket) fn get_iface_by_name(
         &self,
-        net_ns: &'a NetNamespace,
-    ) -> Result<&'a Arc<Iface>> {
+        net_ns: &NetNamespace,
+    ) -> Result<Arc<Iface>> {
         net_ns
             .ifaces()
-            .iter()
+            .into_iter()
             .find(|iface| iface.name() == &self.name)
             .ok_or_else(|| errno!(ENODEV, "no interface found"))
     }
 
-    fn get_iface_by_index<'a>(&self, net_ns: &'a NetNamespace) -> Result<&'a Arc<Iface>> {
+    fn get_iface_by_index(&self, net_ns: &NetNamespace) -> Result<Arc<Iface>> {
         let index = *self.data.value();
         net_ns
             .ifaces()
-            .iter()
+            .into_iter()
             .find(|iface| iface.index().cast_signed() == index)
             .ok_or_else(|| errno!(ENODEV, "no interface found"))
     }

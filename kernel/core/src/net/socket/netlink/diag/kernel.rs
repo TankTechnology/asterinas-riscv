@@ -92,7 +92,7 @@ mod tests {
                 options::NetlinkOptionSet,
                 receiver::{MessageQueue, QueueableMessage},
             },
-            util::{SendFlags, datagram_common::Bound},
+            util::{SendFlags, datagram_common::SendRecv},
         },
         process::{UserNamespace, signal::Pollee},
     };
