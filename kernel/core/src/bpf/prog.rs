@@ -18,8 +18,12 @@ use crate::{
     process::signal::{PollHandle, Pollable, Pollee},
 };
 
-/// `BPF_PROG_TYPE_SOCKET_FILTER`, the only type this kernel accepts today.
+/// `BPF_PROG_TYPE_SOCKET_FILTER`.
 pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
+/// `BPF_PROG_TYPE_CGROUP_DEVICE`.
+pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+/// Size of `struct bpf_cgroup_dev_ctx` (`access_type`, `major`, `minor`).
+pub const CGROUP_DEVICE_CTX_SIZE: usize = 12;
 /// A type of our own: run by a trace event.
 pub const BPF_PROG_TYPE_TRACE_EVENT: u32 = 0x8000_0001;
 

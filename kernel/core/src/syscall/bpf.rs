@@ -22,7 +22,10 @@ use crate::{
         attach::{self, LinkFile},
         insn::{Insn, MAX_INSNS},
         map::{MAX_ENTRIES, MAX_KEY_SIZE, MAX_VALUE_SIZE, MapFile},
-        prog::{BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_TRACE_EVENT, ProgFile},
+        prog::{
+            BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_TRACE_EVENT,
+            CGROUP_DEVICE_CTX_SIZE, ProgFile,
+        },
         verifier,
     },
     fs::file::{
@@ -39,7 +42,13 @@ const BPF_MAP_UPDATE_ELEM: u64 = 2;
 const BPF_MAP_DELETE_ELEM: u64 = 3;
 const BPF_MAP_GET_NEXT_KEY: u64 = 4;
 const BPF_PROG_LOAD: u64 = 5;
+const BPF_PROG_ATTACH: u64 = 8;
+const BPF_PROG_DETACH: u64 = 9;
+const BPF_PROG_QUERY: u64 = 16;
 const BPF_RAW_TRACEPOINT_OPEN: u64 = 17;
+
+/// `BPF_CGROUP_DEVICE` attach type.
+const BPF_CGROUP_DEVICE: u32 = 6;
 
 /// The prefix of `union bpf_attr` that `BPF_MAP_CREATE` reads.
 const MAP_CREATE_ATTR_LEN: usize = 48;
@@ -47,6 +56,10 @@ const MAP_CREATE_ATTR_LEN: usize = 48;
 const MAP_ELEM_ATTR_LEN: usize = 32;
 /// The prefix of `union bpf_attr` that `BPF_PROG_LOAD` reads.
 const PROG_LOAD_ATTR_LEN: usize = 72;
+/// The prefix of `union bpf_attr` that `BPF_PROG_ATTACH` / `BPF_PROG_DETACH` reads.
+const PROG_ATTACH_ATTR_LEN: usize = 16;
+/// The prefix of `union bpf_attr` that `BPF_PROG_QUERY` reads.
+const PROG_QUERY_ATTR_LEN: usize = 28;
 /// The prefix of `union bpf_attr` that `BPF_RAW_TRACEPOINT_OPEN` reads.
 const RAW_TRACEPOINT_ATTR_LEN: usize = 16;
 
@@ -65,6 +78,9 @@ pub(super) fn sys_bpf(cmd: u64, attr: u64, size: u64, ctx: &Context) -> Result<S
         BPF_MAP_DELETE_ELEM => map_delete(attr, size, ctx)?,
         BPF_MAP_GET_NEXT_KEY => map_next_key(attr, size, ctx)?,
         BPF_PROG_LOAD => prog_load(attr, size, ctx)?,
+        BPF_PROG_ATTACH => prog_attach(attr, size, ctx)?,
+        BPF_PROG_DETACH => prog_detach(attr, size, ctx)?,
+        BPF_PROG_QUERY => prog_query(attr, size, ctx)?,
         BPF_RAW_TRACEPOINT_OPEN => raw_tracepoint_open(attr, size, ctx)?,
         _ => return Err(errno!(EINVAL, "unknown bpf command")),
     };
@@ -282,7 +298,10 @@ fn prog_load(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
     let license_addr = u64_at(&bytes, 16);
     let name = name_at(&bytes, 48);
 
-    if prog_type != BPF_PROG_TYPE_TRACE_EVENT && prog_type != BPF_PROG_TYPE_SOCKET_FILTER {
+    if prog_type != BPF_PROG_TYPE_TRACE_EVENT
+        && prog_type != BPF_PROG_TYPE_SOCKET_FILTER
+        && prog_type != BPF_PROG_TYPE_CGROUP_DEVICE
+    {
         return Err(errno!(EINVAL, "unsupported program type"));
     }
     if insn_count == 0 || insn_count > MAX_INSNS {
@@ -303,10 +322,10 @@ fn prog_load(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
 
     let mut maps = Vec::new();
     let mut resolve = |fd: u32| map_of_fd(ctx, fd as RawFileDesc);
-    let ctx_size = if prog_type == BPF_PROG_TYPE_SOCKET_FILTER {
-        SOCKET_CTX_MAX
-    } else {
-        CTX_SIZE
+    let ctx_size = match prog_type {
+        BPF_PROG_TYPE_SOCKET_FILTER => SOCKET_CTX_MAX,
+        BPF_PROG_TYPE_CGROUP_DEVICE => CGROUP_DEVICE_CTX_SIZE,
+        _ => CTX_SIZE,
     };
     verifier::verify(&mut insns, &mut maps, ctx_size, &mut resolve)?;
 
@@ -338,4 +357,62 @@ fn raw_tracepoint_open(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
 
     let file: Arc<dyn FileLike> = Arc::new(LinkFile::new(event.id()));
     insert_file(ctx, file, FdFlags::CLOEXEC)
+}
+
+fn validate_target_fd(ctx: &Context, fd: RawFileDesc) -> Result<()> {
+    let mut file_table = ctx.thread_local.borrow_file_table_mut();
+    let _ = get_file_fast!(&mut file_table, fd.try_into()?);
+    Ok(())
+}
+
+/// `BPF_F_REPLACE` attach flag.
+const BPF_F_REPLACE: u32 = 1 << 3;
+
+fn prog_attach(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
+    let bytes = read_attr(ctx, attr, size, PROG_ATTACH_ATTR_LEN)?;
+    let target_fd = u32_at(&bytes, 0) as RawFileDesc;
+    let attach_bpf_fd = u32_at(&bytes, 4) as RawFileDesc;
+    let attach_type = u32_at(&bytes, 8);
+    let attach_flags = u32_at(&bytes, 12);
+
+    if attach_flags & BPF_F_REPLACE != 0 {
+        return Err(errno!(EINVAL, "BPF_F_REPLACE is not supported"));
+    }
+    validate_target_fd(ctx, target_fd)?;
+    if attach_type != BPF_CGROUP_DEVICE {
+        return Err(errno!(EINVAL, "unsupported bpf attach type"));
+    }
+    let program = prog_of_fd(ctx, attach_bpf_fd)?;
+    if program.prog_type() != BPF_PROG_TYPE_CGROUP_DEVICE {
+        return Err(errno!(EINVAL, "expected a cgroup device program"));
+    }
+    Ok(0)
+}
+
+fn prog_detach(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
+    let bytes = read_attr(ctx, attr, size, PROG_ATTACH_ATTR_LEN)?;
+    let target_fd = u32_at(&bytes, 0) as RawFileDesc;
+    let attach_type = u32_at(&bytes, 8);
+
+    validate_target_fd(ctx, target_fd)?;
+    if attach_type != BPF_CGROUP_DEVICE {
+        return Err(errno!(EINVAL, "unsupported bpf detach type"));
+    }
+    Ok(0)
+}
+
+fn prog_query(attr: u64, size: u64, ctx: &Context) -> Result<i32> {
+    let bytes = read_attr(ctx, attr, size, PROG_QUERY_ATTR_LEN)?;
+    let target_fd = u32_at(&bytes, 0) as RawFileDesc;
+    let attach_type = u32_at(&bytes, 4);
+
+    validate_target_fd(ctx, target_fd)?;
+    if attach_type != BPF_CGROUP_DEVICE {
+        return Err(errno!(EINVAL, "unsupported bpf query attach type"));
+    }
+
+    let zero = 0u32.to_le_bytes();
+    write_user_bytes(ctx, attr + 12, &zero)?; // attach_flags = 0
+    write_user_bytes(ctx, attr + 24, &zero)?; // prog_cnt = 0
+    Ok(0)
 }
