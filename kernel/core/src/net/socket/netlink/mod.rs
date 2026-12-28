@@ -57,7 +57,7 @@ pub(crate) use options::{
     AddMembership, CapAck, DropMembership, ExtAck, ListMemberships, ListenAllNsid, NoEnobufs,
     PktInfo, StrictCheck,
 };
-pub(super) use receiver::NETLINK_DEFAULT_BUF_SIZE;
+pub(super) use receiver::NETLINK_DEFAULT_MEM_LIMIT;
 pub(crate) use route::NetlinkRouteSocket;
 pub(in crate::net) use table::NetlinkSocketTable;
 pub(crate) use table::{StandardNetlinkProtocol, is_valid_protocol};

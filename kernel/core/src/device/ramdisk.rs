@@ -49,7 +49,7 @@ struct RamDisk {
 
 impl RamDisk {
     fn new(size: usize) -> Option<Self> {
-        let major = aster_block::acquire_major(MajorId::new(1)).ok()?;
+        let major = aster_block::acquire_major(MajorId::new(1), "ramdisk").ok()?;
         // Avoid a multi-megabyte contiguous allocation on small systems.
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(size / BLOCK_SIZE).ok()?;

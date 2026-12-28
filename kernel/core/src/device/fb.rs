@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::mem::ManuallyDrop;
+
 use aster_device::{
     class::{self, Class, ClassDevice},
     common::{AnyDevice, Attr, DevNode, DevNum},
@@ -26,6 +28,8 @@ use crate::{
     util::ioctl::RawIoctl,
     vm::vmar::{FileMmapRequest, MapHandle},
 };
+
+const FB_MAJOR_ID: MajorId = MajorId::new(29);
 
 /// A class device that only supplies the platform parent of the framebuffer.
 ///
@@ -644,6 +648,11 @@ pub(super) fn init_in_first_kthread() {
         return;
     }
 
+    // The reservation is held for the lifetime of the kernel.
+    let _major = ManuallyDrop::new(
+        char::acquire_major(FB_MAJOR_ID, "fb").expect("failed to reserve framebuffer major"),
+    );
+
     let platform_class = class::register(PlatformClass).expect("failed to register platform class");
     let parent = PlatformDevice::builder(&platform_class, "framebuffer", ()).build();
     aster_device::add_device(&parent).expect("failed to register framebuffer parent");
@@ -651,10 +660,7 @@ pub(super) fn init_in_first_kthread() {
     let graphics_class = class::register(GraphicsClass).expect("failed to register graphics class");
     let device = GraphicsDevice::builder(&graphics_class, "fb0", ())
         .parent(parent)
-        .devnum(DevNum::char(DeviceId::new(
-            MajorId::new(29),
-            MinorId::new(0),
-        )))
+        .devnum(DevNum::char(DeviceId::new(FB_MAJOR_ID, MinorId::new(0))))
         .build();
     aster_device::add_device(&device).expect("failed to register framebuffer device");
     char::register(device).expect("failed to register framebuffer char device");

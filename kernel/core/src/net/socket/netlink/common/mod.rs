@@ -27,7 +27,7 @@ use crate::{
         private::SocketPrivate,
         util::{
             ControlMessage, MessageHeader, RecvFlags, RecvOutput, SendFlags, SocketAddr,
-            datagram_common::{Bound, Inner, select_remote_and_bind},
+            datagram_common::{Bound, Inner, SendRecv, select_remote_and_bind},
             options::{
                 GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
             },
@@ -79,7 +79,8 @@ impl OptionSet {
 
 impl<P: SupportedNetlinkProtocol> NetlinkSocket<P>
 where
-    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
+    BoundNetlink<P::Message>:
+        SendRecv<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
 {
     pub(crate) fn new(is_nonblocking: bool, socket_type: SockType) -> Arc<Self> {
         debug_assert!(socket_type == SockType::SOCK_RAW || socket_type == SockType::SOCK_DGRAM);
@@ -141,7 +142,8 @@ where
 
 impl<P: SupportedNetlinkProtocol> Socket for NetlinkSocket<P>
 where
-    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
+    BoundNetlink<P::Message>:
+        SendRecv<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
 {
     fn socket_filter(&self) -> Option<&crate::net::socket::SocketFilter> {
         self.filter.as_deref()
@@ -315,7 +317,7 @@ where
 
 impl<P: SupportedNetlinkProtocol> SocketPrivate for NetlinkSocket<P>
 where
-    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
+    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr>,
 {
     fn is_nonblocking(&self) -> bool {
         self.common.is_nonblocking()
@@ -324,7 +326,7 @@ where
 
 impl<P: SupportedNetlinkProtocol> Pollable for NetlinkSocket<P>
 where
-    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr, SendOptions = NetlinkOptionSet>,
+    BoundNetlink<P::Message>: Bound<Endpoint = NetlinkSocketAddr>,
 {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
         self.pollee

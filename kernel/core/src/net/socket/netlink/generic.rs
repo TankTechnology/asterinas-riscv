@@ -32,7 +32,6 @@ type BoundNetlinkGeneric = BoundNetlink<GenericMessage>;
 
 impl datagram_common::Bound for BoundNetlinkGeneric {
     type Endpoint = NetlinkSocketAddr;
-    type SendOptions = NetlinkOptionSet;
 
     fn local_endpoint(&self) -> Self::Endpoint {
         self.handle.addr()
@@ -49,6 +48,14 @@ impl datagram_common::Bound for BoundNetlinkGeneric {
     fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint) {
         self.remote_addr = *endpoint;
     }
+
+    fn check_io_events(&self) -> IoEvents {
+        self.check_io_events_common()
+    }
+}
+
+impl datagram_common::SendRecv for BoundNetlinkGeneric {
+    type SendOptions = NetlinkOptionSet;
 
     fn try_send(
         &self,
@@ -92,9 +99,5 @@ impl datagram_common::Bound for BoundNetlinkGeneric {
                 (output, NetlinkSocketAddr::new_unspecified()),
             ))
         })
-    }
-
-    fn check_io_events(&self) -> IoEvents {
-        self.check_io_events_common()
     }
 }

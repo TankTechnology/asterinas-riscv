@@ -18,7 +18,7 @@ mod ioctl_defs;
 mod master;
 mod packet;
 
-pub(crate) use driver::PtySlave;
+pub(crate) use driver::{PtyDriver, PtySlave};
 pub(crate) use master::PtyMaster;
 
 /// Mounts devpts and publishes the conventional `/dev/ptmx` symlink.

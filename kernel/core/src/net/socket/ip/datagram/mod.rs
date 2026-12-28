@@ -22,7 +22,7 @@ use crate::{
             util::{
                 CTimespec, CTimeval, ControlMessage, MessageHeader, RecvFlags, RecvOutput,
                 SendFlags, SocketAddr, SocketControlMessage,
-                datagram_common::{Bound, Inner, select_remote_and_bind},
+                datagram_common::{Inner, select_remote_and_bind_mut},
                 options::{
                     GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
                 },
@@ -42,7 +42,7 @@ mod unbound;
 pub(crate) struct DatagramSocket {
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `inner` first, `options` second
-    inner: RwMutex<Inner<UnboundDatagram, BoundDatagram>>,
+    inner: Mutex<Inner<UnboundDatagram, BoundDatagram>>,
     family: IpAddressFamily,
     options: RwLock<OptionSet>,
     timeouts: SocketTimeouts,
@@ -74,7 +74,7 @@ impl DatagramSocket {
         let unbound_datagram = UnboundDatagram::new(net_ns.clone());
         Arc::new(Self {
             net_ns,
-            inner: RwMutex::new(Inner::Unbound(unbound_datagram)),
+            inner: Mutex::new(Inner::Unbound(unbound_datagram)),
             family,
             options: RwLock::new(OptionSet::new()),
             timeouts: SocketTimeouts::new(),
@@ -88,11 +88,16 @@ impl DatagramSocket {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, SocketAddr)> {
-        let result = self
-            .inner
-            .read()
-            .try_recv(writer, flags)
-            .map(|(output, remote_endpoint)| (output, self.family.socket_addr(remote_endpoint)))?;
+        let result = {
+            let mut inner = self.inner.lock();
+            let Inner::Bound(bound_datagram) = &mut *inner else {
+                return Err(errno!(EAGAIN, "the socket is not bound"));
+            };
+
+            bound_datagram
+                .try_recv(writer, flags)
+                .map(|(output, remote_endpoint)| (output, self.family.socket_addr(remote_endpoint)))?
+        };
         self.pollee.invalidate();
 
         Ok(result)
@@ -104,14 +109,13 @@ impl DatagramSocket {
         remote: Option<&IpEndpoint>,
         flags: SendFlags,
     ) -> Result<usize> {
-        let (sent_bytes, iface_to_poll) = select_remote_and_bind(
-            &self.inner,
+        let (sent_bytes, iface_to_poll) = select_remote_and_bind_mut(
+            &mut *self.inner.lock(),
             remote,
-            || {
+            |inner| {
                 let remote_endpoint = remote.ok_or_else(|| {
                     errno!(EDESTADDRREQ, "the destination address is not specified",)
                 })?;
-                let mut inner = self.inner.write();
                 // Recheck under the binding lock, since setsockopt may have
                 // enabled V6ONLY since sendmsg resolved the destination.
                 if self.family == IpAddressFamily::IPv6
@@ -124,7 +128,7 @@ impl DatagramSocket {
             },
             |bound_datagram, remote_endpoint| {
                 bound_datagram.check_destination(remote_endpoint)?;
-                let sent_bytes = bound_datagram.try_send(reader, remote_endpoint, flags, ())?;
+                let sent_bytes = bound_datagram.try_send(reader, remote_endpoint, flags)?;
                 let iface_to_poll = bound_datagram.iface().clone();
                 Ok((sent_bytes, iface_to_poll))
             },
@@ -140,7 +144,7 @@ impl DatagramSocket {
 impl Pollable for DatagramSocket {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
         self.pollee
-            .poll_with(mask, poller, || self.inner.read().check_io_events())
+            .poll_with(mask, poller, || self.inner.lock().check_io_events())
     }
 }
 
@@ -164,7 +168,7 @@ impl Socket for DatagramSocket {
     }
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
-        let mut inner = self.inner.write();
+        let mut inner = self.inner.lock();
         let options = self.options.read();
         let v6only = options.ipv6.v6only();
         let endpoint = self.family.transport_endpoint(endpoint, v6only)?;
@@ -180,7 +184,7 @@ impl Socket for DatagramSocket {
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
         let raw_endpoint = socket_addr.try_into()?;
-        let mut inner = self.inner.write();
+        let mut inner = self.inner.lock();
         let raw_endpoint = self
             .family
             .transport_endpoint(raw_endpoint, self.options.read().ipv6.v6only())?;
@@ -203,7 +207,7 @@ impl Socket for DatagramSocket {
     fn addr(&self) -> Result<SocketAddr> {
         let endpoint = self
             .inner
-            .read()
+            .lock()
             .addr()
             .unwrap_or_else(|| self.family.unspecified_endpoint());
 
@@ -213,7 +217,7 @@ impl Socket for DatagramSocket {
     fn peer_addr(&self) -> Result<SocketAddr> {
         let endpoint = *self
             .inner
-            .read()
+            .lock()
             .peer_addr()
             .ok_or_else(|| errno!(ENOTCONN, "the socket is not connected"))?;
 
@@ -269,8 +273,9 @@ impl Socket for DatagramSocket {
             warn!("sending control message is not supported");
         }
 
-        // TODO: Block if the send buffer is full
-        self.try_send(reader, endpoint.as_ref(), flags)
+        self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
+            self.try_send(reader, endpoint.as_ref(), flags)
+        })
     }
 
     fn recvmsg(
@@ -349,7 +354,7 @@ impl Socket for DatagramSocket {
             _ => (),
         });
 
-        let inner = self.inner.read();
+        let inner = self.inner.lock();
         let options = self.options.read();
 
         // Deal with socket-level options
@@ -375,7 +380,7 @@ impl Socket for DatagramSocket {
     }
 
     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {
-        let inner = self.inner.read();
+        let inner = self.inner.lock();
         let mut options = self.options.write();
 
         // Deal with socket-level options

@@ -6,6 +6,8 @@
 //!
 //! Reference: <https://www.kernel.org/doc/html/latest/admin-guide/devices.html>
 
+use core::mem::ManuallyDrop;
+
 use aster_device::{
     class::{self, Class, ClassDevice},
     common::Attr,
@@ -176,6 +178,21 @@ impl Class for TtySysClass {
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {
+    // These independently named ranges share majors with other TTY drivers.
+    // The reservations are held for the lifetime of the kernel.
+    let _regions = ManuallyDrop::new([
+        char::acquire_device_id(
+            Tty0Device.id().major(),
+            Tty0Device.id().minor(),
+            "/dev/vc/0",
+        )?,
+        char::acquire_device_id(TtyDevice.id().major(), TtyDevice.id().minor(), "/dev/tty")?,
+        char::acquire_device_id(
+            CONSOLE_DEVICE_ID.major(),
+            CONSOLE_DEVICE_ID.minor(),
+            "/dev/console",
+        )?,
+    ]);
     char::register(Arc::new(Tty0Device))?;
     char::register(Arc::new(TtyDevice))?;
     char::register(SystemConsole::singleton().clone())?;

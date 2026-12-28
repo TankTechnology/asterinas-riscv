@@ -162,6 +162,9 @@ impl FsType for DevPtsType {
 }
 
 pub(super) fn init() {
+    ptmx::init();
+    slave::init();
+
     crate::fs::vfs::registry::register(&DevPtsType).unwrap();
 }
 

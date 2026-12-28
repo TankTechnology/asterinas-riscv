@@ -54,7 +54,7 @@ fn init() -> Result<(), ComponentInitError> {
         else {
             return Ok(());
         };
-        MMC_BLOCK_MAJOR_ID.call_once(|| aster_block::allocate_major().unwrap());
+        MMC_BLOCK_MAJOR_ID.call_once(|| aster_block::allocate_major("mmc").unwrap());
         block::register(host, card).map_err(|error| {
             ostd::error!("[mmc] block registration failed: {:?}", error);
             ComponentInitError::Unknown

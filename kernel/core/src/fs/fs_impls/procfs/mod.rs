@@ -11,6 +11,7 @@ use template::{
 use self::{
     cmdline::CmdLineFileOps,
     cpuinfo::CpuInfoFileOps,
+    devices::DevicesFileOps,
     drm_scanout::DrmScanoutFileOps,
     loadavg::LoadAvgFileOps,
     meminfo::MemInfoFileOps,
@@ -230,6 +231,7 @@ impl RootDirOps {
             cgroups::CgroupsFileOps::new_inode,
         ),
         ("cpuinfo", InodeType::File, CpuInfoFileOps::new_inode),
+        ("devices", InodeType::File, DevicesFileOps::new_inode),
         (
             "filesystems",
             InodeType::File,

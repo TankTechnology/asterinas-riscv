@@ -7,13 +7,13 @@ use core::{
 };
 
 use aster_bigtcp::socket::{
-    NeedIfacePoll, TCP_RECV_BUF_LEN, TCP_SEND_BUF_LEN, UDP_RECV_PAYLOAD_LEN, UDP_SEND_PAYLOAD_LEN,
+    NeedIfacePoll, TCP_RECV_BUF_LEN, TCP_SEND_BUF_LEN, UDP_RECV_MEM_LIMIT, UDP_SEND_MEM_LIMIT,
 };
 
 use super::{LingerOption, SocketTimeout};
 use crate::{
     net::socket::{
-        netlink::NETLINK_DEFAULT_BUF_SIZE,
+        netlink::NETLINK_DEFAULT_MEM_LIMIT,
         options::{
             AcceptConn, AttachFilter, Broadcast, DetachFilter, DontRoute, KeepAlive, Linger,
             OobInline, PassCred, PeerCred, PeerGroups, Priority, RecvBuf, RecvBufForce,
@@ -21,7 +21,7 @@ use crate::{
             SocketProtocol, SocketType, Timestamp, TimestampNs,
             macros::{sock_option_mut, sock_option_ref},
         },
-        unix::{CUserCred, UNIX_DATAGRAM_DEFAULT_BUF_SIZE, UNIX_STREAM_DEFAULT_BUF_SIZE},
+        unix::{CUserCred, UNIX_DATAGRAM_DEFAULT_MEM_LIMIT, UNIX_STREAM_DEFAULT_BUF_SIZE},
     },
     prelude::*,
     process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
@@ -81,8 +81,8 @@ impl SocketOptionSet {
     /// Returns the default socket level options for udp socket.
     pub(in crate::net) fn new_udp() -> Self {
         Self {
-            send_buf: UDP_SEND_PAYLOAD_LEN as u32,
-            recv_buf: UDP_RECV_PAYLOAD_LEN as u32,
+            send_buf: UDP_SEND_MEM_LIMIT as u32,
+            recv_buf: UDP_RECV_MEM_LIMIT as u32,
             ..Default::default()
         }
     }
@@ -99,8 +99,8 @@ impl SocketOptionSet {
     /// Returns the default socket level options for unix datagram socket.
     pub(in crate::net) fn new_unix_datagram() -> Self {
         Self {
-            send_buf: UNIX_DATAGRAM_DEFAULT_BUF_SIZE as u32,
-            recv_buf: UNIX_DATAGRAM_DEFAULT_BUF_SIZE as u32,
+            send_buf: UNIX_DATAGRAM_DEFAULT_MEM_LIMIT as u32,
+            recv_buf: UNIX_DATAGRAM_DEFAULT_MEM_LIMIT as u32,
             ..Default::default()
         }
     }
@@ -108,8 +108,8 @@ impl SocketOptionSet {
     /// Returns the default socket level options for netlink socket.
     pub(in crate::net) fn new_netlink() -> Self {
         Self {
-            send_buf: NETLINK_DEFAULT_BUF_SIZE as u32,
-            recv_buf: NETLINK_DEFAULT_BUF_SIZE as u32,
+            send_buf: NETLINK_DEFAULT_MEM_LIMIT as u32,
+            recv_buf: NETLINK_DEFAULT_MEM_LIMIT as u32,
             ..Default::default()
         }
     }

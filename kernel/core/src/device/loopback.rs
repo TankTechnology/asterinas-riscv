@@ -830,11 +830,11 @@ static MAJOR: Mutex<Option<aster_block::MajorIdOwner>> = Mutex::new(None);
 static CONTROL: Mutex<Option<char::MajorIdOwner>> = Mutex::new(None);
 
 pub(super) fn init() {
-    let Ok(major) = aster_block::acquire_major(MajorId::new(7)) else {
+    let Ok(major) = aster_block::acquire_major(MajorId::new(7), "loop") else {
         warn!("loop major occupied");
         return;
     };
-    let Ok(ctl) = char::allocate_major() else {
+    let Ok(ctl) = char::allocate_major("loop-control") else {
         warn!("no loop-control major");
         return;
     };

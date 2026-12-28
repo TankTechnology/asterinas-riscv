@@ -2299,15 +2299,15 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tdx-guest"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cb17ba1fb79f628dd53828b65c26bf785c85893ff9d547bed72c3e7a74aed2c"
+checksum = "e1c91a700171dec55077640661173fd372148ce71d5730ca063da6d0e3fd5c76"
 dependencies = [
  "bitflags 1.3.2",
  "iced-x86",
  "log",
  "raw-cpuid",
- "uefi-raw 0.14.0",
+ "spin 0.9.9",
  "x86_64",
 ]
 
@@ -2481,16 +2481,6 @@ name = "uefi-raw"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8aff2f4f2b556a36a201d335a1e0a57754967a96857b1f47a52d5a23825cac84"
-dependencies = [
- "bitflags 2.13.0",
- "uguid",
-]
-
-[[package]]
-name = "uefi-raw"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3775e5934877acaef4b00f254f252df1e2266903c31e51455c117f4f2824eda"
 dependencies = [
  "bitflags 2.13.0",
  "uguid",
