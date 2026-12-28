@@ -42,6 +42,7 @@ mod overflow_uid;
 mod perf_policy;
 mod pid_max;
 mod random;
+mod sem;
 mod shm;
 mod tainted;
 mod uts;
@@ -103,6 +104,7 @@ impl KernelDirOps {
             InodeType::File,
             msg::MessageLimitFileOps::next_id_inode,
         ),
+        ("sem", InodeType::File, sem::SemLimitsFileOps::new_inode),
         (
             "asterinas_reboot_watchdog",
             InodeType::File,

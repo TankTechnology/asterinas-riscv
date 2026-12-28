@@ -8,6 +8,8 @@
 //! Each namespace stores its semaphore sets in a per-namespace map keyed by
 //! IPC key and uses a dedicated ID allocator to assign semaphore identifiers.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use aster_rights::ReadOp;
 use spin::Once;
 
@@ -18,7 +20,7 @@ use super::{
     posix_queue::QueueNames,
     semaphore::system_v::{
         PermissionMode,
-        sem_set::{SEMMNI, SemInfo, SemaphoreSet, SemidDs},
+        sem_set::{SEMMNI, SEMMNS, SEMMSL, SEMOPM, SemInfo, SemaphoreSet, SemidDs},
         undo::UndoList,
     },
     shared_memory::shm_set::ShmRegistry,
@@ -40,12 +42,16 @@ use crate::{
 /// of IPC resources and identifier allocator.
 ///
 /// Lock ordering:
-/// `sem_ids` -> `SemaphoreSet::inner`.
+/// `sem_keys` -> `sem_ids` -> `SemaphoreSet::inner`.
 pub(crate) struct IpcNamespace {
     message_queues: Arc<MessageQueues>,
     posix_queues: QueueNames,
     /// Semaphore sets within this namespace.
     sem_ids: IpcIds<SemaphoreSet>,
+    /// Maps non-private IPC keys to semaphore IDs; also serializes key index updates.
+    sem_keys: Mutex<BTreeMap<IpcKey, IpcId>>,
+    /// Maximum number of semaphore sets (`/proc/sys/kernel/sem` fourth field).
+    semmni: AtomicUsize,
     /// Shared memory segments within this namespace.
     shm_registry: Arc<ShmRegistry>,
     /// Owner user namespace.
@@ -76,6 +82,8 @@ impl IpcNamespace {
 
         Arc::new(Self {
             sem_ids,
+            sem_keys: Mutex::new(BTreeMap::new()),
+            semmni: AtomicUsize::new(SEMMNI),
             shm_registry: ShmRegistry::new(owner.clone()),
             message_queues: MessageQueues::new(owner.clone()),
             posix_queues: QueueNames::new(),
@@ -173,8 +181,45 @@ impl IpcNamespace {
     /// semaphore set, or hold `CAP_SYS_ADMIN` in the owner user namespace.
     /// Otherwise, this method will fail.
     pub(crate) fn remove_sem_set(&self, semid: IpcId, posix_thread: &PosixThread) -> Result<()> {
-        self.sem_ids
-            .remove(semid, |set| self.check_sem_owner(set, posix_thread))
+        let mut sem_keys = self.sem_keys.lock();
+        let mut removed_key = None;
+        self.sem_ids.remove(semid, |set| {
+            let result = self.check_sem_owner(set, posix_thread);
+            if result.is_ok() {
+                removed_key = Some(set.permission().key());
+            }
+            result
+        })?;
+        if let Some(key) = removed_key {
+            sem_keys.remove(&key);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_sem_limits(&self) -> (u64, u64, u64, u64) {
+        (
+            SEMMSL as u64,
+            SEMMNS as u64,
+            SEMOPM as u64,
+            self.semmni.load(Ordering::Relaxed) as u64,
+        )
+    }
+
+    pub(crate) fn write_sem_limits(
+        &self,
+        posix_thread: &PosixThread,
+        limits: (u64, u64, u64, u64),
+    ) -> Result<()> {
+        lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+            self.owner.as_ref(),
+            posix_thread,
+            CapSet::SYS_RESOURCE,
+        ))?;
+        if limits.3 == 0 || limits.3 > SEMMNI as u64 {
+            return Err(errno!(EINVAL, "invalid SEMMNI value"));
+        }
+        self.semmni.store(limits.3 as usize, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn set_sem_permission(
@@ -192,8 +237,10 @@ impl IpcNamespace {
     pub(crate) fn proc_sem_snapshot(&self) -> String {
         use core::fmt::Write;
         self.sem_ids.with_objects(|sets| {
-            let mut out = String::from("key shmid perms nsems uid gid cuid cgid otime ctime
-");
+            let mut out = String::from(
+                "key shmid perms nsems uid gid cuid cgid otime ctime
+",
+            );
             for (id, set) in sets.iter() {
                 let p = set.permission();
                 let _ = writeln!(
@@ -254,21 +301,9 @@ impl IpcNamespace {
             return self.create_sem_set(num_sems, mode, credentials);
         }
 
-        // For now, we compute `semid` by hashing `key`. If the hash conflicts, we will simply
-        // return an error. See the TODO below.
-        const { assert!(SEMMNI <= u32::MAX as usize) };
-        let semid = IpcId::new(key.cast_unsigned() % SEMMNI as u32 + 1);
-
-        loop {
-            match self.sem_ids.with(semid, |sem_set| {
-                if sem_set.permission().key() != key {
-                    if flags.contains(IpcFlags::IPC_CREAT) {
-                        // TODO: Manage all keys in a data structure (e.g., a map)
-                        return Err(errno!(ENOSPC, "key hashes conflict"));
-                    }
-                    return Err(errno!(ENOENT, "the key does not exist"));
-                }
-
+        let mut sem_keys = self.sem_keys.lock();
+        if let Some(&semid) = sem_keys.get(&key) {
+            let lookup = self.sem_ids.with(semid, |sem_set| -> Result<IpcId> {
                 if flags.contains(IpcFlags::IPC_CREAT | IpcFlags::IPC_EXCL) {
                     return Err(errno!(
                         EEXIST,
@@ -290,22 +325,31 @@ impl IpcNamespace {
                 }
 
                 Ok(semid)
-            }) {
-                Err(_id_not_exist) if flags.contains(IpcFlags::IPC_CREAT) => {}
-                Err(_id_not_exist) => {
-                    return Err(errno!(ENOENT, "the key does not exist"));
-                }
+            });
+            match lookup {
                 Ok(result) => return result,
-            }
-
-            match self.sem_ids.insert_at(semid, |_| {
-                SemaphoreSet::new(key, num_sems, mode, &credentials)
-            }) {
-                Ok(()) => return Ok(semid),
-                Err(err) if err.error() == Errno::EEXIST => continue,
-                Err(err) => return Err(err),
+                Err(_) => {
+                    // Stale index entry (IDs are otherwise managed under sem_keys).
+                    sem_keys.remove(&key);
+                }
             }
         }
+
+        if !flags.contains(IpcFlags::IPC_CREAT) {
+            return Err(errno!(ENOENT, "the key does not exist"));
+        }
+
+        let semmni = self.semmni.load(Ordering::Relaxed);
+        let count = self.sem_ids.with_objects(|sets| sets.len());
+        if count >= semmni {
+            return Err(errno!(ENOSPC, "maximum number of semaphore sets reached"));
+        }
+
+        let semid = self
+            .sem_ids
+            .insert_auto(|_| SemaphoreSet::new(key, num_sems, mode, &credentials))?;
+        sem_keys.insert(key, semid);
+        Ok(semid)
     }
 
     fn validate_sem_set(
@@ -351,6 +395,11 @@ impl IpcNamespace {
         mode: u16,
         credentials: Credentials<ReadOp>,
     ) -> Result<IpcId> {
+        let semmni = self.semmni.load(Ordering::Relaxed);
+        let count = self.sem_ids.with_objects(|sets| sets.len());
+        if count >= semmni {
+            return Err(errno!(ENOSPC, "maximum number of semaphore sets reached"));
+        }
         self.sem_ids
             .insert_auto(|_| SemaphoreSet::new(IPC_PRIVATE, num_sems, mode, &credentials))
     }
