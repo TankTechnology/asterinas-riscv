@@ -15,7 +15,13 @@ use aster_bigtcp::{
 };
 use aster_softirq::BottomHalfDisabled;
 
-use super::{Iface, init::SocketBindings, poll::spawn_poll_thread, sched::PollScheduler};
+use super::{
+    Iface,
+    bridge::{self, BridgePortBinding},
+    init::SocketBindings,
+    poll::spawn_poll_thread,
+    sched::PollScheduler,
+};
 use crate::{net::net_ns::NetNamespace, prelude::*};
 
 const VETH_MTU: usize = 1500;
@@ -36,10 +42,12 @@ fn alloc_veth_mac() -> EthernetAddress {
     ])
 }
 
-struct VethQueue {
+pub(super) struct VethQueue {
     packets: SpinLock<VecDeque<RxPacket<LinkLayer>>, BottomHalfDisabled>,
     /// The interface that receives packets from this queue.
     receiver_iface: SpinLock<Option<Weak<Iface>>, BottomHalfDisabled>,
+    /// Optional master bridge intercepting frames arriving on this queue.
+    bridge_master: SpinLock<Option<Arc<BridgePortBinding>>, BottomHalfDisabled>,
 }
 
 impl VethQueue {
@@ -47,6 +55,7 @@ impl VethQueue {
         Arc::new(Self {
             packets: SpinLock::new(VecDeque::new()),
             receiver_iface: SpinLock::new(None),
+            bridge_master: SpinLock::new(None),
         })
     }
 
@@ -56,20 +65,38 @@ impl VethQueue {
 
     fn clear_receiver(&self) {
         *self.receiver_iface.lock() = None;
+        *self.bridge_master.lock() = None;
         self.packets.lock().clear();
     }
 
-    fn push_and_wake(&self, packet: RxPacket<LinkLayer>) {
+    pub(super) fn set_bridge_master(&self, binding: Arc<BridgePortBinding>) {
+        *self.bridge_master.lock() = Some(binding);
+    }
+
+    pub(super) fn clear_bridge_master(&self) -> Option<Arc<BridgePortBinding>> {
+        self.bridge_master.lock().take()
+    }
+
+    pub(super) fn bridge_master(&self) -> Option<Arc<BridgePortBinding>> {
+        self.bridge_master.lock().clone()
+    }
+
+    pub(super) fn push_and_wake(&self, packet: RxPacket<LinkLayer>) {
         let receiver = {
-            let mut queue = self.packets.lock();
-            if queue.len() >= VETH_MAX_QUEUE_LEN {
-                return;
-            }
             let receiver = self.receiver_iface.lock().as_ref().and_then(Weak::upgrade);
             let Some(receiver) = receiver else {
                 return;
             };
             if !receiver.flags().contains(InterfaceFlags::UP) {
+                return;
+            }
+            if let Some(binding) = self.bridge_master.lock().clone() {
+                drop(receiver);
+                binding.bridge.ingress_from_port(binding.port_id, packet);
+                return;
+            }
+            let mut queue = self.packets.lock();
+            if queue.len() >= VETH_MAX_QUEUE_LEN {
                 return;
             }
             queue.push_back(packet);
@@ -340,7 +367,8 @@ pub(crate) fn move_veth_to_ns(
         (rec.endpoint.clone(), rec.mac)
     };
 
-    // Detach from source namespace.
+    // Detach from any bridge and from source namespace.
+    let _ = bridge::detach_port(iface);
     crate::net::route::remove_iface_routes(src_ns, iface);
     src_ns.remove_iface(iface.index());
     iface.sched_poll().stop();
@@ -439,12 +467,14 @@ pub(crate) fn delete_veth(net_ns: &NetNamespace, iface: &Arc<Iface>) -> Result<(
         (rec.endpoint, peer_info)
     };
 
+    let _ = bridge::detach_port(iface);
     self_ep.lock().rx_queue.clear_receiver();
     crate::net::route::remove_iface_routes(net_ns, iface);
     net_ns.remove_iface(iface.index());
     iface.sched_poll().stop();
 
     if let Some((peer_ep, Some(peer_iface), Some(peer_ns))) = peer_info {
+        let _ = bridge::detach_port(&peer_iface);
         peer_ep.lock().rx_queue.clear_receiver();
         crate::net::route::remove_iface_routes(&peer_ns, &peer_iface);
         peer_ns.remove_iface(peer_iface.index());
@@ -452,4 +482,18 @@ pub(crate) fn delete_veth(net_ns: &NetNamespace, iface: &Arc<Iface>) -> Result<(
     }
 
     Ok(())
+}
+
+/// Returns `(rx_queue, tx_queue)` for a `veth` interface (used by `bridge` port attachment).
+pub(super) fn veth_queues_for_iface(
+    iface: &Arc<Iface>,
+) -> Option<(Arc<VethQueue>, Arc<VethQueue>)> {
+    let records = VETH_REGISTRY.lock();
+    let rec = records.iter().find(|r| {
+        r.iface
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, iface))
+    })?;
+    let ep = rec.endpoint.lock();
+    Some((ep.rx_queue.clone(), ep.tx_queue.clone()))
 }

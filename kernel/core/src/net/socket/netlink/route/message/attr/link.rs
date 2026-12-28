@@ -94,6 +94,7 @@ pub(crate) enum LinkAttr {
     Broadcast(EthernetAddress),
     Name(InterfaceName),
     Mtu(u32),
+    Master(u32),
     TxqLen(u32),
     LinkMode(u8),
     LinkInfo(Vec<u8>),
@@ -109,6 +110,7 @@ impl LinkAttr {
             LinkAttr::Broadcast(_) => LinkAttrClass::BROADCAST,
             LinkAttr::Name(_) => LinkAttrClass::IFNAME,
             LinkAttr::Mtu(_) => LinkAttrClass::MTU,
+            LinkAttr::Master(_) => LinkAttrClass::MASTER,
             LinkAttr::TxqLen(_) => LinkAttrClass::TXQLEN,
             LinkAttr::LinkMode(_) => LinkAttrClass::LINKMODE,
             LinkAttr::LinkInfo(_) => LinkAttrClass::LINKINFO,
@@ -130,6 +132,7 @@ impl Attribute for LinkAttr {
             LinkAttr::Broadcast(address) => &address.0,
             LinkAttr::Name(name) => name.as_bytes_with_nul(),
             LinkAttr::Mtu(mtu) => mtu.as_bytes(),
+            LinkAttr::Master(master) => master.as_bytes(),
             LinkAttr::TxqLen(txq_len) => txq_len.as_bytes(),
             LinkAttr::LinkMode(link_mode) => link_mode.as_bytes(),
             LinkAttr::LinkInfo(bytes) => bytes.as_slice(),
@@ -171,6 +174,7 @@ impl Attribute for LinkAttr {
                 Self::Name(name)
             }
             (LinkAttrClass::MTU, 4) => Self::Mtu(reader.read_val_opt::<u32>()?.unwrap()),
+            (LinkAttrClass::MASTER, 4) => Self::Master(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::TXQLEN, 4) => Self::TxqLen(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::LINKMODE, 1) => Self::LinkMode(reader.read_val_opt::<u8>()?.unwrap()),
             (LinkAttrClass::NET_NS_PID, 4) => {
@@ -191,6 +195,7 @@ impl Attribute for LinkAttr {
             (
                 LinkAttrClass::IFNAME
                 | LinkAttrClass::MTU
+                | LinkAttrClass::MASTER
                 | LinkAttrClass::TXQLEN
                 | LinkAttrClass::LINKMODE
                 | LinkAttrClass::NET_NS_PID

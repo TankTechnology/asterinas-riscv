@@ -15,7 +15,7 @@ use crate::{
         pseudofs::NsFile,
     },
     net::{
-        iface::{DEFAULT_TX_QUEUE_LEN, Iface, veth},
+        iface::{DEFAULT_TX_QUEUE_LEN, Iface, bridge, veth},
         net_ns::NetNamespace,
         socket::netlink::{
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
@@ -97,13 +97,16 @@ pub(super) fn do_new_link(
     modify_existing_link(net_ns, request_segment, true)
 }
 
-/// Handles an `RTM_DELLINK` request (delete a `veth` pair).
+/// Handles an `RTM_DELLINK` request (delete a `veth` pair or `bridge`).
 pub(super) fn do_del_link(
     net_ns: &Arc<NetNamespace>,
     request_segment: &LinkSegment,
 ) -> Result<Vec<RtnlSegment>> {
     let iface = find_target_iface(net_ns, request_segment)?;
-    veth::delete_veth(net_ns, &iface)?;
+    if veth::delete_veth(net_ns, &iface).is_ok() {
+        return Ok(Vec::new());
+    }
+    bridge::delete_bridge(net_ns, &iface)?;
     Ok(Vec::new())
 }
 
@@ -204,6 +207,18 @@ fn modify_existing_link(
 
     if let Some(target_ns) = resolve_target_net_ns(net_ns_pid, net_ns_fd)? {
         iface = veth::move_veth_to_ns(net_ns, &iface, &target_ns, new_name)?;
+    } else if let Some(master_index) = request_segment.attrs().iter().find_map(|attr| match attr {
+        LinkAttr::Master(master) => Some(*master),
+        _ => None,
+    }) {
+        if master_index == 0 {
+            bridge::detach_port(&iface)?;
+        } else {
+            let master_iface = net_ns
+                .find_iface_by_index(master_index)
+                .ok_or_else(|| errno!(ENODEV, "master bridge not found"))?;
+            bridge::attach_port(&master_iface, &iface)?;
+        }
     }
 
     let body = request_segment.body();
@@ -216,6 +231,7 @@ fn modify_existing_link(
     let new_flags = updated_link_flags(iface.flags(), requested_flags, change);
     iface.set_flags(new_flags);
     veth::sync_veth_carrier(&iface);
+    bridge::sync_bridge_carrier(&iface);
 
     Ok(Vec::new())
 }
@@ -265,6 +281,24 @@ fn create_link(
     let kind_trimmed = kind
         .map(|k| k.split(|&b| b == 0).next().unwrap_or(k))
         .unwrap_or(&[]);
+
+    if kind_trimmed == b"bridge" {
+        let name = request_segment.attrs().iter().find_map(|attr| match attr {
+            LinkAttr::Name(name) => Some(*name),
+            _ => None,
+        });
+        let br = bridge::create_bridge(net_ns, name)?;
+        let body = request_segment.body();
+        if body.flags != 0 || body.change != 0 {
+            let requested_flags = InterfaceFlags::from_bits_truncate(body.flags);
+            let change = InterfaceFlags::from_bits_truncate(body.change);
+            let new_flags = updated_link_flags(br.flags(), requested_flags, change);
+            br.set_flags(new_flags);
+            bridge::sync_bridge_carrier(&br);
+        }
+        return Ok(Vec::new());
+    }
+
     if kind_trimmed != b"veth" {
         return Err(errno!(EOPNOTSUPP, "unsupported link kind"));
     }
@@ -461,12 +495,15 @@ fn iface_to_new_link(request_header: &CMsgSegHdr, iface: &Arc<Iface>) -> LinkSeg
     // See the reference below for the complete attribute list and ordering.
     // TODO: Asterinas currently reports only a subset of these attributes.
     // Reference: <https://elixir.bootlin.com/linux/v7.1/source/net/core/rtnetlink.c#L2050>.
-    let mut attrs = Vec::with_capacity(5);
+    let mut attrs = Vec::with_capacity(6);
     attrs.extend([
         LinkAttr::Name(*iface.name()),
         LinkAttr::TxqLen(DEFAULT_TX_QUEUE_LEN),
         LinkAttr::Mtu(iface.mtu() as u32),
     ]);
+    if let Some(master_idx) = bridge::master_index_of(iface) {
+        attrs.push(LinkAttr::Master(master_idx));
+    }
 
     let (link_addr, link_broadcast_addr) = match iface.ethernet_addr() {
         Some(ethernet_addr) => (ethernet_addr, EthernetAddress::BROADCAST),
