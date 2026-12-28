@@ -10,13 +10,34 @@ use crate::{prelude::*, process::Pid};
 
 mod range;
 
-/// Identifies the file table that owns a [`RangeLock`].
+/// Identifies the owner domain of a [`RangeLock`].
+///
+/// POSIX locks are owned by a file table, whereas OFD locks are owned by an open
+/// file description. The `is_ofd` tag keeps the two namespaces disjoint and lets
+/// conflict rules distinguish them even in the same process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct RangeLockOwner(usize);
+pub(crate) struct RangeLockOwner {
+    id: usize,
+    is_ofd: bool,
+}
 
 impl RangeLockOwner {
     pub(in crate::fs) fn from_address(address: usize) -> Self {
-        Self(address)
+        Self {
+            id: address,
+            is_ofd: false,
+        }
+    }
+
+    pub(crate) fn ofd_from_address(address: usize) -> Self {
+        Self {
+            id: address,
+            is_ofd: true,
+        }
+    }
+
+    pub(crate) fn is_ofd(&self) -> bool {
+        self.is_ofd
     }
 }
 
@@ -108,19 +129,22 @@ impl RangeLockItem {
     /// Checks if this lock conflicts with another lock
     /// Returns true if there is a conflict, otherwise false
     pub(crate) fn conflict_with(&self, other: &Self) -> bool {
-        // If locks are owned by the same file table, they do not conflict
-        if self.owner() == other.owner() {
-            return false;
-        }
-        // If the ranges do not overlap, they do not conflict
+        // If the ranges do not overlap, they do not conflict.
         if self.overlap_with(other).is_none() {
             return false;
         }
-        // Write locks are exclusive and conflict with any other lock
-        if self.type_() == RangeLockType::WriteLock || other.type_() == RangeLockType::WriteLock {
-            return true;
+        // Two read locks do not conflict.
+        if self.type_() != RangeLockType::WriteLock && other.type_() != RangeLockType::WriteLock {
+            return false;
         }
-        false
+        // Same-kind locks with the same owner do not conflict: POSIX locks of one
+        // file table, or OFD locks of one open file description. POSIX and OFD
+        // locks never share an owner domain, so they always conflict with each
+        // other when ranges overlap and at least one is a write lock.
+        if self.owner().is_ofd() == other.owner().is_ofd() && self.owner() == other.owner() {
+            return false;
+        }
+        true
     }
 
     /// Checks if this lock overlaps with another lock
@@ -263,8 +287,11 @@ impl RangeLockList {
                 let requester = req_lock.owner();
                 let blocker = conflict_lock.owner();
                 let mut graph = self.wait_graph.lock();
-                if owners_reach(&graph, &blocker, &requester) {
-                    graph.remove(&requester);
+                // A requester waits on at most one blocker at a time. Replacing
+                // any previous edge prevents stale blockers accumulated across
+                // `pause_until` retries from forming phantom deadlock cycles.
+                graph.remove(&requester);
+                if requester != blocker && owners_reach(&graph, &blocker, &requester) {
                     return Err(errno!(EDEADLK, "file lock request would cause a deadlock"));
                 }
                 graph.entry(requester).or_default().insert(blocker);
@@ -272,6 +299,11 @@ impl RangeLockList {
             }
             Err(errno!(EAGAIN, "the file is locked"))
         } else {
+            // Clear outgoing wait edges while `list` is still write-locked. If
+            // cleared only after `set_lock` returns, another CPU could observe
+            // this owner holding a lock in `list` while its stale wait edge is
+            // still in `graph`, yielding a phantom EDEADLK cycle.
+            self.wait_graph.lock().remove(&req_lock.owner());
             Self::insert_lock_into_list(&mut list, req_lock);
             Ok(())
         }

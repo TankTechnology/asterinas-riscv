@@ -220,6 +220,7 @@ macro_rules! import_generic_syscall_entries {
             unlink::sys_unlinkat,
             unshare::sys_unshare,
             utimens::sys_utimensat,
+            vhangup::sys_vhangup,
             wait4::sys_wait4,
             waitid::sys_waitid,
             write::sys_write,
@@ -303,6 +304,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_FCHOWN = 55                  => sys_fchown(args[..3]);
             SYS_OPENAT = 56                  => sys_openat(args[..4]);
             SYS_CLOSE = 57                   => sys_close(args[..1]);
+            SYS_VHANGUP = 58                 => sys_vhangup(args[..0]);
             SYS_PIPE2 = 59                   => sys_pipe2(args[..2]);
             SYS_QUOTACTL = 60                => sys_quotactl(args[..4]);
             SYS_GETDENTS64 = 61              => sys_getdents64(args[..3]);

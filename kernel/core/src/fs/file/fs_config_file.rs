@@ -238,10 +238,39 @@ impl FsConfigFile {
             return Err(err);
         }
 
-        // Discard parameters after a successful reconfiguration.
+        // Keep the superblock read-only flag reflected in per-mount flags so
+        // `/proc/mounts` and mount permission checks observe the reconfiguration.
+        let readonly = config.flags.contains(FsFlags::RDONLY);
+        let mounts = ctx
+            .thread_local
+            .borrow_fs()
+            .resolver()
+            .read()
+            .collect_visible_mounts();
+        for mount in mounts {
+            if !Arc::ptr_eq(mount.fs(), &fs) {
+                continue;
+            }
+            let mut mount_flags = mount.flags();
+            if mount_flags.contains(PerMountFlags::RDONLY) == readonly {
+                continue;
+            }
+            if readonly {
+                mount_flags |= PerMountFlags::RDONLY;
+            } else {
+                mount_flags -= PerMountFlags::RDONLY;
+            }
+            Path::new(mount.clone(), mount.root_dentry().clone()).remount(
+                mount_flags,
+                None,
+                None,
+                ctx,
+            )?;
+        }
+
+        // Discard extra parameters after a successful reconfiguration.
         // Reference:
         // <https://elixir.bootlin.com/linux/v7.0/source/fs/fs_context.c#L536>.
-        config.flags = fs.flags();
         config.extra_options.clear();
         Ok(())
     }

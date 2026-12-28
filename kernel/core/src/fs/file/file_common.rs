@@ -207,6 +207,11 @@ impl FileCommon {
 
 impl Drop for FileCommon {
     fn drop(&mut self) {
+        // OFD range locks belong to the open file description and are released
+        // only when its last reference is dropped (not on closing one fd).
+        self.release_range_locks(RangeLockOwner::ofd_from_address(
+            self as *const Self as usize,
+        ));
         if *self.charged.get_mut() {
             FILES.lock().0 -= 1;
         }

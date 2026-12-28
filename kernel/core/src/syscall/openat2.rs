@@ -4,7 +4,7 @@ use super::{SyscallReturn, open::openat_with_policy};
 use crate::{
     fs::{
         file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
-        vfs::path::SymlinkPolicy,
+        vfs::path::{ResolveOptions, SymlinkPolicy},
     },
     prelude::*,
     util::CopyCompat,
@@ -77,11 +77,6 @@ pub(super) fn sys_openat2(
         ));
     }
 
-    // Never silently drop a requested path traversal restriction.
-    if how.resolve & (RESOLVE_NO_XDEV | RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0 {
-        return Err(errno!(EINVAL, "unsupported path resolution restriction"));
-    }
-
     let policy = if how.resolve & RESOLVE_NO_SYMLINKS != 0 {
         SymlinkPolicy::NoSymlinks
     } else if how.resolve & RESOLVE_NO_MAGICLINKS != 0 {
@@ -89,5 +84,18 @@ pub(super) fn sys_openat2(
     } else {
         SymlinkPolicy::Follow
     };
-    openat_with_policy(dirfd, path_addr, flags, how.mode as u16, policy, ctx)
+    let resolve = ResolveOptions {
+        no_xdev: how.resolve & RESOLVE_NO_XDEV != 0,
+        beneath: how.resolve & RESOLVE_BENEATH != 0,
+        in_root: how.resolve & RESOLVE_IN_ROOT != 0,
+    };
+    openat_with_policy(
+        dirfd,
+        path_addr,
+        flags,
+        how.mode as u16,
+        policy,
+        resolve,
+        ctx,
+    )
 }

@@ -12,7 +12,7 @@ use crate::{
         },
         pipe::PipeHandle,
         ramfs::memfd::{FileSeals, MemfdInodeHandle},
-        vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockType},
+        vfs::range_lock::{FileRange, OFFSET_MAX, RangeLockItem, RangeLockOwner, RangeLockType},
     },
     prelude::*,
     process::{Pid, UserNamespace, credentials::capabilities::CapSet, signal::sig_num::SigNum},
@@ -36,9 +36,12 @@ pub(super) fn sys_fcntl(
         FcntlCmd::F_SETFD => handle_setfd(fd, arg, ctx),
         FcntlCmd::F_GETFL => handle_getfl(fd, ctx),
         FcntlCmd::F_SETFL => handle_setfl(fd, arg, ctx),
-        FcntlCmd::F_GETLK => handle_getlk(fd, arg, ctx),
-        FcntlCmd::F_SETLK => handle_setlk(fd, arg, true, ctx),
-        FcntlCmd::F_SETLKW => handle_setlk(fd, arg, false, ctx),
+        FcntlCmd::F_GETLK => handle_getlk(fd, arg, false, ctx),
+        FcntlCmd::F_SETLK => handle_setlk(fd, arg, true, false, ctx),
+        FcntlCmd::F_SETLKW => handle_setlk(fd, arg, false, false, ctx),
+        FcntlCmd::F_OFD_GETLK => handle_getlk(fd, arg, true, ctx),
+        FcntlCmd::F_OFD_SETLK => handle_setlk(fd, arg, true, true, ctx),
+        FcntlCmd::F_OFD_SETLKW => handle_setlk(fd, arg, false, true, ctx),
         FcntlCmd::F_GETOWN_EX => handle_getown_ex(fd, arg, ctx),
         FcntlCmd::F_SETOWN_EX => handle_setown_ex(fd, arg, ctx),
         FcntlCmd::F_GETSIG => handle_owner_signal(fd, None, ctx),
@@ -230,10 +233,14 @@ fn handle_setfl(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> 
     Ok(SyscallReturn::Return(0))
 }
 
-fn handle_getlk(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> {
+fn handle_getlk(fd: FileDesc, arg: u64, is_ofd: bool, ctx: &Context) -> Result<SyscallReturn> {
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let owner = FileTable::range_lock_owner(&file_table);
-    let file = get_file_fast!(&mut file_table, fd);
+    let file = get_file_fast!(&mut file_table, fd).into_owned();
+    let owner = if is_ofd {
+        RangeLockOwner::ofd_from_address(file.common() as *const _ as usize)
+    } else {
+        FileTable::range_lock_owner(&file_table)
+    };
 
     let lock_mut_ptr = arg as Vaddr;
     let mut lock_mut_c = ctx.user_space().read_val::<c_flock>(lock_mut_ptr)?;
@@ -241,11 +248,12 @@ fn handle_getlk(fd: FileDesc, arg: u64, ctx: &Context) -> Result<SyscallReturn> 
     if lock_type == RangeLockType::Unlock {
         return Err(errno!(EINVAL, "invalid flock type for getlk"));
     }
+    let pid: Pid = if is_ofd { u32::MAX } else { ctx.process.pid() };
     let lock = RangeLockItem::new(
         owner,
-        ctx.process.pid(),
+        pid,
         lock_type,
-        from_c_flock_and_file(&lock_mut_c, &**file)?,
+        from_c_flock_and_file(&lock_mut_c, &*file)?,
     );
 
     let lock = file.range_lock_file()?.test_range_lock(lock)?;
@@ -260,18 +268,24 @@ fn handle_setlk(
     fd: FileDesc,
     arg: u64,
     is_nonblocking: bool,
+    is_ofd: bool,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
-    let owner = FileTable::range_lock_owner(&file_table);
     let file = get_file_fast!(&mut file_table, fd).into_owned();
+    let owner = if is_ofd {
+        RangeLockOwner::ofd_from_address(file.common() as *const _ as usize)
+    } else {
+        FileTable::range_lock_owner(&file_table)
+    };
 
     let lock_mut_ptr = arg as Vaddr;
     let lock_mut_c = ctx.user_space().read_val::<c_flock>(lock_mut_ptr)?;
     let lock_type = RangeLockType::try_from(lock_mut_c.l_type)?;
+    let pid: Pid = if is_ofd { u32::MAX } else { ctx.process.pid() };
     let lock = RangeLockItem::new(
         owner,
-        ctx.process.pid(),
+        pid,
         lock_type,
         from_c_flock_and_file(&lock_mut_c, &*file)?,
     );
@@ -415,6 +429,9 @@ enum FcntlCmd {
     F_GETLK = 5,
     F_SETLK = 6,
     F_SETLKW = 7,
+    F_OFD_GETLK = 36,
+    F_OFD_SETLK = 37,
+    F_OFD_SETLKW = 38,
     F_SETOWN = 8,
     F_GETOWN = 9,
     F_SETSIG = 10,

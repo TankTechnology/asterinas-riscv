@@ -12,7 +12,8 @@ use crate::{
         vfs::{
             inode::HardLinkability,
             path::{
-                AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver, SymlinkPolicy,
+                AT_FDCWD, EmptyPathStr, FsPath, LookupResult, Path, PathResolver, ResolveOptions,
+                SymlinkPolicy,
             },
         },
     },
@@ -29,7 +30,15 @@ pub(super) fn sys_openat(
     mode: u16,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    openat_with_policy(dirfd, path_addr, flags, mode, SymlinkPolicy::Follow, ctx)
+    openat_with_policy(
+        dirfd,
+        path_addr,
+        flags,
+        mode,
+        SymlinkPolicy::Follow,
+        ResolveOptions::default(),
+        ctx,
+    )
 }
 
 pub(super) fn openat_with_policy(
@@ -38,6 +47,7 @@ pub(super) fn openat_with_policy(
     flags: u32,
     mode: u16,
     policy: SymlinkPolicy,
+    resolve: ResolveOptions,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
@@ -54,7 +64,16 @@ pub(super) fn openat_with_policy(
         let umask = fs_ref.umask().get();
 
         let path_resolver = fs_ref.resolver().read();
-        do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
+        do_open(
+            &path_resolver,
+            &fs_path,
+            flags,
+            mode,
+            umask,
+            policy,
+            resolve,
+            ctx,
+        )?
     };
 
     let fd = {
@@ -93,13 +112,18 @@ fn do_open(
     raw_mode: u16,
     umask: u16,
     policy: SymlinkPolicy,
+    resolve: ResolveOptions,
     ctx: &Context,
 ) -> Result<Arc<dyn FileLike>> {
     let masked_mode = InodeMode::from_bits_truncate(raw_mode & !umask);
     let open_args = OpenArgs::from_flags_and_mode(flags, masked_mode)?;
 
-    let lookup_res =
-        path_resolver.lookup_with_policy(fs_path, open_args.follow_tail_link(), policy)?;
+    let lookup_res = path_resolver.lookup_with_resolve(
+        fs_path,
+        open_args.follow_tail_link(),
+        policy,
+        resolve,
+    )?;
     if open_args.is_tmpfile() {
         return do_open_tmpfile(lookup_res.into_path()?, &open_args, raw_mode, umask);
     }
@@ -205,6 +229,7 @@ pub(crate) fn create_core(ctx: &Context, name: &str) -> Result<Arc<dyn FileLike>
         0o600,
         fs.umask().get(),
         SymlinkPolicy::NoSymlinks,
+        ResolveOptions::default(),
         ctx,
     )
 }

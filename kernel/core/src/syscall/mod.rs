@@ -246,6 +246,7 @@ mod uname;
 mod unlink;
 mod unshare;
 mod utimens;
+mod vhangup;
 mod wait4;
 mod waitid;
 mod write;
@@ -454,7 +455,10 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
         use crate::process::{
             TermStatus,
             posix_thread::{do_exit, do_exit_group},
-            signal::{constants::SIGSYS, signals::Signal},
+            signal::{
+                constants::{SIGKILL, SIGSYS},
+                signals::Signal,
+            },
         };
         let ip = user_ctx.instruction_pointer();
         match seccomp::check(ctx, nr, &syscall_frame.args, ip) {
@@ -465,6 +469,10 @@ pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
             }
             seccomp::SeccompDecision::KillThread => {
                 do_exit(TermStatus::Killed(SIGSYS), ctx, user_ctx);
+                return;
+            }
+            seccomp::SeccompDecision::KillStrict => {
+                do_exit(TermStatus::Killed(SIGKILL), ctx, user_ctx);
                 return;
             }
             seccomp::SeccompDecision::Trap(data) => {

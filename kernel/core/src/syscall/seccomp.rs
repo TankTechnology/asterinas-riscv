@@ -62,9 +62,12 @@ const AUDIT_ARCH: u32 = 0xc000_0102;
 pub(super) enum SeccompDecision {
     /// The syscall is allowed to proceed.
     Allow,
-    /// The syscall is blocked: deliver `SIGSYS` and return `ENOSYS`.
+    /// The syscall is blocked: terminate the thread group with `SIGSYS`.
     Kill,
+    /// The syscall is blocked: terminate the calling thread with `SIGSYS`.
     KillThread,
+    /// Strict mode rejects the syscall with `SIGKILL` to the calling thread.
+    KillStrict,
     /// Deliver a synchronous SIGSYS to the caller.
     Trap(u16),
     /// The syscall is blocked: return the given `-errno` without a signal.
@@ -91,7 +94,7 @@ pub(super) fn check(
             if STRICT_ALLOWED.contains(&syscall_number) {
                 SeccompDecision::Allow
             } else {
-                SeccompDecision::KillThread
+                SeccompDecision::KillStrict
             }
         }
         SECCOMP_MODE_FILTER => {

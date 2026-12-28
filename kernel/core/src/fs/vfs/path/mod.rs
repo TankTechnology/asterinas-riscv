@@ -17,8 +17,8 @@ pub(crate) use mount_propagation::MountPropType;
 pub(in crate::fs) use mount_propagation::MountTopology;
 use mount_propagation::PendingPropagationChanges;
 pub(crate) use resolver::{
-    AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, SplitPath,
-    SplitPathError, SymlinkPolicy,
+    AT_FDCWD, AbsPathResult, EmptyPathStr, FsPath, LookupResult, PathResolver, ResolveOptions,
+    SplitPath, SplitPathError, SymlinkPolicy,
 };
 
 use crate::{
