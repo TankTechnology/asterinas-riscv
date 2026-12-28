@@ -217,16 +217,60 @@ enum WaitResult {
 }
 
 /// Checks tracees for exited or ptrace-stopped threads.
+///
+/// Unless `WNOTHREAD` is set, tracees attached by any thread in `ctx.process`
+/// are waitable by any thread in the same thread group (matching Linux).
 fn try_wait_tracees(
     child_filter: &ProcessFilter,
     wait_options: WaitOptions,
     ctx: &Context,
 ) -> WaitResult {
-    // Currently, we only support the main thread as the tracer,
-    // so there is no need to check the tracees of other threads.
-    //
+    if wait_options.contains(WaitOptions::WNOTHREAD) {
+        return try_wait_thread_tracees(ctx.posix_thread, child_filter, wait_options, ctx);
+    }
+
+    // Check the calling thread first (fast path, no allocation).
+    let mut fallback_result =
+        match try_wait_thread_tracees(ctx.posix_thread, child_filter, wait_options, ctx) {
+            WaitResult::Found(status) => return WaitResult::Found(status),
+            other => other,
+        };
+
+    // Snapshot sibling tasks and drop the tasks lock before acquiring any `tracees` lock.
+    let sibling_tasks: Vec<_> = ctx
+        .process
+        .tasks()
+        .lock()
+        .as_slice()
+        .iter()
+        .cloned()
+        .collect();
+
+    for task in sibling_tasks {
+        let Some(posix_thread) = task.as_posix_thread() else {
+            continue;
+        };
+        if core::ptr::eq(posix_thread, ctx.posix_thread) {
+            continue;
+        }
+        match try_wait_thread_tracees(posix_thread, child_filter, wait_options, ctx) {
+            WaitResult::Found(status) => return WaitResult::Found(status),
+            WaitResult::MatchedButUnready => fallback_result = WaitResult::MatchedButUnready,
+            WaitResult::NoMatch => {}
+        }
+    }
+
+    fallback_result
+}
+
+fn try_wait_thread_tracees(
+    tracer: &PosixThread,
+    child_filter: &ProcessFilter,
+    wait_options: WaitOptions,
+    ctx: &Context,
+) -> WaitResult {
     // Lock order: tracer.tracees -> tracee.tracee_status
-    let Some(tracees) = ctx.posix_thread.tracees() else {
+    let Some(tracees) = tracer.tracees() else {
         return WaitResult::NoMatch;
     };
     let tracees = tracees.lock();
