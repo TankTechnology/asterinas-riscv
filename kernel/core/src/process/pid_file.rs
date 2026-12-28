@@ -1,4 +1,4 @@
-use ostd::mm::VmIo;
+use ostd::{mm::VmIo, task::Task};
 
 // SPDX-License-Identifier: MPL-2.0
 
@@ -130,10 +130,8 @@ impl FileLike for PidFile {
         if arg == 0 {
             return Err(errno!(EINVAL, "pidfd_info argument is NULL"));
         }
-        let task = ostd::task::Task::current().unwrap();
-        let user = crate::context::CurrentUserSpace::new(
-            crate::process::posix_thread::AsThreadLocal::as_thread_local(&task).unwrap(),
-        );
+        let task = Task::current().unwrap();
+        let user = CurrentUserSpace::new(AsThreadLocal::as_thread_local(&task).unwrap());
         let input: PidfdInfo = user.read_val(arg)?;
         if input.mask & PIDFD_INFO_EXIT != 0 {
             return Err(errno!(EINVAL, "PIDFD_INFO_EXIT is not supported"));

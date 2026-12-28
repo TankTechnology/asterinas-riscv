@@ -179,11 +179,11 @@ impl SemaphoreSet {
     }
 
     pub(in crate::ipc) fn otime_secs(&self) -> u64 {
-        self.sem_otime.load(core::sync::atomic::Ordering::Relaxed)
+        self.sem_otime.load(Ordering::Relaxed)
     }
 
     pub(in crate::ipc) fn ctime_secs(&self) -> u64 {
-        self.sem_ctime.load(core::sync::atomic::Ordering::Relaxed)
+        self.sem_ctime.load(Ordering::Relaxed)
     }
 
     pub(crate) fn setval(&self, sem_num: usize, val: i32, pid: SavedPid) -> Result<()> {

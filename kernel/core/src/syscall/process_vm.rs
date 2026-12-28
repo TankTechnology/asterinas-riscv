@@ -92,17 +92,16 @@ fn copy_process_vm(
         let n = l_rem.min(r_rem).min(COPY_CHUNK);
         let l_addr = locals[li].base.saturating_add(lo);
         let r_addr = remotes[ri].base.saturating_add(ro);
-        let mut moved = 0usize;
-        if is_read {
+        let moved = if is_read {
             let mut w = VmWriter::from(&mut buf[..n]).to_fallible();
             let got = match vmar.read_alien(r_addr, &mut w) {
                 Ok(g) => g,
                 Err((_, g)) => g,
             };
-            if got > 0 && user.write_bytes(l_addr as Vaddr, &buf[..got]).is_err() {
-                moved = 0;
+            if got == 0 || user.write_bytes(l_addr as Vaddr, &buf[..got]).is_err() {
+                0
             } else {
-                moved = got;
+                got
             }
         } else {
             if user.read_bytes(l_addr as Vaddr, &mut buf[..n]).is_err() {
@@ -112,11 +111,11 @@ fn copy_process_vm(
                 break;
             }
             let mut r = VmReader::from(&buf[..n]).to_fallible();
-            moved = match vmar.write_alien(r_addr, &mut r) {
+            match vmar.write_alien(r_addr, &mut r) {
                 Ok(p) => p,
                 Err((_, p)) => p,
-            };
-        }
+            }
+        };
         if moved == 0 {
             if total == 0 {
                 return Err(errno!(EFAULT, "remote memory is inaccessible"));
