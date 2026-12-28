@@ -18,7 +18,7 @@ use crate::{
     prelude::*,
     process::signal::{PollHandle, Pollee},
     thread::Thread,
-    vm::page_cache::{Vmo, VmoMapMode, VmoOptions},
+    vm::page_cache::{VmoHandle, VmoMapMode, VmoOptions},
 };
 
 const IP: u64 = 1 << 0;
@@ -316,7 +316,7 @@ impl Sampler {
         self.state.lock().counter.enabled
     }
 
-    pub(super) fn map(&self, length: usize) -> Result<Arc<Vmo>> {
+    pub(super) fn map(&self, length: usize) -> Result<VmoHandle> {
         if self.config.mode == Mode::Count {
             return Err(errno!(ENODEV));
         }
@@ -334,7 +334,7 @@ impl Sampler {
         if let Some(ring) = &state.ring {
             return ring.inner.lock().mapping(length);
         }
-        let vmo = candidate.inner.lock().vmo.clone();
+        let vmo = candidate.inner.lock().vmo.clone_handle();
         state.ring = Some(candidate);
         Ok(vmo)
     }
@@ -573,7 +573,7 @@ struct OutputRing {
 }
 
 struct Ring {
-    vmo: Arc<Vmo>,
+    vmo: VmoHandle,
     pages: Vec<UFrame>,
     capacity: usize,
     head: u64,
@@ -612,11 +612,11 @@ impl Ring {
         })
     }
 
-    fn mapping(&self, length: usize) -> Result<Arc<Vmo>> {
+    fn mapping(&self, length: usize) -> Result<VmoHandle> {
         if length != self.capacity + PAGE_SIZE {
             return Err(errno!(EINVAL));
         }
-        Ok(self.vmo.clone())
+        Ok(self.vmo.clone_handle())
     }
 
     fn tail(&self) -> u64 {

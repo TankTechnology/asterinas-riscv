@@ -20,6 +20,7 @@ set -e
 ./file_io/fcntl_lease
 ./file_io/fcntl_notify
 ./file_io/fcntl_owner
+./file_io/fcntl_sigio
 ./file_io/fcntl_status_flags
 ./file_io/file_err
 ./file_io/iovec_err

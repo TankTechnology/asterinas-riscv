@@ -220,6 +220,9 @@ impl GetSocketLevelOption for IcmpSocket {
     fn socket_type(&self) -> SockType {
         SockType::SOCK_DGRAM
     }
+    fn socket_protocol(&self) -> Option<i32> {
+        Some(1)
+    }
     fn is_listening(&self) -> bool {
         false
     }

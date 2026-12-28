@@ -105,7 +105,7 @@ pub(crate) struct TimeNamespace {
     owner: Arc<UserNamespace>,
     stashed_dentry: StashedDentry,
     #[cfg(not(target_arch = "loongarch64"))]
-    pub(crate) vvar: Once<Arc<crate::vm::page_cache::Vmo>>,
+    pub(crate) vvar: Once<crate::vm::page_cache::VmoHandle>,
 }
 
 impl TimeNamespace {

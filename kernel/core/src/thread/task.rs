@@ -82,12 +82,15 @@ pub(crate) fn create_new_user_task(
             }
         }
 
-        while !current_thread.is_exited() {
+        let prepare_user_entry = |ctx: &Context,
+                                  user_ctx: &mut UserContext,
+                                  #[cfg(target_arch = "riscv64")]
+                                  diagnostics: &mut Option<FirstProcessDiagnostics>|
+         -> bool {
             // This checkpoint also precedes a cloned thread's first user entry.
-            let user_ctx = user_mode.context_mut();
-            handle_pending_signal(user_ctx, &ctx);
-            while !current_thread.is_exited() && ctx.process.thread_must_stop(ctx.posix_thread) {
-                ctx.posix_thread.group_stop(&ctx, user_ctx);
+            handle_pending_signal(user_ctx, ctx);
+            while !ctx.thread.is_exited() && ctx.process.thread_must_stop(ctx.posix_thread) {
+                ctx.posix_thread.group_stop(ctx, user_ctx);
                 // CONT changes the predicate at generation time. Only KILL
                 // interrupts the wait; ordinary signals remain pending.
                 let _ = stop_waiter.pause_until_by(
@@ -102,21 +105,34 @@ pub(crate) fn create_new_user_task(
                     },
                     PauseReason::StopBySignal,
                 );
-                handle_pending_signal(user_ctx, &ctx);
+                handle_pending_signal(user_ctx, ctx);
             }
-            if current_thread.is_exited() {
-                break;
+            if ctx.thread.is_exited() {
+                return true;
             }
-            restart_syscall_if_needed(user_ctx, &ctx);
-            // Execute the user code
+            restart_syscall_if_needed(user_ctx, ctx);
             #[cfg(target_arch = "riscv64")]
-            if let Some(diagnostics) = first_process_diagnostics.as_mut() {
-                diagnostics.on_user_enter(user_mode.context());
+            if let Some(diagnostics) = diagnostics.as_mut() {
+                diagnostics.on_user_enter(user_ctx);
             }
-            let return_reason = user_mode.execute(&ctx);
+            false
+        };
 
+        if current_thread.is_exited() {
+            return;
+        }
+        if prepare_user_entry(
+            &ctx,
+            user_mode.context_mut(),
+            #[cfg(target_arch = "riscv64")]
+            &mut first_process_diagnostics,
+        ) {
+            return;
+        }
+
+        // Execute the user code
+        user_mode.loop_with_until(&ctx, |ctx, return_reason, user_ctx| {
             // Handle user events
-            let user_ctx = user_mode.context_mut();
             match return_reason {
                 ReturnReason::UserException => {
                     let exception = user_ctx.take_exception().unwrap();
@@ -125,7 +141,7 @@ pub(crate) fn create_new_user_task(
                         diagnostics.on_user_exception(user_ctx, &exception);
                     }
                     ctx.thread_local.set_orig_syscall_ret(None);
-                    handle_exception(&ctx, user_ctx, exception)
+                    handle_exception(ctx, user_ctx, exception)
                 }
                 ReturnReason::UserSyscall => {
                     #[cfg(target_arch = "riscv64")]
@@ -135,19 +151,19 @@ pub(crate) fn create_new_user_task(
                     ctx.thread_local
                         .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
 
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
+                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
                     if !matches!(res, PtraceStopResult::Interrupted) {
                         #[cfg(target_arch = "riscv64")]
                         if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                             diagnostics.on_syscall_enter(user_ctx);
                         }
-                        handle_syscall(&ctx, user_ctx);
+                        handle_syscall(ctx, user_ctx);
                         #[cfg(target_arch = "riscv64")]
                         if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                             diagnostics.on_syscall_return(user_ctx);
                         }
 
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
+                        ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
                     }
                 }
                 ReturnReason::KernelEvent => {
@@ -160,14 +176,21 @@ pub(crate) fn create_new_user_task(
             };
 
             // Exit if the thread terminates
-            if current_thread.is_exited() {
-                break;
+            if ctx.thread.is_exited() {
+                return true;
             }
 
             if ctx.posix_thread.take_memory_throttle() {
                 crate::pressure::throttle_memory_high();
             }
-        }
+
+            prepare_user_entry(
+                ctx,
+                user_ctx,
+                #[cfg(target_arch = "riscv64")]
+                &mut first_process_diagnostics,
+            )
+        });
     };
 
     let user_task_func = move || user_task_entry(*user_ctx);

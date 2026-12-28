@@ -81,7 +81,7 @@ use crate::{
     time::clocks::MonotonicClock,
     util::ioctl::RawIoctl,
     vm::{
-        page_cache::{Vmo, VmoFlags, VmoOptions},
+        page_cache::{VmoFlags, VmoHandle, VmoOptions},
         vmar::FileMmapRequest,
     },
 };
@@ -279,7 +279,7 @@ struct GemObject {
 #[derive(Debug)]
 struct GemObjects {
     /// The contiguous pool every object is carved out of.
-    pool: Option<Arc<Vmo>>,
+    pool: Option<VmoHandle>,
     /// Bump-allocator cursor into the pool (page-aligned).
     next_offset: usize,
     objects: BTreeMap<u32, GemObject>,
@@ -1498,16 +1498,16 @@ fn read_user_debug_name(address: usize) -> Result<String> {
 ///
 /// The pool outlives any single file: buffers created through one open file
 /// must stay valid when another file reaches them by name.
-fn ensure_pool(objects: &mut GemObjects) -> Result<Arc<Vmo>> {
+fn ensure_pool(objects: &mut GemObjects) -> Result<VmoHandle> {
     if let Some(pool) = objects.pool.as_ref() {
-        return Ok(pool.clone());
+        return Ok(pool.clone_handle());
     }
     let pool = VmoOptions::new(DUMB_POOL_SIZE)
         .flags(VmoFlags::CONTIGUOUS)
         .alloc()?;
     #[cfg(target_arch = "riscv64")]
     eic7700::log_handoff_probe(&pool);
-    objects.pool = Some(pool.clone());
+    objects.pool = Some(pool.clone_handle());
     Ok(pool)
 }
 
@@ -1970,7 +1970,7 @@ impl DriHandle {
             .as_ref()
             .ok_or_else(|| errno!(ENOMEM, "no dumb buffer pool"))?;
         let buffer = ScanoutBuffer::new(
-            Arc::clone(pool),
+            pool.clone_handle(),
             object.offset,
             object.pitch as usize,
             object.size as u32,
@@ -2120,7 +2120,7 @@ impl DriHandle {
                     let size = u32::try_from(object.size)
                         .map_err(|_| errno!(EINVAL, "cursor buffer is too large"))?;
                     Some(CursorScanoutBuffer::new(
-                        Arc::clone(pool),
+                        pool.clone_handle(),
                         object.offset,
                         size,
                         CursorGeometry {
@@ -2302,7 +2302,7 @@ impl PerOpenFileOps for DriHandle {
             .pool
             .as_ref()
             .ok_or_else(|| errno!(ENODEV, "no dumb buffer has been created yet"))?;
-        Ok(MappableObject::Vmo(pool.clone()))
+        Ok(MappableObject::Vmo(pool.clone_handle()))
     }
 
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {

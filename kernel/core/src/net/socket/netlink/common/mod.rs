@@ -34,7 +34,13 @@ use crate::{
         },
     },
     prelude::*,
-    process::signal::{PollHandle, Pollable, Pollee},
+    process::{
+        UserNamespace,
+        credentials::capabilities::CapSet,
+        posix_thread::AsPosixThread,
+        signal::{PollHandle, Pollable, Pollee},
+    },
+    security::lsm::hooks as lsm_hooks,
     util::{
         MultiRead, MultiWrite,
         net::{CSocketAddrFamily, SockType},
@@ -153,6 +159,7 @@ where
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
 
+        check_destination_permission(&endpoint)?;
         self.inner.write().connect(&endpoint, &self.pollee)
     }
 
@@ -200,6 +207,10 @@ where
         if reader.is_empty() {
             // Based on how Linux behaves, zero-sized messages are not allowed for netlink sockets.
             return Err(errno!(ENODATA, "there are no data to send"));
+        }
+
+        if let Some(remote) = &remote {
+            check_destination_permission(remote)?;
         }
 
         // TODO: Make sure our blocking behavior matches that of Linux
@@ -332,6 +343,10 @@ impl<P: SupportedNetlinkProtocol> GetSocketLevelOption
         self.1
     }
 
+    fn socket_protocol(&self) -> Option<i32> {
+        Some(P::PROTOCOL_ID as i32)
+    }
+
     fn is_listening(&self) -> bool {
         false
     }
@@ -418,4 +433,20 @@ fn do_netlink_setsockopt<P: SupportedNetlinkProtocol>(
     });
 
     Ok(())
+}
+
+/// Requires `CAP_NET_ADMIN` for destinations other than the kernel's unicast port.
+fn check_destination_permission(dst: &NetlinkSocketAddr) -> Result<()> {
+    if *dst == NetlinkSocketAddr::new_unspecified() {
+        return Ok(());
+    }
+
+    let thread = current_thread!();
+    let posix_thread = thread.as_posix_thread().unwrap();
+
+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+        UserNamespace::get_init_singleton().as_ref(),
+        posix_thread,
+        CapSet::NET_ADMIN,
+    ))
 }

@@ -31,7 +31,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
-    vm::page_cache::{Vmo, VmoOptions},
+    vm::page_cache::{VmoHandle, VmoOptions},
 };
 
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
@@ -111,7 +111,7 @@ enum Storage {
 /// A record never straddles the end of the data area: when one would, a header
 /// with [`RINGBUF_WRAP_MARKER`] fills the tail and the record starts at zero.
 struct Ring {
-    vmo: Arc<Vmo>,
+    vmo: VmoHandle,
     capacity: usize,
 }
 
@@ -284,12 +284,12 @@ impl Map {
     }
 
     /// The mapping userspace gets for a ring buffer map, if this is one.
-    pub fn mappable(&self) -> Option<Arc<Vmo>> {
+    pub fn mappable(&self) -> Option<VmoHandle> {
         let storage = self.storage.lock();
         let Storage::Ring(ring) = &*storage else {
             return None;
         };
-        Some(ring.vmo.clone())
+        Some(ring.vmo.clone_handle())
     }
 
     /// Reads one element into `out`. Returns `ENOENT` if the key is absent.

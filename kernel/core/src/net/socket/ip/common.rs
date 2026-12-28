@@ -16,7 +16,10 @@ pub(super) fn resolve_bind_iface_and_config(
     endpoint: &IpEndpoint,
     can_reuse: bool,
 ) -> Result<(Arc<Iface>, BindPortConfig)> {
-    check_port_for_owner(endpoint.port, net_ns.owner())?;
+    // For IP sockets, port zero requests an ephemeral port.
+    if endpoint.port != 0 {
+        check_port_for_owner(endpoint.port, net_ns.owner())?;
+    }
 
     let iface = route::lookup_local_iface(net_ns, endpoint.addr)?;
 
