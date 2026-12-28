@@ -74,7 +74,19 @@ impl<E: Ext> UdpSocketBg<E> {
             return UdpProcessResult::NotProcessed(udp_payload);
         }
 
-        let (to_recv, result) = if *self.bound.addr() == ip_repr.dst_addr() {
+        let bound_addr = *self.bound.addr();
+        let addr_matches = if self.bound.is_dual_stack() {
+            true
+        } else if bound_addr.is_unspecified() {
+            matches!(
+                (bound_addr, ip_repr.dst_addr()),
+                (IpAddress::Ipv4(_), IpAddress::Ipv4(_))
+                    | (IpAddress::Ipv6(_), IpAddress::Ipv6(_))
+            )
+        } else {
+            bound_addr == ip_repr.dst_addr()
+        };
+        let (to_recv, result) = if addr_matches {
             if !cx.is_broadcast(&ip_repr.dst_addr()) {
                 (udp_payload, UdpProcessResult::Processed)
             } else {
@@ -201,8 +213,24 @@ impl<E: Ext> UdpSocket<E> {
                     IpAddress::Ipv6(addr) if addr.is_loopback() => {
                         IpAddress::Ipv6(smoltcp::wire::Ipv6Address::LOCALHOST)
                     }
-                    IpAddress::Ipv4(_) => self.0.inner.src_addr,
-                    IpAddress::Ipv6(_) => self.0.inner.src_addr,
+                    IpAddress::Ipv4(_) => self
+                        .0
+                        .bound
+                        .iface()
+                        .common()
+                        .interface()
+                        .map_unspecified_or_broadcast_to_local(IpAddress::Ipv4(
+                            smoltcp::wire::Ipv4Address::UNSPECIFIED,
+                        )),
+                    IpAddress::Ipv6(_) => self
+                        .0
+                        .bound
+                        .iface()
+                        .common()
+                        .interface()
+                        .map_unspecified_or_broadcast_to_local(IpAddress::Ipv6(
+                            smoltcp::wire::Ipv6Address::UNSPECIFIED,
+                        )),
                 }
             } else {
                 self.0.inner.src_addr
