@@ -70,6 +70,31 @@ impl BlockPtrTree {
         self.raw_block_ptrs.clear_dirty();
     }
 
+    pub(in inode) fn update_xattr_block_accounting(
+        &mut self,
+        old_bid: Ext4Bid,
+        new_bid: Ext4Bid,
+    ) -> Result<()> {
+        match (old_bid == 0, new_bid == 0) {
+            (true, false) => {
+                self.raw_block_ptrs.sector_count = self
+                    .raw_block_ptrs
+                    .sector_count
+                    .checked_add(SECTORS_PER_BLOCK)
+                    .ok_or_else(|| errno!(EIO, "inode block count overflow"))?;
+            }
+            (false, true) => {
+                self.raw_block_ptrs.sector_count = self
+                    .raw_block_ptrs
+                    .sector_count
+                    .checked_sub(SECTORS_PER_BLOCK)
+                    .ok_or_else(|| errno!(EIO, "inode block count underflow"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Flushes all dirty cached indirect blocks to the device.
     pub(in inode) fn sync_indirect_blocks(&self) -> Result<()> {
         self.indirect_blocks_manager.lock().sync()

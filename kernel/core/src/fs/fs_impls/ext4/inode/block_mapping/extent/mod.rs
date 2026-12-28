@@ -95,6 +95,32 @@ impl ExtentTree {
         *self.raw_block_ptrs
     }
 
+    pub(super) fn update_xattr_block_accounting(
+        &mut self,
+        old_bid: Ext4Bid,
+        new_bid: Ext4Bid,
+    ) -> Result<()> {
+        const SECTORS_PER_BLOCK: u32 = (BLOCK_SIZE / SECTOR_SIZE) as u32;
+        match (old_bid == 0, new_bid == 0) {
+            (true, false) => {
+                self.raw_block_ptrs.sector_count = self
+                    .raw_block_ptrs
+                    .sector_count
+                    .checked_add(SECTORS_PER_BLOCK)
+                    .ok_or_else(|| errno!(EIO, "inode block count overflow"))?;
+            }
+            (false, true) => {
+                self.raw_block_ptrs.sector_count = self
+                    .raw_block_ptrs
+                    .sector_count
+                    .checked_sub(SECTORS_PER_BLOCK)
+                    .ok_or_else(|| errno!(EIO, "inode block count underflow"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Returns whether the inode-resident root or sector count needs writeback.
     pub(super) fn is_inode_dirty(&self) -> bool {
         self.raw_block_ptrs.is_dirty()

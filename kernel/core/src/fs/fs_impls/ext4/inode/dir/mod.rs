@@ -630,7 +630,7 @@ impl InodeInner {
 
     /// Writes a new entry into the selected slot through `PageCache`.
     fn add_entry(
-        &self,
+        &mut self,
         slot: &DirSlotInfo,
         name: &str,
         ino: Ext4Ino,
@@ -664,6 +664,7 @@ impl InodeInner {
             file_type: file_type as u8,
         };
         view.write_entry(0, header, name_bytes)?;
+        self.remove_flags(FileFlags::INDEX_DIR);
         Ok(())
     }
 
@@ -698,19 +699,20 @@ impl InodeInner {
     }
 
     /// Deletes a located entry by zeroing inode and merging `rec_len`.
-    fn delete_entry(&self, target: &DirEntryInfo) -> Result<()> {
+    fn delete_entry(&mut self, target: &DirEntryInfo) -> Result<()> {
         let block_base = (target.dir_offset / BLOCK_SIZE) * BLOCK_SIZE;
         let block_idx = block_base / BLOCK_SIZE;
         let entry_offset = target.dir_offset - block_base;
 
         let block = DirBlockView::from_index(self.page_cache(), block_idx, self.file_size());
         block.delete_entry(entry_offset, target.entry_rec_len)?;
+        self.remove_flags(FileFlags::INDEX_DIR);
         Ok(())
     }
 
     /// Updates a located directory entry's inode and file type.
     fn set_entry_target(
-        &self,
+        &mut self,
         entry: &DirEntryInfo,
         new_ino: Ext4Ino,
         new_file_type: DirEntryFileType,
@@ -722,6 +724,7 @@ impl InodeInner {
         let block = DirBlockView::from_index(self.page_cache(), block_idx, self.file_size());
         block.set_inode(entry_offset, new_ino)?;
         block.set_file_type(entry_offset, new_file_type)?;
+        self.remove_flags(FileFlags::INDEX_DIR);
         Ok(())
     }
 }

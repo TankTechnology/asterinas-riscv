@@ -46,6 +46,20 @@ fn xattr_value_size(size: usize) -> usize {
     (size + XATTR_ROUND) & !XATTR_ROUND
 }
 
+fn hash_entry(name: &[u8], value: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    for byte in name {
+        hash = hash.rotate_left(5) ^ u32::from(*byte);
+    }
+
+    for chunk in value.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = hash.rotate_left(16) ^ u32::from_le_bytes(word);
+    }
+    hash
+}
+
 /// External extended-attribute block state for one inode.
 #[derive(Debug)]
 pub(super) struct Xattr {
@@ -463,7 +477,7 @@ impl XattrCache {
                 },
                 value_block: 0,
                 value_len: entry.value.len() as u32,
-                hash: 0,
+                hash: hash_entry(&entry.name, &entry.value),
             };
             block.write_val(entry_cursor, &raw_entry)?;
 

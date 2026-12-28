@@ -33,6 +33,7 @@ impl BlockGroupMetadata {
         &mut self,
         device: &dyn BlockDevice,
         group_idx: usize,
+        group_desc_size: usize,
         descriptors: &USegment,
     ) -> Result<()> {
         writeback_bitmap(device, self.desc.block_bitmap_bid, &mut self.block_bitmap)
@@ -41,7 +42,7 @@ impl BlockGroupMetadata {
             .map_err(|_| errno!(EIO, "failed to write inode bitmap"))?;
         if self.desc.is_dirty() {
             let raw = RawBlockGroup::from(*self.desc);
-            descriptors.write_val(group_idx * size_of::<RawBlockGroup>(), &raw)?;
+            descriptors.write_val(group_idx * group_desc_size, &raw)?;
             self.desc.clear_dirty();
         }
         Ok(())
@@ -69,13 +70,14 @@ impl BlockGroupMetadata {
     pub(super) fn stage_descriptor(
         &mut self,
         group_idx: usize,
+        group_desc_size: usize,
         descriptors: &USegment,
     ) -> Result<bool> {
         if !self.desc.is_dirty() {
             return Ok(false);
         }
         let raw = RawBlockGroup::from(*self.desc);
-        descriptors.write_val(group_idx * size_of::<RawBlockGroup>(), &raw)?;
+        descriptors.write_val(group_idx * group_desc_size, &raw)?;
         self.desc.clear_dirty();
         Ok(true)
     }

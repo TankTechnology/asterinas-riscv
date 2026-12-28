@@ -259,10 +259,6 @@ impl InodeDesc {
     pub(super) fn uses_extents(&self) -> bool {
         self.flags.contains(FileFlags::EXTENTS)
     }
-
-    pub(super) fn is_indexed_directory(&self) -> bool {
-        self.type_ == InodeType::Dir && self.flags.contains(FileFlags::INDEX_DIR)
-    }
 }
 
 impl TryFrom<&RawInode> for InodeDesc {
@@ -607,6 +603,12 @@ impl InodeInner {
     }
 
     fn set_file_acl(&mut self, file_acl: u32) {
+        let old_file_acl = self.desc.file_acl;
+        if let Ok(block_manager) = self.block_manager() {
+            if let Err(err) = block_manager.update_xattr_block_accounting(old_file_acl, file_acl) {
+                warn!("failed to update xattr block accounting: {:?}", err);
+            }
+        }
         self.desc.file_acl = file_acl;
     }
 }

@@ -69,6 +69,8 @@ pub(super) struct SuperBlock {
     block_group_idx: usize,
     /// Compatible feature set.
     feature_compat: FeatureCompatSet,
+    /// Size in bytes of each block group descriptor (32, or >= 64 with `BIT64`).
+    group_desc_size: usize,
     /// Incompatible feature set.
     feature_incompat: FeatureInCompatSet,
     /// Read-only-compatible feature set.
@@ -236,8 +238,9 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
         // Unknown compatible bits may be ignored but must survive writeback.
         let feature_compat = FeatureCompatSet::from_bits_retain(sb.feature_compat);
 
-        let mut allowed_incompat =
-            FeatureInCompatSet::FILETYPE.bits() | FeatureInCompatSet::EXTENTS.bits();
+        let mut allowed_incompat = FeatureInCompatSet::FILETYPE.bits()
+            | FeatureInCompatSet::EXTENTS.bits()
+            | FeatureInCompatSet::BIT64.bits();
         if feature_compat.contains(FeatureCompatSet::HAS_JOURNAL) {
             allowed_incompat |= FeatureInCompatSet::RECOVER.bits();
         }
@@ -245,6 +248,28 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             return Err(errno!(EINVAL, "unsupported incompat feature"));
         }
         let feature_incompat = FeatureInCompatSet::from_bits_truncate(sb.feature_incompat);
+        let group_desc_size = if feature_incompat.contains(FeatureInCompatSet::BIT64) {
+            let size = usize::from(sb.reserved_word_pad);
+            if size < 64 || size > BLOCK_SIZE || !size.is_power_of_two() {
+                return Err(errno!(EINVAL, "invalid ext4 group descriptor size"));
+            }
+            // High 32-bit block/inode counters live at offsets 0x150..0x15c in
+            // the preserved tail; reject non-zero upper halves while block IDs
+            // are 32-bit.
+            let high_counts = (0x150 - 0x108) / size_of::<u32>();
+            if sb.reserved.0[high_counts..high_counts + 3]
+                .iter()
+                .any(|high| *high != 0)
+            {
+                return Err(errno!(
+                    EOPNOTSUPP,
+                    "ext4 block counters exceed supported range"
+                ));
+            }
+            size
+        } else {
+            size_of::<RawBlockGroup>()
+        };
         let needs_journal_recovery =
             AtomicBool::new(feature_incompat.contains(FeatureInCompatSet::RECOVER));
 
@@ -276,6 +301,7 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             inode_size,
             block_group_idx: sb.block_group_idx as _,
             feature_compat,
+            group_desc_size,
             feature_incompat,
             feature_ro_compat,
             uuid: sb.uuid,
@@ -474,7 +500,7 @@ impl SuperBlock {
 
     /// Returns the number of group descriptor blocks in each superblock copy.
     pub(super) const fn group_descriptor_blocks_count(&self) -> u32 {
-        let group_desc_bytes = (self.nr_block_groups() as usize) * size_of::<RawBlockGroup>();
+        let group_desc_bytes = (self.nr_block_groups() as usize) * self.group_desc_size();
         group_desc_bytes.div_ceil(self.block_size) as u32
     }
 
@@ -596,12 +622,16 @@ impl SuperBlock {
         Ok(())
     }
 
-    pub(super) const fn has_dir_index(&self) -> bool {
-        self.feature_compat.contains(FeatureCompatSet::DIR_INDEX)
-    }
-
     pub(super) const fn has_extents(&self) -> bool {
         self.feature_incompat.contains(FeatureInCompatSet::EXTENTS)
+    }
+
+    pub(super) const fn has_64bit(&self) -> bool {
+        self.feature_incompat.contains(FeatureInCompatSet::BIT64)
+    }
+
+    pub(super) const fn group_desc_size(&self) -> usize {
+        self.group_desc_size
     }
 
     #[expect(dead_code)]

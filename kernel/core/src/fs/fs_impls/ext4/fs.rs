@@ -12,7 +12,7 @@ use aster_block::bio::BioCompleteFn;
 use device_id::DeviceId;
 
 use super::{
-    block_group::{BlockGroup, RawBlockGroup},
+    block_group::BlockGroup,
     inode::{FilePerm, Inode, InodeDesc, RawInode},
     journal::{
         JBD2_SEQUENCE_OFFSET, JBD2_START_OFFSET, JOURNAL_FLAG_DELETED, JOURNAL_FLAG_ESCAPE,
@@ -204,17 +204,17 @@ impl Ext4 {
         if mount_flavor == MountFlavor::Ext2 && super_block.has_extents() {
             return Err(errno!(EINVAL, "an extent filesystem cannot mount as ext2"));
         }
+        if mount_flavor == MountFlavor::Ext2 && super_block.has_64bit() {
+            return Err(errno!(
+                EINVAL,
+                "a 64-bit ext4 filesystem cannot mount as ext2"
+            ));
+        }
         if mount_flavor == MountFlavor::Ext4
             && !super_block.has_extents()
             && !super_block.has_journal()
         {
             return Err(errno!(EINVAL, "ext4 mount requires the extents feature"));
-        }
-        if mount_flavor == MountFlavor::Ext4 && super_block.has_dir_index() {
-            return Err(errno!(
-                EOPNOTSUPP,
-                "hash-indexed directories are unsupported"
-            ));
         }
         if super_block.has_journal() {
             let journaled_recovery = !mount_options.noload_journal;
@@ -235,7 +235,7 @@ impl Ext4 {
 
         let group_descriptors_segment = {
             let nr_block_groups = super_block.nr_block_groups() as usize;
-            let group_desc_bytes = nr_block_groups * size_of::<RawBlockGroup>();
+            let group_desc_bytes = nr_block_groups * super_block.group_desc_size();
             let nblocks = group_desc_bytes.div_ceil(BLOCK_SIZE);
 
             let segment = FrameAllocOptions::new()
@@ -697,10 +697,6 @@ impl Ext4 {
             MountFlavor::Ext2 => "ext2",
             MountFlavor::Ext4 => "ext4",
         }
-    }
-
-    pub(super) const fn mount_flavor(&self) -> MountFlavor {
-        self.mount_flavor
     }
 
     pub(super) const fn has_extents(&self) -> bool {
@@ -1249,7 +1245,7 @@ impl Ext4 {
         group_desc_bid: Ext4Bid,
     ) -> Result<()> {
         let group_desc_bytes =
-            (self.super_block.nr_block_groups() as usize) * size_of::<RawBlockGroup>();
+            (self.super_block.nr_block_groups() as usize) * self.super_block.group_desc_size();
         for index in 0..group_desc_bytes.div_ceil(BLOCK_SIZE) {
             let mut payload = vec![0u8; BLOCK_SIZE];
             let offset = index * BLOCK_SIZE;
@@ -1386,9 +1382,12 @@ mod test {
     use crate::{
         fs::{
             file::SyncMode,
-            fs_impls::ext4::test_utils::{
-                BlockBitmapInit, ExtFixtureBuilder, InodeBitmapInit, RawInodeBuilder, assert_errno,
-                create_file, default_fixture, write_raw_inode_to_disk,
+            fs_impls::ext4::{
+                block_group::RawBlockGroup,
+                test_utils::{
+                    BlockBitmapInit, ExtFixtureBuilder, InodeBitmapInit, RawInodeBuilder,
+                    assert_errno, create_file, default_fixture, write_raw_inode_to_disk,
+                },
             },
             vfs::{file_system::FileSystem as FileSystemTrait, inode::Inode as VfsInodeTrait},
         },
@@ -1441,7 +1440,7 @@ mod test {
                 1 << 5,
                 1 << 6,
                 false,
-                Some(Errno::EOPNOTSUPP),
+                None,
                 None,
             ),
             (
@@ -1460,7 +1459,7 @@ mod test {
                 1 << 6,
                 true,
                 None,
-                Some(Errno::EOPNOTSUPP),
+                None,
             ),
             (
                 "ext2 indexed inode",

@@ -14,7 +14,7 @@ pub(super) use self::{
     metadata::BlockGroupMetadata,
 };
 use super::{
-    fs::{Ext4, MountFlavor},
+    fs::Ext4,
     inode::{Inode, InodeDesc, RawInode},
     prelude::*,
     super_block::SuperBlock,
@@ -43,6 +43,8 @@ pub(super) struct BlockGroup {
     last_block: u32,
     /// Cached geometry: inodes per group.
     nr_inodes_per_group: u32,
+    /// Cached geometry: group descriptor stride in bytes.
+    group_desc_size: usize,
     /// Cached geometry: inode size in bytes.
     inode_size: usize,
     /// Inode table page cache backend.
@@ -73,10 +75,12 @@ impl BlockGroup {
         block_device: Arc<dyn BlockDevice>,
         fs_error_record: Arc<ErrorRecord>,
     ) -> Result<Self> {
-        let offset = group_idx * size_of::<RawBlockGroup>();
+        let group_desc_size = sb.group_desc_size();
+        let offset = group_idx * group_desc_size;
         let raw_group = group_descs
             .read_val::<RawBlockGroup>(offset)
             .map_err(|_| errno!(EIO, "failed to read group descriptor"))?;
+        validate_64bit_descriptor(group_descs, offset, sb)?;
         let group_desc = BlockGroupDesc::from(raw_group);
 
         // Cache geometry from `SuperBlock` at load time.
@@ -140,6 +144,7 @@ impl BlockGroup {
             first_block: first_block_no,
             last_block: last_block_no,
             nr_inodes_per_group,
+            group_desc_size,
             inode_size,
             _inode_table_backend: backend,
             inode_table_cache,
@@ -153,10 +158,11 @@ impl BlockGroup {
         sb: &SuperBlock,
         group_descs: &USegment,
     ) -> Result<()> {
-        let offset = self.group_idx * size_of::<RawBlockGroup>();
+        let offset = self.group_idx * self.group_desc_size;
         let raw_group = group_descs
             .read_val::<RawBlockGroup>(offset)
             .map_err(|_| errno!(EIO, "failed to read group descriptor"))?;
+        validate_64bit_descriptor(group_descs, offset, sb)?;
         let group_desc = BlockGroupDesc::from(raw_group);
 
         let nr_block_groups = sb.nr_block_groups() as usize;
@@ -224,7 +230,7 @@ impl BlockGroup {
     pub(super) fn stage_descriptor(&self, group_descs: &USegment) -> Result<bool> {
         self.metadata
             .write()
-            .stage_descriptor(self.group_idx, group_descs)
+            .stage_descriptor(self.group_idx, self.group_desc_size, group_descs)
     }
 
     /// Clears allocation bitmap dirty flags after a committed journal transaction.
@@ -270,12 +276,6 @@ impl BlockGroup {
             return Err(errno!(
                 EUCLEAN,
                 "extent inode found on a filesystem without the extents feature"
-            ));
-        }
-        if filesystem.mount_flavor() == MountFlavor::Ext4 && inode_desc.is_indexed_directory() {
-            return Err(errno!(
-                EOPNOTSUPP,
-                "hash-indexed directories are unsupported"
             ));
         }
         let inode = Inode::new(ino, inode_desc, self.inode_size, self.group_idx, fs);
@@ -591,9 +591,12 @@ impl BlockGroup {
     /// this method updates the caller-provided descriptor table segment; the
     /// caller is responsible for writing that segment to disk.
     pub(super) fn sync_metadata(&self, group_descs: &USegment) -> Result<()> {
-        self.metadata
-            .write()
-            .sync(self.block_device.as_ref(), self.group_idx, group_descs)
+        self.metadata.write().sync(
+            self.block_device.as_ref(),
+            self.group_idx,
+            self.group_desc_size,
+            group_descs,
+        )
     }
 
     /// Returns the 0-based group-local inode index.
@@ -659,6 +662,25 @@ impl BlockGroup {
                 .iter()
                 .any(|zone| ranges_overlap(&range, zone))
     }
+}
+
+fn validate_64bit_descriptor(group_descs: &USegment, offset: usize, sb: &SuperBlock) -> Result<()> {
+    if !sb.has_64bit() {
+        return Ok(());
+    }
+    for field in [0usize, 4, 8] {
+        if group_descs
+            .read_val::<u32>(offset + 32 + field)
+            .map_err(|_| errno!(EIO, "truncated 64-bit group descriptor"))?
+            != 0
+        {
+            return Err(errno!(
+                EOPNOTSUPP,
+                "64-bit ext4 block number exceeds supported range"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Backend of the inode table page cache in one block group.

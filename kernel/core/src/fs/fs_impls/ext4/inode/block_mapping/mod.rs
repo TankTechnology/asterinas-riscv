@@ -254,6 +254,22 @@ impl BlockMapping {
         }
     }
 
+    /// Updates `i_blocks` sector accounting when an external xattr block is
+    /// attached or removed.
+    pub(super) fn update_xattr_block_accounting(
+        &self,
+        old_bid: Ext4Bid,
+        new_bid: Ext4Bid,
+    ) -> Result<()> {
+        let mut manager = self.manager.write();
+        match &mut *manager {
+            MappingTreeType::ExtentTree(tree) => tree.update_xattr_block_accounting(old_bid, new_bid),
+            MappingTreeType::BlockPtrTree(tree) => {
+                tree.update_xattr_block_accounting(old_bid, new_bid)
+            }
+        }
+    }
+
     /// Returns whether the inode-resident mapping metadata needs writeback.
     #[cfg(ktest)]
     pub(super) fn is_inode_dirty(&self) -> bool {
