@@ -63,13 +63,7 @@ pub(super) fn sys_fanotify_init(
     if flags & !INIT_SUPPORTED != 0 {
         return Err(errno!(EINVAL, "fanotify_init flags are not yet supported"));
     }
-    // `event_f_flags` carries file-status flags for the returned fd; the fd model
-    // already handles non-blocking via the `FAN_NONBLOCK` init flag, so the only
-    // additional value worth honouring is `O_CLOEXEC`, which fanotify conveys via
-    // `FAN_CLOEXEC` instead. Ignore the raw value rather than rejecting it, since
-    // Linux accepts `O_RDONLY`/`O_RDWR` here.
-    let _ = event_f_flags;
-
+    // `event_f_flags` supplies the access mode of per-event file descriptors.
     let fd_flags = if flags & FAN_CLOEXEC != 0 {
         crate::fs::file::file_table::FdFlags::CLOEXEC
     } else {
@@ -77,8 +71,8 @@ pub(super) fn sys_fanotify_init(
     };
     let is_nonblocking = flags & FAN_NONBLOCK != 0;
 
-    let file = FanotifyFile::new(is_nonblocking)?;
     let file_table = ctx.thread_local.borrow_file_table();
+    let file = FanotifyFile::new(is_nonblocking, event_f_flags, (*file_table).clone())?;
     let fd = file_table.lock_and_insert(file, fd_flags)?;
     Ok(SyscallReturn::Return(fd.into()))
 }

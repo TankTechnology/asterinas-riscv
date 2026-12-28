@@ -5,11 +5,15 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use ostd::sync::RwArc;
+
 use crate::{
     events::IoEvents,
     fs::{
         file::{
-            AccessMode, FileCommon, FileLike, SettableStatusFlags, StatusFlags, file_table::FdFlags,
+            AccessMode, FileCommon, FileLike, InodeMode, OpenArgs, SettableStatusFlags,
+            StatusFlags,
+            file_table::{FdFlags, FileDesc, FileTable, FileTableInsert, RawFileDesc},
         },
         pseudofs::AnonInodeFs,
         vfs::{
@@ -25,6 +29,10 @@ use crate::{
 
 /// `FAN_NOFD` — the event carries no file descriptor.
 const FAN_NOFD: i32 = -1;
+
+/// `FAN_ONDIR` and `FAN_EVENT_ON_CHILD` are mark filter flags, not event types.
+const FAN_ONDIR: u32 = 0x40000000;
+const FAN_EVENT_ON_CHILD: u32 = 0x08000000;
 
 /// `FANOTIFY_METADATA_VERSION` from `linux/fanotify.h`.
 const FANOTIFY_METADATA_VERSION: u8 = 3;
@@ -70,13 +78,15 @@ impl FanotifyEventMetadata {
 struct FanotifySubscriber {
     mask: AtomicU32,
     fanotify_file: Weak<FanotifyFile>,
+    path: Path,
 }
 
 impl FanotifySubscriber {
-    fn new(fanotify_file: Weak<FanotifyFile>, mask: u32) -> Self {
+    fn new(fanotify_file: Weak<FanotifyFile>, mask: u32, path: Path) -> Self {
         Self {
             mask: AtomicU32::new(mask),
             fanotify_file,
+            path,
         }
     }
 
@@ -99,25 +109,36 @@ impl FsEventSubscriber for FanotifySubscriber {
             return false;
         }
 
-        let interesting = self.interesting_events();
-        if !event.intersects(interesting) {
+        // FAN_ONDIR shares its bit value with FsEvents::ISDIR: treat it strictly
+        // as a directory filter flag so it neither matches non-FAN_* bits nor
+        // leaks into the reported event mask.
+        if self.mask.load(Ordering::Relaxed) & FAN_ONDIR != 0 && !event.contains(FsEvents::ISDIR) {
+            return false;
+        }
+        let type_events = self.interesting_events();
+        if !event.intersects(type_events) {
             return false;
         }
 
-        // Deliver only the bits the mark was registered for. `FsEvents::ISDIR` and
-        // `FsEvents::EVENT_ON_CHILD` already share their bit values with
-        // `FAN_ONDIR` / `FAN_EVENT_ON_CHILD`, so the raw bits are ABI-correct.
-        let mask = (event & interesting).bits();
+        let mask = (event & type_events).bits();
         if let Some(file) = self.fanotify_file.upgrade() {
-            file.receive_event(mask);
+            file.receive_event(mask, self.path.clone());
         }
 
         false
     }
 
     fn interesting_events(&self) -> FsEvents {
-        FsEvents::from_bits_truncate(self.mask.load(Ordering::Relaxed))
+        FsEvents::from_bits_truncate(
+            self.mask.load(Ordering::Relaxed) & !(FAN_ONDIR | FAN_EVENT_ON_CHILD),
+        )
     }
+}
+
+#[derive(Clone)]
+struct QueuedEvent {
+    meta: FanotifyEventMetadata,
+    path: Path,
 }
 
 /// An entry in the fanotify file's mark table.
@@ -131,14 +152,16 @@ struct MarkEntry {
 /// `FanotifyFile` accepts events from fanotify marks on various inodes and
 /// returns them to userspace as `struct fanotify_event_metadata` records on
 /// `read(2)`. Only the notification class is implemented (no permission
-/// events), and events carry no file descriptor (`fd == FAN_NOFD`).
+/// events); event records open the marked path and report its file descriptor.
 pub(crate) struct FanotifyFile {
+    event_f_flags: u32,
+    file_table: RwArc<FileTable>,
     // Marks registered on inodes. Kept as weak refs so a mark dies with its inode.
     marks: Mutex<Vec<MarkEntry>>,
     // Serialises concurrent `read()` operations.
     read_mutex: Mutex<()>,
-    // A bounded queue of fanotify event metadata.
-    event_queue: SpinLock<VecDeque<FanotifyEventMetadata>>,
+    // A bounded queue of fanotify events.
+    event_queue: SpinLock<VecDeque<QueuedEvent>>,
     // The maximum capacity of the event queue.
     queue_capacity: usize,
     // A pollable object for this fanotify file.
@@ -174,7 +197,11 @@ impl Drop for FanotifyFile {
 
 impl FanotifyFile {
     /// Creates a new fanotify file.
-    pub(crate) fn new(is_nonblocking: bool) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        is_nonblocking: bool,
+        event_f_flags: u32,
+        file_table: RwArc<FileTable>,
+    ) -> Result<Arc<Self>> {
         let pseudo_path = AnonInodeFs::new_path(|_| "anon_inode:fanotify".to_string());
         let status_flags = if is_nonblocking {
             StatusFlags::O_NONBLOCK
@@ -183,6 +210,8 @@ impl FanotifyFile {
         };
 
         Ok(Arc::new_cyclic(|weak_self| Self {
+            event_f_flags,
+            file_table,
             marks: Mutex::new(Vec::new()),
             read_mutex: Mutex::new(()),
             event_queue: SpinLock::new(VecDeque::new()),
@@ -214,7 +243,11 @@ impl FanotifyFile {
             }
         }
 
-        let subscriber = Arc::new(FanotifySubscriber::new(self.this.clone(), mask));
+        let subscriber = Arc::new(FanotifySubscriber::new(
+            self.this.clone(),
+            mask,
+            path.clone(),
+        ));
         let dyn_subscriber = subscriber.clone() as Arc<dyn FsEventSubscriber>;
 
         let inode = path.inode();
@@ -302,7 +335,7 @@ impl FanotifyFile {
     }
 
     /// Queues a fanotify event to be read by userspace.
-    fn receive_event(&self, mask: u32) {
+    fn receive_event(&self, mask: u32, path: Path) {
         let meta = FanotifyEventMetadata::new(mask);
 
         {
@@ -312,19 +345,36 @@ impl FanotifyFile {
             if event_queue.len() >= self.queue_capacity {
                 return;
             }
-            event_queue.push_back(meta);
+            event_queue.push_back(QueuedEvent { meta, path });
         }
         self.pollee.notify(IoEvents::IN);
     }
 
     /// Pops an event from the queue.
-    fn pop_event(&self) -> Option<FanotifyEventMetadata> {
+    fn pop_event(&self) -> Option<QueuedEvent> {
         let mut event_queue = self.event_queue.lock();
         let event = event_queue.pop_front();
         if event_queue.is_empty() {
             self.pollee.invalidate();
         }
         event
+    }
+
+    /// Opens a file description for an event record in the caller's file table.
+    fn open_event_fd(&self, path: &Path) -> RawFileDesc {
+        let Ok(open_args) =
+            OpenArgs::from_flags_and_mode(self.event_f_flags & 3, InodeMode::from_bits_truncate(0))
+        else {
+            return FAN_NOFD;
+        };
+        let Ok(inode_handle) = path.open(open_args) else {
+            return FAN_NOFD;
+        };
+        let file: Arc<dyn FileLike> = Arc::new(inode_handle);
+        match self.file_table.lock_and_insert(file, FdFlags::empty()) {
+            Ok(fd) => fd.into(),
+            Err(_) => FAN_NOFD,
+        }
     }
 
     /// Tries to read events from the queue into the user buffer.
@@ -337,15 +387,20 @@ impl FanotifyFile {
             return Err(errno!(EINVAL));
         }
         while writer.avail() >= size_of::<FanotifyEventMetadata>()
-            && let Some(meta) = self.pop_event()
+            && let Some(mut item) = self.pop_event()
         {
-            match writer.write_val(&meta) {
+            let fd = self.open_event_fd(&item.path);
+            item.meta.fd = fd;
+            match writer.write_val(&item.meta) {
                 Ok(()) => {
                     size += size_of::<FanotifyEventMetadata>();
                     consumed += 1;
                 }
                 Err(err) => {
-                    self.event_queue.lock().push_front(meta);
+                    if fd != FAN_NOFD {
+                        self.close_event_fd(fd);
+                    }
+                    self.event_queue.lock().push_front(item);
                     if consumed == 0 {
                         return Err(err.into());
                     }
@@ -366,6 +421,16 @@ impl FanotifyFile {
         } else {
             IoEvents::IN
         }
+    }
+}
+
+impl FanotifyFile {
+    fn close_event_fd(&self, fd: RawFileDesc) {
+        let Ok(fd) = FileDesc::try_from(fd) else {
+            return;
+        };
+        let closed_file = self.file_table.write().close_file(fd);
+        drop(closed_file);
     }
 }
 
