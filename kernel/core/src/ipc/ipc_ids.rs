@@ -102,34 +102,6 @@ impl<T> IpcIds<T> {
 
         Ok(id)
     }
-
-    /// Inserts a new object at `id`.
-    pub(super) fn insert_at<F>(&self, id: IpcId, new_object_fn: F) -> Result<()>
-    where
-        F: FnOnce(IpcId) -> Result<T>,
-    {
-        let mut objects = self.objects.write();
-
-        if self
-            .id_allocator
-            .lock()
-            .alloc_specific(id.get() as usize)
-            .is_none()
-        {
-            return Err(errno!(EEXIST, "the ID already exists"));
-        }
-
-        let object = match new_object_fn(id) {
-            Ok(object) => object,
-            Err(err) => {
-                self.id_allocator.lock().free(id.get() as usize);
-                return Err(err);
-            }
-        };
-        objects.insert(id, object);
-
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
