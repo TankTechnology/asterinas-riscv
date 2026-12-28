@@ -144,6 +144,22 @@ impl FileSystem for RamFs {
         self.sb.namelen
     }
 
+    fn directory_by_id(&self, ino: u64) -> Result<Arc<dyn Inode>> {
+        // Traverse attached inodes from the root so unlinked/detached inodes are
+        // reported as stale. Non-recursive stack avoids recursion depth limits.
+        let mut stack = alloc::vec![self.root.clone()];
+        while let Some(cur) = stack.pop() {
+            if cur.ino == ino {
+                return Ok(cur);
+            }
+            if let Some(dirent) = cur.inner.as_direntry() {
+                let dir = dirent.read();
+                stack.extend(dir.children.iter().map(|(_, inode)| inode.clone()));
+            }
+        }
+        Err(errno!(ESTALE, "inode number not found in filesystem"))
+    }
+
     fn fs_event_subscriber_stats(&self) -> &FsEventSubscriberStats {
         &self.fs_event_subscriber_stats
     }

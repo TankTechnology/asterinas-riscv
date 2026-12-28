@@ -25,10 +25,10 @@ use super::SyscallReturn;
 use crate::{
     fs::{
         file::{
-            CreationFlags, FileLike, InodeMode, OpenArgs,
+            CreationFlags, FileLike, InodeMode, InodeType, OpenArgs,
             file_table::{FdFlags, FileTableInsert, RawFileDesc, get_file_fast},
         },
-        vfs::path::{EmptyPathStr, FsPath, Path},
+        vfs::path::{AT_FDCWD, EmptyPathStr, FsPath, Path},
     },
     prelude::*,
     syscall::constants::MAX_FILENAME_LEN,
@@ -37,13 +37,16 @@ use crate::{
 /// The `handle_type` tag written into `struct file_handle`. Opaque to user space.
 const FILE_HANDLE_TYPE_INO64: i32 = 0x81;
 
-/// The size (in bytes) of the opaque `f_handle` payload: a little-endian `u64` inode number.
-const FILE_HANDLE_SIZE: u32 = 8;
+/// Payload size: little-endian `u64` inode number plus `u32` mount ID.
+const FILE_HANDLE_SIZE: u32 = 12;
+
+/// Linux `MAX_HANDLE_SZ`.
+const MAX_HANDLE_SZ: u32 = 128;
 
 bitflags! {
     struct NameToHandleFlags: u32 {
         const AT_EMPTY_PATH = 0x1000;
-        const AT_SYMLINK_FOLLOW = 0x200;
+        const AT_SYMLINK_FOLLOW = 0x400;
     }
 }
 
@@ -79,13 +82,15 @@ pub(super) fn sys_name_to_handle_at(
     };
 
     let ino = path.inode().ino();
-    let handle = ino.to_le_bytes();
+    let mount_id = path.mount_node().id() as i32;
+    let mut handle = [0u8; FILE_HANDLE_SIZE as usize];
+    handle[..8].copy_from_slice(&ino.to_le_bytes());
+    handle[8..].copy_from_slice(&(mount_id as u32).to_le_bytes());
 
     // Validate user buffers and handle_bytes bounds before filesystem handle
     // encoding (matching Linux's do_name_to_handle ordering): handle pointer
     // read access, mount_id write access, MAX_HANDLE_SZ upper bound, and finally
     // EOVERFLOW for an undersized buffer.
-    const MAX_HANDLE_SZ: u32 = 128;
     let handle_bytes: u32 = user_space.read_val(handle_ptr)?;
     user_space.write_val(mount_id_ptr, &0i32)?;
     if handle_bytes > MAX_HANDLE_SZ {
@@ -102,7 +107,6 @@ pub(super) fn sys_name_to_handle_at(
 
     // The mount id lets `open_by_handle_at` pin the right mount to interpret
     // the handle against.
-    let mount_id = path.mount_node().id() as i32;
     user_space.write_val(mount_id_ptr, &mount_id)?;
 
     Ok(SyscallReturn::Return(0))
@@ -122,28 +126,49 @@ pub(super) fn sys_open_by_handle_at(
         ctx.posix_thread,
         CapSet::DAC_READ_SEARCH,
     ))?;
-    // Read and validate the handle.
+    // Read handle size first; Linux returns EINVAL for zero or oversized
+    // handle_bytes (before inspecting handle_type).
     let handle_bytes: u32 = user_space.read_val(handle_ptr)?;
-    let handle_type: i32 = user_space.read_val(handle_ptr + 4)?;
-    if handle_type != FILE_HANDLE_TYPE_INO64 {
-        return Err(errno!(ESTALE, "unrecognized file handle type"));
+    if handle_bytes == 0 || handle_bytes > MAX_HANDLE_SZ {
+        return Err(errno!(EINVAL, "invalid handle_bytes"));
     }
-    if handle_bytes != FILE_HANDLE_SIZE {
-        return Err(errno!(ESTALE, "truncated file handle"));
+
+    // Resolve `mount_fd` to a path on the target mount. AT_FDCWD resolves to cwd;
+    // invalid fd numbers fail with EBADF; non-path fds fail with ESTALE below via
+    // mount mismatch or filesystem handle lookup failure.
+    let mount_path: Path = if mount_fd == AT_FDCWD {
+        let fs_ref = ctx.thread_local.borrow_fs();
+        fs_ref.resolver().read().cwd().clone()
+    } else {
+        if mount_fd < 0 {
+            return Err(errno!(EBADF, "invalid mount fd"));
+        }
+        let fd = mount_fd.try_into()?;
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        let file = get_file_fast!(&mut file_table, fd);
+        file.path().clone()
+    };
+
+    let handle_type: i32 = user_space.read_val(handle_ptr + 4)?;
+    if handle_type != FILE_HANDLE_TYPE_INO64 || handle_bytes != FILE_HANDLE_SIZE {
+        return Err(errno!(ESTALE, "invalid file handle type or size"));
     }
     let mut fh = [0u8; FILE_HANDLE_SIZE as usize];
     user_space.read_bytes(handle_ptr + 8, &mut fh)?;
+    let ino = u64::from_le_bytes(fh[..8].try_into().unwrap());
+    let handle_mount_id = u32::from_le_bytes(fh[8..].try_into().unwrap());
 
-    // `mount_fd` is any fd on the target mount; its filesystem interprets the
-    // handle and recovers the inode.
-    let (mount, inode) = {
-        let mut file_table = ctx.thread_local.borrow_file_table_mut();
-        let file = get_file_fast!(&mut file_table, mount_fd.try_into()?);
-        let path = file.as_inode_handle_or_err()?.path();
-        let mount = path.mount_node().clone();
-        let inode = path.inode().fs().directory_by_id(u64::from_le_bytes(fh))?;
-        (mount, inode)
-    };
+    let mount = mount_path.mount_node().clone();
+    if handle_mount_id != mount.id() as u32 {
+        return Err(errno!(ESTALE, "file handle belongs to a different mount"));
+    }
+    let inode = mount
+        .fs()
+        .directory_by_id(ino)
+        .map_err(|_| errno!(ESTALE, "cannot decode file handle inode"))?;
+    if inode.type_() == InodeType::SymLink {
+        return Err(errno!(ELOOP, "file handle refers to a symlink"));
+    }
 
     let open_args = OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(0))?;
     let path = Path::from_inode_and_mount(mount, inode);
