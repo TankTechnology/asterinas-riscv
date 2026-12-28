@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{SyscallReturn, open::openat_with_policy};
+use super::{SyscallReturn, open::openat2_with_resolve};
 use crate::{
     fs::{
         file::{CreationFlags, StatusFlags, file_table::RawFileDesc},
@@ -89,7 +89,7 @@ pub(super) fn sys_openat2(
         beneath: how.resolve & RESOLVE_BENEATH != 0,
         in_root: how.resolve & RESOLVE_IN_ROOT != 0,
     };
-    openat_with_policy(
+    openat2_with_resolve(
         dirfd,
         path_addr,
         flags,

@@ -30,15 +30,7 @@ pub(super) fn sys_openat(
     mode: u16,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    openat_with_policy(
-        dirfd,
-        path_addr,
-        flags,
-        mode,
-        SymlinkPolicy::Follow,
-        ResolveOptions::default(),
-        ctx,
-    )
+    openat_with_policy(dirfd, path_addr, flags, mode, SymlinkPolicy::Follow, ctx)
 }
 
 pub(super) fn openat_with_policy(
@@ -47,7 +39,6 @@ pub(super) fn openat_with_policy(
     flags: u32,
     mode: u16,
     policy: SymlinkPolicy,
-    resolve: ResolveOptions,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
@@ -64,16 +55,7 @@ pub(super) fn openat_with_policy(
         let umask = fs_ref.umask().get();
 
         let path_resolver = fs_ref.resolver().read();
-        do_open(
-            &path_resolver,
-            &fs_path,
-            flags,
-            mode,
-            umask,
-            policy,
-            resolve,
-            ctx,
-        )?
+        do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
     };
 
     let fd = {
@@ -112,18 +94,13 @@ fn do_open(
     raw_mode: u16,
     umask: u16,
     policy: SymlinkPolicy,
-    resolve: ResolveOptions,
     ctx: &Context,
 ) -> Result<Arc<dyn FileLike>> {
     let masked_mode = InodeMode::from_bits_truncate(raw_mode & !umask);
     let open_args = OpenArgs::from_flags_and_mode(flags, masked_mode)?;
 
-    let lookup_res = path_resolver.lookup_with_resolve(
-        fs_path,
-        open_args.follow_tail_link(),
-        policy,
-        resolve,
-    )?;
+    let lookup_res =
+        path_resolver.lookup_with_policy(fs_path, open_args.follow_tail_link(), policy)?;
     if open_args.is_tmpfile() {
         return do_open_tmpfile(lookup_res.into_path()?, &open_args, raw_mode, umask);
     }
@@ -166,6 +143,94 @@ fn do_open(
     };
 
     Ok(file_handle)
+}
+
+pub(super) fn openat2_with_resolve(
+    dirfd: RawFileDesc,
+    path_addr: Vaddr,
+    flags: u32,
+    mode: u16,
+    policy: SymlinkPolicy,
+    resolve: ResolveOptions,
+    ctx: &Context,
+) -> Result<SyscallReturn> {
+    let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
+    let path = path.to_string_lossy();
+    if path.is_empty() {
+        return Err(errno!(ENOENT, "the path is empty"));
+    }
+
+    let file_handle = {
+        let fs_ref = ctx.thread_local.borrow_fs();
+        let umask = fs_ref.umask().get();
+        let path_resolver = fs_ref.resolver().read();
+        let open_args =
+            OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode & !umask))?;
+        let follow_tail = open_args.follow_tail_link();
+        let lookup_res =
+            path_resolver.lookup_openat2(dirfd, path.as_ref(), follow_tail, policy, resolve)?;
+        open_lookup_result(lookup_res, open_args, mode, umask, ctx)?
+    };
+
+    let fd = {
+        let file_table = ctx.thread_local.borrow_file_table();
+        let fd_flags =
+            if CreationFlags::from_bits_truncate(flags).contains(CreationFlags::O_CLOEXEC) {
+                FdFlags::CLOEXEC
+            } else {
+                FdFlags::empty()
+            };
+        file_table.lock_and_insert(file_handle.clone(), fd_flags)?
+    };
+    fs::vfs::notify::on_open(file_handle.common());
+    Ok(SyscallReturn::Return(fd.into()))
+}
+
+fn open_lookup_result(
+    lookup_res: LookupResult,
+    open_args: OpenArgs,
+    raw_mode: u16,
+    umask: u16,
+    ctx: &Context,
+) -> Result<Arc<dyn FileLike>> {
+    if open_args.is_tmpfile() {
+        return do_open_tmpfile(lookup_res.into_path()?, &open_args, raw_mode, umask);
+    }
+
+    match lookup_res {
+        LookupResult::Resolved(path) => {
+            if open_args.status_flags.contains(StatusFlags::O_NOATIME)
+                && !open_args.status_flags.contains(StatusFlags::O_PATH)
+            {
+                check_o_noatime_permission(&path, ctx)?;
+            }
+            Ok(Arc::new(path.open(open_args)?))
+        }
+        LookupResult::AtParent(result) => {
+            if !open_args.creation_flags.contains(CreationFlags::O_CREAT)
+                || open_args.status_flags.contains(StatusFlags::O_PATH)
+            {
+                return Err(errno!(ENOENT, "the file does not exist"));
+            }
+            if result.target_is_dir() {
+                return Err(errno!(
+                    EISDIR,
+                    "O_CREAT is specified but the file is a directory"
+                ));
+            }
+
+            let (parent, tail_name) = result.into_parent_and_basename();
+            let create_mode = parent.effective_child_mode(raw_mode, umask);
+            let new_path = parent.new_child(&tail_name, InodeType::File, create_mode)?;
+            fs::vfs::notify::on_create(&parent, || tail_name.clone());
+
+            Ok(Arc::new(InodeHandle::new_unchecked_access(
+                new_path,
+                open_args.access_mode,
+                open_args.status_flags,
+            )?))
+        }
+    }
 }
 
 fn check_o_noatime_permission(path: &Path, ctx: &Context) -> Result<()> {
@@ -229,7 +294,6 @@ pub(crate) fn create_core(ctx: &Context, name: &str) -> Result<Arc<dyn FileLike>
         0o600,
         fs.umask().get(),
         SymlinkPolicy::NoSymlinks,
-        ResolveOptions::default(),
         ctx,
     )
 }

@@ -141,17 +141,6 @@ pub(crate) enum SymlinkPolicy {
     NoSymlinks,
 }
 
-/// Extra path-walk restrictions requested by `openat2` `RESOLVE_*` flags.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ResolveOptions {
-    /// `RESOLVE_NO_XDEV`: forbid crossing mount boundaries.
-    pub(crate) no_xdev: bool,
-    /// `RESOLVE_BENEATH`: forbid escaping the starting directory.
-    pub(crate) beneath: bool,
-    /// `RESOLVE_IN_ROOT`: treat the starting directory as the filesystem root.
-    pub(crate) in_root: bool,
-}
-
 /// A resolver for [`Path`]s.
 ///
 /// `PathResolver` provides a context for resolving paths, defined by a root directory
@@ -709,30 +698,7 @@ impl PathResolver {
         follow_tail_link: bool,
         policy: SymlinkPolicy,
     ) -> Result<LookupResult> {
-        self.walk(
-            fs_path,
-            follow_tail_link,
-            policy,
-            Permission::MAY_EXEC,
-            ResolveOptions::default(),
-        )
-    }
-
-    /// Like [`Self::lookup_with_policy`], with `openat2` resolution restrictions.
-    pub(crate) fn lookup_with_resolve(
-        &self,
-        fs_path: &FsPath,
-        follow_tail_link: bool,
-        policy: SymlinkPolicy,
-        resolve: ResolveOptions,
-    ) -> Result<LookupResult> {
-        self.walk(
-            fs_path,
-            follow_tail_link,
-            policy,
-            Permission::MAY_EXEC,
-            resolve,
-        )
+        self.walk(fs_path, follow_tail_link, policy, Permission::MAY_EXEC)
     }
 
     /// Apply the access(2) caller's identity to directory search as well as
@@ -747,14 +713,8 @@ impl PathResolver {
         if real_ids {
             search |= Permission::MAY_ACCESS;
         }
-        self.walk(
-            fs_path,
-            follow_tail_link,
-            SymlinkPolicy::Follow,
-            search,
-            ResolveOptions::default(),
-        )?
-        .into_path()
+        self.walk(fs_path, follow_tail_link, SymlinkPolicy::Follow, search)?
+            .into_path()
     }
 
     fn walk(
@@ -763,63 +723,34 @@ impl PathResolver {
         follow_tail_link: bool,
         policy: SymlinkPolicy,
         search: Permission,
-        resolve: ResolveOptions,
     ) -> Result<LookupResult> {
-        let fd_path = |fd: FileDesc| -> Result<Path> {
-            let task = Task::current().unwrap();
-            let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
-            let file = get_file_fast!(&mut file_table, fd);
-            Ok(file.path().clone())
-        };
-        let dirfd_base = || -> Result<Path> {
-            if fs_path.dirfd == AT_FDCWD {
-                Ok(self.cwd.clone())
-            } else {
-                fd_path(FileDesc::try_from(fs_path.dirfd)?)
-            }
-        };
-
         let lookup_res = match fs_path.inner {
-            FsPathInner::Absolute(path) => {
-                if resolve.beneath {
-                    return Err(errno!(
-                        EXDEV,
-                        "RESOLVE_BENEATH cannot be used with an absolute path"
-                    ));
-                }
-                if resolve.in_root {
-                    self.lookup_from_parent(
-                        &dirfd_base()?,
-                        path.trim_start_matches('/'),
-                        follow_tail_link,
-                        policy,
-                        search,
-                        resolve,
-                    )?
-                } else {
-                    self.lookup_from_parent(
-                        &self.root,
-                        path.trim_start_matches('/'),
-                        follow_tail_link,
-                        policy,
-                        search,
-                        resolve,
-                    )?
-                }
-            }
-            FsPathInner::CwdRelative(path) => {
-                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy, search, resolve)?
-            }
-            FsPathInner::Cwd => LookupResult::Resolved(self.cwd.clone()),
-            FsPathInner::FdRelative(fd, path) => self.lookup_from_parent(
-                &fd_path(fd)?,
-                path,
+            FsPathInner::Absolute(path) => self.lookup_from_parent(
+                &self.root,
+                path.trim_start_matches('/'),
                 follow_tail_link,
                 policy,
                 search,
-                resolve,
             )?,
-            FsPathInner::Fd(fd) => LookupResult::Resolved(fd_path(fd)?),
+            FsPathInner::CwdRelative(path) => {
+                self.lookup_from_parent(&self.cwd, path, follow_tail_link, policy, search)?
+            }
+            FsPathInner::Cwd => LookupResult::Resolved(self.cwd.clone()),
+            FsPathInner::FdRelative(fd, path) => {
+                let parent = {
+                    let task = Task::current().unwrap();
+                    let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
+                    let file = get_file_fast!(&mut file_table, fd);
+                    file.path().clone()
+                };
+                self.lookup_from_parent(&parent, path, follow_tail_link, policy, search)?
+            }
+            FsPathInner::Fd(fd) => {
+                let task = Task::current().unwrap();
+                let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
+                let file = get_file_fast!(&mut file_table, fd);
+                LookupResult::Resolved(file.path().clone())
+            }
         };
 
         Ok(lookup_res)
@@ -844,7 +775,6 @@ impl PathResolver {
         follow_tail_link: bool,
         policy: SymlinkPolicy,
         search: Permission,
-        resolve: ResolveOptions,
     ) -> Result<LookupResult> {
         debug_assert!(!relative_path.starts_with('/'));
 
@@ -859,20 +789,8 @@ impl PathResolver {
         let mut link_path_opt = None;
         let mut follows = 0;
 
-        // Initialize the first path and the relative path.
-        // Only allocate extra Arc-holding references when the corresponding
-        // restriction is enabled so default open/stat walks pay no atomic RMW.
+        // Initialize the first path and the relative path
         let (mut current_path, mut relative_path) = (parent.clone(), relative_path);
-        let start_base = if resolve.beneath || resolve.in_root {
-            Some(parent.clone())
-        } else {
-            None
-        };
-        let base_mount = if resolve.no_xdev {
-            Some(parent.mount_node().clone())
-        } else {
-            None
-        };
 
         while !relative_path.is_empty() {
             let (next_name, path_remain, target_is_dir) =
@@ -883,30 +801,12 @@ impl PathResolver {
                     (relative_path, "", false)
                 };
 
-            if resolve.in_root
-                && super::is_dotdot(next_name)
-                && start_base
-                    .as_ref()
-                    .is_some_and(|base| &current_path == base)
-            {
-                relative_path = path_remain;
-                continue;
-            }
-
             // Iterate next path
             let next_is_tail = path_remain.is_empty();
             let next_path = match self.lookup_component(&current_path, next_name, search) {
                 Ok(child) => child,
                 Err(e) => {
                     if next_is_tail && e.error() == Errno::ENOENT {
-                        if let Some(bm) = base_mount.as_ref() {
-                            if !Arc::ptr_eq(current_path.mount_node(), bm) {
-                                return Err(errno!(
-                                    EXDEV,
-                                    "cannot cross mount points during path resolution"
-                                ));
-                            }
-                        }
                         return Ok(LookupResult::AtParent(LookupParentResult::new(
                             current_path,
                             next_name.to_string(),
@@ -960,16 +860,7 @@ impl PathResolver {
 
                         // Change the path and relative path according to symlink
                         if link_path_remain.starts_with('/') {
-                            if resolve.beneath {
-                                return Err(errno!(
-                                    EXDEV,
-                                    "absolute symlink escapes RESOLVE_BENEATH directory"
-                                ));
-                            }
-                            current_path = match start_base.as_ref() {
-                                Some(base) if resolve.in_root => base.clone(),
-                                _ => self.root.clone(),
-                            };
+                            current_path = self.root.clone();
                         }
                         let link_path = link_path_opt.get_or_insert_with(|| String::new());
                         link_path.clear();
@@ -994,38 +885,9 @@ impl PathResolver {
                 current_path = next_path;
                 relative_path = path_remain;
             }
-
-            if let Some(bm) = base_mount.as_ref() {
-                if !Arc::ptr_eq(current_path.mount_node(), bm) {
-                    return Err(errno!(
-                        EXDEV,
-                        "cannot cross mount points during path resolution"
-                    ));
-                }
-            }
-            if resolve.beneath
-                && let Some(base) = start_base.as_ref()
-                && !self.path_is_within(&current_path, base)
-            {
-                return Err(errno!(EXDEV, "path escapes RESOLVE_BENEATH directory"));
-            }
         }
 
         Ok(LookupResult::Resolved(current_path))
-    }
-
-    /// Returns whether `path` is `ancestor` itself or located underneath it.
-    fn path_is_within(&self, path: &Path, ancestor: &Path) -> bool {
-        let mut current = path.clone();
-        loop {
-            if &current == ancestor {
-                return true;
-            }
-            match self.resolve_parent(&current) {
-                Some(parent) => current = parent,
-                None => return false,
-            }
-        }
     }
 }
 
@@ -1133,11 +995,240 @@ impl LookupParentResult {
     }
 }
 
+/// Extra path-walk restrictions requested by `openat2` `RESOLVE_*` flags.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ResolveOptions {
+    /// `RESOLVE_NO_XDEV`: forbid crossing mount boundaries.
+    pub(crate) no_xdev: bool,
+    /// `RESOLVE_BENEATH`: forbid escaping the starting directory.
+    pub(crate) beneath: bool,
+    /// `RESOLVE_IN_ROOT`: treat the starting directory as the filesystem root.
+    pub(crate) in_root: bool,
+}
+
+impl PathResolver {
+    /// Dedicated `openat2` path resolution with `RESOLVE_*` restrictions.
+    ///
+    /// Kept separate from `walk`/`lookup_from_parent` so the default `open`/`stat`
+    /// hot path stays branch-free and identical to its unextended form.
+    pub(crate) fn lookup_openat2(
+        &self,
+        dirfd: RawFileDesc,
+        path: &str,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        resolve: ResolveOptions,
+    ) -> Result<LookupResult> {
+        if path.len() > PATH_MAX {
+            return Err(errno!(ENAMETOOLONG, "the path is too long"));
+        }
+        if path.is_empty() {
+            return Err(errno!(ENOENT, "the path is empty"));
+        }
+
+        let is_abs = path.starts_with('/');
+        if is_abs && resolve.beneath {
+            return Err(errno!(
+                EXDEV,
+                "RESOLVE_BENEATH cannot be used with an absolute path"
+            ));
+        }
+
+        let base = if is_abs {
+            if resolve.in_root {
+                self.dirfd_base_path(dirfd)?
+            } else {
+                self.root.clone()
+            }
+        } else if dirfd == AT_FDCWD {
+            self.cwd.clone()
+        } else {
+            self.dirfd_base_path(dirfd)?
+        };
+        let relative = if is_abs {
+            path.trim_start_matches('/')
+        } else {
+            path
+        };
+
+        self.lookup_openat2_from(
+            &base,
+            relative,
+            follow_tail_link,
+            policy,
+            Permission::MAY_EXEC,
+            &resolve,
+        )
+    }
+
+    fn dirfd_base_path(&self, dirfd: RawFileDesc) -> Result<Path> {
+        if dirfd == AT_FDCWD {
+            return Ok(self.cwd.clone());
+        }
+        let fd = FileDesc::try_from(dirfd)?;
+        let task = Task::current().unwrap();
+        let mut file_table = task.as_thread_local().unwrap().borrow_file_table_mut();
+        let file = get_file_fast!(&mut file_table, fd);
+        Ok(file.path().clone())
+    }
+
+    fn lookup_openat2_from(
+        &self,
+        parent: &Path,
+        relative_path: &str,
+        follow_tail_link: bool,
+        policy: SymlinkPolicy,
+        search: Permission,
+        resolve: &ResolveOptions,
+    ) -> Result<LookupResult> {
+        debug_assert!(!relative_path.starts_with('/'));
+
+        if relative_path.is_empty() {
+            return Ok(LookupResult::Resolved(parent.clone()));
+        }
+
+        let start_base = parent.clone();
+        let base_mount = parent.mount_node().clone();
+        let mut link_path_opt: Option<String> = None;
+        let mut follows = 0;
+        let (mut current_path, mut relative_path) = (parent.clone(), relative_path);
+
+        while !relative_path.is_empty() {
+            let (next_name, path_remain, target_is_dir) =
+                if let Some((prefix, suffix)) = relative_path.split_once('/') {
+                    let suffix = suffix.trim_start_matches('/');
+                    (prefix, suffix, true)
+                } else {
+                    (relative_path, "", false)
+                };
+
+            if resolve.in_root && super::is_dotdot(next_name) && current_path == start_base {
+                relative_path = path_remain;
+                continue;
+            }
+
+            let next_is_tail = path_remain.is_empty();
+            let next_path = match self.lookup_component(&current_path, next_name, search) {
+                Ok(child) => child,
+                Err(e) => {
+                    if next_is_tail && e.error() == Errno::ENOENT {
+                        if resolve.no_xdev && !Arc::ptr_eq(current_path.mount_node(), &base_mount) {
+                            return Err(errno!(
+                                EXDEV,
+                                "cannot cross mount points during path resolution"
+                            ));
+                        }
+                        return Ok(LookupResult::AtParent(LookupParentResult::new(
+                            current_path,
+                            next_name.to_string(),
+                            target_is_dir,
+                        )));
+                    }
+                    return Err(e);
+                }
+            };
+
+            let next_type = next_path.type_();
+            if next_type == InodeType::SymLink
+                && (follow_tail_link || !next_is_tail || target_is_dir)
+            {
+                if policy == SymlinkPolicy::NoSymlinks {
+                    return Err(errno!(ELOOP, "following symlinks is not allowed"));
+                }
+                if next_path
+                    .mount_node()
+                    .flags()
+                    .contains(PerMountFlags::NOSYMFOLLOW)
+                {
+                    return Err(errno!(
+                        ELOOP,
+                        "the symlink is on a file system mounted with `nosymfollow`"
+                    ));
+                }
+                if follows >= SYMLINKS_MAX {
+                    return Err(errno!(ELOOP, "there are too many symlinks"));
+                }
+                check_protected_symlink(&current_path, &next_path)?;
+                match next_path.inode().read_link()? {
+                    SymbolicLink::Plain(mut tmp_link_path) => {
+                        if tmp_link_path.is_empty() {
+                            return Err(errno!(ENOENT, "the symlink path is empty"));
+                        }
+                        if !next_is_tail {
+                            tmp_link_path.push('/');
+                            tmp_link_path.push_str(path_remain);
+                        } else if target_is_dir {
+                            tmp_link_path.push('/');
+                        }
+
+                        if tmp_link_path.starts_with('/') {
+                            if resolve.beneath {
+                                return Err(errno!(
+                                    EXDEV,
+                                    "absolute symlink escapes RESOLVE_BENEATH directory"
+                                ));
+                            }
+                            current_path = if resolve.in_root {
+                                start_base.clone()
+                            } else {
+                                self.root.clone()
+                            };
+                        }
+                        let link_path = link_path_opt.get_or_insert_with(String::new);
+                        link_path.clear();
+                        link_path.push_str(tmp_link_path.trim_start_matches('/'));
+                        relative_path = link_path;
+                        follows += 1;
+                    }
+                    SymbolicLink::Path(path) => {
+                        if policy == SymlinkPolicy::NoMagicLinks {
+                            return Err(errno!(ELOOP, "following magic links is not allowed"));
+                        }
+                        current_path = path;
+                        relative_path = path_remain;
+                        follows += 1;
+                    }
+                }
+            } else {
+                if target_is_dir && next_type != InodeType::Dir {
+                    return Err(errno!(ENOTDIR, "the inode is not a directory"));
+                }
+                current_path = next_path;
+                relative_path = path_remain;
+            }
+
+            if resolve.no_xdev && !Arc::ptr_eq(current_path.mount_node(), &base_mount) {
+                return Err(errno!(
+                    EXDEV,
+                    "cannot cross mount points during path resolution"
+                ));
+            }
+            if resolve.beneath && !self.path_is_within(&current_path, &start_base) {
+                return Err(errno!(EXDEV, "path escapes RESOLVE_BENEATH directory"));
+            }
+        }
+
+        Ok(LookupResult::Resolved(current_path))
+    }
+
+    fn path_is_within(&self, path: &Path, ancestor: &Path) -> bool {
+        let mut current = path.clone();
+        loop {
+            if &current == ancestor {
+                return true;
+            }
+            match self.resolve_parent(&current) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+    }
+}
+
 /// A path in the file system.
 #[derive(Debug)]
 pub(crate) struct FsPath<'a> {
     inner: FsPathInner<'a>,
-    dirfd: RawFileDesc,
 }
 
 #[derive(Debug)]
@@ -1168,7 +1259,6 @@ impl<'a> FsPath<'a> {
 
         Ok(Self {
             inner: fs_path_inner,
-            dirfd,
         })
     }
 
@@ -1216,7 +1306,6 @@ impl<'a> FsPath<'a> {
 
         Ok(Self {
             inner: fs_path_inner,
-            dirfd,
         })
     }
 }
