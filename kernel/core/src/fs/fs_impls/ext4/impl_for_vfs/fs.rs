@@ -23,13 +23,23 @@ impl FileSystem for Ext4 {
     }
 
     fn sync(&self) -> Result<()> {
-        // Stage all local state before issuing the single filesystem-wide
-        // completion flush. No journal supplies crash-atomic checkpointing.
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
         self.sync_all()?;
         if self.block_device().sync()? != BioStatus::Complete {
             return Err(errno!(EIO, "failed to flush block device"));
         }
         Ok(())
+    }
+
+    fn shutdown(&self) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
+        let mut flags = self.fs_flags();
+        flags.insert(FsFlags::RDONLY);
+        self.set_fs_flags(flags)
     }
 
     fn error_record(&self) -> Option<&ErrorRecord> {

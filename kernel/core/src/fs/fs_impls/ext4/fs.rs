@@ -36,13 +36,20 @@ use crate::{
 /// The root inode number defined by the ext2 on-disk format.
 pub(super) const ROOT_INO: u32 = 2;
 
+static JOURNAL_FAULT_STAGE: AtomicU32 = AtomicU32::new(0);
+
+aster_cmdline::define_kv_param!("asterinas.ext4_fault_stage", JOURNAL_FAULT_STAGE);
+
 const FAULT_AFTER_DESCRIPTOR: u32 = 1;
 const FAULT_AFTER_COMMIT: u32 = 2;
 const FAULT_BEFORE_HOME_FLUSH: u32 = 3;
 const FAULT_BEFORE_CHECKPOINT: u32 = 4;
 
 fn inject_journal_fault(stage: u32) {
-    if crate::fs::fs_impls::ext2::take_ext4_fault_stage(stage) {
+    if JOURNAL_FAULT_STAGE
+        .compare_exchange(stage, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         ostd::early_println!("ASTERINAS_EXT4_FAULT_STOP stage={}", stage);
         ostd::power::restart(ostd::power::ExitCode::Failure);
     }
@@ -724,26 +731,32 @@ impl Ext4 {
     /// Sets the per file system flags.
     pub(super) fn set_fs_flags(&self, flags: FsFlags) -> Result<()> {
         let old_flags = self.fs_flags();
-        if self.has_journal() {
-            if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
-                let state = self.super_block.read_state().state();
-                if !state.contains(FsState::VALID) || state.contains(FsState::ERROR) {
-                    return Err(errno!(
-                        EUCLEAN,
-                        "ext4 requires repair before writable remount"
-                    ));
-                }
+        if self.has_journal()
+            && old_flags.contains(FsFlags::RDONLY)
+            && !flags.contains(FsFlags::RDONLY)
+        {
+            let state = self.super_block.read_state().state();
+            if !state.contains(FsState::VALID) || state.contains(FsState::ERROR) {
+                return Err(errno!(
+                    EUCLEAN,
+                    "ext4 requires repair before writable remount"
+                ));
             }
-            if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
-                self.sync_all()?;
-                self.flush_device()?;
-                self.flags.store(flags, Ordering::Relaxed);
+        }
+        if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
+            self.sync_all()?;
+            self.flush_device()?;
+            self.flags.store(flags, Ordering::Relaxed);
+            if self.has_journal() {
                 self.mark_super_block_clean()?;
-                return Ok(());
             }
-            if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
-                self.mark_super_block_unclean()?;
-            }
+            return Ok(());
+        }
+        if self.has_journal()
+            && old_flags.contains(FsFlags::RDONLY)
+            && !flags.contains(FsFlags::RDONLY)
+        {
+            self.mark_super_block_unclean()?;
         }
         self.flags.store(flags, Ordering::Relaxed);
         Ok(())

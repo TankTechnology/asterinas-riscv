@@ -153,12 +153,6 @@ impl Inode {
             .ok_or_else(|| errno!(EINVAL, "fallocate range overflow"))?;
         let fs = self.fs()?;
         let inner = self.inner.write();
-        if inner.uses_extents() {
-            return Err(errno!(
-                EOPNOTSUPP,
-                "fallocate is not supported for extent-based inodes"
-            ));
-        }
         let old_size = inner.file_size();
         if end > old_size {
             inner.ensure_size_within_limit(&fs, end)?;

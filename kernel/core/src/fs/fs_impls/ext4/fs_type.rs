@@ -22,13 +22,13 @@ pub(in crate::fs) struct ExtFsType {
 
 pub(in crate::fs) static EXT2_TYPE: ExtFsType = ExtFsType {
     cache: FsCache::new(),
-    name: "ext2_upstream",
+    name: "ext2",
     flavor: MountFlavor::Ext2,
 };
 
 pub(in crate::fs) static EXT4_TYPE: ExtFsType = ExtFsType {
     cache: FsCache::new(),
-    name: "ext4_upstream",
+    name: "ext4",
     flavor: MountFlavor::Ext4,
 };
 
