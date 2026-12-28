@@ -35,7 +35,7 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    vm::{page_cache::Vmo, vmar::FileMmapRequest},
+    vm::{page_cache::VmoHandle, vmar::FileMmapRequest},
 };
 
 /// A dma-buf descriptor naming one exported GEM object.
@@ -47,7 +47,7 @@ use crate::{
 pub(crate) struct DmaBufFile {
     /// The device-wide pool the object is carved out of. Holding it keeps the
     /// mapping valid after every other file has closed.
-    pool: Arc<Vmo>,
+    pool: VmoHandle,
     /// The object this descriptor names.
     object_id: u32,
     /// The size of that object, reported by import.
@@ -88,7 +88,7 @@ impl FileLike for DmaBufFile {
     }
 
     fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
-        Ok(MappableObject::Vmo(self.pool.clone()))
+        Ok(MappableObject::Vmo(self.pool.clone_handle()))
     }
 
     fn dump_proc_fdinfo(self: Arc<Self>, fd_flags: FdFlags) -> Box<dyn Display> {

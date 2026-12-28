@@ -393,7 +393,7 @@ impl Vmo {
             if capacity < old_size {
                 self.rmap
                     .lock()
-                    .unmap(capacity..old_size.align_up(PAGE_SIZE));
+                    .unmap_shared(capacity..old_size.align_up(PAGE_SIZE));
             }
             // KEEP_SIZE reservations may extend beyond the old EOF.
             self.punch_tmpfs_pages(capacity / PAGE_SIZE, (isize::MAX as usize + 1) / PAGE_SIZE);

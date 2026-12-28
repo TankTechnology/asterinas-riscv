@@ -124,25 +124,32 @@ bsp_map_kernel:
     # Make the newly written page tables visible to the page-table walker.
     sfence.vma
 
-    # Load the page table mode selected by the Rust build. Probing Sv48 first
-    # is incorrect for an Sv39 build on hardware that implements both modes:
-    # Rust uses the Sv39 linear-map base while the active table would be Sv48.
+.if {sv39_mode} == 0
+    # Try loading the Sv48 page table.
     lla    t0, sv48_boot_l4pt
-    li     t1, {SATP_MODE}
-    li     t2, SATP_MODE_SV39
-    bne    t1, t2, bsp_write_satp
-    lla    t0, sv39_boot_l3pt
-bsp_write_satp:
+    li     t1, SATP_MODE_SV48
     srli   t0, t0, PAGE_SHIFT - SATP_PPN_SHIFT
     or     t0, t0, t1
     csrw   satp, t0
 
-    # Check if the write to satp succeeds.
+    # Check if the write to satp succeeds. If not, try Sv39.
     # Reference: <https://riscv.github.io/riscv-isa-manual/snapshot/privileged/#satp>.
     csrr   t1, satp
     beq    t0, t1, bsp_flush_tlb
+.endif
 
-    # Stop if the hart does not implement the compiled paging mode.
+    # Load the Sv39 page table.
+    lla    t0, sv39_boot_l3pt
+    li     t1, SATP_MODE_SV39
+    srli   t0, t0, PAGE_SHIFT - SATP_PPN_SHIFT
+    or     t0, t0, t1
+    csrw   satp, t0
+
+    # Check again if the write to satp succeeds.
+    csrr   t1, satp
+    beq    t0, t1, bsp_flush_tlb
+
+    # If the CPU doesn't support either Sv48 or Sv39 this is actually reachable.
 bsp_unreachable_pa:
     j      bsp_unreachable_pa
 

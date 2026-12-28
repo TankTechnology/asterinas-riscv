@@ -30,11 +30,12 @@ ap_boot_start:
     # Save hart ID in t4 for later use (t4 is caller-saved but we'll be careful).
     mv      t4, a0
 
-    # Load the page table address in the compiled paging mode and set SATP.
+    # Load the root page table's physical address supplied by the boot hart.
     lla     t0, __ap_boot_page_table_pointer - KERNEL_VMA_OFFSET
     ld      t1, 0(t0)                   # Load page table physical address.
-    li      t2, {SATP_MODE}
     srli    t1, t1, PAGE_SHIFT - SATP_PPN_SHIFT
+.if {sv39_mode} == 0
+    li      t2, SATP_MODE_SV48          # Sv48 mode.
     or      t1, t1, t2
     csrw    satp, t1
 
@@ -43,7 +44,17 @@ ap_boot_start:
     csrr    t3, satp
     beq     t3, t1, ap_flush_tlb
 
-    # Stop if the hart does not implement the compiled paging mode.
+    xor     t1, t1, t2                  # Clear previous mode bits.
+.endif
+    li      t2, SATP_MODE_SV39          # Sv39 mode.
+    or      t1, t1, t2
+    csrw    satp, t1
+
+    # Check again if the write to satp succeeds.
+    csrr    t0, satp
+    beq     t0, t1, ap_flush_tlb
+
+    # If the CPU doesn't support either Sv48 or Sv39 this is actually reachable.
 ap_unreachable_pa:
     j       ap_unreachable_pa
 

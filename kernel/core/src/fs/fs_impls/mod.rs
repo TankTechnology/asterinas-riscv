@@ -10,6 +10,7 @@ pub(crate) mod devpts;
 pub mod devtmpfs;
 pub(crate) mod exfat;
 pub(crate) mod ext2;
+pub(crate) mod ext4;
 pub(crate) mod fuse;
 mod mqueue;
 pub(crate) mod overlayfs;
@@ -33,6 +34,7 @@ pub(super) fn init() {
     pseudofs::init();
 
     ext2::init();
+    ext4::init();
     exfat::init();
     fuse::init();
     overlayfs::init();

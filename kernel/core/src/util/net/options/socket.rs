@@ -10,8 +10,8 @@ use crate::{
     net::socket::options::{
         AcceptConn, AttachFilter, Broadcast, DetachFilter, DontRoute, Error, KeepAlive, Linger,
         OobInline, PassCred, PeerCred, PeerGroups, Priority, RecvBuf, RecvBufForce, RecvTimeout,
-        ReuseAddr, ReusePort, SendBuf, SendBufForce, SendTimeout, SockDomain, SockProtocol,
-        SocketOption, SocketType, Timestamp, TimestampNs,
+        ReuseAddr, ReusePort, SendBuf, SendBufForce, SendTimeout, SockDomain, SocketOption,
+        SocketProtocol, SocketType, Timestamp, TimestampNs,
     },
     prelude::*,
     process::Gid,
@@ -64,6 +64,7 @@ pub(crate) fn new_socket_option(name: i32) -> Result<Box<dyn RawSocketOption>> {
     match name {
         CSocketOptionName::REUSEADDR => Ok(Box::new(ReuseAddr::new())),
         CSocketOptionName::TYPE => Ok(Box::new(SocketType::new())),
+        CSocketOptionName::PROTOCOL => Ok(Box::new(SocketProtocol::new())),
         CSocketOptionName::ERROR => Ok(Box::new(Error::new())),
         CSocketOptionName::DONTROUTE => Ok(Box::new(DontRoute::new())),
         CSocketOptionName::BROADCAST => Ok(Box::new(Broadcast::new())),
@@ -93,7 +94,6 @@ pub(crate) fn new_socket_option(name: i32) -> Result<Box<dyn RawSocketOption>> {
         CSocketOptionName::PEERGROUPS => Ok(Box::new(PeerGroups::new())),
         CSocketOptionName::TIMESTAMP => Ok(Box::new(Timestamp::new())),
         CSocketOptionName::TIMESTAMPNS => Ok(Box::new(TimestampNs::new())),
-        CSocketOptionName::PROTOCOL => Ok(Box::new(SockProtocol::new())),
         CSocketOptionName::DOMAIN => Ok(Box::new(SockDomain::new())),
         _ => Err(errno!(ENOPROTOOPT, "unsupported socket-level option")),
     }
@@ -197,6 +197,7 @@ impl RawSocketOption for DetachFilter {
 
 impl_raw_socket_option!(ReuseAddr);
 impl_raw_sock_option_get_only!(SocketType);
+impl_raw_sock_option_get_only!(SocketProtocol);
 impl_raw_sock_option_get_only!(Error);
 impl_raw_socket_option!(DontRoute);
 impl_raw_socket_option!(Broadcast);
@@ -217,7 +218,6 @@ impl_raw_socket_option!(RecvBufForce);
 impl_raw_socket_option!(Timestamp);
 impl_raw_socket_option!(TimestampNs);
 impl_raw_sock_option_get_only!(SockDomain);
-impl_raw_sock_option_get_only!(SockProtocol);
 
 // SO_PEERGROUPS is a read-only option. However, calling setsockopt on SO_PEERGROUPS will return EINVAL
 // instead of ENOPROTOOPT like other options. Therefore, we manually implement `RawSocketOption` for it.
