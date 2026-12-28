@@ -733,6 +733,9 @@ impl Vmo {
                     {
                         break;
                     }
+                    if self.has_backend() {
+                        page.metadata().mark_referenced();
+                    }
                     *slot = Some(page.clone());
                     resident_count += 1;
                     cursor.next();

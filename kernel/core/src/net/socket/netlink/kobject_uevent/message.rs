@@ -148,6 +148,9 @@ mod tests {
             .lock()
             .dequeue_if(|msg, _| Ok((true, msg.raw.clone())))
             .unwrap();
+        let UeventPayload::Small(actual) = actual else {
+            panic!("expected small uevent payload");
+        };
         assert_eq!(actual.as_ref(), payload);
         assert!(
             other
