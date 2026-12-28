@@ -398,6 +398,14 @@ impl XattrCache {
         let block_buf = self.block_buf.as_ref().unwrap();
         self.write_entries_to_segment(block_buf)?;
 
+        if fs.has_journal() {
+            let mut payload = vec![0u8; BLOCK_SIZE];
+            block_buf.read_bytes(0, &mut payload)?;
+            fs.stage_metadata_block(self.bid, &payload);
+            self.dirty = false;
+            return Ok(());
+        }
+
         let bio_segment = BioSegment::new_from_segment(block_buf.clone(), BioDirection::ToDevice);
         fs.write_blocks(self.bid, bio_segment)?;
         self.dirty = false;

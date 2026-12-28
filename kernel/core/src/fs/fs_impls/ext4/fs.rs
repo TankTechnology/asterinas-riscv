@@ -14,8 +14,13 @@ use device_id::DeviceId;
 use super::{
     block_group::{BlockGroup, RawBlockGroup},
     inode::{FilePerm, Inode, InodeDesc, RawInode},
+    journal::{
+        JBD2_SEQUENCE_OFFSET, JBD2_START_OFFSET, JOURNAL_FLAG_DELETED, JOURNAL_FLAG_ESCAPE,
+        JOURNAL_REVOKE_BLOCK, JournalRing, JournalSuperBlock, JournalTag, JournalTransaction,
+        parse_descriptor, parse_header, parse_revoke, validate_commit,
+    },
     prelude::*,
-    super_block::{RawSuperBlock, SUPER_BLOCK_OFFSET, SuperBlock},
+    super_block::{FsState, RawSuperBlock, SUPER_BLOCK_OFFSET, SuperBlock},
 };
 use crate::{
     fs::{
@@ -30,6 +35,41 @@ use crate::{
 
 /// The root inode number defined by the ext2 on-disk format.
 pub(super) const ROOT_INO: u32 = 2;
+
+const FAULT_AFTER_DESCRIPTOR: u32 = 1;
+const FAULT_AFTER_COMMIT: u32 = 2;
+const FAULT_BEFORE_HOME_FLUSH: u32 = 3;
+const FAULT_BEFORE_CHECKPOINT: u32 = 4;
+
+fn inject_journal_fault(stage: u32) {
+    if crate::fs::fs_impls::ext2::take_ext4_fault_stage(stage) {
+        ostd::early_println!("ASTERINAS_EXT4_FAULT_STOP stage={}", stage);
+        ostd::power::restart(ostd::power::ExitCode::Failure);
+    }
+}
+
+fn next_journal_block(position: u32, first: u32, max_length: u32) -> u32 {
+    if position + 1 >= max_length {
+        first
+    } else {
+        position + 1
+    }
+}
+
+fn journal_revoke_supersedes(
+    target_block: u32,
+    transaction_sequence: u32,
+    revokes: &[(u32, u32)],
+) -> bool {
+    revokes.iter().any(|&(block, revoke_sequence)| {
+        block == target_block && revoke_sequence.wrapping_sub(transaction_sequence) < 0x8000_0000
+    })
+}
+
+struct JournalReplayTransaction {
+    sequence: u32,
+    payloads: Vec<(JournalTag, Vec<u8>)>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MountFlavor {
@@ -83,6 +123,16 @@ pub(super) struct Ext4 {
     fs_event_subscriber_stats: FsEventSubscriberStats,
     /// Per-filesystem inode generation counter.
     next_generation: AtomicU32,
+    /// Blocks reserved for the internal journal.
+    journal_blocks: AtomicU32,
+    /// Serializes journal publication, home writes, and checkpointing.
+    journal_write_lock: Mutex<()>,
+    /// Serializes inode-table block read/modify snapshots for journal staging.
+    inode_table_write_lock: Mutex<()>,
+    /// Serializes journaled metadata collection and transaction submission.
+    metadata_sync_lock: Mutex<()>,
+    /// Metadata blocks staged for the next JBD2 transaction.
+    pending_metadata: Mutex<Vec<(Ext4Bid, Vec<u8>)>>,
     /// Weak self reference for inode back-pointers.
     self_ref: Weak<Ext4>,
     /// VFS mount name used to open this instance.
@@ -108,6 +158,7 @@ enum StatBlockAccounting {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Ext4MountOptions {
     stat_block_accounting: StatBlockAccounting,
+    noload_journal: bool,
 }
 
 impl Ext4MountOptions {
@@ -122,6 +173,7 @@ impl Ext4MountOptions {
             match token.trim() {
                 "bsddf" => options.stat_block_accounting = StatBlockAccounting::ExcludeOverhead,
                 "minixdf" => options.stat_block_accounting = StatBlockAccounting::IncludeOverhead,
+                "noload" => options.noload_journal = true,
                 _ => {}
             }
         }
@@ -142,7 +194,8 @@ impl Ext4 {
             let raw_super_block = device.read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)?;
             SuperBlock::try_from(raw_super_block)?
         };
-        if super_block.has_journal() {
+        let mount_options = Ext4MountOptions::parse(data);
+        if mount_flavor == MountFlavor::Ext2 && super_block.has_journal() {
             return Err(errno!(
                 EOPNOTSUPP,
                 "journaled ext filesystems are unsupported"
@@ -151,7 +204,10 @@ impl Ext4 {
         if mount_flavor == MountFlavor::Ext2 && super_block.has_extents() {
             return Err(errno!(EINVAL, "an extent filesystem cannot mount as ext2"));
         }
-        if mount_flavor == MountFlavor::Ext4 && !super_block.has_extents() {
+        if mount_flavor == MountFlavor::Ext4
+            && !super_block.has_extents()
+            && !super_block.has_journal()
+        {
             return Err(errno!(EINVAL, "ext4 mount requires the extents feature"));
         }
         if mount_flavor == MountFlavor::Ext4 && super_block.has_dir_index() {
@@ -160,12 +216,22 @@ impl Ext4 {
                 "hash-indexed directories are unsupported"
             ));
         }
+        if super_block.has_journal() {
+            let journaled_recovery = !mount_options.noload_journal;
+            let state = super_block.read_state().state();
+            let needs_fsck = state.contains(FsState::ERROR)
+                || (!state.contains(FsState::VALID) && !journaled_recovery);
+            if !flags.contains(FsFlags::RDONLY) && needs_fsck {
+                return Err(errno!(
+                    EUCLEAN,
+                    "ext4 requires repair before writable mount"
+                ));
+            }
+        }
         let block_size = super_block.block_size();
         if block_size != BLOCK_SIZE {
             return Err(errno!(EINVAL, "currently only 4096-byte block size"));
         }
-
-        let mount_options = Ext4MountOptions::parse(data);
 
         let group_descriptors_segment = {
             let nr_block_groups = super_block.nr_block_groups() as usize;
@@ -221,11 +287,399 @@ impl Ext4 {
             flags: AtomicFsFlags::new(flags),
             fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             next_generation: AtomicU32::new(utils::duration_to_ext2_secs(utils::now())),
+            journal_blocks: AtomicU32::new(0),
+            journal_write_lock: Mutex::new(()),
+            inode_table_write_lock: Mutex::new(()),
+            metadata_sync_lock: Mutex::new(()),
+            pending_metadata: Mutex::new(Vec::new()),
             self_ref: weak_self.clone(),
             mount_flavor,
         });
 
+        if ext2.has_journal() {
+            ext2.recover_journal(mount_options.noload_journal)?;
+            if !flags.contains(FsFlags::RDONLY) {
+                ext2.mark_super_block_unclean()?;
+            }
+        }
+
         Ok(ext2)
+    }
+
+    pub(super) const fn has_journal(&self) -> bool {
+        self.super_block.has_journal()
+    }
+
+    /// Replays committed transactions from the internal JBD2 journal.
+    fn recover_journal(&self, noload: bool) -> Result<()> {
+        let journal_ino = self.super_block.journal_inode();
+        let journal_dev = self.super_block.journal_device();
+        if journal_ino == 0 || journal_dev != 0 {
+            return Err(errno!(EOPNOTSUPP, "external ext4 journals are unsupported"));
+        }
+        let journal_inode = self.read_inode(journal_ino)?;
+        let mut block = vec![0; BLOCK_SIZE];
+        let mut writer = VmWriter::from(block.as_mut_slice()).to_fallible();
+        if journal_inode.read_at(0, &mut writer, None)? != BLOCK_SIZE {
+            return Err(errno!(EUCLEAN, "truncated ext4 journal superblock"));
+        }
+        let journal = JournalSuperBlock::parse(&block)?;
+        self.journal_blocks
+            .store(journal.max_length, Ordering::Relaxed);
+        self.validate_journal_uuid(journal)?;
+        if !journal.needs_recovery() || noload {
+            return Ok(());
+        }
+
+        let mut position = journal.start;
+        let mut sequence = journal.sequence;
+        let mut visited = 0;
+        let mut transactions = Vec::new();
+        let mut revokes = Vec::new();
+        while visited < journal.max_length {
+            let descriptor = self.read_journal_block(&journal_inode, position)?;
+            let tags = parse_descriptor(&descriptor, sequence, &journal.uuid)?;
+            position = next_journal_block(position, journal.first, journal.max_length);
+
+            let mut payloads = Vec::with_capacity(tags.len());
+            for tag in tags {
+                let payload = self.read_journal_block(&journal_inode, position)?;
+                payloads.push((tag, payload));
+                position = next_journal_block(position, journal.first, journal.max_length);
+            }
+
+            let possible_revoke = self.read_journal_block(&journal_inode, position)?;
+            if !possible_revoke.iter().all(|byte| *byte == 0) {
+                let header = parse_header(&possible_revoke)?;
+                if header.block_type == JOURNAL_REVOKE_BLOCK {
+                    let revoked = parse_revoke(&possible_revoke, sequence)?;
+                    revokes.extend(revoked.into_iter().map(|block| (block, sequence)));
+                    position = next_journal_block(position, journal.first, journal.max_length);
+                }
+            }
+            let commit = self.read_journal_block(&journal_inode, position)?;
+            if commit.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            validate_commit(&commit, sequence)?;
+            position = next_journal_block(position, journal.first, journal.max_length);
+
+            transactions.push(JournalReplayTransaction { sequence, payloads });
+            visited += 1;
+            sequence = sequence.wrapping_add(1);
+            if position == journal.start {
+                break;
+            }
+            let next = self.read_journal_block(&journal_inode, position)?;
+            if next.iter().all(|byte| *byte == 0) {
+                break;
+            }
+        }
+
+        let total_blocks = self.super_block.total_blocks();
+        for transaction in transactions {
+            for (tag, mut payload) in transaction.payloads {
+                if tag.flags & JOURNAL_FLAG_DELETED != 0
+                    || journal_revoke_supersedes(tag.block_number, transaction.sequence, &revokes)
+                {
+                    continue;
+                }
+                if tag.block_number >= total_blocks {
+                    return Err(errno!(EUCLEAN, "ext4 journal target is out of range"));
+                }
+                if tag.flags & JOURNAL_FLAG_ESCAPE != 0 {
+                    payload[0..4].copy_from_slice(&0xc03b3998u32.to_be_bytes());
+                }
+                self.write_device_bytes(Bid::new(tag.block_number as u64).to_offset(), &payload)?;
+            }
+        }
+
+        block[JBD2_SEQUENCE_OFFSET..JBD2_SEQUENCE_OFFSET + 4]
+            .copy_from_slice(&sequence.to_be_bytes());
+        block[JBD2_START_OFFSET..JBD2_START_OFFSET + 4].fill(0);
+        let mut reader = VmReader::from(block.as_slice()).to_fallible();
+        if journal_inode.write_at(0, &mut reader)? != BLOCK_SIZE {
+            return Err(errno!(EIO, "short ext4 journal recovery write"));
+        }
+        journal_inode.sync_all()?;
+        self.flush_device()?;
+
+        // Reload the replayed superblock before clearing `RECOVER` so the
+        // mount-time copy cannot overwrite recovered free counts.
+        let raw_replayed = self
+            .block_device
+            .read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)?;
+        self.super_block.reload_state_from_raw(raw_replayed)?;
+        self.super_block.clear_journal_recovery();
+        {
+            let mut state = self.super_block.write_state();
+            state.set_wtime(utils::now());
+            self.allocator.reconcile(state.free_blocks_count());
+        }
+        self.sync_recovery_superblock()?;
+
+        let descriptor_segment = self.group_descriptors_segment.clone();
+        let descriptor_bio =
+            BioSegment::new_from_segment(descriptor_segment, BioDirection::FromDevice);
+        if self.block_device.read_blocks(
+            Bid::new(self.super_block.group_descriptors_bid(0) as u64),
+            vec![descriptor_bio],
+        )? != BioStatus::Complete
+        {
+            return Err(errno!(EIO, "failed to refresh ext4 group descriptors"));
+        }
+        for group in &self.block_groups {
+            group.refresh_after_recovery(&self.super_block, &self.group_descriptors_segment)?;
+        }
+        self.flush_device()?;
+        Ok(())
+    }
+
+    fn read_journal_block(&self, inode: &Arc<Inode>, index: u32) -> Result<Vec<u8>> {
+        let mut block = vec![0; BLOCK_SIZE];
+        let mut writer = VmWriter::from(block.as_mut_slice()).to_fallible();
+        if inode.read_at(index as usize * BLOCK_SIZE, &mut writer, None)? != BLOCK_SIZE {
+            return Err(errno!(EUCLEAN, "truncated ext4 journal block"));
+        }
+        Ok(block)
+    }
+
+    fn validate_journal_uuid(&self, journal: JournalSuperBlock) -> Result<()> {
+        let expected = self.super_block.journal_uuid();
+        if expected != [0; 16] && expected != journal.uuid {
+            return Err(errno!(
+                EUCLEAN,
+                "ext4 journal UUID does not match superblock"
+            ));
+        }
+        Ok(())
+    }
+
+    fn begin_journal_transaction(&self) -> Result<JournalTransaction> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Err(errno!(EROFS, "read-only ext4 journal write"));
+        }
+        let journal_ino = self.super_block.journal_inode();
+        let journal_dev = self.super_block.journal_device();
+        if journal_ino == 0 || journal_dev != 0 {
+            return Err(errno!(EOPNOTSUPP, "external ext4 journals are unsupported"));
+        }
+        let inode = self.read_inode(journal_ino)?;
+        let journal = JournalSuperBlock::parse(&self.read_journal_block(&inode, 0)?)?;
+        self.validate_journal_uuid(journal)?;
+        if journal.needs_recovery() {
+            return Err(errno!(EBUSY, "ext4 journal has an outstanding transaction"));
+        }
+        JournalTransaction::new(journal.sequence, journal.uuid)
+    }
+
+    fn write_journal_transaction(&self, transaction: JournalTransaction) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Err(errno!(EROFS, "read-only ext4 journal write"));
+        }
+        let journal_ino = self.super_block.journal_inode();
+        let journal_dev = self.super_block.journal_device();
+        if journal_ino == 0 || journal_dev != 0 {
+            return Err(errno!(EOPNOTSUPP, "external ext4 journals are unsupported"));
+        }
+        let inode = self.read_inode(journal_ino)?;
+        let superblock = self.read_journal_block(&inode, 0)?;
+        let journal = JournalSuperBlock::parse(&superblock)?;
+        self.validate_journal_uuid(journal)?;
+        if journal.needs_recovery() {
+            return Err(errno!(EBUSY, "ext4 journal has an outstanding transaction"));
+        }
+        if transaction.sequence() != journal.sequence {
+            return Err(errno!(EAGAIN, "stale ext4 journal sequence"));
+        }
+        let encoded = transaction.encode()?;
+        let mut ring = JournalRing::new(journal)?;
+        let positions = ring.reserve(encoded.len())?;
+        for (position, block) in positions.iter().zip(encoded.iter()) {
+            let mut reader = VmReader::from(block.as_slice()).to_fallible();
+            if inode.write_at(*position as usize * BLOCK_SIZE, &mut reader)? != BLOCK_SIZE {
+                return Err(errno!(EIO, "short ext4 journal write"));
+            }
+        }
+        inode.sync_all()?;
+        self.flush_device()?;
+        inject_journal_fault(FAULT_AFTER_DESCRIPTOR);
+
+        let mut published = superblock;
+        published[JBD2_SEQUENCE_OFFSET..JBD2_SEQUENCE_OFFSET + 4]
+            .copy_from_slice(&journal.sequence.to_be_bytes());
+        published[JBD2_START_OFFSET..JBD2_START_OFFSET + 4]
+            .copy_from_slice(&positions[0].to_be_bytes());
+        let mut reader = VmReader::from(published.as_slice()).to_fallible();
+        if inode.write_at(0, &mut reader)? != BLOCK_SIZE {
+            return Err(errno!(EIO, "short ext4 journal superblock write"));
+        }
+        inode.sync_all()?;
+        self.flush_device()?;
+        inject_journal_fault(FAULT_AFTER_COMMIT);
+        Ok(())
+    }
+
+    pub(super) fn stage_metadata_block(&self, bid: Ext4Bid, payload: &[u8]) {
+        debug_assert_eq!(payload.len(), BLOCK_SIZE);
+        let mut pending = self.pending_metadata.lock();
+        if let Some((_, previous)) = pending.iter_mut().find(|(target, _)| *target == bid) {
+            previous.copy_from_slice(payload);
+        } else {
+            pending.push((bid, payload.to_vec()));
+        }
+    }
+
+    fn discard_pending_metadata_range(&self, start: Ext4Bid, count: u32) {
+        let end = start.saturating_add(count);
+        self.pending_metadata
+            .lock()
+            .retain(|(bid, _)| *bid < start || *bid >= end);
+    }
+
+    fn write_metadata_blocks(&self, blocks: &[(Ext4Bid, &[u8])]) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Err(errno!(EROFS, "read-only filesystem metadata write"));
+        }
+        if blocks.is_empty() {
+            return Err(errno!(EINVAL, "empty filesystem metadata transaction"));
+        }
+        let total_blocks = self.super_block.total_blocks();
+        for (index, &(bid, payload)) in blocks.iter().enumerate() {
+            if payload.len() != BLOCK_SIZE || bid >= total_blocks {
+                return Err(errno!(EINVAL, "invalid filesystem metadata block"));
+            }
+            if blocks[..index].iter().any(|&(previous, _)| previous == bid) {
+                return Err(errno!(EEXIST, "duplicate filesystem metadata block"));
+            }
+        }
+        let _guard = self.journal_write_lock.lock();
+        let transaction = match self.begin_journal_transaction() {
+            Ok(transaction) => Some(transaction),
+            Err(err) if err.error() == Errno::EOPNOTSUPP => None,
+            Err(err) => return Err(err),
+        };
+        let Some(mut transaction) = transaction else {
+            for &(bid, payload) in blocks {
+                self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
+            }
+            return Ok(());
+        };
+        for &(bid, payload) in blocks {
+            transaction.add_block(bid, payload)?;
+        }
+        let sequence = transaction.sequence();
+        self.write_journal_transaction(transaction)?;
+        for &(bid, payload) in blocks {
+            self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
+        }
+        inject_journal_fault(FAULT_BEFORE_HOME_FLUSH);
+        self.flush_device()?;
+        inject_journal_fault(FAULT_BEFORE_CHECKPOINT);
+        self.checkpoint_journal(sequence)
+    }
+
+    fn checkpoint_journal(&self, sequence: u32) -> Result<()> {
+        let journal_ino = self.super_block.journal_inode();
+        if journal_ino == 0 {
+            return Err(errno!(EOPNOTSUPP, "filesystem has no internal journal"));
+        }
+        let inode = self.read_inode(journal_ino)?;
+        let mut block = self.read_journal_block(&inode, 0)?;
+        let journal = JournalSuperBlock::parse(&block)?;
+        if !journal.needs_recovery() || journal.sequence != sequence {
+            return Err(errno!(EAGAIN, "journal checkpoint sequence mismatch"));
+        }
+        block[JBD2_SEQUENCE_OFFSET..JBD2_SEQUENCE_OFFSET + 4]
+            .copy_from_slice(&sequence.wrapping_add(1).to_be_bytes());
+        block[JBD2_START_OFFSET..JBD2_START_OFFSET + 4].fill(0);
+        let mut reader = VmReader::from(block.as_slice()).to_fallible();
+        if inode.write_at(0, &mut reader)? != BLOCK_SIZE {
+            return Err(errno!(EIO, "short ext4 journal checkpoint write"));
+        }
+        inode.sync_all()?;
+        self.flush_device()?;
+        Ok(())
+    }
+
+    pub(super) fn flush_device(&self) -> Result<()> {
+        if self.block_device.sync()? != BioStatus::Complete {
+            return Err(errno!(EIO, "failed to flush ext4 block device"));
+        }
+        Ok(())
+    }
+
+    fn write_device_bytes(&self, offset: usize, payload: &[u8]) -> Result<()> {
+        self.block_device
+            .write(offset, &mut VmReader::from(payload).to_fallible())
+            .map_err(|_| errno!(EIO, "failed to write block device"))
+    }
+
+    fn write_super_block_copies(&self) -> Result<()> {
+        let (raw_sb, backups) = {
+            let mut state = self.super_block.write_state();
+            state.set_wtime(utils::now());
+            let raw_sb = self.super_block.to_raw(&state);
+            let nr_block_groups = self.super_block.nr_block_groups() as usize;
+            let mut backups = Vec::new();
+            for group_idx in 1..nr_block_groups {
+                if self.super_block.is_backup_group(group_idx) {
+                    let mut backup_sb = raw_sb;
+                    backup_sb.block_group_idx = group_idx as u16;
+                    let offset = Bid::new(self.super_block.bid(group_idx) as u64).to_offset();
+                    backups.push((backup_sb, offset));
+                }
+            }
+            (raw_sb, backups)
+        };
+
+        self.write_device_bytes(SUPER_BLOCK_OFFSET, raw_sb.as_bytes())?;
+        for (backup_sb, offset) in backups {
+            self.write_device_bytes(offset, backup_sb.as_bytes())?;
+        }
+        self.flush_device()?;
+        self.super_block.write_state().clear_dirty();
+        Ok(())
+    }
+
+    fn mark_super_block_unclean(&self) -> Result<()> {
+        let raw_sb = {
+            let mut state = self.super_block.write_state();
+            state.mark_unclean();
+            state.set_wtime(utils::now());
+            self.super_block.to_raw(&state)
+        };
+        self.write_device_bytes(SUPER_BLOCK_OFFSET, raw_sb.as_bytes())?;
+        self.flush_device()?;
+        self.super_block.write_state().clear_dirty();
+        Ok(())
+    }
+
+    fn mark_super_block_clean(&self) -> Result<()> {
+        self.super_block.write_state().mark_clean();
+        self.write_super_block_copies()
+    }
+
+    fn sync_recovery_superblock(&self) -> Result<()> {
+        let mut state = self.super_block.write_state();
+        if !state.is_dirty() {
+            return Ok(());
+        }
+        state.set_wtime(utils::now());
+        let raw_sb = self.super_block.to_raw(&state);
+        self.write_device_bytes(SUPER_BLOCK_OFFSET, raw_sb.as_bytes())?;
+        let nr_block_groups = self.super_block.nr_block_groups() as usize;
+        for group_idx in 1..nr_block_groups {
+            if !self.super_block.is_backup_group(group_idx) {
+                continue;
+            }
+            let mut backup_sb = raw_sb;
+            backup_sb.block_group_idx = group_idx as u16;
+            let offset = Bid::new(self.super_block.bid(group_idx) as u64).to_offset();
+            self.write_device_bytes(offset, backup_sb.as_bytes())?;
+        }
+        state.clear_dirty();
+        Ok(())
     }
 
     /// Returns the block device.
@@ -272,8 +726,31 @@ impl Ext4 {
     }
 
     /// Sets the per file system flags.
-    pub(super) fn set_fs_flags(&self, flags: FsFlags) {
+    pub(super) fn set_fs_flags(&self, flags: FsFlags) -> Result<()> {
+        let old_flags = self.fs_flags();
+        if self.has_journal() {
+            if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
+                let state = self.super_block.read_state().state();
+                if !state.contains(FsState::VALID) || state.contains(FsState::ERROR) {
+                    return Err(errno!(
+                        EUCLEAN,
+                        "ext4 requires repair before writable remount"
+                    ));
+                }
+            }
+            if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
+                self.sync_all()?;
+                self.flush_device()?;
+                self.flags.store(flags, Ordering::Relaxed);
+                self.mark_super_block_clean()?;
+                return Ok(());
+            }
+            if old_flags.contains(FsFlags::RDONLY) && !flags.contains(FsFlags::RDONLY) {
+                self.mark_super_block_unclean()?;
+            }
+        }
         self.flags.store(flags, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Returns a reference to the block group at `group_idx`.
@@ -336,13 +813,41 @@ impl Ext4 {
     pub(super) fn write_back_inode_desc(&self, ino: Ext4Ino, raw_inode: &RawInode) -> Result<()> {
         let sb = &self.super_block;
         // Apply ext2 inode-number validity rules before indexing groups.
-        if (ino != ROOT_INO && ino < sb.first_ino()) || ino > sb.total_inodes() {
+        let journal_ino = sb.journal_inode();
+        if (ino != ROOT_INO && ino != journal_ino && ino < sb.first_ino())
+            || ino > sb.total_inodes()
+        {
             return Err(errno!(EINVAL, "inode number out of valid range"));
         }
 
         let group = self
             .find_group(ino)
             .ok_or_else(|| errno!(EIO, "block group index out of range"))?;
+
+        if self.has_journal() && ino != journal_ino {
+            let _inode_table_guard = self.inode_table_write_lock.lock();
+            group.write_back_inode_desc(ino, raw_inode)?;
+            let inode_idx = ((ino - 1) % sb.nr_inodes_per_group()) as usize;
+            let inode_size = group.inode_size();
+            let inode_offset = inode_idx
+                .checked_mul(inode_size)
+                .ok_or_else(|| errno!(EIO, "inode table offset overflow"))?;
+            let block_offset = inode_offset / BLOCK_SIZE;
+            let in_block_offset = inode_offset % BLOCK_SIZE;
+            if in_block_offset + inode_size > BLOCK_SIZE {
+                return Err(errno!(EUCLEAN, "inode crosses filesystem block boundary"));
+            }
+            let block_bid = group
+                .inode_table_bid()
+                .checked_add(block_offset as u32)
+                .ok_or_else(|| errno!(EIO, "inode table block overflow"))?;
+            let mut block = vec![0u8; BLOCK_SIZE];
+            group.read_inode_table_block(block_offset, &mut block)?;
+            block[in_block_offset..in_block_offset + inode_size]
+                .copy_from_slice(&raw_inode.as_bytes()[..inode_size]);
+            self.stage_metadata_block(block_bid, &block);
+            return Ok(());
+        }
 
         group.write_back_inode_desc(ino, raw_inode)
     }
@@ -418,6 +923,9 @@ impl Ext4 {
         }
         if state.free_blocks_count().checked_add(count).is_none() {
             return Err(errno!(EIO, "free block counter overflow"));
+        }
+        if self.has_journal() {
+            self.discard_pending_metadata_range(start, count);
         }
         let nr_blocks_per_group = sb.nr_blocks_per_group();
         let first_data_block = sb.first_data_block();
@@ -600,6 +1108,12 @@ impl Ext4 {
     /// This intentionally performs no device flush: callers issue one final
     /// flush after all inode, allocation, and superblock state is staged.
     pub(super) fn sync_all(&self) -> Result<()> {
+        if self.has_journal() {
+            for group in &self.block_groups {
+                group.sync_inodes_without_table()?;
+            }
+            return self.sync_allocation_metadata();
+        }
         for group in &self.block_groups {
             group.sync_inodes()?;
         }
@@ -612,6 +1126,9 @@ impl Ext4 {
     /// state is clean. Failed writes retain the superblock's dirty state so
     /// retrying repeats the complete primary and backup writeback.
     pub(super) fn sync_allocation_metadata(&self) -> Result<()> {
+        if self.has_journal() {
+            return self.sync_allocation_metadata_journaled();
+        }
         // Wait for bitmap/count publication before taking the state lock.
         // Allocation holds the shared gate, never a group guard while publishing.
         let _synchronization = self.allocator.synchronize();
@@ -651,6 +1168,112 @@ impl Ext4 {
             )?;
         }
         state.clear_dirty();
+        Ok(())
+    }
+
+    fn sync_allocation_metadata_journaled(&self) -> Result<()> {
+        let _synchronization = self.allocator.synchronize();
+        let _metadata_sync_guard = self.metadata_sync_lock.lock();
+        let mut bitmap_payloads = Vec::new();
+        let mut group_desc_dirty = false;
+        let mut total_free_blocks = 0u32;
+        let mut total_free_inodes = 0u32;
+        for group in &self.block_groups {
+            bitmap_payloads.extend(group.allocation_bitmap_snapshots());
+            group_desc_dirty |= group.stage_descriptor(&self.group_descriptors_segment)?;
+            total_free_blocks += u32::from(group.free_blocks_count());
+            total_free_inodes += u32::from(group.free_inodes_count());
+        }
+
+        let sb_writes = {
+            let mut state = self.super_block.write_state();
+            if group_desc_dirty {
+                state.set_wtime(utils::now());
+            }
+            if state.is_dirty() {
+                state.set_free_blocks_count(total_free_blocks);
+                self.allocator.reconcile(total_free_blocks);
+                state.set_free_inodes_count(total_free_inodes);
+                state.set_wtime(utils::now());
+
+                let sb = &self.super_block;
+                let raw = sb.to_raw(&state);
+                let mut writes = vec![(raw, SUPER_BLOCK_OFFSET, sb.group_descriptors_bid(0))];
+                for group_idx in 1..sb.nr_block_groups() as usize {
+                    if !sb.is_backup_group(group_idx) {
+                        continue;
+                    }
+                    let mut backup = raw;
+                    backup.block_group_idx = group_idx as u16;
+                    writes.push((
+                        backup,
+                        Bid::new(u64::from(sb.bid(group_idx))).to_offset(),
+                        sb.group_descriptors_bid(group_idx),
+                    ));
+                }
+                state.clear_dirty();
+                writes
+            } else {
+                Vec::new()
+            }
+        };
+
+        for (raw_sb, sb_offset, group_desc_bid) in sb_writes {
+            self.stage_sb_and_group_descs(&raw_sb, sb_offset, group_desc_bid)?;
+        }
+
+        let pending = core::mem::take(&mut *self.pending_metadata.lock());
+        let pending_for_restore = pending.clone();
+        if !pending.is_empty() || !bitmap_payloads.is_empty() {
+            let mut metadata_payloads = pending;
+            metadata_payloads.extend(bitmap_payloads);
+            let blocks: Vec<(Ext4Bid, &[u8])> = metadata_payloads
+                .iter()
+                .map(|(bid, payload)| (*bid, payload.as_slice()))
+                .collect();
+            if let Err(err) = self.write_metadata_blocks(&blocks) {
+                self.pending_metadata.lock().extend(pending_for_restore);
+                return Err(err);
+            }
+            for group in &self.block_groups {
+                group.clear_allocation_bitmap_dirty();
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_sb_and_group_descs(
+        &self,
+        raw_sb: &RawSuperBlock,
+        sb_offset: usize,
+        group_desc_bid: Ext4Bid,
+    ) -> Result<()> {
+        let group_desc_bytes =
+            (self.super_block.nr_block_groups() as usize) * size_of::<RawBlockGroup>();
+        for index in 0..group_desc_bytes.div_ceil(BLOCK_SIZE) {
+            let mut payload = vec![0u8; BLOCK_SIZE];
+            let offset = index * BLOCK_SIZE;
+            let len = (group_desc_bytes - offset).min(BLOCK_SIZE);
+            self.group_descriptors_segment
+                .read_bytes(offset, &mut payload[..len])?;
+            self.stage_metadata_block(group_desc_bid + index as u32, &payload);
+        }
+
+        let superblock_bid = (sb_offset / BLOCK_SIZE) as u32;
+        let superblock_base = superblock_bid as usize * BLOCK_SIZE;
+        let mut superblock_payload = vec![0u8; BLOCK_SIZE];
+        let mut writer = VmWriter::from(superblock_payload.as_mut_slice()).to_fallible();
+        self.block_device
+            .read(superblock_base, &mut writer)
+            .map_err(|_| errno!(EIO, "failed to read superblock block"))?;
+        let superblock_offset = sb_offset - superblock_base;
+        let raw_superblock = raw_sb.as_bytes();
+        if superblock_offset + raw_superblock.len() > BLOCK_SIZE {
+            return Err(errno!(EUCLEAN, "superblock crosses block boundary"));
+        }
+        superblock_payload[superblock_offset..superblock_offset + raw_superblock.len()]
+            .copy_from_slice(raw_superblock);
+        self.stage_metadata_block(superblock_bid, &superblock_payload);
         Ok(())
     }
 
@@ -804,8 +1427,8 @@ mod test {
                 None,
             ),
             (
-                "journal",
-                MountFlavor::Ext4,
+                "journal as ext2",
+                MountFlavor::Ext2,
                 1 << 2,
                 0,
                 false,

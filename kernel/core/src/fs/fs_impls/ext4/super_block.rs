@@ -7,6 +7,8 @@
 //! counters and filesystem state. Mounting rejects unsupported formats and
 //! features; `fs` coordinates writeback of primary and backup metadata.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use ostd::const_assert;
 
 use super::{block_group::RawBlockGroup, inode::RawInode, prelude::*};
@@ -97,6 +99,8 @@ pub(super) struct SuperBlock {
     first_meta_bg: u32,
     reserved: Reserved,
 
+    /// Whether `FeatureInCompatSet::RECOVER` is currently set on disk.
+    needs_journal_recovery: AtomicBool,
     /// Mutable metadata and its writeback state.
     state: RwMutex<Dirty<SuperBlockState>>,
 }
@@ -232,12 +236,17 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
         // Unknown compatible bits may be ignored but must survive writeback.
         let feature_compat = FeatureCompatSet::from_bits_retain(sb.feature_compat);
 
-        let allowed_incompat =
+        let mut allowed_incompat =
             FeatureInCompatSet::FILETYPE.bits() | FeatureInCompatSet::EXTENTS.bits();
+        if feature_compat.contains(FeatureCompatSet::HAS_JOURNAL) {
+            allowed_incompat |= FeatureInCompatSet::RECOVER.bits();
+        }
         if (sb.feature_incompat & !allowed_incompat) != 0 {
             return Err(errno!(EINVAL, "unsupported incompat feature"));
         }
         let feature_incompat = FeatureInCompatSet::from_bits_truncate(sb.feature_incompat);
+        let needs_journal_recovery =
+            AtomicBool::new(feature_incompat.contains(FeatureInCompatSet::RECOVER));
 
         let allowed_ro_compat = FeatureRoCompatSet::SPARSE_SUPER.bits()
             | FeatureRoCompatSet::LARGE_FILE.bits()
@@ -286,6 +295,7 @@ impl TryFrom<RawSuperBlock> for SuperBlock {
             default_mount_opts: sb.default_mount_opts,
             first_meta_bg: sb.first_meta_bg,
             reserved: sb.reserved,
+            needs_journal_recovery,
             state: RwMutex::new(Dirty::new(SuperBlockState {
                 free_blocks_count: sb.free_blocks_count,
                 free_inodes_count: sb.free_inodes_count,
@@ -551,6 +561,41 @@ impl SuperBlock {
         self.feature_compat.contains(FeatureCompatSet::HAS_JOURNAL)
     }
 
+    pub(super) const fn journal_inode(&self) -> u32 {
+        self.journal_ino
+    }
+
+    pub(super) const fn journal_device(&self) -> u32 {
+        self.journal_dev
+    }
+
+    pub(super) const fn journal_uuid(&self) -> [u8; 16] {
+        self.journal_uuid
+    }
+
+    pub(super) fn clear_journal_recovery(&self) {
+        self.needs_journal_recovery.store(false, Ordering::Release);
+    }
+
+    /// Reloads mutable counters and state from a replayed on-disk superblock.
+    pub(super) fn reload_state_from_raw(&self, raw: RawSuperBlock) -> Result<()> {
+        let refreshed = SuperBlock::try_from(raw)?;
+        let refreshed_state = refreshed.read_state();
+        let mut state = self.state.write();
+        state.free_blocks_count = refreshed_state.free_blocks_count;
+        state.free_inodes_count = refreshed_state.free_inodes_count;
+        state.state = refreshed_state.state;
+        state.wtime = refreshed_state.wtime;
+        state.last_orphan = refreshed_state.last_orphan;
+        self.needs_journal_recovery.store(
+            refreshed
+                .feature_incompat
+                .contains(FeatureInCompatSet::RECOVER),
+            Ordering::Release,
+        );
+        Ok(())
+    }
+
     pub(super) const fn has_dir_index(&self) -> bool {
         self.feature_compat.contains(FeatureCompatSet::DIR_INDEX)
     }
@@ -627,9 +672,16 @@ impl SuperBlockState {
         Ok(())
     }
 
-    #[expect(dead_code)]
-    const fn state(&self) -> FsState {
+    pub(super) const fn state(&self) -> FsState {
         self.state
+    }
+
+    pub(super) fn mark_unclean(&mut self) {
+        self.state.remove(FsState::VALID);
+    }
+
+    pub(super) fn mark_clean(&mut self) {
+        self.state.insert(FsState::VALID);
     }
 }
 
@@ -840,7 +892,15 @@ impl SuperBlock {
             inode_size: self.inode_size as u16,
             block_group_idx: self.block_group_idx as u16,
             feature_compat: self.feature_compat.bits(),
-            feature_incompat: self.feature_incompat.bits(),
+            feature_incompat: {
+                let mut bits = self.feature_incompat.bits();
+                if self.needs_journal_recovery.load(Ordering::Acquire) {
+                    bits |= FeatureInCompatSet::RECOVER.bits();
+                } else {
+                    bits &= !FeatureInCompatSet::RECOVER.bits();
+                }
+                bits
+            },
             feature_ro_compat: self.feature_ro_compat.bits(),
             uuid: self.uuid,
             volume_name: self.volume_name,

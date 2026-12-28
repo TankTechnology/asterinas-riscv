@@ -7,7 +7,7 @@
 
 #![short_vis_path::add(ext4)]
 
-use super::{super::Ext4, Inode, InodeInner, RawInode};
+use super::{super::Ext4, Inode, InodeInner, RawInode, io_range::Backing};
 use crate::fs::ext4::{prelude::*, utils};
 
 impl Inode {
@@ -30,7 +30,7 @@ impl Inode {
     pub(in ext4) fn sync_data(&self) -> Result<()> {
         let fs = self.fs()?;
         let mut inner = self.inner.write();
-        inner.sync_data_pages()?;
+        inner.sync_data_pages(&fs)?;
         inner.write_back_inode_desc(&fs, self.ino)
     }
 
@@ -95,15 +95,39 @@ impl InodeInner {
         Ok(())
     }
 
-    fn sync_data_pages(&self) -> Result<()> {
+    fn sync_data_pages(&self, fs: &Ext4) -> Result<()> {
         let file_size = self.file_size();
         if file_size == 0 {
             return Ok(());
         }
 
         // Flush dirty data pages in [0, file_size) and wait for completion.
+        // On journaled mounts, directory blocks are metadata and must be staged
+        // into the pending JBD2 transaction rather than written directly home.
         match &self.payload {
-            super::InodePayload::DataBacked { page_cache, .. } => {
+            super::InodePayload::DataBacked {
+                page_cache,
+                block_manager,
+            } => {
+                if self.desc.type_ == InodeType::Dir && fs.has_journal() {
+                    let num_blocks = file_size.div_ceil(BLOCK_SIZE);
+                    let end = u32::try_from(num_blocks)
+                        .map_err(|_| errno!(EIO, "directory block index overflow"))?;
+                    let mut ranges = block_manager.iter_io_ranges(0..end)?;
+                    let mut payload = vec![0u8; BLOCK_SIZE];
+                    while let Some(range) = ranges.next()? {
+                        let physical_start = match range.backing {
+                            Backing::Hole => continue,
+                            Backing::Unwritten { physical_start }
+                            | Backing::Written { physical_start } => physical_start,
+                        };
+                        for (idx, logical) in range.logical.enumerate() {
+                            page_cache.read_bytes(logical as usize * BLOCK_SIZE, &mut payload)?;
+                            fs.stage_metadata_block(physical_start + idx as u32, &payload);
+                        }
+                    }
+                    return Ok(());
+                }
                 page_cache.flush_range(0..file_size)
             }
             _ => Ok(()),

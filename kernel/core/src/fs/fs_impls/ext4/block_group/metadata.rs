@@ -46,6 +46,45 @@ impl BlockGroupMetadata {
         }
         Ok(())
     }
+
+    /// Snapshots dirty allocation bitmaps as full 4 KiB blocks for JBD2 staging.
+    pub(super) fn allocation_bitmap_snapshots(&self) -> Vec<(Ext4Bid, Vec<u8>)> {
+        let mut snapshots = Vec::new();
+        if self.block_bitmap.is_dirty() {
+            snapshots.push((
+                self.desc.block_bitmap_bid,
+                self.block_bitmap.as_bytes().to_vec(),
+            ));
+        }
+        if self.inode_bitmap.is_dirty() {
+            snapshots.push((
+                self.desc.inode_bitmap_bid,
+                self.inode_bitmap.as_bytes().to_vec(),
+            ));
+        }
+        snapshots
+    }
+
+    /// Stages a dirty group descriptor into the GDT buffer without writing disk.
+    pub(super) fn stage_descriptor(
+        &mut self,
+        group_idx: usize,
+        descriptors: &USegment,
+    ) -> Result<bool> {
+        if !self.desc.is_dirty() {
+            return Ok(false);
+        }
+        let raw = RawBlockGroup::from(*self.desc);
+        descriptors.write_val(group_idx * size_of::<RawBlockGroup>(), &raw)?;
+        self.desc.clear_dirty();
+        Ok(true)
+    }
+
+    /// Clears allocation bitmap dirty flags after a committed journal transaction.
+    pub(super) fn clear_allocation_bitmap_dirty(&mut self) {
+        self.block_bitmap.clear_dirty();
+        self.inode_bitmap.clear_dirty();
+    }
 }
 
 fn writeback_bitmap(

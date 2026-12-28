@@ -17,7 +17,7 @@ use crate::{
         fs_impls::ext4::{FilePerm, Inode as Ext4Inode},
         utils::DirentVisitor,
         vfs::{
-            file_system::FileSystem,
+            file_system::{FileSystem, FsFlags},
             inode::{
                 Extension, FallocMode, FileOps, Inode, Metadata, MknodType, RenameMode,
                 SymbolicLink,
@@ -275,14 +275,18 @@ impl Inode for Ext4Inode {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
-        // Without a journal this makes only this inode's selected state and the
-        // shared allocation metadata it depends on durable. The final flush is
-        // the completion boundary; it is not a filesystem-wide checkpoint.
+        let fs = self.fs()?;
+        if fs.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
+        if fs.has_journal() {
+            fs.sync_all()?;
+            return fs.flush_device();
+        }
         match mode {
             SyncMode::Data => self.sync_data()?,
             SyncMode::Full => self.sync_all()?,
         }
-        let fs = self.fs()?;
         let block_group = fs.block_group(self.block_group_idx());
         block_group.sync_inode_slot(self.ino())?;
         fs.sync_allocation_metadata()?;

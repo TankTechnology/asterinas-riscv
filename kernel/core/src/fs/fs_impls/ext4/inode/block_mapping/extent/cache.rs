@@ -220,6 +220,15 @@ impl CacheInner {
 }
 
 fn writeback_batch(fs: &Ext4, nodes: &[NodeWriteback]) -> Result<()> {
+    if fs.has_journal() {
+        let mut bytes = [0u8; BLOCK_SIZE];
+        for snapshot in nodes {
+            bytes.fill(0);
+            snapshot.node.write_into(&mut bytes);
+            fs.stage_metadata_block(snapshot.bid, &bytes);
+        }
+        return Ok(());
+    }
     let mut batch = IoBatch::with_capacity(nodes.len());
     // Keep snapshots alive until every queued write finishes; any error leaves
     // the dirty versions in the cache for retry.

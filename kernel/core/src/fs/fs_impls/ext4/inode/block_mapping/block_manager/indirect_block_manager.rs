@@ -109,6 +109,14 @@ impl IndirectBlockManager {
             return Ok(());
         }
 
+        if fs.has_journal() {
+            let mut payload = vec![0u8; BLOCK_SIZE];
+            block.frame().read_bytes(0, &mut payload)?;
+            fs.stage_metadata_block(block.bid(), &payload);
+            block.mark_clean();
+            return Ok(());
+        }
+
         let bio_segment = BioSegment::new_from_segment(
             Segment::<()>::from(block.frame().clone()).into(),
             BioDirection::ToDevice,

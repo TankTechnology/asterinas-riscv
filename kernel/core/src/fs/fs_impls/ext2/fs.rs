@@ -58,11 +58,14 @@ const FAULT_AFTER_COMMIT: u32 = 2;
 const FAULT_BEFORE_HOME_FLUSH: u32 = 3;
 const FAULT_BEFORE_CHECKPOINT: u32 = 4;
 
-fn inject_journal_fault(stage: u32) {
-    if JOURNAL_FAULT_STAGE
+pub(in crate::fs::fs_impls) fn take_ext4_fault_stage(stage: u32) -> bool {
+    JOURNAL_FAULT_STAGE
         .compare_exchange(stage, 0, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
-    {
+}
+
+fn inject_journal_fault(stage: u32) {
+    if take_ext4_fault_stage(stage) {
         ostd::early_println!("ASTERINAS_EXT4_FAULT_STOP stage={}", stage);
         ostd::power::restart(ostd::power::ExitCode::Failure);
     }

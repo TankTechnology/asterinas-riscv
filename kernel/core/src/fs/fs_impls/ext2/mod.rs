@@ -63,7 +63,8 @@ macro_rules! __log_prefix {
     };
 }
 
-pub(crate) use fs::Ext2;
+pub(in crate::fs::fs_impls) use fs::take_ext4_fault_stage;
+use fs::Ext2;
 pub(crate) use inode::{FilePerm, Inode};
 
 pub(in crate::fs) use self::fs_type::{EXT2_TYPE, EXT4_TYPE};

@@ -147,6 +147,91 @@ impl BlockGroup {
         })
     }
 
+    /// Reloads metadata caches after an on-disk journal replay.
+    pub(super) fn refresh_after_recovery(
+        &self,
+        sb: &SuperBlock,
+        group_descs: &USegment,
+    ) -> Result<()> {
+        let offset = self.group_idx * size_of::<RawBlockGroup>();
+        let raw_group = group_descs
+            .read_val::<RawBlockGroup>(offset)
+            .map_err(|_| errno!(EIO, "failed to read group descriptor"))?;
+        let group_desc = BlockGroupDesc::from(raw_group);
+
+        let nr_block_groups = sb.nr_block_groups() as usize;
+        let nr_inodes_in_group = if self.group_idx == nr_block_groups - 1 {
+            sb.total_inodes() - (self.group_idx as u32) * self.nr_inodes_per_group
+        } else {
+            self.nr_inodes_per_group
+        };
+        group_desc
+            .validate_free_counts(self.last_block - self.first_block + 1, nr_inodes_in_group)?;
+
+        let block_bitmap = Self::load_block_bitmap(
+            self.block_device.as_ref(),
+            self.first_block,
+            self.last_block,
+            &group_desc,
+        )?;
+        let inode_bitmap = Self::load_inode_bitmap(
+            self.block_device.as_ref(),
+            self.nr_inodes_per_group,
+            &group_desc,
+        )?;
+        group_desc.validate_metadata_blocks(
+            &block_bitmap,
+            self.first_block,
+            self.last_block,
+            sb.nr_inode_table_blocks_per_group(),
+        )?;
+
+        {
+            let mut metadata = self.metadata.write();
+            metadata.desc = Dirty::new(group_desc);
+            metadata.block_bitmap = Dirty::new(block_bitmap);
+            metadata.inode_bitmap = Dirty::new(inode_bitmap);
+        }
+        self.inode_table_cache
+            .discard_range(0..self.nr_inodes_per_group as usize * self.inode_size)?;
+        self.inode_cache.write().clear();
+        Ok(())
+    }
+
+    /// Returns the physical starting block ID of this group's inode table.
+    pub(super) fn inode_table_bid(&self) -> Ext4Bid {
+        self.system_zones[2].start
+    }
+
+    /// Returns the on-disk inode size in bytes.
+    pub(super) fn inode_size(&self) -> usize {
+        self.inode_size
+    }
+
+    /// Reads one full filesystem block from this group's inode table cache.
+    pub(super) fn read_inode_table_block(&self, block_offset: usize, buf: &mut [u8]) -> Result<()> {
+        self.inode_table_cache
+            .read_bytes(block_offset * BLOCK_SIZE, buf)?;
+        Ok(())
+    }
+
+    /// Snapshots dirty allocation bitmaps as full blocks for JBD2 staging.
+    pub(super) fn allocation_bitmap_snapshots(&self) -> Vec<(Ext4Bid, Vec<u8>)> {
+        self.metadata.read().allocation_bitmap_snapshots()
+    }
+
+    /// Stages a dirty group descriptor into the GDT buffer without writing disk.
+    pub(super) fn stage_descriptor(&self, group_descs: &USegment) -> Result<bool> {
+        self.metadata
+            .write()
+            .stage_descriptor(self.group_idx, group_descs)
+    }
+
+    /// Clears allocation bitmap dirty flags after a committed journal transaction.
+    pub(super) fn clear_allocation_bitmap_dirty(&self) {
+        self.metadata.write().clear_allocation_bitmap_dirty();
+    }
+
     /// Returns the block group index.
     pub(super) fn group_idx(&self) -> usize {
         self.group_idx
@@ -208,6 +293,18 @@ impl BlockGroup {
     pub(super) fn remove_inode(&self, ino: Ext4Ino) -> Option<Arc<Inode>> {
         let inode_idx = self.inode_idx_in_group(ino);
         self.inode_cache.write().remove(&inode_idx)
+    }
+
+    /// Stages cached inode state without flushing the local inode table.
+    ///
+    /// Used on journaled mounts where dirty inode-table blocks are staged into
+    /// the pending JBD2 transaction instead of being written directly to disk.
+    pub(super) fn sync_inodes_without_table(&self) -> Result<()> {
+        let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
+        for inode in inodes {
+            inode.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Stages cached inode state and flushes the local inode table.

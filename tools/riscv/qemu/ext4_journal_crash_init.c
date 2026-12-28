@@ -100,7 +100,19 @@ static long write_file(const char *path, const char *text) {
 }
 
 static void mount_data(void) {
-    long mrc = call6(NR_MOUNT, (long)"/dev/vda", (long)"/mnt", (long)"ext4", 0, 0, 0);
+    char fstype[32];
+    const char *fs_name = "ext4";
+    long ffd = call6(NR_OPENAT, AT_FDCWD, (long)"/fstype", O_RDONLY, 0, 0, 0);
+    if (ffd >= 0) {
+        long fn = call6(NR_READ, ffd, (long)fstype, sizeof(fstype) - 1, 0, 0, 0);
+        call6(NR_CLOSE, ffd, 0, 0, 0, 0, 0);
+        if (fn > 0) {
+            while (fn > 0 && (fstype[fn - 1] == '\n' || fstype[fn - 1] == '\r')) fn--;
+            fstype[fn] = 0;
+            if (fn > 0) fs_name = fstype;
+        }
+    }
+    long mrc = call6(NR_MOUNT, (long)"/dev/vda", (long)"/mnt", (long)fs_name, 0, 0, 0);
     emit("JOURNAL_MOUNT_RC ");
     emit_num(mrc);
     emit("\n");
