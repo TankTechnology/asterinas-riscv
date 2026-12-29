@@ -33,8 +33,7 @@ const IFF_NO_PI: u16 = 0x1000;
 const IFF_ONE_QUEUE: u16 = 0x2000;
 const IFF_VNET_HDR: u16 = 0x4000;
 
-const TUN_SUPPORTED_FEATURES: u32 =
-    (IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE | IFF_VNET_HDR) as u32;
+const TUN_SUPPORTED_FEATURES: u32 = (IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE) as u32;
 
 // Linux `include/uapi/linux/if_tun.h` ioctl command numbers.
 const TUNSETIFF: u32 = 0x4004_54ca;
@@ -414,7 +413,14 @@ impl PerOpenFileOps for TunFile {
                 dev.set_persist(arg != 0);
                 Ok(0)
             }
-            TUNSETOWNER | TUNSETGROUP | TUNSETOFFLOAD | TUNSETQUEUE => Ok(0),
+            TUNSETOWNER | TUNSETGROUP | TUNSETQUEUE => Ok(0),
+            TUNSETOFFLOAD => {
+                if arg == 0 {
+                    Ok(0)
+                } else {
+                    Err(errno!(EINVAL, "TUN/TAP hardware offload is not supported"))
+                }
+            }
             TUNGETFEATURES => {
                 current_userspace!().write_val(arg, &TUN_SUPPORTED_FEATURES)?;
                 Ok(0)
