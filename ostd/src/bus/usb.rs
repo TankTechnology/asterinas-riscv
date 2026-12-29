@@ -1465,6 +1465,238 @@ impl PollingUsbHidHost {
     }
 }
 
+/// Discovered USB Mass Storage Bulk-Only Transport (BOT) interface metadata.
+#[derive(Clone, Copy, Debug)]
+struct BulkMassStorageInterface {
+    number: u8,
+    alternate: u8,
+    bulk_in: u8,
+    bulk_out: u8,
+}
+
+fn find_mass_storage_interface(
+    configurations: &[ConfigurationDescriptor],
+) -> Option<BulkMassStorageInterface> {
+    const USB_CLASS_MASS_STORAGE: u8 = 0x08;
+    const USB_SUBCLASS_SCSI: u8 = 0x06;
+    const USB_PROTOCOL_BOT: u8 = 0x50;
+
+    for config in configurations {
+        for iface_group in &config.interfaces {
+            for alt in &iface_group.alt_settings {
+                if alt.class == USB_CLASS_MASS_STORAGE
+                    && alt.subclass == USB_SUBCLASS_SCSI
+                    && alt.protocol == USB_PROTOCOL_BOT
+                {
+                    let mut bulk_in = None;
+                    let mut bulk_out = None;
+                    for ep in &alt.endpoints {
+                        if ep.transfer_type == EndpointType::Bulk {
+                            match ep.direction {
+                                Direction::In if bulk_in.is_none() => bulk_in = Some(ep.address),
+                                Direction::Out if bulk_out.is_none() => bulk_out = Some(ep.address),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let (Some(bulk_in), Some(bulk_out)) = (bulk_in, bulk_out) {
+                        return Some(BulkMassStorageInterface {
+                            number: alt.interface_number,
+                            alternate: alt.alternate_setting,
+                            bulk_in,
+                            bulk_out,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+struct UsbBulkDeviceInner {
+    _xhci: XhciHost,
+    events: EventHandler,
+    _device: Device,
+    ep_in: Endpoint,
+    ep_out: Endpoint,
+    info: UsbDeviceInfo,
+}
+
+/// A polling xHCI USB Bulk-Only Transport session (used by USB Mass Storage).
+pub struct UsbBulkDevice {
+    inner: ManuallyDrop<UsbBulkDeviceInner>,
+}
+
+// SAFETY: Access to the underlying xHCI host and endpoints is serialized by the
+// caller (e.g., via `Mutex<UsbBulkDevice>`).
+unsafe impl Send for UsbBulkDevice {}
+
+impl UsbBulkDevice {
+    /// Initializes an xHCI host and opens the first USB Mass Storage BOT device.
+    pub fn open_mass_storage(mmio: IoMem, dma_window: DmaWindow) -> Result<Self, UsbKeyboardError> {
+        let mut xhci = XhciHost::new(mmio, dma_window)?;
+        let events = xhci.host.create_event_handler();
+
+        match drive(xhci.host.init(), &events) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                abandon_host(xhci, events);
+                return Err(UsbKeyboardError::HostInit);
+            }
+            Err(DriveError::Timeout) => {
+                let error = timeout_at(UsbKeyboardStage::HostInit, xhci.kernel_op.as_ref());
+                abandon_host(xhci, events);
+                return Err(error);
+            }
+        }
+        let _ = xhci.host.disable_irq();
+
+        let deadline = Deadline::after(Duration::from_secs(3));
+        let mut found: Option<(DeviceInfo, BulkMassStorageInterface)> = None;
+        while !deadline.expired() {
+            let devices = match drive(xhci.host.probe_devices(), &events) {
+                Ok(Ok(devs)) => devs,
+                _ => {
+                    abandon_host(xhci, events);
+                    return Err(UsbKeyboardError::Enumeration);
+                }
+            };
+            for dev in devices {
+                if let Some(iface) = find_mass_storage_interface(dev.configurations())
+                    && let Some(info) = dev.into_device_info()
+                {
+                    found = Some((info, iface));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            Task::yield_now();
+        }
+
+        let Some((device_info, iface)) = found else {
+            abandon_host(xhci, events);
+            return Err(UsbKeyboardError::KeyboardNotFound);
+        };
+
+        let info = UsbDeviceInfo {
+            vendor_id: device_info.vendor_id(),
+            product_id: device_info.product_id(),
+        };
+        let mut device = match drive(xhci.host.open_device(&device_info), &events) {
+            Ok(Ok(d)) => d,
+            _ => {
+                abandon_host(xhci, events);
+                return Err(UsbKeyboardError::DeviceOpen);
+            }
+        };
+        match drive(
+            device.claim_interface(iface.number, iface.alternate),
+            &events,
+        ) {
+            Ok(Ok(())) => {}
+            _ => {
+                mem::forget(device);
+                abandon_host(xhci, events);
+                return Err(UsbKeyboardError::ClaimInterface);
+            }
+        }
+        let ep_in = match device.endpoint(iface.bulk_in) {
+            Ok(ep) => ep,
+            Err(_) => {
+                mem::forget(device);
+                abandon_host(xhci, events);
+                return Err(UsbKeyboardError::EndpointOpen);
+            }
+        };
+        let ep_out = match device.endpoint(iface.bulk_out) {
+            Ok(ep) => ep,
+            Err(_) => {
+                mem::forget(ep_in);
+                mem::forget(device);
+                abandon_host(xhci, events);
+                return Err(UsbKeyboardError::EndpointOpen);
+            }
+        };
+
+        crate::info!(
+            "USB Mass Storage BOT opened: vid={:#06x} pid={:#06x} in={:#04x} out={:#04x}",
+            info.vendor_id,
+            info.product_id,
+            iface.bulk_in,
+            iface.bulk_out,
+        );
+
+        Ok(Self {
+            inner: ManuallyDrop::new(UsbBulkDeviceInner {
+                _xhci: xhci,
+                events,
+                _device: device,
+                ep_in,
+                ep_out,
+                info,
+            }),
+        })
+    }
+
+    /// Returns the USB vendor and product identifiers of the opened device.
+    pub fn info(&self) -> UsbDeviceInfo {
+        self.inner.info
+    }
+
+    /// Performs one synchronous Bulk-OUT transfer.
+    pub fn bulk_out(&mut self, data: &[u8]) -> Result<usize, UsbKeyboardError> {
+        let req = self
+            .inner
+            .ep_out
+            .submit(TransferRequest::bulk_out(data))
+            .map_err(|_| UsbKeyboardError::Transfer)?;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let deadline = Deadline::after(HOST_OPERATION_TIMEOUT);
+        loop {
+            self.inner.events.handle_event();
+            match self.inner.ep_out.poll_request(req, &mut cx) {
+                Poll::Ready(Ok(completion)) => return Ok(completion.actual_length),
+                Poll::Ready(Err(_)) => return Err(UsbKeyboardError::Transfer),
+                Poll::Pending => {
+                    if deadline.expired() {
+                        return Err(UsbKeyboardError::Transfer);
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// Performs one synchronous Bulk-IN transfer.
+    pub fn bulk_in(&mut self, buf: &mut [u8]) -> Result<usize, UsbKeyboardError> {
+        let req = self
+            .inner
+            .ep_in
+            .submit(TransferRequest::bulk_in(buf))
+            .map_err(|_| UsbKeyboardError::Transfer)?;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let deadline = Deadline::after(HOST_OPERATION_TIMEOUT);
+        loop {
+            self.inner.events.handle_event();
+            match self.inner.ep_in.poll_request(req, &mut cx) {
+                Poll::Ready(Ok(completion)) => return Ok(completion.actual_length),
+                Poll::Ready(Err(_)) => return Err(UsbKeyboardError::Transfer),
+                Poll::Pending => {
+                    if deadline.expired() {
+                        return Err(UsbKeyboardError::Transfer);
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(ktest)]
 mod tests {
     use alloc::vec;

@@ -419,9 +419,24 @@ impl MemoryBar {
         // Decode the BAR's size.
         let size = decode_size(size_encoded64, BarKind::Memory);
 
-        // Restore the original base address.
+        // Restore the original base address (or allocate from the DTB MMIO32 window on
+        // RISC-V direct-kernel boots where firmware left the BAR unassigned).
         #[cfg(not(target_arch = "loongarch64"))]
-        let base = raw64 & MEMORY_ADDRESS_MASK;
+        let base = {
+            let raw_base = raw64 & MEMORY_ADDRESS_MASK;
+            #[cfg(target_arch = "riscv64")]
+            {
+                if raw_base == 0 {
+                    crate::arch::alloc_mmio(size).unwrap_or(0)
+                } else {
+                    raw_base
+                }
+            }
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+                raw_base
+            }
+        };
         // In LoongArch, the BAR base address needs to be allocated manually.
         #[cfg(target_arch = "loongarch64")]
         let base = {

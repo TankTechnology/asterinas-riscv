@@ -506,9 +506,13 @@ dependencies = [
 name = "aster-usb"
 version = "0.1.0"
 dependencies = [
+ "aster-block",
+ "aster-device",
  "aster-input",
  "aster-logger",
+ "aster-pci",
  "component",
+ "device-id",
  "fdt",
  "ostd",
  "spin 0.9.9",

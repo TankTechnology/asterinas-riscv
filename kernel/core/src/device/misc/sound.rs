@@ -615,8 +615,10 @@ impl PerOpenFileOps for SoundControlFile {
                     Err(errno!(ENOENT, "no matching ALSA PCM subdevice"))
                 }
             }
-            _cmd @ SubscribeEvents => {
-                // We generate no events; accept the subscription as a no-op.
+            cmd @ SubscribeEvents => {
+                // Accept event subscription toggle and echo back the current flag.
+                let flag = cmd.read()?;
+                cmd.write(&flag)?;
                 Ok(0)
             }
             _ => return Err(errno!(ENOTTY, "unknown ALSA control ioctl")),

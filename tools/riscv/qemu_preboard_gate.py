@@ -312,7 +312,7 @@ echo "G3_FAILS""=$FAILS"
 
 
 def run_desktop_gate(kernel: Path) -> None:
-    print("[Gate 4/4] Desktop Audio (ALSA), Evdev, /sys/class, VirtIO-GPU + Atomic KMS...", flush=True)
+    print("[Gate 4/4] Desktop Audio (ALSA), Evdev, /sys/class, VirtIO-GPU + Atomic KMS, USB Storage...", flush=True)
     guest_py = r"""
 import ctypes, errno, fcntl, os, select, struct
 
@@ -492,10 +492,14 @@ print("GATE4_ALL_PASS")
     with tempfile.TemporaryDirectory(prefix="preboard_desk_") as td_s:
         td = Path(td_s)
         overlay = td / "overlay.qcow2"
+        usb_img = td / "usb.ext2"
         subprocess.run(
             ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(DEBIAN_ROOTFS), str(overlay)],
             check=True,
         )
+        with open(usb_img, "wb") as f:
+            f.truncate(8 * 1024 * 1024)
+        subprocess.run(["mke2fs", "-q", "-F", "-b", "4096", str(usb_img)], check=True)
         cmd = [
             "qemu-system-riscv64", "-machine", "virt", "-cpu", QEMU_CPU,
             "-smp", "4", "-m", "1024M", "-display", "none", "-serial", "stdio",
@@ -504,6 +508,9 @@ print("GATE4_ALL_PASS")
             "-append", "console=ttyS0 loglevel=warn root=/dev/vda rootfstype=ext2 rw init=/bin/bash",
             "-drive", f"if=none,id=p2,file={overlay},format=qcow2,cache=writethrough",
             "-device", "virtio-blk-device,drive=p2",
+            "-device", "qemu-xhci,id=xhci",
+            "-drive", f"if=none,id=usb0,file={usb_img},format=raw",
+            "-device", "usb-storage,bus=xhci.0,drive=usb0",
             "-audiodev", "none,id=snd0",
             "-device", "virtio-sound-device,audiodev=snd0",
             "-device", "virtio-gpu-device",
@@ -520,9 +527,19 @@ print("GATE4_ALL_PASS")
             proc.stdin.write(b'python3 /tmp/g4.py; echo G4_RC""=$?\n')
             proc.stdin.flush()
             wait_for(proc, buf, rb"G4_RC=[0-9]+", 45)
+            # 6. PCI xHCI USB Mass Storage (/dev/usb0) mount + write + sync + remount + readback
+            usb_cmd = (
+                b"mkdir -p /mnt/usb_g4 && mount -t ext2 /dev/usb0 /mnt/usb_g4 && "
+                b"echo USB_GATE4_OK > /mnt/usb_g4/g4.txt && sync && umount /mnt/usb_g4 && "
+                b"mount -t ext2 /dev/usb0 /mnt/usb_g4 && grep -q USB_GATE4_OK /mnt/usb_g4/g4.txt && "
+                b'umount /mnt/usb_g4; echo USB_RC""=$?\n'
+            )
+            proc.stdin.write(usb_cmd)
+            proc.stdin.flush()
+            wait_for(proc, buf, rb"USB_RC=[0-9]+", 30)
             text = buf.decode(errors="replace")
-            assert "GATE4_ALL_PASS" in text and "G4_RC=0" in text, text[-2500:]
-            print("  PASS: ALSA + Evdev + /sys/class uevent + VirtIO-GPU 2D + Atomic KMS", flush=True)
+            assert "GATE4_ALL_PASS" in text and "G4_RC=0" in text and "USB_RC=0" in text, text[-2500:]
+            print("  PASS: ALSA + Evdev + /sys/class + VirtIO-GPU 2D + Atomic KMS + USB Storage", flush=True)
         finally:
             if proc.poll() is None:
                 proc.kill()

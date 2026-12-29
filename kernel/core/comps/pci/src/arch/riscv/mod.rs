@@ -5,12 +5,31 @@
 use core::ops::RangeInclusive;
 
 use fdt_util::AcquireIoMems;
-use ostd::{Error, arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce, warn};
+use ostd::{Error, arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce, sync::SpinLock, warn};
 use spin::Once;
 
 use crate::PciDeviceLocation;
 
 static PCI_ECAM_CFG_SPACE: Once<IoMem> = Once::new();
+static PCI_MMIO32_ALLOC: SpinLock<Option<(u64, u64)>> = SpinLock::new(None);
+
+/// Allocates a naturally-aligned MMIO address from the DTB 32-bit PCI window
+/// for PCI devices whose BAR was left unassigned (`0`) by firmware.
+pub(crate) fn alloc_mmio(size: u64) -> Option<u64> {
+    if size == 0 || !size.is_power_of_two() {
+        return None;
+    }
+    let align = size.max(0x1000);
+    let mut guard = PCI_MMIO32_ALLOC.lock();
+    let (cursor, end) = guard.as_mut()?;
+    let aligned = (*cursor).checked_add(align - 1)? & !(align - 1);
+    let next = aligned.checked_add(size)?;
+    if next > *end {
+        return None;
+    }
+    *cursor = next;
+    Some(aligned)
+}
 
 pub(crate) fn write32(location: &PciDeviceLocation, offset: u32, value: u32) -> Result<(), Error> {
     if offset > PCI_ECAM_MAX_OFFSET {
@@ -94,6 +113,27 @@ pub(crate) fn init() -> Option<RangeInclusive<u8>> {
     let [io_mem] = pci.acquire_io_mems([io_size])?;
 
     PCI_ECAM_CFG_SPACE.call_once(|| io_mem);
+
+    // Parse standard 7-cell PCI OF `ranges` to seed 32-bit MMIO BAR fallback allocation
+    // when booting directly without firmware BAR assignment (e.g. QEMU `-kernel`).
+    if let Some(ranges) = pci.property("ranges") {
+        for chunk in ranges.value.chunks_exact(28) {
+            let pci_hi = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
+            let space_code = (pci_hi >> 24) & 0x3;
+            if space_code == 0x2 {
+                let cpu_hi = u32::from_be_bytes(chunk[12..16].try_into().unwrap()) as u64;
+                let cpu_lo = u32::from_be_bytes(chunk[16..20].try_into().unwrap()) as u64;
+                let sz_hi = u32::from_be_bytes(chunk[20..24].try_into().unwrap()) as u64;
+                let sz_lo = u32::from_be_bytes(chunk[24..28].try_into().unwrap()) as u64;
+                let base = (cpu_hi << 32) | cpu_lo;
+                let size = (sz_hi << 32) | sz_lo;
+                if base != 0 && size != 0 {
+                    *PCI_MMIO32_ALLOC.lock() = Some((base, base.saturating_add(size)));
+                    break;
+                }
+            }
+        }
+    }
 
     Some(bus_range)
 }

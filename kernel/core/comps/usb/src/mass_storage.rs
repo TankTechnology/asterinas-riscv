@@ -6,6 +6,7 @@
 //! - USB Mass Storage Class – Bulk-Only Transport (Rev 1.0)
 //! - SCSI Block Commands – 3 (SBC-3)
 
+#[cfg(ktest)]
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
