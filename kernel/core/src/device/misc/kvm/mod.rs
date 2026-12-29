@@ -8,16 +8,21 @@ mod uapi;
 
 use core::{
     fmt::{self, Display},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use device_id::{DeviceId, MinorId};
 use ostd::{
     arch::{
         cpu::extension::{IsaExtensions, cpu_machine_info, has_extensions},
-        vm::{DEFAULT_HSTATUS, DEFAULT_SSTATUS, GStageSpace, RiscvVcpu, is_supported, read_time},
+        vm::{
+            DEFAULT_HSTATUS, DEFAULT_SSTATUS, GStageSpace, RiscvVcpu, is_supported, kick_cpu,
+            read_time,
+        },
     },
     mm::{UFrame, VmIo},
+    sync::WaitQueue,
     task::Task,
 };
 
@@ -378,33 +383,39 @@ impl KvmVmState {
     }
 
     fn hsm_start(&self, hart_id: u64, start_addr: u64, opaque: u64) -> isize {
-        let vcpus = self.vcpus.lock();
-        let Some(vcpu) = vcpus.get(&(hart_id as u32)) else {
+        let target = {
+            let vcpus = self.vcpus.lock();
+            vcpus.get(&(hart_id as u32)).cloned()
+        };
+        let Some(vcpu) = target else {
             return -3; // SBI_ERR_INVALID_PARAM
         };
-        let mut inner = vcpu.inner.lock();
-        if inner.mp_state == KVM_MP_STATE_RUNNABLE {
+        if vcpu
+            .mp_state
+            .compare_exchange(
+                KVM_MP_STATE_STOPPED,
+                KVM_MP_STATE_RUNNABLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return -7; // SBI_ERR_ALREADY_AVAILABLE
         }
-        inner.vcpu.arch.status.sepc = start_addr as usize;
-        inner.vcpu.arch.status.sstatus = DEFAULT_SSTATUS;
-        inner.vcpu.arch.status.hstatus = DEFAULT_HSTATUS;
-        inner.vcpu.supp.csrs.vsatp = 0;
-        inner.vcpu.supp.csrs.vsie = 0;
-        inner.vcpu.supp.csrs.vsstatus = 1 << 13;
-        inner.vcpu.arch.regs.a0 = hart_id as usize;
-        inner.vcpu.arch.regs.a1 = opaque as usize;
-        inner.mp_state = KVM_MP_STATE_RUNNABLE;
+        *vcpu.hsm_start_req.lock() = Some((start_addr as usize, hart_id as usize, opaque as usize));
+        vcpu.kick();
         0
     }
 
     fn hsm_status(&self, hart_id: u64) -> isize {
-        let vcpus = self.vcpus.lock();
-        let Some(vcpu) = vcpus.get(&(hart_id as u32)) else {
+        let target = {
+            let vcpus = self.vcpus.lock();
+            vcpus.get(&(hart_id as u32)).cloned()
+        };
+        let Some(vcpu) = target else {
             return -3; // SBI_ERR_INVALID_PARAM
         };
-        let inner = vcpu.inner.lock();
-        if inner.mp_state == KVM_MP_STATE_RUNNABLE {
+        if vcpu.mp_state.load(Ordering::Acquire) == KVM_MP_STATE_RUNNABLE {
             0 // STARTED
         } else {
             1 // STOPPED
@@ -496,7 +507,6 @@ impl FileLike for KvmVmFile {
 
 struct KvmVcpuInner {
     vcpu: RiscvVcpu,
-    mp_state: u32,
     pending_mmio: Option<DecodedMmio>,
     pending_sbi_userspace: bool,
     timer_deadline: Option<u64>,
@@ -511,6 +521,14 @@ struct KvmVcpuFile {
     vm: Arc<KvmVmState>,
     run_vmo: VmoHandle,
     run_frame: UFrame,
+    /// Lock-free MP state (`KVM_MP_STATE_RUNNABLE` / `KVM_MP_STATE_STOPPED`).
+    mp_state: AtomicU32,
+    /// Pending SBI HSM `HART_START` entry `(sepc, a0, a1)`.
+    hsm_start_req: SpinLock<Option<(usize, usize, usize)>>,
+    /// Host CPU ID currently executing this vCPU in guest mode (`-1` if not in guest mode).
+    running_cpu: AtomicI32,
+    /// Wait queue for stopped or `wfi`-idling vCPUs.
+    wake_wq: WaitQueue,
     /// Cross-vCPU pending IRQ bits (`HVIP_VSEIP`, `HVIP_VSSIP`).
     pending_irq_bits: AtomicUsize,
     inner: Mutex<KvmVcpuInner>,
@@ -539,10 +557,13 @@ impl KvmVcpuFile {
             vm,
             run_vmo,
             run_frame,
+            mp_state: AtomicU32::new(mp_state),
+            hsm_start_req: SpinLock::new(None),
+            running_cpu: AtomicI32::new(-1),
+            wake_wq: WaitQueue::new(),
             pending_irq_bits: AtomicUsize::new(0),
             inner: Mutex::new(KvmVcpuInner {
                 vcpu,
-                mp_state,
                 pending_mmio: None,
                 pending_sbi_userspace: false,
                 timer_deadline: None,
@@ -554,8 +575,17 @@ impl KvmVcpuFile {
         }))
     }
 
+    fn kick(&self) {
+        self.wake_wq.wake_all();
+        let cpu = self.running_cpu.load(Ordering::Acquire);
+        if cpu >= 0 {
+            kick_cpu(cpu as usize);
+        }
+    }
+
     fn set_pending_irq_bit(&self, bit: usize) {
         self.pending_irq_bits.fetch_or(bit, Ordering::Release);
+        self.kick();
     }
 
     fn clear_pending_irq_bit(&self, bit: usize) {
@@ -610,12 +640,36 @@ impl KvmVcpuFile {
                 return Err(errno!(EINTR, "signal pending during KVM_RUN"));
             }
 
-            // If secondary vCPU is STOPPED (HSM), yield until started or signaled.
-            if inner.mp_state != KVM_MP_STATE_RUNNABLE {
+            // If secondary vCPU is STOPPED (HSM), sleep cleanly on `wake_wq` until started or signaled.
+            if self.mp_state.load(Ordering::Acquire) != KVM_MP_STATE_RUNNABLE {
                 drop(inner);
-                Task::yield_now();
+                let _ = self.wake_wq.wait_until_or_timeout(
+                    || {
+                        let runnable =
+                            self.mp_state.load(Ordering::Acquire) == KVM_MP_STATE_RUNNABLE;
+                        let sig = current_task
+                            .as_posix_thread()
+                            .is_some_and(|t| t.has_pending());
+                        (runnable || sig).then_some(())
+                    },
+                    &Duration::from_millis(20),
+                );
                 inner = self.inner.lock();
                 continue;
+            }
+
+            // Apply pending SBI HSM `HART_START` reset state if queued by another vCPU.
+            if let Some((sepc, a0, a1)) = self.hsm_start_req.lock().take() {
+                inner.vcpu.arch.status.sepc = sepc;
+                inner.vcpu.arch.status.sstatus = DEFAULT_SSTATUS;
+                inner.vcpu.arch.status.hstatus = DEFAULT_HSTATUS;
+                inner.vcpu.supp.csrs.vsatp = 0;
+                inner.vcpu.supp.csrs.vsie = 0;
+                inner.vcpu.supp.csrs.vsstatus = 1 << 13;
+                inner.vcpu.arch.regs.a0 = a0;
+                inner.vcpu.arch.regs.a1 = a1;
+                inner.pending_mmio = None;
+                inner.pending_sbi_userspace = false;
             }
 
             // Check software timer deadline for hosts without Sstc.
@@ -632,7 +686,7 @@ impl KvmVcpuFile {
             inner.vcpu.supp.csrs.hvip =
                 (inner.vcpu.supp.csrs.hvip & !(HVIP_VSEIP | HVIP_VSSIP)) | ext_bits;
 
-            let exit = inner.vcpu.run(&self.vm.gstage);
+            let exit = inner.vcpu.run(&self.vm.gstage, &self.running_cpu);
 
             // Sync cleared VSSIP back if guest cleared it (or keep VSEIP latched by userspace).
             if (inner.vcpu.supp.csrs.hvip & HVIP_VSSIP) == 0 && (ext_bits & HVIP_VSSIP) != 0 {
@@ -835,12 +889,26 @@ impl KvmVcpuFile {
                 }
                 SCAUSE_ILLEGAL_INSTRUCTION | SCAUSE_VIRTUAL_INSTRUCTION => {
                     let insn = exit.stval as u32;
-                    // Handle guest `wfi` (`0x10500073`): advance `sepc += 4` and yield.
+                    // Handle guest `wfi` (`0x10500073`): advance `sepc += 4` and sleep briefly
+                    // on `wake_wq` so peer IPI / PLIC IRQ wakes this vCPU immediately.
                     if insn == INSN_WFI {
                         inner.vcpu.arch.status.sepc =
                             inner.vcpu.arch.status.sepc.wrapping_add(4);
-                        if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0 {
-                            Task::yield_now();
+                        if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0
+                            && self.pending_irq_bits.load(Ordering::Acquire) == 0
+                        {
+                            drop(inner);
+                            let _ = self.wake_wq.wait_until_or_timeout(
+                                || {
+                                    let irq = self.pending_irq_bits.load(Ordering::Acquire) != 0;
+                                    let sig = current_task
+                                        .as_posix_thread()
+                                        .is_some_and(|t| t.has_pending());
+                                    (irq || sig).then_some(())
+                                },
+                                &Duration::from_millis(2),
+                            );
+                            inner = self.inner.lock();
                         }
                         continue;
                     }
@@ -1250,14 +1318,17 @@ impl FileLike for KvmVcpuFile {
             KVM_SET_SIGNAL_MASK => Ok(0),
             KVM_GET_MP_STATE => {
                 let st = KvmMpState {
-                    mp_state: self.inner.lock().mp_state,
+                    mp_state: self.mp_state.load(Ordering::Acquire),
                 };
                 current_userspace!().write_val(raw_ioctl.arg(), &st)?;
                 Ok(0)
             }
             KVM_SET_MP_STATE => {
                 let st: KvmMpState = current_userspace!().read_val(raw_ioctl.arg())?;
-                self.inner.lock().mp_state = st.mp_state;
+                self.mp_state.store(st.mp_state, Ordering::Release);
+                if st.mp_state == KVM_MP_STATE_RUNNABLE {
+                    self.kick();
+                }
                 Ok(0)
             }
             _ => Err(errno!(ENOTTY, "unsupported kvm-vcpu ioctl")),

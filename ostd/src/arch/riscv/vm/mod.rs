@@ -17,6 +17,6 @@ pub use exit::GuestExitInfo;
 pub use gstage::{GSTAGE_MAX_GPA, GStageSpace};
 pub use run::{
     DEFAULT_HEDELEG, DEFAULT_HIDELEG, DEFAULT_HSTATUS, DEFAULT_SSTATUS, RiscvVcpu, is_supported,
-    read_time,
+    kick_cpu, read_time,
 };
 pub use timer::{read_timer_cmp, write_timer_cmp};

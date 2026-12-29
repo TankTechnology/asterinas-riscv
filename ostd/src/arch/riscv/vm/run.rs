@@ -2,7 +2,10 @@
 
 //! Safe RISC-V H-extension vCPU execution engine.
 
-use core::arch::global_asm;
+use core::{
+    arch::global_asm,
+    sync::atomic::{AtomicI32, Ordering},
+};
 
 use super::{
     context::{VcpuArchState, VcpuSuppState},
@@ -18,7 +21,11 @@ use super::{
 use crate::{
     Result,
     arch::cpu::extension::{IsaExtensions, has_extensions},
+    cpu::{CpuId, CpuSet, PinCurrentCpu},
     irq::disable_local,
+    smp::inter_processor_call,
+    task::disable_preempt,
+    util::id_set::Id,
 };
 
 global_asm!(include_str!("switch.S"));
@@ -65,6 +72,20 @@ pub fn read_time() -> u64 {
     riscv::register::time::read64()
 }
 
+/// Sends a lightweight IPI to `cpu_id` to immediately kick a guest vCPU out of VS/VU mode.
+pub fn kick_cpu(cpu_id: usize) {
+    let Ok(target) = CpuId::try_from(cpu_id) else {
+        return;
+    };
+    let preempt_guard = disable_preempt();
+    if preempt_guard.current_cpu() == target {
+        return;
+    }
+    let mut set = CpuSet::new_empty();
+    set.add(target);
+    inter_processor_call(&set, || {});
+}
+
 /// A RISC-V H-extension virtual CPU state owned by the kernel VMM.
 pub struct RiscvVcpu {
     guest_mode: ArchGuestMode,
@@ -105,7 +126,9 @@ impl RiscvVcpu {
     ///
     /// Local IRQs are disabled across the HS<->VS switch and re-enabled before returning,
     /// so any pending host interrupt is immediately serviced upon returning to HS-mode.
-    pub fn run(&mut self, gstage: &GStageSpace) -> GuestExitInfo {
+    /// While executing in guest mode, `running_cpu` is updated to the current host CPU ID
+    /// (and reset to `-1` on exit) so peer vCPUs can kick this vCPU via [`kick_cpu`].
+    pub fn run(&mut self, gstage: &GStageSpace, running_cpu: &AtomicI32) -> GuestExitInfo {
         let has_sstc = has_extensions(IsaExtensions::SSTC);
 
         // Enforce `hstatus.SPV = 1` so `sret` always enters virtualized mode.
@@ -114,11 +137,13 @@ impl RiscvVcpu {
         self.arch.regs.zero = 0;
 
         let exit_info = {
-            let _irq_guard = disable_local();
+            let irq_guard = disable_local();
+            let cur_cpu = irq_guard.current_cpu().as_usize() as i32;
+            running_cpu.store(cur_cpu, Ordering::Release);
 
             // SAFETY: Local IRQs are disabled, `self.guest_mode` proves H-extension exists,
             // and `gstage` keeps its Sv39x4 page table and mapped frames alive for this call.
-            unsafe {
+            let info = unsafe {
                 // Install G-stage translation and flush stale VMID=0 translations.
                 Hgatp::write(gstage.hgatp_value(), &self.guest_mode);
                 hfence_gvma_local();
@@ -180,7 +205,11 @@ impl RiscvVcpu {
                 hfence_gvma_local();
 
                 info
-            }
+            };
+
+            running_cpu.store(-1, Ordering::Release);
+            drop(irq_guard);
+            info
         };
 
         self.arch.regs.zero = 0;
