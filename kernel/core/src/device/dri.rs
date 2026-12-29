@@ -287,6 +287,9 @@ struct GemObjects {
     pool: Option<VmoHandle>,
     /// Bump-allocator cursor into the pool (page-aligned).
     next_offset: usize,
+    /// Reclaimed `(offset -> page-aligned length)` spans available for reuse
+    /// once the bump cursor reaches [`DUMB_POOL_SIZE`].
+    free_spans: BTreeMap<usize, usize>,
     objects: BTreeMap<u32, GemObject>,
     next_object_id: u32,
     /// Names created by `GEM_FLINK`, each mapping to the object it names.
@@ -299,6 +302,7 @@ impl GemObjects {
         Self {
             pool: None,
             next_offset: 0,
+            free_spans: BTreeMap::new(),
             objects: BTreeMap::new(),
             next_object_id: 1,
             names: BTreeMap::new(),
@@ -1650,9 +1654,50 @@ fn release_object_locked(objects: &mut GemObjects, object_id: u32) {
     };
     object.refs = object.refs.saturating_sub(1);
     if object.refs == 0 {
-        objects.objects.remove(&object_id);
+        let removed = objects.objects.remove(&object_id).unwrap();
         // A name is only a handle on an object that still exists.
         objects.names.retain(|_, named| *named != object_id);
+        reclaim_span(objects, removed.offset, removed.size.align_up(PAGE_SIZE));
+    }
+}
+
+/// Returns a freed page-aligned span `[offset, offset + len)` to the pool.
+///
+/// When no live GEM objects remain (e.g., after a compositor exits and drops
+/// all its handles and framebuffers), the cursor resets to zero with zero
+/// fragmentation. Otherwise, adjacent free spans are coalesced and only
+/// reused once the bump cursor reaches [`DUMB_POOL_SIZE`], delaying reuse as
+/// long as pool headroom remains.
+fn reclaim_span(objects: &mut GemObjects, mut offset: usize, mut len: usize) {
+    if objects.objects.is_empty() {
+        objects.next_offset = 0;
+        objects.free_spans.clear();
+        return;
+    }
+    if len == 0 {
+        return;
+    }
+
+    // Coalesce with an immediately preceding free span, if any.
+    if let Some((&prev_off, &prev_len)) = objects.free_spans.range(..offset).next_back()
+        && prev_off + prev_len == offset
+    {
+        objects.free_spans.remove(&prev_off);
+        offset = prev_off;
+        len += prev_len;
+    }
+
+    // Coalesce with an immediately following free span, if any.
+    let next_off = offset + len;
+    if let Some(next_len) = objects.free_spans.remove(&next_off) {
+        len += next_len;
+    }
+
+    // If this coalesced span reaches the bump cursor, shrink the cursor back.
+    if offset + len == objects.next_offset {
+        objects.next_offset = offset;
+    } else {
+        objects.free_spans.insert(offset, len);
     }
 }
 
@@ -1742,15 +1787,39 @@ fn alloc_object(
 /// is a constraint rather than an oversight — so this is where the device's
 /// cumulative-allocation ceiling is actually enforced.
 fn reserve_span(objects: &mut GemObjects, size: usize) -> Result<usize> {
-    let offset = objects.next_offset.align_up(PAGE_SIZE);
-    let end = offset
-        .checked_add(size)
+    let aligned_size = size
+        .checked_add(PAGE_SIZE - 1)
+        .map(|n| n & !(PAGE_SIZE - 1))
         .ok_or_else(|| errno!(ENOMEM, "buffer size overflows"))?;
-    if end > DUMB_POOL_SIZE {
+    if aligned_size > DUMB_POOL_SIZE {
         return Err(errno!(ENOMEM, "buffer pool is exhausted"));
     }
-    objects.next_offset = end.align_up(PAGE_SIZE);
-    Ok(offset)
+
+    let offset = objects.next_offset.align_up(PAGE_SIZE);
+    if let Some(end) = offset.checked_add(aligned_size)
+        && end <= DUMB_POOL_SIZE
+    {
+        objects.next_offset = end;
+        return Ok(offset);
+    }
+
+    // Bump headroom exhausted: reuse the first coalesced free span that fits.
+    let found = objects
+        .free_spans
+        .iter()
+        .find(|&(_, &span_len)| span_len >= aligned_size)
+        .map(|(&span_off, &span_len)| (span_off, span_len));
+    if let Some((span_off, span_len)) = found {
+        objects.free_spans.remove(&span_off);
+        if span_len > aligned_size {
+            objects
+                .free_spans
+                .insert(span_off + aligned_size, span_len - aligned_size);
+        }
+        return Ok(span_off);
+    }
+
+    Err(errno!(ENOMEM, "buffer pool is exhausted"))
 }
 
 /// Gives `object_id` a handle in this file, returning the handle.
@@ -3732,29 +3801,43 @@ mod tests {
         }
 
         #[ktest]
-        fn the_ceiling_is_on_cumulative_allocation_not_on_live_objects() {
-            // The pool's cursor only grows, so the device's budget is spent by
-            // everything ever allocated rather than by what is alive now. This
-            // is the behaviour `DUMB_POOL_SIZE` is sized against, and pinning
-            // it here means a change that starts reclaiming has to say so —
-            // which matters, because reclaiming is only safe once `Mappable`
-            // can hand out a window instead of the whole pool.
+        fn live_allocations_are_bounded_and_released_spans_are_reclaimed() {
             let mut objects = GemObjects::new();
             let span = 8 * 1024 * 1024;
             let expected = DUMB_POOL_SIZE / span;
 
-            let mut allocated = 0;
-            while reserve_span(&mut objects, span).is_ok() {
-                allocated += 1;
-                assert!(allocated <= expected, "the pool did not bound allocation");
+            let mut live = Vec::new();
+            for _ in 0..expected {
+                live.push(allocate(&mut objects, span));
             }
-
-            assert_eq!(
-                allocated, expected,
-                "a 1920x1080 allocation is ~8 MiB, so the ceiling is ~{} of them \
-                 for the device's whole lifetime",
-                expected,
+            assert!(
+                reserve_span(&mut objects, span).is_err(),
+                "live allocations must not exceed DUMB_POOL_SIZE",
             );
+
+            // Releasing every live object resets the pool so another
+            // compositor session (e.g., switching Xorg <-> Weston) succeeds.
+            for id in live.drain(..) {
+                release_object_locked(&mut objects, id);
+            }
+            assert_eq!(objects.next_offset, 0);
+            assert!(objects.free_spans.is_empty());
+
+            // Partial release + reuse also works without leaking the pool.
+            let a = allocate(&mut objects, span);
+            let b = allocate(&mut objects, span);
+            release_object_locked(&mut objects, a);
+            let mut rest = Vec::new();
+            for _ in 0..(expected - 1) {
+                rest.push(allocate(&mut objects, span));
+            }
+            assert!(reserve_span(&mut objects, span).is_err());
+            release_object_locked(&mut objects, b);
+            for id in rest {
+                release_object_locked(&mut objects, id);
+            }
+            assert!(objects.objects.is_empty());
+            assert_eq!(objects.next_offset, 0);
         }
 
         #[ktest]

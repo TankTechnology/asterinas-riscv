@@ -143,7 +143,7 @@ impl MappingTreeType {
     fn lookup_readable_block(&self, fs: &Ext4, iblock: Iblock) -> Result<Option<Ext4Bid>> {
         match self {
             Self::ExtentTree(tree) => tree.lookup_readable_block(fs, iblock),
-            Self::BlockPtrTree(tree) => tree.lookup_block(iblock),
+            Self::BlockPtrTree(tree) => tree.lookup_readable_block(iblock),
         }
     }
 
@@ -156,7 +156,7 @@ impl MappingTreeType {
     ) -> Result<()> {
         match self {
             Self::ExtentTree(tree) => tree.allocate_range(fs, start, end, mode),
-            Self::BlockPtrTree(tree) => tree.allocate_range(fs, start, end),
+            Self::BlockPtrTree(tree) => tree.allocate_range(fs, start, end, mode),
         }
     }
 
@@ -182,12 +182,25 @@ impl MappingTreeType {
                         backing: Backing::Hole,
                     }))
                 } else {
-                    range.start += mapped.len() as u32;
+                    let is_unwritten = tree.is_unwritten(start);
+                    let mut run_len = 1u32;
+                    let max_run = mapped.len() as u32;
+                    while run_len < max_run && tree.is_unwritten(start + run_len) == is_unwritten {
+                        run_len += 1;
+                    }
+                    range.start += run_len;
+                    let backing = if is_unwritten {
+                        Backing::Unwritten {
+                            physical_start: mapped.start,
+                        }
+                    } else {
+                        Backing::Written {
+                            physical_start: mapped.start,
+                        }
+                    };
                     Ok(Some(IoRange {
                         logical: start..range.start,
-                        backing: Backing::Written {
-                            physical_start: mapped.start,
-                        },
+                        backing,
                     }))
                 }
             }
@@ -360,18 +373,20 @@ impl BlockMapping {
 
     /// Writes mapping metadata stored outside the inode to the block device.
     pub(super) fn sync_metadata(&self) -> Result<()> {
-        let manager = self.manager.read();
-        match &*manager {
-            MappingTreeType::ExtentTree(tree) => tree.sync_metadata(self.fs()?.as_ref()),
-            MappingTreeType::BlockPtrTree(tree) => tree.sync_indirect_blocks(),
+        let fs = self.fs()?;
+        let mut manager = self.manager.write();
+        match &mut *manager {
+            MappingTreeType::ExtentTree(tree) => tree.sync_metadata(fs.as_ref()),
+            MappingTreeType::BlockPtrTree(tree) => tree.sync_indirect_blocks(fs.as_ref()),
         }
     }
 
     pub(super) fn mark_direct_written(&self, start: usize, end: usize) -> Result<()> {
         let fs = self.fs()?;
         let mut manager = self.manager.write();
-        if let MappingTreeType::ExtentTree(tree) = &mut *manager {
-            tree.mark_written(&fs, start, end)?;
+        match &mut *manager {
+            MappingTreeType::ExtentTree(tree) => tree.mark_written(&fs, start, end)?,
+            MappingTreeType::BlockPtrTree(tree) => tree.mark_written(start, end),
         }
         Ok(())
     }

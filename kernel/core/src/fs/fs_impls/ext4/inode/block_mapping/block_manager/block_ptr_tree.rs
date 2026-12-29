@@ -4,11 +4,13 @@
 
 #![short_vis_path::add(inode)]
 
+use alloc::collections::BTreeSet;
+
 use ostd::mm::io::util::HasVmReaderWriter;
 use smallvec::SmallVec;
 
 use super::{
-    super::RawBlockPtrs,
+    super::{AllocationMode, RawBlockPtrs},
     indirect_block_manager::{IndirectBlock, IndirectBlockManager},
 };
 use crate::fs::ext4::{fs::Ext4, prelude::*};
@@ -37,6 +39,11 @@ const MAX_BLOCK_POINTER_LEVELS: usize = 4;
 pub(in inode) struct BlockPtrTree {
     raw_block_ptrs: Dirty<RawBlockPtrs>,
     indirect_blocks_manager: Mutex<IndirectBlockManager>,
+    /// Logical blocks allocated via [`AllocationMode::Unwritten`] whose backing
+    /// disk blocks have not yet been written by page-cache writeback or direct
+    /// I/O. Reads treat these as zeroed holes so buffered writes can skip
+    /// synchronous disk zeroing without exposing stale disk contents.
+    unwritten_blocks: BTreeSet<Iblock>,
 }
 
 impl BlockPtrTree {
@@ -45,6 +52,7 @@ impl BlockPtrTree {
         Self {
             raw_block_ptrs: Dirty::new(raw_block_ptrs),
             indirect_blocks_manager: Mutex::new(IndirectBlockManager::new(fs)),
+            unwritten_blocks: BTreeSet::new(),
         }
     }
 
@@ -95,18 +103,45 @@ impl BlockPtrTree {
         Ok(())
     }
 
-    /// Flushes all dirty cached indirect blocks to the device.
-    pub(in inode) fn sync_indirect_blocks(&self) -> Result<()> {
+    /// Returns whether `iblock` was allocated unwritten and has not yet been written.
+    pub(in inode) fn is_unwritten(&self, iblock: Iblock) -> bool {
+        self.unwritten_blocks.contains(&iblock)
+    }
+
+    /// Marks logical blocks in `[start_block, end_block)` as written after their
+    /// backing disk sectors have been populated.
+    pub(in inode) fn mark_written(&mut self, start_block: usize, end_block: usize) {
+        if self.unwritten_blocks.is_empty() || start_block >= end_block {
+            return;
+        }
+        let start = Iblock::try_from(start_block).unwrap_or(Iblock::MAX);
+        let end = Iblock::try_from(end_block).unwrap_or(Iblock::MAX);
+        self.unwritten_blocks.retain(|&b| b < start || b >= end);
+    }
+
+    /// Zeroes any remaining unwritten blocks on disk and flushes all dirty
+    /// cached indirect blocks to the device.
+    pub(in inode) fn sync_indirect_blocks(&mut self, fs: &Ext4) -> Result<()> {
+        if !self.unwritten_blocks.is_empty() {
+            let pending: Vec<Iblock> = self.unwritten_blocks.iter().copied().collect();
+            for iblock in pending {
+                if let Some(bid) = self.lookup_block(iblock)? {
+                    Self::zero_new_blocks(fs, &(bid..bid + 1))?;
+                }
+                self.unwritten_blocks.remove(&iblock);
+            }
+        }
         self.indirect_blocks_manager.lock().sync()
     }
 
-    /// Allocates and zeroes holes in `[start_block, end_block)`, preserving existing mappings.
+    /// Allocates holes in `[start_block, end_block)`, preserving existing mappings.
     /// Earlier allocations remain if a later allocation fails.
     pub(in inode) fn allocate_range(
         &mut self,
         fs: &Ext4,
         start_block: usize,
         end_block: usize,
+        mode: AllocationMode,
     ) -> Result<()> {
         let mut current_block = start_block;
         while current_block < end_block {
@@ -114,8 +149,28 @@ impl BlockPtrTree {
                 .map_err(|_| errno!(EINVAL, "logical block number overflow"))?;
             let remaining = u32::try_from(end_block - current_block)
                 .map_err(|_| errno!(EINVAL, "block range length overflow"))?;
-            let range = match self.resolve_block_range(fs, iblock, remaining)? {
-                ResolvedBlockRange::Existing(range) | ResolvedBlockRange::NewlyAllocated(range) => {
+            let range = match self.resolve_block_range_with_mode(fs, iblock, remaining, mode)? {
+                ResolvedBlockRange::Existing(range) => {
+                    if mode == AllocationMode::Initialized && !self.unwritten_blocks.is_empty() {
+                        let len = range.len() as u32;
+                        for offset in 0..len {
+                            let logical = iblock + offset;
+                            if self.unwritten_blocks.contains(&logical) {
+                                let phys = range.start + offset;
+                                Self::zero_new_blocks(fs, &(phys..phys + 1))?;
+                                self.unwritten_blocks.remove(&logical);
+                            }
+                        }
+                    }
+                    range
+                }
+                ResolvedBlockRange::NewlyAllocated(range) => {
+                    if mode == AllocationMode::Unwritten {
+                        let len = range.len() as u32;
+                        for offset in 0..len {
+                            self.unwritten_blocks.insert(iblock + offset);
+                        }
+                    }
                     range
                 }
             };
@@ -137,6 +192,15 @@ impl BlockPtrTree {
 
         let walk = self.walk_at(iblock)?;
         self.existing_contiguous_data_blocks(&walk, max_blocks)
+    }
+
+    /// Resolves a logical block to physical block (read-only), treating
+    /// unwritten blocks as unmapped holes so callers serve zeros.
+    pub(in inode) fn lookup_readable_block(&self, iblock: Iblock) -> Result<Option<Ext4Bid>> {
+        if self.unwritten_blocks.contains(&iblock) {
+            return Ok(None);
+        }
+        self.lookup_block(iblock)
     }
 
     /// Resolves a logical block to physical block (read-only).
@@ -172,6 +236,16 @@ impl BlockPtrTree {
         iblock: Iblock,
         max_blocks: u32,
     ) -> Result<ResolvedBlockRange> {
+        self.resolve_block_range_with_mode(fs, iblock, max_blocks, AllocationMode::Initialized)
+    }
+
+    fn resolve_block_range_with_mode(
+        &mut self,
+        fs: &Ext4,
+        iblock: Iblock,
+        max_blocks: u32,
+        mode: AllocationMode,
+    ) -> Result<ResolvedBlockRange> {
         if max_blocks == 0 {
             return Err(errno!(EINVAL, "zero block allocation requested"));
         }
@@ -186,7 +260,7 @@ impl BlockPtrTree {
         // Allocate the missing indirect metadata blocks, plus as many contiguous
         // data blocks as we can place before the current leaf boundary.
         let (indirect_blks, data_blks) = self.planned_allocation(&walk, max_blocks)?;
-        let mut guard = self.allocate_blocks(fs, indirect_blks, data_blks, &walk)?;
+        let mut guard = self.allocate_blocks(fs, indirect_blks, data_blks, &walk, mode)?;
         self.link_allocated_blocks(&guard, &walk)?;
         guard.commit();
         Ok(ResolvedBlockRange::NewlyAllocated(
@@ -209,6 +283,7 @@ impl BlockPtrTree {
                 return;
             }
         };
+        self.unwritten_blocks.retain(|&b| b < iblock);
 
         let walk = match self.walk_at(iblock) {
             Ok(w) => w,
@@ -696,6 +771,7 @@ impl BlockPtrTree {
         indirect_blks: u32,
         data_blks: u32,
         walk: &BlockPointerWalk,
+        mode: AllocationMode,
     ) -> Result<BlockAllocGuard<'a>> {
         let mut alloc_goal = walk
             .visited_entries
@@ -725,12 +801,12 @@ impl BlockPtrTree {
         guard.track_data_blocks(data_blocks_range.clone());
         debug_assert!(allocated_count > 0 && allocated_count <= data_blks);
 
-        // We must wait until the blocks are initialized before we can proceed.
-        // Otherwise, concurrent page faults may see uninitialized blocks.
-        //
-        // TODO: In the write path, if the entire block is going to be
-        // overwritten, we should write the real payload instead of zeroing it.
-        Self::zero_new_blocks(fs, &data_blocks_range)?;
+        if mode == AllocationMode::Initialized {
+            // Wait until the blocks are initialized before exposing them via
+            // mapped reads. Buffered/direct writes use `AllocationMode::Unwritten`
+            // and track these logical blocks in `unwritten_blocks` until writeback.
+            Self::zero_new_blocks(fs, &data_blocks_range)?;
+        }
 
         Ok(guard)
     }
@@ -1541,10 +1617,14 @@ mod test {
 
         let mut block_ptr_tree = make_block_ptr_tree([0u32; RAW_BLOCK_PTRS_LEN], 0, &f.fs);
         let free_before = ext2.super_block().read_state().free_blocks_count();
-        block_ptr_tree.allocate_range(ext2, 0, 3).unwrap();
+        block_ptr_tree
+            .allocate_range(ext2, 0, 3, AllocationMode::Initialized)
+            .unwrap();
         let allocated_range = block_ptr_tree.lookup_block_range(0, 3).unwrap();
         // Reusing an already mapped interval must not allocate it again.
-        block_ptr_tree.allocate_range(ext2, 0, 3).unwrap();
+        block_ptr_tree
+            .allocate_range(ext2, 0, 3, AllocationMode::Initialized)
+            .unwrap();
         let free_after = ext2.super_block().read_state().free_blocks_count();
 
         assert_eq!(allocated_range.end - allocated_range.start, 3);
@@ -1575,7 +1655,9 @@ mod test {
         assert_eq!(free_before - free_after, 3);
 
         // Extend an existing prefix across the direct/indirect boundary.
-        block_ptr_tree.allocate_range(ext2, 2, 14).unwrap();
+        block_ptr_tree
+            .allocate_range(ext2, 2, 14, AllocationMode::Initialized)
+            .unwrap();
         for iblock in 0..14 {
             assert!(block_ptr_tree.lookup_block(iblock).unwrap().is_some());
         }
@@ -1605,7 +1687,9 @@ mod test {
         let free_before = ext2.super_block().read_state().free_blocks_count();
         let allocated_range =
             expect_allocated(block_ptr_tree.resolve_block_range(ext2, 12, 4).unwrap());
-        block_ptr_tree.allocate_range(ext2, 12, 16).unwrap();
+        block_ptr_tree
+            .allocate_range(ext2, 12, 16, AllocationMode::Initialized)
+            .unwrap();
         let free_after = ext2.super_block().read_state().free_blocks_count();
 
         assert_ne!(block_ptr_tree.raw_block_ptrs.block_ptrs[12], 0);
@@ -1631,10 +1715,10 @@ mod test {
         assert!(block_ptr_tree.has_dirty_metadata());
         let indirect_bid = block_ptr_tree.raw_block_ptrs.block_ptrs[12];
         f.disk.fail_write_block(Some(indirect_bid as usize));
-        assert!(block_ptr_tree.sync_indirect_blocks().is_err());
+        assert!(block_ptr_tree.sync_indirect_blocks(ext2).is_err());
         assert!(block_ptr_tree.has_dirty_metadata());
         f.disk.fail_write_block(None);
-        block_ptr_tree.sync_indirect_blocks().unwrap();
+        block_ptr_tree.sync_indirect_blocks(ext2).unwrap();
         assert!(!block_ptr_tree.has_dirty_metadata());
     }
 
