@@ -68,6 +68,44 @@ fn has_designware_watchdog() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchdogAction {
+    /// Stop petting WDT0 (emergency reboot or stall already in progress).
+    StopPetting,
+    /// Scheduler liveness timed out: declare stall, stop petting, trigger emergency restart.
+    DeclareStall { stalled_ms: u64 },
+    /// Pet WDT0 only (no new scheduler probe needed yet).
+    Pet,
+    /// Pet WDT0 and submit a new scheduler liveness probe work item.
+    PetAndSubmitProbe,
+}
+
+fn liveness_decision(
+    emergency_triggered: bool,
+    already_stalled: bool,
+    liveness_active: bool,
+    now_ms: u64,
+    last_sched_ms: u64,
+    last_submit_ms: u64,
+    work_in_flight: bool,
+) -> WatchdogAction {
+    if emergency_triggered || already_stalled {
+        return WatchdogAction::StopPetting;
+    }
+    if !liveness_active {
+        return WatchdogAction::Pet;
+    }
+    let stalled_ms = now_ms.saturating_sub(last_sched_ms);
+    if stalled_ms > SCHED_STALL_TIMEOUT_MS {
+        return WatchdogAction::DeclareStall { stalled_ms };
+    }
+    if !work_in_flight && now_ms.saturating_sub(last_submit_ms) >= SCHED_PROBE_INTERVAL_MS {
+        WatchdogAction::PetAndSubmitProbe
+    } else {
+        WatchdogAction::Pet
+    }
+}
+
 /// Adopt a watchdog already armed by U-Boot, if the selected physical boot
 /// explicitly requested the handoff. QEMU and ordinary boots are no-ops.
 pub(super) fn handoff_if_requested() {
@@ -109,17 +147,19 @@ pub(super) fn handoff_if_requested() {
     }
 
     let heartbeat = move || {
-        // If software emergency reboot already triggered or a stall was detected,
-        // stop petting WDT0 so the hardware watchdog resets the SoC as a backup.
-        if crate::boot_reboot::emergency_triggered() || STALLED.load(Ordering::Acquire) {
-            return;
-        }
-
-        if LIVENESS_ACTIVE.load(Ordering::Acquire) {
-            let now_ms = read_monotonic_time().as_millis() as u64;
-            let last_ms = LAST_SCHED_MS.load(Ordering::Acquire);
-            let stalled_ms = now_ms.saturating_sub(last_ms);
-            if stalled_ms > SCHED_STALL_TIMEOUT_MS {
+        let now_ms = read_monotonic_time().as_millis() as u64;
+        let action = liveness_decision(
+            crate::boot_reboot::emergency_triggered(),
+            STALLED.load(Ordering::Acquire),
+            LIVENESS_ACTIVE.load(Ordering::Acquire),
+            now_ms,
+            LAST_SCHED_MS.load(Ordering::Acquire),
+            LAST_SUBMIT_MS.load(Ordering::Acquire),
+            WORK_IN_FLIGHT.load(Ordering::Acquire),
+        );
+        match action {
+            WatchdogAction::StopPetting => return,
+            WatchdogAction::DeclareStall { stalled_ms } => {
                 STALLED.store(true, Ordering::Release);
                 ostd::early_println!(
                     "ASTERINAS_HARDWARE_WATCHDOG_STALL stalled_ms={} threshold_ms={}",
@@ -128,20 +168,20 @@ pub(super) fn handoff_if_requested() {
                 );
                 power::emergency_restart(ExitCode::Failure);
             }
-
-            let last_submit = LAST_SUBMIT_MS.load(Ordering::Acquire);
-            if now_ms.saturating_sub(last_submit) >= SCHED_PROBE_INTERVAL_MS
-                && WORK_IN_FLIGHT
+            WatchdogAction::PetAndSubmitProbe => {
+                if WORK_IN_FLIGHT
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
-            {
-                LAST_SUBMIT_MS.store(now_ms, Ordering::Release);
-                if let Some(work) = HEARTBEAT_WORK.get()
-                    && !work_queue::submit_work_item(work.clone(), WorkPriority::High)
                 {
-                    WORK_IN_FLIGHT.store(false, Ordering::Release);
+                    LAST_SUBMIT_MS.store(now_ms, Ordering::Release);
+                    if let Some(work) = HEARTBEAT_WORK.get()
+                        && !work_queue::submit_work_item(work.clone(), WorkPriority::High)
+                    {
+                        WORK_IN_FLIGHT.store(false, Ordering::Release);
+                    }
                 }
             }
+            WatchdogAction::Pet => {}
         }
 
         let _ = registers.write_once(COUNTER_RESTART_OFFSET, &COUNTER_RESTART_VALUE);
@@ -173,4 +213,49 @@ pub(super) fn enable_liveness_monitor() {
         "ASTERINAS_HARDWARE_WATCHDOG_LIVENESS status=active timeout_ms={}",
         SCHED_STALL_TIMEOUT_MS
     );
+}
+
+#[cfg(ktest)]
+mod tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn watchdog_liveness_state_machine() {
+        // Early boot (before liveness monitor enabled): always pet.
+        assert_eq!(
+            liveness_decision(false, false, false, 100_000, 0, 0, false),
+            WatchdogAction::Pet
+        );
+        // Active, within probe interval: pet only.
+        assert_eq!(
+            liveness_decision(false, false, true, 5_000, 4_000, 4_000, false),
+            WatchdogAction::Pet
+        );
+        // Active, probe interval elapsed and no work in flight: pet and submit probe.
+        assert_eq!(
+            liveness_decision(false, false, true, 6_500, 4_000, 4_000, false),
+            WatchdogAction::PetAndSubmitProbe
+        );
+        // Active, probe already in flight: pet without double-submitting.
+        assert_eq!(
+            liveness_decision(false, false, true, 8_000, 4_000, 4_000, true),
+            WatchdogAction::Pet
+        );
+        // Scheduler stalled beyond threshold: declare stall and stop petting.
+        assert_eq!(
+            liveness_decision(false, false, true, 20_000, 4_000, 4_000, true),
+            WatchdogAction::DeclareStall { stalled_ms: 16_000 }
+        );
+        // Once stalled or emergency reboot triggered: stop petting WDT0.
+        assert_eq!(
+            liveness_decision(false, true, true, 21_000, 4_000, 4_000, true),
+            WatchdogAction::StopPetting
+        );
+        assert_eq!(
+            liveness_decision(true, false, true, 5_000, 4_000, 4_000, false),
+            WatchdogAction::StopPetting
+        );
+    }
 }
