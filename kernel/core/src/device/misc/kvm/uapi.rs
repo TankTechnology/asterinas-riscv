@@ -137,7 +137,7 @@ pub(super) const KVM_REG_RISCV_SBI_SINGLE: u64 = 0x0000_0000;
 pub(super) const KVM_REG_RISCV_SBI_MULTI_EN: u64 = 0x0001_0000;
 pub(super) const KVM_REG_RISCV_SBI_MULTI_DIS: u64 = 0x0002_0000;
 
-// `KVM_REG_RISCV_ISA_EXT` single extension IDs (`enum KVM_RISCV_ISA_EXT_ID`).
+// `KVM_REG_RISCV_ISA_EXT` single extension IDs (`enum KVM_RISCV_ISA_EXT_ID` in Linux `asm/kvm.h`).
 pub(super) const KVM_RISCV_ISA_EXT_A: u64 = 0;
 pub(super) const KVM_RISCV_ISA_EXT_C: u64 = 1;
 pub(super) const KVM_RISCV_ISA_EXT_D: u64 = 2;
@@ -150,14 +150,44 @@ pub(super) const KVM_RISCV_ISA_EXT_SSTC: u64 = 8;
 pub(super) const KVM_RISCV_ISA_EXT_SVINVAL: u64 = 9;
 pub(super) const KVM_RISCV_ISA_EXT_ZIHINTPAUSE: u64 = 10;
 pub(super) const KVM_RISCV_ISA_EXT_ZICBOM: u64 = 11;
-pub(super) const KVM_RISCV_ISA_EXT_ZBB: u64 = 12;
-pub(super) const KVM_RISCV_ISA_EXT_SSAIA: u64 = 13;
-pub(super) const KVM_RISCV_ISA_EXT_V: u64 = 14;
-pub(super) const KVM_RISCV_ISA_EXT_SVNAPOT: u64 = 15;
-pub(super) const KVM_RISCV_ISA_EXT_ZICNTR: u64 = 16;
-pub(super) const KVM_RISCV_ISA_EXT_ZICOND: u64 = 17;
-pub(super) const KVM_RISCV_ISA_EXT_ZIHPM: u64 = 18;
-pub(super) const KVM_RISCV_ISA_EXT_ZICBOZ: u64 = 19;
+pub(super) const KVM_RISCV_ISA_EXT_ZICBOZ: u64 = 12;
+pub(super) const KVM_RISCV_ISA_EXT_ZBB: u64 = 13;
+pub(super) const KVM_RISCV_ISA_EXT_SSAIA: u64 = 14;
+pub(super) const KVM_RISCV_ISA_EXT_V: u64 = 15;
+pub(super) const KVM_RISCV_ISA_EXT_SVNAPOT: u64 = 16;
+pub(super) const KVM_RISCV_ISA_EXT_ZBA: u64 = 17;
+pub(super) const KVM_RISCV_ISA_EXT_ZBS: u64 = 18;
+pub(super) const KVM_RISCV_ISA_EXT_ZICNTR: u64 = 19;
+pub(super) const KVM_RISCV_ISA_EXT_ZICSR: u64 = 20;
+pub(super) const KVM_RISCV_ISA_EXT_ZIFENCEI: u64 = 21;
+pub(super) const KVM_RISCV_ISA_EXT_ZIHPM: u64 = 22;
+pub(super) const KVM_RISCV_ISA_EXT_SMSTATEEN: u64 = 23;
+pub(super) const KVM_RISCV_ISA_EXT_ZICOND: u64 = 24;
+pub(super) const KVM_RISCV_ISA_EXT_ZBC: u64 = 25;
+pub(super) const KVM_RISCV_ISA_EXT_ZBKB: u64 = 26;
+pub(super) const KVM_RISCV_ISA_EXT_ZBKC: u64 = 27;
+pub(super) const KVM_RISCV_ISA_EXT_ZBKX: u64 = 28;
+pub(super) const KVM_RISCV_ISA_EXT_ZKND: u64 = 29;
+pub(super) const KVM_RISCV_ISA_EXT_ZKNE: u64 = 30;
+pub(super) const KVM_RISCV_ISA_EXT_ZKNH: u64 = 31;
+pub(super) const KVM_RISCV_ISA_EXT_ZKR: u64 = 32;
+pub(super) const KVM_RISCV_ISA_EXT_ZKSED: u64 = 33;
+pub(super) const KVM_RISCV_ISA_EXT_ZKSH: u64 = 34;
+pub(super) const KVM_RISCV_ISA_EXT_ZKT: u64 = 35;
+pub(super) const KVM_RISCV_ISA_EXT_ZFH: u64 = 46;
+pub(super) const KVM_RISCV_ISA_EXT_ZFHMIN: u64 = 47;
+pub(super) const KVM_RISCV_ISA_EXT_ZIHINTNTL: u64 = 48;
+pub(super) const KVM_RISCV_ISA_EXT_ZFA: u64 = 51;
+pub(super) const KVM_RISCV_ISA_EXT_ZTSO: u64 = 52;
+pub(super) const KVM_RISCV_ISA_EXT_ZACAS: u64 = 53;
+pub(super) const KVM_RISCV_ISA_EXT_ZIMOP: u64 = 55;
+pub(super) const KVM_RISCV_ISA_EXT_ZCA: u64 = 56;
+pub(super) const KVM_RISCV_ISA_EXT_ZCB: u64 = 57;
+pub(super) const KVM_RISCV_ISA_EXT_ZCD: u64 = 58;
+pub(super) const KVM_RISCV_ISA_EXT_ZCF: u64 = 59;
+pub(super) const KVM_RISCV_ISA_EXT_ZCMOP: u64 = 60;
+pub(super) const KVM_RISCV_ISA_EXT_ZAWRS: u64 = 61;
+pub(super) const KVM_RISCV_ISA_EXT_MAX: u64 = 62;
 
 // `KVM_REG_RISCV_SBI_EXT` single extension IDs (`enum KVM_RISCV_SBI_EXT_ID`).
 pub(super) const KVM_RISCV_SBI_EXT_V01: u64 = 0;
@@ -183,6 +213,14 @@ pub(super) struct KvmIoEventFd {
     pub fd: i32,
     pub flags: u32,
     pub pad: [u8; 36],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+pub(super) struct KvmDirtyLog {
+    pub slot: u32,
+    pub padding1: u32,
+    pub dirty_bitmap: u64,
 }
 
 #[repr(C)]

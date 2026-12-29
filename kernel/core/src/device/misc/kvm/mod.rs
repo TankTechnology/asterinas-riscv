@@ -207,12 +207,38 @@ impl PerOpenFileOps for KvmDevFile {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct MemSlot {
     guest_phys_addr: u64,
     memory_size: u64,
     userspace_addr: u64,
     readonly: bool,
+    log_dirty_pages: bool,
+    dirty_bitmap: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MemSlotInfo {
+    guest_phys_addr: u64,
+    userspace_addr: u64,
+    readonly: bool,
+    log_dirty_pages: bool,
+}
+
+impl MemSlot {
+    fn info(&self) -> MemSlotInfo {
+        MemSlotInfo {
+            guest_phys_addr: self.guest_phys_addr,
+            userspace_addr: self.userspace_addr,
+            readonly: self.readonly,
+            log_dirty_pages: self.log_dirty_pages,
+        }
+    }
+
+    fn bitmap_words(memory_size: u64) -> usize {
+        let npages = (memory_size / PAGE_SIZE as u64) as usize;
+        npages.div_ceil(64)
+    }
 }
 
 struct IoEventFdEntry {
@@ -325,47 +351,146 @@ impl KvmVmState {
             return Err(errno!(EINVAL, "memslot address/size must be page-aligned"));
         }
 
-        let mut slots = self.memslots.lock();
-        if let Some(old) = slots.remove(&slot_id) {
-            self.gstage
-                .unmap_range(old.guest_phys_addr as usize, old.memory_size as usize);
-        }
+        let readonly = (region.flags & KVM_MEM_READONLY) != 0;
+        let log_dirty_pages = (region.flags & KVM_MEM_LOG_DIRTY_PAGES) != 0;
 
-        if region.memory_size == 0 {
-            return Ok(());
-        }
+        let mut wp_range: Option<(usize, usize)> = None;
+        {
+            let mut slots = self.memslots.lock();
 
-        let new_end = region
-            .guest_phys_addr
-            .checked_add(region.memory_size)
-            .ok_or_else(|| errno!(EINVAL, "memslot overflow"))?;
-        for other in slots.values() {
-            let other_end = other.guest_phys_addr + other.memory_size;
-            if region.guest_phys_addr < other_end && new_end > other.guest_phys_addr {
-                return Err(errno!(EEXIST, "overlapping KVM memory region"));
+            // In-place flags-only update (e.g., enabling/disabling KVM_MEM_LOG_DIRTY_PAGES).
+            if region.memory_size != 0
+                && let Some(existing) = slots.get_mut(&slot_id)
+                && existing.guest_phys_addr == region.guest_phys_addr
+                && existing.memory_size == region.memory_size
+                && existing.userspace_addr == region.userspace_addr
+            {
+                let was_logging = existing.log_dirty_pages;
+                existing.readonly = readonly;
+                existing.log_dirty_pages = log_dirty_pages;
+                if log_dirty_pages && !was_logging {
+                    existing.dirty_bitmap = vec![0u64; MemSlot::bitmap_words(existing.memory_size)];
+                    wp_range = Some((existing.guest_phys_addr as usize, existing.memory_size as usize));
+                } else if !log_dirty_pages && was_logging {
+                    existing.dirty_bitmap.clear();
+                } else if readonly {
+                    wp_range = Some((existing.guest_phys_addr as usize, existing.memory_size as usize));
+                }
+                drop(slots);
+                if let Some((gpa, size)) = wp_range {
+                    self.gstage.write_protect_range(gpa, size);
+                }
+                return Ok(());
             }
-        }
 
-        slots.insert(
-            slot_id,
-            MemSlot {
-                guest_phys_addr: region.guest_phys_addr,
-                memory_size: region.memory_size,
-                userspace_addr: region.userspace_addr,
-                readonly: (region.flags & KVM_MEM_READONLY) != 0,
-            },
-        );
+            if let Some(old) = slots.remove(&slot_id) {
+                self.gstage
+                    .unmap_range(old.guest_phys_addr as usize, old.memory_size as usize);
+            }
+
+            if region.memory_size == 0 {
+                return Ok(());
+            }
+
+            let new_end = region
+                .guest_phys_addr
+                .checked_add(region.memory_size)
+                .ok_or_else(|| errno!(EINVAL, "memslot overflow"))?;
+            for other in slots.values() {
+                let other_end = other.guest_phys_addr + other.memory_size;
+                if region.guest_phys_addr < other_end && new_end > other.guest_phys_addr {
+                    return Err(errno!(EEXIST, "overlapping KVM memory region"));
+                }
+            }
+
+            let dirty_bitmap = if log_dirty_pages {
+                vec![0u64; MemSlot::bitmap_words(region.memory_size)]
+            } else {
+                Vec::new()
+            };
+
+            slots.insert(
+                slot_id,
+                MemSlot {
+                    guest_phys_addr: region.guest_phys_addr,
+                    memory_size: region.memory_size,
+                    userspace_addr: region.userspace_addr,
+                    readonly,
+                    log_dirty_pages,
+                    dirty_bitmap,
+                },
+            );
+        }
         Ok(())
     }
 
-    fn find_memslot(&self, gpa: u64) -> Option<MemSlot> {
+    fn find_memslot(&self, gpa: u64) -> Option<MemSlotInfo> {
         let slots = self.memslots.lock();
         for slot in slots.values() {
             if gpa >= slot.guest_phys_addr && gpa < slot.guest_phys_addr + slot.memory_size {
-                return Some(*slot);
+                return Some(slot.info());
             }
         }
         None
+    }
+
+    fn mark_page_dirty(&self, gpa: u64) {
+        let mut slots = self.memslots.lock();
+        for slot in slots.values_mut() {
+            if gpa >= slot.guest_phys_addr && gpa < slot.guest_phys_addr + slot.memory_size {
+                if slot.log_dirty_pages {
+                    let page_idx = ((gpa - slot.guest_phys_addr) / PAGE_SIZE as u64) as usize;
+                    let word = page_idx / 64;
+                    if let Some(entry) = slot.dirty_bitmap.get_mut(word) {
+                        *entry |= 1u64 << (page_idx % 64);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    fn get_dirty_log(&self, req: KvmDirtyLog) -> Result<()> {
+        let slot_id = req.slot & 0xffff;
+        if req.dirty_bitmap == 0 {
+            return Err(errno!(EINVAL, "null dirty_bitmap pointer"));
+        }
+
+        let (snapshot, dirty_gpas) = {
+            let mut slots = self.memslots.lock();
+            let slot = slots
+                .get_mut(&slot_id)
+                .ok_or_else(|| errno!(ENOENT, "memslot does not exist"))?;
+            if !slot.log_dirty_pages {
+                return Err(errno!(EINVAL, "dirty logging not enabled for memslot"));
+            }
+
+            let mut dirty_gpas = Vec::new();
+            for (word_idx, &word) in slot.dirty_bitmap.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    let page_idx = word_idx * 64 + bit;
+                    let gpa = (slot.guest_phys_addr as usize) + page_idx * PAGE_SIZE;
+                    dirty_gpas.push(gpa);
+                    w &= w - 1;
+                }
+            }
+
+            let snapshot = slot.dirty_bitmap.clone();
+            slot.dirty_bitmap.fill(0);
+            (snapshot, dirty_gpas)
+        };
+
+        if !dirty_gpas.is_empty() {
+            self.gstage.write_protect_pages(&dirty_gpas);
+        }
+
+        let user_base = req.dirty_bitmap as usize;
+        for (i, word) in snapshot.iter().enumerate() {
+            current_userspace!().write_val(user_base + i * 8, word)?;
+        }
+        Ok(())
     }
 
     fn inject_ipi_mask(&self, hart_mask: u64, hart_mask_base: u64) {
@@ -479,7 +604,11 @@ impl FileLike for KvmVmFile {
                 }
                 install_anon_file(vcpu)
             }
-            KVM_GET_DIRTY_LOG => Ok(0),
+            KVM_GET_DIRTY_LOG => {
+                let req: KvmDirtyLog = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.state.get_dirty_log(req)?;
+                Ok(0)
+            }
             KVM_IOEVENTFD => {
                 let req: KvmIoEventFd = current_userspace!().read_val(raw_ioctl.arg())?;
                 self.state.handle_ioeventfd(req)?;
@@ -510,9 +639,9 @@ struct KvmVcpuInner {
     pending_mmio: Option<DecodedMmio>,
     pending_sbi_userspace: bool,
     timer_deadline: Option<u64>,
-    fp_regs: [u64; 32],
-    fcsr: u32,
     satp_mode: u64,
+    /// Per-vCPU enabled `KVM_RISCV_ISA_EXT_*` bitmask (indices `0..62`).
+    isa_ext_enabled: u64,
 }
 
 /// Anonymous file descriptor for a KVM vCPU (`KVM_CREATE_VCPU`).
@@ -567,9 +696,8 @@ impl KvmVcpuFile {
                 pending_mmio: None,
                 pending_sbi_userspace: false,
                 timer_deadline: None,
-                fp_regs: [0; 32],
-                fcsr: 0,
                 satp_mode: 8, // Sv39
+                isa_ext_enabled: Self::host_isa_ext_mask(),
             }),
             common: FileCommon::new(path, AccessMode::O_RDWR, StatusFlags::empty()),
         }))
@@ -829,8 +957,16 @@ impl KvmVcpuFile {
                             return Ok(0);
                         }
 
-                        // Demand-page the RAM memslot into G-stage Sv39x4.
+                        // Demand-page or un-write-protect the RAM memslot into G-stage Sv39x4.
                         let gpa_page = (gpa as usize) & !(PAGE_SIZE - 1);
+                        if is_store && slot.log_dirty_pages {
+                            self.vm.mark_page_dirty(gpa_page as u64);
+                            if self.vm.gstage.mark_writable(gpa_page) {
+                                continue;
+                            }
+                        }
+
+                        let map_writable = !slot.readonly && (!slot.log_dirty_pages || is_store);
                         let hva = (slot.userspace_addr as usize)
                             + (gpa_page - slot.guest_phys_addr as usize);
                         let frame = {
@@ -842,7 +978,7 @@ impl KvmVcpuFile {
                         };
                         self.vm
                             .gstage
-                            .map_page(gpa_page, frame, !slot.readonly, true)
+                            .map_page(gpa_page, frame, map_writable, true)
                             .map_err(|_| errno!(ENOMEM, "failed to map G-stage page"))?;
                         continue;
                     }
@@ -988,17 +1124,106 @@ impl KvmVcpuFile {
         }
     }
 
-    fn guest_isa_bitmap() -> u64 {
+    /// Mapping of safe-to-passthrough Linux `KVM_RISCV_ISA_EXT_*` IDs to OSTD [`IsaExtensions`].
+    const ISA_EXT_MAP: &[(u64, IsaExtensions)] = &[
+        (KVM_RISCV_ISA_EXT_A, IsaExtensions::A),
+        (KVM_RISCV_ISA_EXT_C, IsaExtensions::C),
+        (KVM_RISCV_ISA_EXT_D, IsaExtensions::D),
+        (KVM_RISCV_ISA_EXT_F, IsaExtensions::F),
+        (KVM_RISCV_ISA_EXT_I, IsaExtensions::I),
+        (KVM_RISCV_ISA_EXT_M, IsaExtensions::M),
+        (KVM_RISCV_ISA_EXT_SVPBMT, IsaExtensions::SVPBMT),
+        (KVM_RISCV_ISA_EXT_SSTC, IsaExtensions::SSTC),
+        (KVM_RISCV_ISA_EXT_SVINVAL, IsaExtensions::SVINVAL),
+        (KVM_RISCV_ISA_EXT_ZIHINTPAUSE, IsaExtensions::ZIHINTPAUSE),
+        (KVM_RISCV_ISA_EXT_ZICBOM, IsaExtensions::ZICBOM),
+        (KVM_RISCV_ISA_EXT_ZICBOZ, IsaExtensions::ZICBOZ),
+        (KVM_RISCV_ISA_EXT_ZBB, IsaExtensions::ZBB),
+        (KVM_RISCV_ISA_EXT_SVNAPOT, IsaExtensions::SVNAPOT),
+        (KVM_RISCV_ISA_EXT_ZBA, IsaExtensions::ZBA),
+        (KVM_RISCV_ISA_EXT_ZBS, IsaExtensions::ZBS),
+        (KVM_RISCV_ISA_EXT_ZICNTR, IsaExtensions::ZICNTR),
+        (KVM_RISCV_ISA_EXT_ZICSR, IsaExtensions::ZICSR),
+        (KVM_RISCV_ISA_EXT_ZIFENCEI, IsaExtensions::ZIFENCEI),
+        (KVM_RISCV_ISA_EXT_ZIHPM, IsaExtensions::ZIHPM),
+        (KVM_RISCV_ISA_EXT_ZICOND, IsaExtensions::ZICOND),
+        (KVM_RISCV_ISA_EXT_ZBC, IsaExtensions::ZBC),
+        (KVM_RISCV_ISA_EXT_ZBKB, IsaExtensions::ZBKB),
+        (KVM_RISCV_ISA_EXT_ZBKC, IsaExtensions::ZBKC),
+        (KVM_RISCV_ISA_EXT_ZBKX, IsaExtensions::ZBKX),
+        (KVM_RISCV_ISA_EXT_ZKND, IsaExtensions::ZKND),
+        (KVM_RISCV_ISA_EXT_ZKNE, IsaExtensions::ZKNE),
+        (KVM_RISCV_ISA_EXT_ZKNH, IsaExtensions::ZKNH),
+        (KVM_RISCV_ISA_EXT_ZKR, IsaExtensions::ZKR),
+        (KVM_RISCV_ISA_EXT_ZKSED, IsaExtensions::ZKSED),
+        (KVM_RISCV_ISA_EXT_ZKSH, IsaExtensions::ZKSH),
+        (KVM_RISCV_ISA_EXT_ZKT, IsaExtensions::ZKT),
+        (KVM_RISCV_ISA_EXT_ZFH, IsaExtensions::ZFH),
+        (KVM_RISCV_ISA_EXT_ZFHMIN, IsaExtensions::ZFHMIN),
+        (KVM_RISCV_ISA_EXT_ZIHINTNTL, IsaExtensions::ZIHINTNTL),
+        (KVM_RISCV_ISA_EXT_ZFA, IsaExtensions::ZFA),
+        (KVM_RISCV_ISA_EXT_ZTSO, IsaExtensions::ZTSO),
+        (KVM_RISCV_ISA_EXT_ZACAS, IsaExtensions::ZACAS),
+        (KVM_RISCV_ISA_EXT_ZIMOP, IsaExtensions::ZIMOP),
+        (KVM_RISCV_ISA_EXT_ZCA, IsaExtensions::ZCA),
+        (KVM_RISCV_ISA_EXT_ZCB, IsaExtensions::ZCB),
+        (KVM_RISCV_ISA_EXT_ZCD, IsaExtensions::ZCD),
+        (KVM_RISCV_ISA_EXT_ZCF, IsaExtensions::ZCF),
+        (KVM_RISCV_ISA_EXT_ZCMOP, IsaExtensions::ZCMOP),
+        (KVM_RISCV_ISA_EXT_ZAWRS, IsaExtensions::ZAWRS),
+    ];
+
+    /// Bitmask of `KVM_RISCV_ISA_EXT_*` IDs supported by this host for guest passthrough.
+    fn host_isa_ext_mask() -> u64 {
+        let mut mask = (1u64 << KVM_RISCV_ISA_EXT_I)
+            | (1u64 << KVM_RISCV_ISA_EXT_ZICSR)
+            | (1u64 << KVM_RISCV_ISA_EXT_ZIFENCEI);
+        for &(id, ext) in Self::ISA_EXT_MAP {
+            if id < 64 && has_extensions(ext) {
+                mask |= 1u64 << id;
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of `KVM_RISCV_SBI_EXT_*` IDs implemented in-kernel.
+    const SBI_EXT_MASK: u64 = (1u64 << KVM_RISCV_SBI_EXT_V01)
+        | (1u64 << KVM_RISCV_SBI_EXT_TIME)
+        | (1u64 << KVM_RISCV_SBI_EXT_IPI)
+        | (1u64 << KVM_RISCV_SBI_EXT_RFENCE)
+        | (1u64 << KVM_RISCV_SBI_EXT_SRST)
+        | (1u64 << KVM_RISCV_SBI_EXT_HSM);
+
+    /// Synchronizes `vcpu.supp.cfg.henvcfg` from `inner.isa_ext_enabled`.
+    fn sync_henvcfg(inner: &mut KvmVcpuInner) {
+        let mut henvcfg = 0usize;
+        let en = inner.isa_ext_enabled;
+        if (en & (1u64 << KVM_RISCV_ISA_EXT_SSTC)) != 0 {
+            henvcfg |= 1usize << 63; // STCE
+        }
+        if (en & (1u64 << KVM_RISCV_ISA_EXT_SVPBMT)) != 0 {
+            henvcfg |= 1usize << 62; // PBMTE
+        }
+        if (en & (1u64 << KVM_RISCV_ISA_EXT_ZICBOM)) != 0 {
+            henvcfg |= (0x3usize << 4) | (1usize << 6); // CBIE | CBCFE
+        }
+        if (en & (1u64 << KVM_RISCV_ISA_EXT_ZICBOZ)) != 0 {
+            henvcfg |= 1usize << 7; // CBZE
+        }
+        inner.vcpu.supp.cfg.henvcfg = henvcfg;
+    }
+
+    fn guest_isa_bitmap(isa_ext_enabled: u64) -> u64 {
         let mut isa = 0u64;
-        for (bit, ext) in [
-            (0, IsaExtensions::A),
-            (2, IsaExtensions::C),
-            (3, IsaExtensions::D),
-            (5, IsaExtensions::F),
-            (8, IsaExtensions::I),
-            (12, IsaExtensions::M),
+        for (bit, ext_id) in [
+            (0, KVM_RISCV_ISA_EXT_A),
+            (2, KVM_RISCV_ISA_EXT_C),
+            (3, KVM_RISCV_ISA_EXT_D),
+            (5, KVM_RISCV_ISA_EXT_F),
+            (8, KVM_RISCV_ISA_EXT_I),
+            (12, KVM_RISCV_ISA_EXT_M),
         ] {
-            if has_extensions(ext) {
+            if (isa_ext_enabled & (1u64 << ext_id)) != 0 {
                 isa |= 1u64 << bit;
             }
         }
@@ -1016,8 +1241,14 @@ impl KvmVcpuFile {
             KVM_REG_RISCV_CONFIG => {
                 let info = cpu_machine_info();
                 match idx {
-                    KVM_REG_RISCV_CONFIG_ISA => Ok(Self::guest_isa_bitmap()),
-                    KVM_REG_RISCV_CONFIG_ZICBOM_BLOCK_SIZE => Ok(64),
+                    KVM_REG_RISCV_CONFIG_ISA => Ok(Self::guest_isa_bitmap(inner.isa_ext_enabled)),
+                    KVM_REG_RISCV_CONFIG_ZICBOM_BLOCK_SIZE => {
+                        if has_extensions(IsaExtensions::ZICBOM) {
+                            Ok(64)
+                        } else {
+                            Ok(0)
+                        }
+                    }
                     KVM_REG_RISCV_CONFIG_MVENDORID => Ok(info.mvendorid),
                     KVM_REG_RISCV_CONFIG_MARCHID => Ok(info.marchid),
                     KVM_REG_RISCV_CONFIG_MIMPID => Ok(info.mimpid),
@@ -1063,48 +1294,50 @@ impl KvmVcpuFile {
                 _ => Err(errno!(ENOENT, "unknown RISCV TIMER reg")),
             },
             KVM_REG_RISCV_FP_F | KVM_REG_RISCV_FP_D => match idx {
-                0..=31 => Ok(inner.fp_regs[idx as usize]),
-                32 => Ok(inner.fcsr as u64),
+                0..=31 => Ok(inner.vcpu.fp_reg(idx as usize)),
+                32 => Ok(inner.vcpu.fcsr() as u64),
                 _ => Err(errno!(ENOENT, "unknown RISCV FP reg")),
             },
-            KVM_REG_RISCV_ISA_EXT => {
-                if subtype == KVM_REG_RISCV_ISA_SINGLE {
-                    let avail = match idx {
-                        KVM_RISCV_ISA_EXT_A => has_extensions(IsaExtensions::A),
-                        KVM_RISCV_ISA_EXT_C => has_extensions(IsaExtensions::C),
-                        KVM_RISCV_ISA_EXT_D => has_extensions(IsaExtensions::D),
-                        KVM_RISCV_ISA_EXT_F => has_extensions(IsaExtensions::F),
-                        KVM_RISCV_ISA_EXT_I => true,
-                        KVM_RISCV_ISA_EXT_M => has_extensions(IsaExtensions::M),
-                        KVM_RISCV_ISA_EXT_SSTC => has_extensions(IsaExtensions::SSTC),
-                        KVM_RISCV_ISA_EXT_SVPBMT => has_extensions(IsaExtensions::SVPBMT),
-                        KVM_RISCV_ISA_EXT_ZICNTR => has_extensions(IsaExtensions::ZICNTR),
-                        KVM_RISCV_ISA_EXT_ZIHPM => has_extensions(IsaExtensions::ZIHPM),
-                        KVM_RISCV_ISA_EXT_ZICBOM => has_extensions(IsaExtensions::ZICBOM),
-                        KVM_RISCV_ISA_EXT_ZICBOZ => has_extensions(IsaExtensions::ZICBOZ),
-                        _ => false,
-                    };
-                    Ok(u64::from(avail))
-                } else {
-                    Ok(0)
+            KVM_REG_RISCV_ISA_EXT => match subtype {
+                KVM_REG_RISCV_ISA_SINGLE => {
+                    if idx >= KVM_RISCV_ISA_EXT_MAX {
+                        return Err(errno!(ENOENT, "unknown RISCV ISA extension"));
+                    }
+                    let enabled = (inner.isa_ext_enabled & (1u64 << idx)) != 0;
+                    Ok(u64::from(enabled))
                 }
-            }
-            KVM_REG_RISCV_SBI_EXT => {
-                if subtype == KVM_REG_RISCV_SBI_SINGLE {
-                    let avail = matches!(
-                        idx,
-                        KVM_RISCV_SBI_EXT_V01
-                            | KVM_RISCV_SBI_EXT_TIME
-                            | KVM_RISCV_SBI_EXT_IPI
-                            | KVM_RISCV_SBI_EXT_RFENCE
-                            | KVM_RISCV_SBI_EXT_SRST
-                            | KVM_RISCV_SBI_EXT_HSM
-                    );
-                    Ok(u64::from(avail))
-                } else {
-                    Ok(0)
+                KVM_REG_RISCV_ISA_MULTI_EN => {
+                    if idx == 0 {
+                        Ok(inner.isa_ext_enabled)
+                    } else {
+                        Ok(0)
+                    }
                 }
-            }
+                KVM_REG_RISCV_ISA_MULTI_DIS => {
+                    if idx == 0 {
+                        let host_mask = Self::host_isa_ext_mask();
+                        Ok(host_mask & !inner.isa_ext_enabled)
+                    } else {
+                        Ok(0)
+                    }
+                }
+                _ => Err(errno!(ENOENT, "unsupported RISCV ISA_EXT subtype")),
+            },
+            KVM_REG_RISCV_SBI_EXT => match subtype {
+                KVM_REG_RISCV_SBI_SINGLE => {
+                    let avail = idx < 64 && (Self::SBI_EXT_MASK & (1u64 << idx)) != 0;
+                    Ok(u64::from(avail))
+                }
+                KVM_REG_RISCV_SBI_MULTI_EN => {
+                    if idx == 0 {
+                        Ok(Self::SBI_EXT_MASK)
+                    } else {
+                        Ok(0)
+                    }
+                }
+                KVM_REG_RISCV_SBI_MULTI_DIS => Ok(0),
+                _ => Err(errno!(ENOENT, "unsupported RISCV SBI_EXT subtype")),
+            },
             _ => Err(errno!(ENOENT, "unknown KVM_REG_RISCV register")),
         }
     }
@@ -1192,16 +1425,52 @@ impl KvmVcpuFile {
             },
             KVM_REG_RISCV_FP_F | KVM_REG_RISCV_FP_D => match idx {
                 0..=31 => {
-                    inner.fp_regs[idx as usize] = val;
+                    inner.vcpu.set_fp_reg(idx as usize, val);
                     Ok(())
                 }
                 32 => {
-                    inner.fcsr = val as u32;
+                    inner.vcpu.set_fcsr(val as u32);
                     Ok(())
                 }
                 _ => Err(errno!(ENOENT, "unknown RISCV FP reg")),
             },
-            KVM_REG_RISCV_ISA_EXT | KVM_REG_RISCV_SBI_EXT => Ok(()),
+            KVM_REG_RISCV_ISA_EXT => {
+                let host_mask = Self::host_isa_ext_mask();
+                match subtype {
+                    KVM_REG_RISCV_ISA_SINGLE => {
+                        if idx >= KVM_RISCV_ISA_EXT_MAX {
+                            return Err(errno!(ENOENT, "unknown RISCV ISA extension"));
+                        }
+                        let bit = 1u64 << idx;
+                        if val != 0 {
+                            if (host_mask & bit) == 0 {
+                                return Err(errno!(ENOENT, "RISCV ISA extension not supported by host"));
+                            }
+                            inner.isa_ext_enabled |= bit;
+                        } else {
+                            inner.isa_ext_enabled &= !bit;
+                        }
+                        Self::sync_henvcfg(&mut inner);
+                        Ok(())
+                    }
+                    KVM_REG_RISCV_ISA_MULTI_EN => {
+                        if idx == 0 {
+                            inner.isa_ext_enabled |= val & host_mask;
+                            Self::sync_henvcfg(&mut inner);
+                        }
+                        Ok(())
+                    }
+                    KVM_REG_RISCV_ISA_MULTI_DIS => {
+                        if idx == 0 {
+                            inner.isa_ext_enabled &= !val;
+                            Self::sync_henvcfg(&mut inner);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(errno!(ENOENT, "unsupported RISCV ISA_EXT subtype")),
+                }
+            }
+            KVM_REG_RISCV_SBI_EXT => Ok(()),
             _ => Err(errno!(ENOENT, "unknown KVM_REG_RISCV register")),
         }
     }
@@ -1221,15 +1490,21 @@ impl KvmVcpuFile {
         for idx in 0..=3 {
             regs.push(base | KVM_REG_RISCV_TIMER | idx);
         }
-        for idx in [
-            KVM_RISCV_ISA_EXT_A,
-            KVM_RISCV_ISA_EXT_C,
-            KVM_RISCV_ISA_EXT_D,
-            KVM_RISCV_ISA_EXT_F,
-            KVM_RISCV_ISA_EXT_I,
-            KVM_RISCV_ISA_EXT_M,
-        ] {
-            regs.push(base | KVM_REG_RISCV_ISA_EXT | KVM_REG_RISCV_ISA_SINGLE | idx);
+        if has_extensions(IsaExtensions::D) {
+            for idx in 0..=31 {
+                regs.push(base | KVM_REG_RISCV_FP_D | idx);
+            }
+            regs.push(KVM_REG_RISCV | 0x0020_0000_0000_0000 | KVM_REG_RISCV_FP_D | 32);
+        } else if has_extensions(IsaExtensions::F) {
+            for idx in 0..=32 {
+                regs.push(KVM_REG_RISCV | 0x0020_0000_0000_0000 | KVM_REG_RISCV_FP_F | idx);
+            }
+        }
+        let host_mask = Self::host_isa_ext_mask();
+        for idx in 0..KVM_RISCV_ISA_EXT_MAX {
+            if (host_mask & (1u64 << idx)) != 0 {
+                regs.push(base | KVM_REG_RISCV_ISA_EXT | KVM_REG_RISCV_ISA_SINGLE | idx);
+            }
         }
         for idx in [
             KVM_RISCV_SBI_EXT_V01,

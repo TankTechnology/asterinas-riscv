@@ -219,6 +219,89 @@ impl GStageSpace {
         }
     }
 
+    /// Write-protects all currently mapped pages in `[gpa_start, gpa_start + size)`.
+    ///
+    /// Clears `PTE_W` and `PTE_D` on existing leaf PTEs without unmapping their
+    /// pinned [`UFrame`]s, then flushes G-stage TLBs across all harts if any PTE
+    /// was modified. Returns the number of pages whose write permission was cleared.
+    pub fn write_protect_range(&self, gpa_start: usize, size: usize) -> usize {
+        if size == 0 {
+            return 0;
+        }
+        let start = gpa_start & !(PAGE_SIZE - 1);
+        let end = gpa_start.saturating_add(size).min(GSTAGE_MAX_GPA);
+
+        let protected = {
+            let inner = self.inner.lock();
+            let mut count = 0usize;
+            for (&gpa, _) in inner.mapped_frames.range(start..end) {
+                if self.update_leaf_writable_locked(gpa, false) {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        if protected > 0 {
+            hfence_gvma_all_cpus();
+        }
+        protected
+    }
+
+    /// Write-protects a batch of specific page-aligned GPAs with a single global
+    /// G-stage TLB flush.
+    pub fn write_protect_pages(&self, gpas: &[usize]) -> usize {
+        if gpas.is_empty() {
+            return 0;
+        }
+        let protected = {
+            let inner = self.inner.lock();
+            let mut count = 0usize;
+            for &gpa in gpas {
+                let page_gpa = gpa & !(PAGE_SIZE - 1);
+                if inner.mapped_frames.contains_key(&page_gpa)
+                    && self.update_leaf_writable_locked(page_gpa, false)
+                {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        if protected > 0 {
+            hfence_gvma_all_cpus();
+        }
+        protected
+    }
+
+    /// Marks an already-mapped guest physical page as writable (`PTE_W | PTE_D`).
+    ///
+    /// Returns `true` if the page was already mapped in G-stage (and is now writable),
+    /// or `false` if the page is not yet mapped and must be demand-paged.
+    pub fn mark_writable(&self, gpa: usize) -> bool {
+        let page_gpa = gpa & !(PAGE_SIZE - 1);
+        let mapped = {
+            let inner = self.inner.lock();
+            if !inner.mapped_frames.contains_key(&page_gpa) {
+                false
+            } else {
+                self.update_leaf_writable_locked(page_gpa, true);
+                true
+            }
+        };
+
+        if mapped {
+            // SAFETY: `GStageSpace` guarantees H-extension is present.
+            // Relaxing RO -> RW only requires invalidating the local hart's TLB;
+            // any peer hart with a stale RO TLB entry will re-fault and execute
+            // `hfence_gvma_local()` on itself.
+            unsafe {
+                hfence_gvma_local();
+            }
+        }
+        mapped
+    }
+
     /// Looks up the pinned host [`UFrame`] for the page containing `gpa`.
     pub fn translate(&self, gpa: usize) -> Option<UFrame> {
         let page_gpa = gpa & !(PAGE_SIZE - 1);
@@ -299,6 +382,48 @@ impl GStageSpace {
             (paddr_to_vaddr(l0_paddr) as *mut usize)
                 .add(vpn0)
                 .write_volatile(0);
+        }
+    }
+
+    /// Updates `PTE_W | PTE_D` on an existing leaf PTE. Returns `true` if the PTE
+    /// existed and its writable state changed.
+    fn update_leaf_writable_locked(&self, gpa: usize, writable: bool) -> bool {
+        let vpn2 = (gpa >> 30) & 0x7ff;
+        let vpn1 = (gpa >> 21) & 0x1ff;
+        let vpn0 = (gpa >> 12) & 0x1ff;
+
+        // SAFETY: Traversing owned page table frames under `self.inner` lock.
+        unsafe {
+            let pte2 = (paddr_to_vaddr(self.root_paddr) as *const usize)
+                .add(vpn2)
+                .read_volatile();
+            if (pte2 & PTE_V) == 0 {
+                return false;
+            }
+            let l1_paddr = ((pte2 >> 10) & 0xfff_ffff_ffff) << 12;
+            let pte1 = (paddr_to_vaddr(l1_paddr) as *const usize)
+                .add(vpn1)
+                .read_volatile();
+            if (pte1 & PTE_V) == 0 {
+                return false;
+            }
+            let l0_paddr = ((pte1 >> 10) & 0xfff_ffff_ffff) << 12;
+            let leaf_ptr = (paddr_to_vaddr(l0_paddr) as *mut usize).add(vpn0);
+            let old_pte = leaf_ptr.read_volatile();
+            if (old_pte & PTE_V) == 0 {
+                return false;
+            }
+            let new_pte = if writable {
+                old_pte | PTE_W | PTE_D
+            } else {
+                old_pte & !(PTE_W | PTE_D)
+            };
+            if new_pte != old_pte {
+                leaf_ptr.write_volatile(new_pte);
+                true
+            } else {
+                false
+            }
         }
     }
 }

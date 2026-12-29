@@ -20,7 +20,10 @@ use super::{
 };
 use crate::{
     Result,
-    arch::cpu::extension::{IsaExtensions, has_extensions},
+    arch::cpu::{
+        context::FpuContext,
+        extension::{IsaExtensions, has_extensions},
+    },
     cpu::{CpuId, CpuSet, PinCurrentCpu},
     irq::disable_local,
     smp::inter_processor_call,
@@ -97,6 +100,10 @@ pub struct RiscvVcpu {
     pub htimedelta: u64,
     /// Guest `vstimecmp` (used when host supports `Sstc`).
     pub vstimecmp: u64,
+    /// Guest floating-point context (`f0..f31` and `fcsr`), switched across guest runs.
+    guest_fpu: FpuContext,
+    /// Scratch buffer for saving/restoring the host task's FPU state across guest runs.
+    host_fpu: FpuContext,
 }
 
 impl RiscvVcpu {
@@ -111,6 +118,7 @@ impl RiscvVcpu {
         let mut supp = VcpuSuppState::default();
         supp.cfg.hedeleg = DEFAULT_HEDELEG;
         supp.cfg.hideleg = DEFAULT_HIDELEG;
+        supp.cfg.henvcfg = Self::default_henvcfg();
         supp.csrs.vsstatus = 1 << 13; // FS = Initial
 
         Ok(Self {
@@ -119,7 +127,104 @@ impl RiscvVcpu {
             supp,
             htimedelta: 0,
             vstimecmp: u64::MAX,
+            guest_fpu: FpuContext::new(),
+            host_fpu: FpuContext::new(),
         })
+    }
+
+    /// Computes the default `henvcfg` value for extensions supported by the host.
+    fn default_henvcfg() -> usize {
+        let mut val = 0usize;
+        if has_extensions(IsaExtensions::SSTC) {
+            val |= HenvcfgFlags::STCE.bits();
+        }
+        if has_extensions(IsaExtensions::SVPBMT) {
+            val |= HenvcfgFlags::PBMTE.bits();
+        }
+        if has_extensions(IsaExtensions::ZICBOM) {
+            val |= HenvcfgFlags::CBIE.bits() | HenvcfgFlags::CBCFE.bits();
+        }
+        if has_extensions(IsaExtensions::ZICBOZ) {
+            val |= HenvcfgFlags::CBZE.bits();
+        }
+        val
+    }
+
+    /// Returns whether the host CPU implements `henvcfg` (privileged v1.12+).
+    #[inline]
+    fn host_has_henvcfg() -> bool {
+        has_extensions(IsaExtensions::SSTC)
+            || has_extensions(IsaExtensions::SVPBMT)
+            || has_extensions(IsaExtensions::ZICBOM)
+            || has_extensions(IsaExtensions::ZICBOZ)
+    }
+
+    /// Reads guest floating-point register `f[idx]` (`idx < 32`).
+    pub fn fp_reg(&self, idx: usize) -> u64 {
+        if idx >= 32 {
+            return 0;
+        }
+        let bytes = self.guest_fpu.as_bytes();
+        if has_extensions(IsaExtensions::D) && bytes.len() >= 256 {
+            let off = idx * 8;
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+        } else if has_extensions(IsaExtensions::F) && bytes.len() >= 128 {
+            let off = idx * 4;
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64
+        } else {
+            0
+        }
+    }
+
+    /// Writes guest floating-point register `f[idx]` (`idx < 32`).
+    pub fn set_fp_reg(&mut self, idx: usize, val: u64) {
+        if idx >= 32 {
+            return;
+        }
+        let bytes = self.guest_fpu.as_bytes_mut();
+        if has_extensions(IsaExtensions::D) && bytes.len() >= 256 {
+            let off = idx * 8;
+            bytes[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        } else if has_extensions(IsaExtensions::F) && bytes.len() >= 128 {
+            let off = idx * 4;
+            bytes[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes());
+        }
+    }
+
+    /// Reads guest `fcsr`.
+    pub fn fcsr(&self) -> u32 {
+        let bytes = self.guest_fpu.as_bytes();
+        let off = if has_extensions(IsaExtensions::Q) {
+            512
+        } else if has_extensions(IsaExtensions::D) {
+            256
+        } else if has_extensions(IsaExtensions::F) {
+            128
+        } else {
+            return 0;
+        };
+        if bytes.len() >= off + 4 {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    }
+
+    /// Writes guest `fcsr`.
+    pub fn set_fcsr(&mut self, val: u32) {
+        let bytes = self.guest_fpu.as_bytes_mut();
+        let off = if has_extensions(IsaExtensions::Q) {
+            512
+        } else if has_extensions(IsaExtensions::D) {
+            256
+        } else if has_extensions(IsaExtensions::F) {
+            128
+        } else {
+            return;
+        };
+        if bytes.len() >= off + 4 {
+            bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
     }
 
     /// Executes one entry into VS/VU guest mode under `gstage` and returns the raw exit info.
@@ -130,6 +235,8 @@ impl RiscvVcpu {
     /// (and reset to `-1` on exit) so peer vCPUs can kick this vCPU via [`kick_cpu`].
     pub fn run(&mut self, gstage: &GStageSpace, running_cpu: &AtomicI32) -> GuestExitInfo {
         let has_sstc = has_extensions(IsaExtensions::SSTC);
+        let has_henvcfg = Self::host_has_henvcfg();
+        let henvcfg_mask = Self::default_henvcfg();
 
         // Enforce `hstatus.SPV = 1` so `sret` always enters virtualized mode.
         self.arch.status.hstatus |= HstatusFlags::SPV.bits();
@@ -140,6 +247,10 @@ impl RiscvVcpu {
             let irq_guard = disable_local();
             let cur_cpu = irq_guard.current_cpu().as_usize() as i32;
             running_cpu.store(cur_cpu, Ordering::Release);
+
+            // Preserve host task's FPU registers and load guest vCPU's FPU state.
+            self.host_fpu.save();
+            self.guest_fpu.load();
 
             // SAFETY: Local IRQs are disabled, `self.guest_mode` proves H-extension exists,
             // and `gstage` keeps its Sv39x4 page table and mapped frames alive for this call.
@@ -166,11 +277,10 @@ impl RiscvVcpu {
                 Vstval::write(self.supp.csrs.vstval, &self.guest_mode);
                 Vsatp::write(self.supp.csrs.vsatp, &self.guest_mode);
 
+                if has_henvcfg {
+                    Henvcfg::write(self.supp.cfg.henvcfg & henvcfg_mask, &self.guest_mode);
+                }
                 if has_sstc {
-                    Henvcfg::write(
-                        self.supp.cfg.henvcfg | HenvcfgFlags::STCE.bits(),
-                        &self.guest_mode,
-                    );
                     Vstimecmp::write(self.vstimecmp as usize, &self.guest_mode);
                 }
 
@@ -196,6 +306,9 @@ impl RiscvVcpu {
                 }
 
                 // Tear down guest G-stage and hypervisor CSRs before re-enabling IRQs.
+                if has_henvcfg {
+                    Henvcfg::write(0, &self.guest_mode);
+                }
                 Hstatus::write(0, &self.guest_mode);
                 Hvip::write(0, &self.guest_mode);
                 Hedeleg::write(0, &self.guest_mode);
@@ -206,6 +319,10 @@ impl RiscvVcpu {
 
                 info
             };
+
+            // Save guest vCPU's FPU state and restore host task's FPU registers.
+            self.guest_fpu.save();
+            self.host_fpu.load();
 
             running_cpu.store(-1, Ordering::Release);
             drop(irq_guard);
