@@ -92,7 +92,7 @@ fn is_hart_available(cpu: &Cpu) -> bool {
 
 fn hart_has_mmu(cpu: &Cpu) -> bool {
     cpu.property("mmu-type")
-        .is_some_and(|mmu_type| mmu_type.as_str() != Some("riscv,none"))
+        .is_none_or(|mmu_type| mmu_type.as_str() != Some("riscv,none"))
 }
 
 fn for_each_hart_id(mut f: impl FnMut(u32)) {
