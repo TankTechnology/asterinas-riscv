@@ -37,7 +37,7 @@ use crate::{
     events::IoEvents,
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
-        file::{MappableObject, PerOpenFileOps, StatusFlags},
+        file::{MappableObject, PerOpenFileOps, StatusFlags, mkmod},
         vfs::{inode::FileOps, path::Path},
     },
     prelude::*,
@@ -80,7 +80,7 @@ impl Device for SoundPcmDevice {
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::new("snd/pcmC0D0p").ok()
+        DevtmpfsNodeMeta::with_mode("snd/pcmC0D0p", mkmod!(a+rw)).ok()
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
@@ -213,10 +213,10 @@ impl SoundPcmFile {
         Ok(())
     }
 
-    /// Runs the `START` handshake (idempotent).
+    /// Runs the `START` handshake (idempotent; auto-prepares if not yet prepared).
     fn start_device(&self) -> Result<()> {
         if !self.configured.load(Ordering::Acquire) {
-            return Err(Error::new(Errno::EBADFD));
+            self.prepare_device()?;
         }
         let mut pcm = self.pcm.lock();
         if pcm.is_started() {
@@ -568,7 +568,7 @@ impl Device for SoundControlDevice {
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::new("snd/controlC0").ok()
+        DevtmpfsNodeMeta::with_mode("snd/controlC0", mkmod!(a+rw)).ok()
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
@@ -749,7 +749,7 @@ impl Device for SoundCaptureDevice {
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::new("snd/pcmC0D0c").ok()
+        DevtmpfsNodeMeta::with_mode("snd/pcmC0D0c", mkmod!(a+rw)).ok()
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
