@@ -122,7 +122,8 @@ fn check_extension(cap: usize) -> i32 {
         | KVM_CAP_MP_STATE
         | KVM_CAP_READONLY_MEM
         | KVM_CAP_DESTROY_MEMORY_REGION_WORKS
-        | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS => 1,
+        | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS
+        | KVM_CAP_INTERNAL_ERROR_DATA => 1,
         KVM_CAP_NR_VCPUS => ostd::cpu::num_cpus().min(MAX_VCPUS as usize) as i32,
         KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => MAX_VCPUS as i32,
         KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i32,

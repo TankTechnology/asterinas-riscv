@@ -42,6 +42,7 @@ pub(super) const KVM_CAP_MP_STATE: usize = 14;
 pub(super) const KVM_CAP_COALESCED_MMIO: usize = 15;
 pub(super) const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: usize = 21;
 pub(super) const KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: usize = 30;
+pub(super) const KVM_CAP_INTERNAL_ERROR_DATA: usize = 40;
 pub(super) const KVM_CAP_MAX_VCPUS: usize = 66;
 pub(super) const KVM_CAP_ONE_REG: usize = 70;
 pub(super) const KVM_CAP_IOEVENTFD: usize = 36;
