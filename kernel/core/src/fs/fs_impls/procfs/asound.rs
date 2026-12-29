@@ -77,16 +77,14 @@ impl ProcFileOps for PcmFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
         if has_sound_card() {
+            let name = sound_card_name();
             if has_capture_stream() {
                 writeln!(
                     printer,
-                    "00-00: virtio-sound : Asterinas Virtio Sound : playback 1 : capture 1"
+                    "00-00: {name} : Asterinas {name} : playback 1 : capture 1"
                 )?;
             } else {
-                writeln!(
-                    printer,
-                    "00-00: virtio-sound : Asterinas Virtio Sound : playback 1"
-                )?;
+                writeln!(printer, "00-00: {name} : Asterinas {name} : playback 1")?;
             }
         }
         Ok(printer.bytes_written())

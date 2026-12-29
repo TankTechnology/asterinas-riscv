@@ -229,7 +229,7 @@ pub(crate) mod ioctl_defs {
     use crate::{
         device::snd::pcm::SndPcmInfo,
         ioc,
-        util::ioctl::{InOutData, OutData},
+        util::ioctl::{InData, InOutData, OutData},
     };
 
     // Reference: <https://elixir.bootlin.com/linux/v6.17/source/include/uapi/sound/asound.h#L1165-L1185>
@@ -241,6 +241,7 @@ pub(crate) mod ioctl_defs {
     pub(crate) type ElemWrite = ioc!(SNDRV_CTL_IOCTL_ELEM_WRITE, b'U', 0x13, InOutData<SndCtlElemValue>);
     pub(crate) type PcmNextDevice = ioc!(SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE, b'U', 0x30, OutData<i32>);
     pub(crate) type PcmInfo = ioc!(SNDRV_CTL_IOCTL_PCM_INFO, b'U', 0x31, InOutData<SndPcmInfo>);
+    pub(crate) type PcmPreferSubdevice = ioc!(SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE, b'U', 0x32, InData<i32>);
     pub(crate) type SubscribeEvents = ioc!(SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS, b'U', 0x16, InOutData<i32>);
 }
 

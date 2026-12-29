@@ -693,6 +693,10 @@ impl PerOpenFileOps for SoundControlFile {
                 cmd.write(&flag)?;
                 Ok(0)
             }
+            cmd @ PcmPreferSubdevice => {
+                let _subdev = cmd.read()?;
+                Ok(0)
+            }
             _ => return Err(errno!(ENOTTY, "unknown ALSA control ioctl")),
         })
     }
