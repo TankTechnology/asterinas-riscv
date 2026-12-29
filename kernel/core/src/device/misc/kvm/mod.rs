@@ -58,6 +58,7 @@ const MAX_MEMSLOTS: usize = 32;
 
 // RISC-V `scause` codes for H-extension traps.
 const SCAUSE_INTERRUPT_BIT: usize = 1usize << 63;
+const SCAUSE_ILLEGAL_INSTRUCTION: usize = 2;
 const SCAUSE_LOAD_ACCESS_FAULT: usize = 5;
 const SCAUSE_STORE_ACCESS_FAULT: usize = 7;
 const SCAUSE_VIRTUAL_SUPERVISOR_ECALL: usize = 10;
@@ -67,6 +68,7 @@ const SCAUSE_VIRTUAL_INSTRUCTION: usize = 22;
 const SCAUSE_GUEST_STORE_PAGE_FAULT: usize = 23;
 
 const INSN_WFI: u32 = 0x1050_0073;
+const CSR_STIMECMP: u32 = 0x14d;
 
 /// Registers `/dev/kvm` (`10:232`) if the host RISC-V CPU supports the H-extension.
 pub(super) fn init_in_first_kthread() {
@@ -823,9 +825,10 @@ impl KvmVcpuFile {
                     self.write_run_header(KVM_EXIT_MMIO)?;
                     return Ok(0);
                 }
-                SCAUSE_VIRTUAL_INSTRUCTION => {
+                SCAUSE_ILLEGAL_INSTRUCTION | SCAUSE_VIRTUAL_INSTRUCTION => {
+                    let insn = exit.stval as u32;
                     // Handle guest `wfi` (`0x10500073`): advance `sepc += 4` and yield.
-                    if (exit.stval as u32) == INSN_WFI {
+                    if insn == INSN_WFI {
                         inner.vcpu.arch.status.sepc =
                             inner.vcpu.arch.status.sepc.wrapping_add(4);
                         if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0 {
@@ -833,9 +836,40 @@ impl KvmVcpuFile {
                         }
                         continue;
                     }
+                    // Emulate `stimecmp` (CSR 0x14d) for hosts without hardware Sstc (e.g. EIC7700).
+                    if (insn & 0x7f) == 0x73 && ((insn >> 20) & 0xfff) == CSR_STIMECMP {
+                        let funct3 = (insn >> 12) & 0x7;
+                        let rd = ((insn >> 7) & 0x1f) as usize;
+                        let rs1 = ((insn >> 15) & 0x1f) as usize;
+                        let old = inner.vcpu.vstimecmp;
+                        let src = read_gpr(&inner.vcpu.arch.regs, rs1) as u64;
+                        let new_val = match funct3 {
+                            1 => Some(src),                                      // CSRRW
+                            2 => (rs1 != 0).then_some(old | src),                // CSRRS
+                            3 => (rs1 != 0).then_some(old & !src),               // CSRRC
+                            _ => None,
+                        };
+                        if rd != 0 {
+                            write_gpr(&mut inner.vcpu.arch.regs, rd, old as usize);
+                        }
+                        if let Some(cmp) = new_val {
+                            inner.vcpu.vstimecmp = cmp;
+                            inner.vcpu.supp.csrs.hvip &= !HVIP_VSTIP;
+                            let now = read_time().wrapping_add(inner.vcpu.htimedelta);
+                            if cmp <= now {
+                                inner.vcpu.supp.csrs.hvip |= HVIP_VSTIP;
+                                inner.timer_deadline = None;
+                            } else {
+                                inner.timer_deadline = Some(cmp);
+                            }
+                        }
+                        inner.vcpu.arch.status.sepc =
+                            inner.vcpu.arch.status.sepc.wrapping_add(4);
+                        continue;
+                    }
                     warn!(
-                        "kvm: vcpu {} unhandled virtual instruction sepc={:#x} stval={:#x}",
-                        self.vcpu_id, inner.vcpu.arch.status.sepc, exit.stval
+                        "kvm: vcpu {} unhandled insn trap scause={:#x} sepc={:#x} stval={:#x}",
+                        self.vcpu_id, exit.scause, inner.vcpu.arch.status.sepc, exit.stval
                     );
                     self.write_run_header(KVM_EXIT_UNKNOWN)?;
                     return Ok(0);
