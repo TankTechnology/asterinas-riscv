@@ -844,6 +844,12 @@ impl KvmVcpuFile {
         let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
 
         loop {
+            // Check `immediate_exit` set by userspace on every iteration (e.g. QEMU stop/migrate).
+            if self.run_frame.read_val::<u8>(1)? != 0 {
+                self.write_run_header(KVM_EXIT_INTR)?;
+                return Err(errno!(EINTR, "KVM immediate_exit requested"));
+            }
+
             // Check pending POSIX signals for the vCPU thread.
             if let Some(posix_thread) = current_task.as_posix_thread()
                 && posix_thread.has_pending()
@@ -862,7 +868,8 @@ impl KvmVcpuFile {
                         let sig = current_task
                             .as_posix_thread()
                             .is_some_and(|t| t.has_pending());
-                        (runnable || sig).then_some(())
+                        let imm = self.run_frame.read_val::<u8>(1).unwrap_or(0) != 0;
+                        (runnable || sig || imm).then_some(())
                     },
                     &Duration::from_millis(20),
                 );
