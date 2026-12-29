@@ -288,7 +288,7 @@ impl AnyNetworkDevice for BridgeHostDevice {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = BRIDGE_MTU;
         capabilities.medium = Medium::Ethernet;
-        capabilities.checksum = ChecksumCapabilities::ignored();
+        capabilities.checksum = ChecksumCapabilities::default();
         capabilities
     }
 

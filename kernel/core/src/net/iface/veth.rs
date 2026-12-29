@@ -156,7 +156,7 @@ impl AnyNetworkDevice for VethEndpoint {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = VETH_MTU;
         capabilities.medium = Medium::Ethernet;
-        capabilities.checksum = ChecksumCapabilities::ignored();
+        capabilities.checksum = ChecksumCapabilities::default();
         capabilities
     }
 

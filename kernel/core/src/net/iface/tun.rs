@@ -86,7 +86,7 @@ impl AnyNetworkDevice for TunEndpoint {
             TunMode::Tun => Medium::Ip,
         };
         caps.max_transmission_unit = TUN_MTU;
-        caps.checksum = ChecksumCapabilities::ignored();
+        caps.checksum = ChecksumCapabilities::default();
         caps
     }
 
