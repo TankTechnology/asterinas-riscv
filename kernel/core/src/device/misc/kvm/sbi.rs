@@ -13,6 +13,8 @@ use super::uapi::{
 
 // SBI extension IDs.
 const SBI_EXT_0_1_SET_TIMER: u64 = 0x00;
+const SBI_EXT_0_1_CONSOLE_PUTCHAR: u64 = 0x01;
+const SBI_EXT_0_1_CONSOLE_GETCHAR: u64 = 0x02;
 const SBI_EXT_0_1_SEND_IPI: u64 = 0x04;
 const SBI_EXT_0_1_REMOTE_FENCE_I: u64 = 0x05;
 const SBI_EXT_0_1_REMOTE_SFENCE_VMA: u64 = 0x06;
@@ -208,14 +210,20 @@ pub(super) fn handle_ecall(
             };
             SbiOutcome::SystemEvent(ev)
         }
-        _ => {
-            // Forward unknown/console SBI calls (e.g. legacy putchar `0x01`, DBCN) to userspace.
+        SBI_EXT_0_1_CONSOLE_PUTCHAR | SBI_EXT_0_1_CONSOLE_GETCHAR => {
+            // Forward legacy console SBI calls to userspace VMM (QEMU handles v0.1 console).
             SbiOutcome::ForwardUserspace(KvmRunRiscvSbi {
                 extension_id: eid,
                 function_id: fid,
                 args: [a0, a1, a2, a3, a4, a5],
                 ret: [0, 0],
             })
+        }
+        _ => {
+            // Return SBI_ERR_NOT_SUPPORTED in-kernel for unimplemented extensions (e.g. DBCN, PMU).
+            vcpu.arch.regs.a0 = SBI_ERR_NOT_SUPPORTED as usize;
+            vcpu.arch.regs.a1 = 0;
+            SbiOutcome::Resume
         }
     }
 }
