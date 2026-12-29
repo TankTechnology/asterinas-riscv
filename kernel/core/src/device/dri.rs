@@ -32,6 +32,8 @@ mod eic7700_contract;
 mod fence;
 #[cfg(target_arch = "riscv64")]
 mod powervr_probe;
+#[cfg(target_arch = "riscv64")]
+mod powervr_render;
 mod prime;
 
 use core::{
@@ -128,6 +130,7 @@ const ENCODER_ID: u32 = 2;
 const CONNECTOR_ID: u32 = 3;
 /// The primary plane the single scanout is driven through.
 const PLANE_ID: u32 = 4;
+const CURSOR_PLANE_ID: u32 = 5;
 
 /// `DRM_MODE_CONNECTOR_VIRTUAL`, the connector type Linux's virtio-gpu reports.
 const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
@@ -2328,6 +2331,7 @@ impl DriHandle {
         &self,
         mut req: DrmModeObjGetProperties,
     ) -> Result<DrmModeObjGetProperties> {
+        let cursor_plane_id = self.display.cursor.as_ref().map(|_| CURSOR_PLANE_ID);
         let props = {
             let inner = self.inner.lock();
             inner
@@ -2338,6 +2342,7 @@ impl DriHandle {
                     CRTC_ID,
                     CONNECTOR_ID,
                     PLANE_ID,
+                    cursor_plane_id,
                     inner.current_fb_id,
                 )
                 .ok_or_else(|| errno!(ENOENT, "unknown KMS object"))?
@@ -2357,6 +2362,7 @@ impl DriHandle {
     }
 
     fn set_object_property(&self, obj_id: u32, prop_id: u32, value: u64) -> Result<()> {
+        let cursor_plane_id = self.display.cursor.as_ref().map(|_| CURSOR_PLANE_ID);
         let mut inner = self.inner.lock();
         let mut staged = inner.atomic;
         staged.stage_property(
@@ -2366,6 +2372,7 @@ impl DriHandle {
             CRTC_ID,
             CONNECTOR_ID,
             PLANE_ID,
+            cursor_plane_id,
             |fb_id| inner.framebuffers.contains_key(&fb_id),
             |blob_id| inner.prop_blobs.contains_key(&blob_id),
         )?;
@@ -2456,9 +2463,11 @@ impl DriHandle {
             }
         }
 
-        let (mut staged, damage_blob, had_scanout) = {
+        let cursor_plane_id = self.display.cursor.as_ref().map(|_| CURSOR_PLANE_ID);
+        let (mut staged, prev_atomic, damage_blob, had_scanout) = {
             let inner = self.inner.lock();
-            let mut st = inner.atomic;
+            let prev = inner.atomic;
+            let mut st = prev;
             st.plane_fb_damage_clips = 0;
             for &(obj_id, prop_id, prop_val) in &updates {
                 st.stage_property(
@@ -2468,6 +2477,7 @@ impl DriHandle {
                     CRTC_ID,
                     CONNECTOR_ID,
                     PLANE_ID,
+                    cursor_plane_id,
                     |fb_id| inner.framebuffers.contains_key(&fb_id),
                     |blob_id| inner.prop_blobs.contains_key(&blob_id),
                 )?;
@@ -2481,14 +2491,75 @@ impl DriHandle {
                 None
             };
             let had_scanout = inner.current_fb_id.is_some();
-            (st, damage_blob, had_scanout)
+            (st, prev, damage_blob, had_scanout)
         };
 
         if (req.flags & atomic::DRM_MODE_ATOMIC_TEST_ONLY) != 0 {
             return Ok(());
         }
 
-        if staged.crtc_active != 0 && staged.plane_fb_id != 0 {
+        // Apply atomic cursor plane updates directly via EIC7700 hardware cursor.
+        let cursor_changed = staged.cursor_fb_id != prev_atomic.cursor_fb_id
+            || staged.cursor_crtc_x != prev_atomic.cursor_crtc_x
+            || staged.cursor_crtc_y != prev_atomic.cursor_crtc_y
+            || staged.cursor_crtc_id != prev_atomic.cursor_crtc_id;
+        if cursor_changed && self.display.cursor.is_some() {
+            let x = staged.cursor_crtc_x as i32;
+            let y = staged.cursor_crtc_y as i32;
+            let cursor_req = if staged.cursor_fb_id != 0 && staged.cursor_crtc_id != 0 {
+                let handle = {
+                    let inner = self.inner.lock();
+                    inner
+                        .framebuffers
+                        .get(&(staged.cursor_fb_id as u32))
+                        .and_then(|fb| {
+                            inner
+                                .handles
+                                .iter()
+                                .find(|&(_, &oid)| oid == fb.object_id)
+                                .map(|(&h, _)| h)
+                        })
+                        .unwrap_or(0)
+                };
+                if handle != 0 {
+                    const MODE_CURSOR_MOVE: u32 = 0x02;
+                    Some(DrmModeCursor2 {
+                        flags: MODE_CURSOR_BO | MODE_CURSOR_MOVE,
+                        crtc_id: CRTC_ID,
+                        x,
+                        y,
+                        width: 64,
+                        height: 64,
+                        handle,
+                        hot_x: 0,
+                        hot_y: 0,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                Some(DrmModeCursor2 {
+                    flags: MODE_CURSOR_BO,
+                    crtc_id: CRTC_ID,
+                    x,
+                    y,
+                    width: 64,
+                    height: 64,
+                    handle: 0,
+                    hot_x: 0,
+                    hot_y: 0,
+                })
+            };
+            if let Some(creq) = cursor_req {
+                let _ = self.update_cursor(creq);
+            }
+        }
+
+        let primary_changed = staged.plane_fb_id != prev_atomic.plane_fb_id
+            || staged.crtc_active != prev_atomic.crtc_active
+            || damage_blob.is_some()
+            || !cursor_changed;
+        if primary_changed && staged.crtc_active != 0 && staged.plane_fb_id != 0 {
             let fb_id = staged.plane_fb_id as u32;
             let mut used_damage = false;
             if had_scanout
@@ -2909,26 +2980,38 @@ impl PerOpenFileOps for DriHandle {
                 Ok(0)
             }
             cmd @ ModeGetPlaneResources => {
-                // A single scanout is presented through a single plane, so a
-                // client that enumerates planes finds exactly one. Reporting
-                // none would be equally true of the hardware and useless to a
-                // client trying to find out how it may drive it.
                 let mut res = cmd.read()?;
-                res.count_planes = 1;
-                if res.plane_id_ptr != 0 {
-                    current_userspace!().write_val(res.plane_id_ptr as usize, &PLANE_ID)?;
+                let has_cursor = self.display.cursor.is_some();
+                let planes: &[u32] = if has_cursor {
+                    &[PLANE_ID, CURSOR_PLANE_ID]
+                } else {
+                    &[PLANE_ID]
+                };
+                let cap = res.count_planes as usize;
+                res.count_planes = planes.len() as u32;
+                if res.plane_id_ptr != 0 && cap > 0 {
+                    for (i, &pid) in planes[..cap.min(planes.len())].iter().enumerate() {
+                        current_userspace!()
+                            .write_val(res.plane_id_ptr as usize + i * size_of::<u32>(), &pid)?;
+                    }
                 }
                 cmd.write(&res)?;
                 Ok(0)
             }
             cmd @ ModeGetPlane => {
                 let mut plane = cmd.read()?;
-                if plane.plane_id != PLANE_ID {
+                let is_cursor =
+                    self.display.cursor.is_some() && plane.plane_id == CURSOR_PLANE_ID;
+                if plane.plane_id != PLANE_ID && !is_cursor {
                     return Err(errno!(EINVAL, "unknown plane id"));
                 }
-                let fb_id = self.inner.lock().current_fb_id.unwrap_or(0);
+                let fb_id = if is_cursor {
+                    self.inner.lock().atomic.cursor_fb_id as u32
+                } else {
+                    self.inner.lock().current_fb_id.unwrap_or(0)
+                };
                 let cap_formats = plane.count_format_types as usize;
-                plane.crtc_id = CRTC_ID;
+                plane.crtc_id = if is_cursor && fb_id == 0 { 0 } else { CRTC_ID };
                 plane.fb_id = fb_id;
                 plane.possible_crtcs = 1;
                 plane.gamma_size = 0;
@@ -2962,6 +3045,7 @@ impl PerOpenFileOps for DriHandle {
                             CRTC_ID,
                             CONNECTOR_ID,
                             PLANE_ID,
+                            None,
                             inner.current_fb_id,
                         )
                         .unwrap_or_default()
@@ -3388,7 +3472,16 @@ pub(super) fn init_in_first_kthread() {
     char::register(render).expect("failed to register DRM renderD128 char device");
 
     #[cfg(target_arch = "riscv64")]
-    powervr_probe::probe_on_request();
+    {
+        powervr_probe::probe_on_request();
+        if ostd::boot::boot_info()
+            .kernel_cmdline
+            .split_whitespace()
+            .any(|word| word == "asterinas.powervr=1")
+        {
+            powervr_render::register_render_node();
+        }
+    }
 }
 
 #[cfg(ktest)]

@@ -164,6 +164,9 @@ pub(super) struct GpuFirmwareStage {
     sysdata_vaddr: Option<usize>,
     hwr_info_vaddr: Option<usize>,
     gpu_util_vaddr: Option<usize>,
+    kccb_ctl_vaddr: Option<usize>,
+    kccb_cmd_vaddr: Option<usize>,
+    kccb_rtn_vaddr: Option<usize>,
 }
 
 impl GpuFirmwareStage {
@@ -298,6 +301,15 @@ impl GpuFirmwareStage {
                 let fwaddr = meta_fwif_address(next_object_vaddr, object.firmware_cached, false)?;
                 mmu.map_owned(next_object_vaddr, allocation, object.gpu_read_only, true)?;
                 mmu.write_mapped_u32(FW_OSINIT_VADDR + object.osinit_offset, fwaddr)?;
+                if object.osinit_offset == 0 {
+                    self.kccb_ctl_vaddr = Some(next_object_vaddr);
+                }
+                if object.osinit_offset == 4 {
+                    self.kccb_cmd_vaddr = Some(next_object_vaddr);
+                }
+                if object.osinit_offset == 8 {
+                    self.kccb_rtn_vaddr = Some(next_object_vaddr);
+                }
                 if object.osinit_offset == 28 {
                     self.hwr_info_vaddr = Some(next_object_vaddr);
                 }
@@ -404,6 +416,49 @@ impl GpuFirmwareStage {
 
     pub(super) fn mmu_root_daddr(&self) -> Option<usize> {
         self.mmu.as_ref().map(GpuMmu4::root_daddr)
+    }
+
+    /// Writes a `ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK` command into the next KCCB
+    /// slot and advances `write_offset`. Caller must ring `RGX_CR_MTS_SCHEDULE`.
+    pub(super) fn submit_kccb_health_check(
+        &mut self,
+        check_val: u32,
+    ) -> Result<(u32, u32), &'static str> {
+        const RGXFWIF_KCCB_CMD_HEALTH_CHECK: u32 = 0x2abc_0000 | 115;
+        const KCCB_WRAP_MASK: u32 = (1 << 10) - 1;
+        let mmu = self.mmu.as_mut().ok_or("gpu_kccb_mmu_missing")?;
+        let ctl = self.kccb_ctl_vaddr.ok_or("gpu_kccb_ctl_missing")?;
+        let cmds = self.kccb_cmd_vaddr.ok_or("gpu_kccb_cmds_missing")?;
+        let rtns = self.kccb_rtn_vaddr.ok_or("gpu_kccb_rtns_missing")?;
+
+        let write_off = mmu.read_mapped_u32(ctl)? & KCCB_WRAP_MASK;
+        let cmd_vaddr = cmds + (write_off as usize) * 64;
+        // Zero all 16 dwords of the 64-byte KCCB command slot, then populate header.
+        for i in 0..16 {
+            mmu.write_mapped_u32(cmd_vaddr + i * 4, 0)?;
+        }
+        mmu.write_mapped_u32(cmd_vaddr, RGXFWIF_KCCB_CMD_HEALTH_CHECK)?;
+        mmu.write_mapped_u32(cmd_vaddr + 4, 0)?; // eDM = RGXFWIF_DM_GP
+        mmu.write_mapped_u32(cmd_vaddr + 8, check_val)?;
+        mmu.write_mapped_u32(rtns + (write_off as usize) * 4, 0)?;
+
+        let new_write_off = (write_off + 1) & KCCB_WRAP_MASK;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        mmu.write_mapped_u32(ctl, new_write_off)?;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        Ok((write_off, new_write_off))
+    }
+
+    /// Reads `(write_off, read_off, rtn_slot_val)` for a previously submitted KCCB slot.
+    pub(super) fn read_kccb_progress(&self, slot: u32) -> Result<(u32, u32, u32), &'static str> {
+        let mmu = self.mmu.as_ref().ok_or("gpu_kccb_mmu_missing")?;
+        let ctl = self.kccb_ctl_vaddr.ok_or("gpu_kccb_ctl_missing")?;
+        let rtns = self.kccb_rtn_vaddr.ok_or("gpu_kccb_rtns_missing")?;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let write_off = mmu.read_mapped_u32(ctl)?;
+        let read_off = mmu.read_mapped_u32(ctl + 4)?;
+        let rtn_val = mmu.read_mapped_u32(rtns + (slot as usize) * 4)?;
+        Ok((write_off, read_off, rtn_val))
     }
 
     pub(super) fn initialize_gpu_util_ns(&self, now_ns: u64) -> Result<(), &'static str> {

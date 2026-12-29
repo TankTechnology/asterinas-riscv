@@ -568,6 +568,65 @@ impl PowerControlFile {
         );
         Ok(4)
     }
+
+    /// Submits a `ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK` command, rings the
+    /// hardware MTS doorbell (`RGX_CR_MTS_SCHEDULE = 0x0B00`), and polls
+    /// KCCB `read_offset`, return slot, and `RGX_CR_META_SP_MSLVIRQSTATUS`.
+    fn ping_firmware(&self) -> Result<usize> {
+        const RGX_CR_MTS_SCHEDULE: usize = 0x0b00;
+        const RGX_CR_META_SP_MSLVIRQSTATUS: usize = 0x0ac8;
+        let Some(staging) = &self.staging else {
+            return Err(Error::new(Errno::EOPNOTSUPP));
+        };
+        if !self.meta_release_attempted.load(Ordering::Acquire) {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        let mut staging = staging.lock();
+        let (slot, new_write_off) = staging
+            .submit_kccb_health_check(0x1234_5678)
+            .map_err(|_| Error::new(Errno::EIO))?;
+
+        let owner = hardware_power_io().map_err(|_| Error::new(Errno::EIO))?;
+        {
+            let io = owner.lock();
+            io.gpu
+                .write_once(RGX_CR_MTS_SCHEDULE, &0u32)
+                .map_err(|_| Error::new(Errno::EIO))?;
+        }
+
+        let start = aster_time::read_monotonic_time();
+        let deadline = start + core::time::Duration::from_millis(200);
+        let mut last = (new_write_off, 0u32, 0u32);
+        let mut irq_status = 0u32;
+        while aster_time::read_monotonic_time() < deadline {
+            last = staging
+                .read_kccb_progress(slot)
+                .map_err(|_| Error::new(Errno::EIO))?;
+            irq_status = owner
+                .lock()
+                .gpu
+                .read_once::<u32>(RGX_CR_META_SP_MSLVIRQSTATUS)
+                .unwrap_or(0);
+            if last.1 == new_write_off || (last.2 & 1) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let status = staging
+            .firmware_status()
+            .map_err(|_| Error::new(Errno::EIO))?;
+        let (started, _, _, _) = status.startup_summary();
+        aster_logger::println!(
+            "ASTERINAS_POWERVR_KCCB_PING slot={} write_off={} read_off={} rtn={:#x} irq_status={:#x} started={}",
+            slot,
+            last.0,
+            last.1,
+            last.2,
+            irq_status,
+            started,
+        );
+        Ok(4)
+    }
 }
 
 impl FileOps for PowerControlFile {
@@ -607,10 +666,13 @@ impl FileOps for PowerControlFile {
         if len == 4 {
             let mut command = [0; 4];
             reader.read_fallible(&mut VmWriter::from(command.as_mut_slice()))?;
-            if !is_release_command(&command) {
-                return Err(Error::new(Errno::EINVAL));
+            if is_release_command(&command) {
+                return self.release_firmware();
             }
-            return self.release_firmware();
+            if &command == b"PVRP" {
+                return self.ping_firmware();
+            }
+            return Err(Error::new(Errno::EINVAL));
         }
         if !(12..=12 + 73_312).contains(&len) {
             return Err(Error::new(Errno::EINVAL));

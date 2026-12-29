@@ -293,6 +293,16 @@ pub(super) struct AtomicState {
     pub plane_crtc_w: u64,
     pub plane_crtc_h: u64,
     pub plane_fb_damage_clips: u64,
+    pub cursor_fb_id: u64,
+    pub cursor_crtc_id: u64,
+    pub cursor_src_x: u64,
+    pub cursor_src_y: u64,
+    pub cursor_src_w: u64,
+    pub cursor_src_h: u64,
+    pub cursor_crtc_x: u64,
+    pub cursor_crtc_y: u64,
+    pub cursor_crtc_w: u64,
+    pub cursor_crtc_h: u64,
 }
 
 impl AtomicState {
@@ -313,6 +323,16 @@ impl AtomicState {
             plane_crtc_w: u64::from(width),
             plane_crtc_h: u64::from(height),
             plane_fb_damage_clips: 0,
+            cursor_fb_id: 0,
+            cursor_crtc_id: 0,
+            cursor_src_x: 0,
+            cursor_src_y: 0,
+            cursor_src_w: 64 << 16,
+            cursor_src_h: 64 << 16,
+            cursor_crtc_x: 0,
+            cursor_crtc_y: 0,
+            cursor_crtc_w: 64,
+            cursor_crtc_h: 64,
         }
     }
 
@@ -324,6 +344,7 @@ impl AtomicState {
         crtc_id: u32,
         connector_id: u32,
         plane_id: u32,
+        cursor_plane_id: Option<u32>,
         current_fb_id: Option<u32>,
     ) -> Option<Vec<(u32, u64)>> {
         if (obj_type == DRM_MODE_OBJECT_CONNECTOR || obj_type == DRM_MODE_OBJECT_ANY)
@@ -361,6 +382,23 @@ impl AtomicState {
                 (PROP_PLANE_FB_DAMAGE_CLIPS, 0),
             ]);
         }
+        if (obj_type == DRM_MODE_OBJECT_PLANE || obj_type == DRM_MODE_OBJECT_ANY)
+            && cursor_plane_id == Some(obj_id)
+        {
+            return Some(vec![
+                (PROP_PLANE_TYPE, 2), // Cursor plane
+                (PROP_PLANE_FB_ID, self.cursor_fb_id),
+                (PROP_PLANE_CRTC_ID, self.cursor_crtc_id),
+                (PROP_PLANE_SRC_X, self.cursor_src_x),
+                (PROP_PLANE_SRC_Y, self.cursor_src_y),
+                (PROP_PLANE_SRC_W, self.cursor_src_w),
+                (PROP_PLANE_SRC_H, self.cursor_src_h),
+                (PROP_PLANE_CRTC_X, self.cursor_crtc_x),
+                (PROP_PLANE_CRTC_Y, self.cursor_crtc_y),
+                (PROP_PLANE_CRTC_W, self.cursor_crtc_w),
+                (PROP_PLANE_CRTC_H, self.cursor_crtc_h),
+            ]);
+        }
         None
     }
 
@@ -373,6 +411,7 @@ impl AtomicState {
         crtc_id: u32,
         connector_id: u32,
         plane_id: u32,
+        cursor_plane_id: Option<u32>,
         has_fb: impl Fn(u32) -> bool,
         has_blob: impl Fn(u32) -> bool,
     ) -> Result<()> {
@@ -451,6 +490,35 @@ impl AtomicState {
             }
             return Ok(());
         }
+        if cursor_plane_id == Some(obj_id) {
+            match prop_id {
+                PROP_PLANE_TYPE => {
+                    return Err(errno!(EINVAL, "cursor plane type property is immutable"));
+                }
+                PROP_PLANE_FB_ID => {
+                    if value != 0 && !has_fb(value as u32) {
+                        return Err(errno!(ENOENT, "unknown cursor plane FB_ID"));
+                    }
+                    self.cursor_fb_id = value;
+                }
+                PROP_PLANE_CRTC_ID => {
+                    if value != 0 && value != u64::from(crtc_id) {
+                        return Err(errno!(EINVAL, "invalid cursor plane CRTC_ID"));
+                    }
+                    self.cursor_crtc_id = value;
+                }
+                PROP_PLANE_SRC_X => self.cursor_src_x = value,
+                PROP_PLANE_SRC_Y => self.cursor_src_y = value,
+                PROP_PLANE_SRC_W => self.cursor_src_w = value,
+                PROP_PLANE_SRC_H => self.cursor_src_h = value,
+                PROP_PLANE_CRTC_X => self.cursor_crtc_x = value,
+                PROP_PLANE_CRTC_Y => self.cursor_crtc_y = value,
+                PROP_PLANE_CRTC_W => self.cursor_crtc_w = value,
+                PROP_PLANE_CRTC_H => self.cursor_crtc_h = value,
+                _ => return Err(errno!(EINVAL, "unknown cursor plane property")),
+            }
+            return Ok(());
+        }
         Err(errno!(ENOENT, "unknown KMS object id"))
     }
 }
@@ -466,27 +534,27 @@ mod test {
         let mut st = AtomicState::new(1, 1280, 800);
         // Valid FB_ID & ACTIVE staging.
         assert!(
-            st.stage_property(4, PROP_PLANE_FB_ID, 7, 1, 2, 4, |id| id == 7, |_| false)
+            st.stage_property(4, PROP_PLANE_FB_ID, 7, 1, 2, 4, None, |id| id == 7, |_| false)
                 .is_ok()
         );
         assert_eq!(st.plane_fb_id, 7);
         // Unknown FB_ID must fail.
         assert!(
-            st.stage_property(4, PROP_PLANE_FB_ID, 99, 1, 2, 4, |id| id == 7, |_| false)
+            st.stage_property(4, PROP_PLANE_FB_ID, 99, 1, 2, 4, None, |id| id == 7, |_| false)
                 .is_err()
         );
         // Immutable plane type must fail.
         assert!(
-            st.stage_property(4, PROP_PLANE_TYPE, 0, 1, 2, 4, |_| true, |_| true)
+            st.stage_property(4, PROP_PLANE_TYPE, 0, 1, 2, 4, None, |_| true, |_| true)
                 .is_err()
         );
         // Unknown MODE_ID blob must fail, known blob succeeds.
         assert!(
-            st.stage_property(1, PROP_CRTC_MODE_ID, 100, 1, 2, 4, |_| true, |b| b == 100)
+            st.stage_property(1, PROP_CRTC_MODE_ID, 100, 1, 2, 4, None, |_| true, |b| b == 100)
                 .is_ok()
         );
         assert!(
-            st.stage_property(1, PROP_CRTC_MODE_ID, 101, 1, 2, 4, |_| true, |b| b == 100)
+            st.stage_property(1, PROP_CRTC_MODE_ID, 101, 1, 2, 4, None, |_| true, |b| b == 100)
                 .is_err()
         );
     }
