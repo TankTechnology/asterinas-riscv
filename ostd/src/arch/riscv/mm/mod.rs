@@ -32,6 +32,14 @@ pub(super) fn init_platform_cache(io_mem_builder: &crate::io::IoMemAllocatorBuil
     eic7700_cache::init(io_mem_builder);
 }
 
+fn is_qemu_virt_platform() -> bool {
+    crate::arch::boot::DEVICE_TREE
+        .get()
+        .and_then(|fdt| fdt.find_node("/"))
+        .and_then(|root| root.compatible())
+        .is_some_and(|compat| compat.all().any(|c| c == "riscv-virtio"))
+}
+
 pub(crate) fn sync_io_mem_to_device(
     physical_range: Range<Paddr>,
     virtual_range: Range<Vaddr>,
@@ -40,7 +48,7 @@ pub(crate) fn sync_io_mem_to_device(
     if matches!(
         cache_policy,
         CachePolicy::Uncacheable | CachePolicy::WriteCombining
-    ) && has_extensions(IsaExtensions::SVPBMT)
+    ) && (has_extensions(IsaExtensions::SVPBMT) || is_qemu_virt_platform())
     {
         crate::arch::device::io_mem::fence();
         return Ok(());
@@ -77,7 +85,7 @@ pub(crate) fn create_uncached_dma_alias(physical_range: Range<Paddr>) -> Result<
     use eic7700_cache::UncachedDmaPath;
 
     let path = eic7700_cache::select_uncached_dma_path(
-        has_extensions(IsaExtensions::SVPBMT),
+        has_extensions(IsaExtensions::SVPBMT) || is_qemu_virt_platform(),
         eic7700_cache::has_uncached_dram_alias(),
     )
     .ok_or(Error::AccessDenied)?;
