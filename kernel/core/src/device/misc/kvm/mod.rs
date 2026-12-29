@@ -58,6 +58,8 @@ const MAX_MEMSLOTS: usize = 32;
 
 // RISC-V `scause` codes for H-extension traps.
 const SCAUSE_INTERRUPT_BIT: usize = 1usize << 63;
+const SCAUSE_LOAD_ACCESS_FAULT: usize = 5;
+const SCAUSE_STORE_ACCESS_FAULT: usize = 7;
 const SCAUSE_VIRTUAL_SUPERVISOR_ECALL: usize = 10;
 const SCAUSE_GUEST_INST_PAGE_FAULT: usize = 20;
 const SCAUSE_GUEST_LOAD_PAGE_FAULT: usize = 21;
@@ -660,6 +662,76 @@ impl KvmVcpuFile {
                         }
                     }
                 }
+                SCAUSE_LOAD_ACCESS_FAULT | SCAUSE_STORE_ACCESS_FAULT => {
+                    let is_store = exit.scause == SCAUSE_STORE_ACCESS_FAULT;
+                    if let Ok(gpa) = mmio::translate_gva_to_gpa(
+                        &self.vm.gstage,
+                        inner.vcpu.supp.csrs.vsatp,
+                        exit.stval,
+                    ) {
+                        let gpa_u64 = gpa as u64;
+                        if let Some(slot) = self.vm.find_memslot(gpa_u64) {
+                            if !is_store || !slot.readonly {
+                                let gpa_page = gpa & !(PAGE_SIZE - 1);
+                                let hva = (slot.userspace_addr as usize)
+                                    + (gpa_page - slot.guest_phys_addr as usize);
+                                let frame = {
+                                    let vmar_guard = current_process.lock_vmar();
+                                    let vmar = vmar_guard
+                                        .as_ref()
+                                        .ok_or_else(|| errno!(EFAULT, "process has no VMAR"))?;
+                                    vmar.pin_user_page(hva, !slot.readonly)?
+                                };
+                                self.vm
+                                    .gstage
+                                    .map_page(gpa_page, frame, !slot.readonly, true)
+                                    .map_err(|_| errno!(ENOMEM, "failed to map G-stage page"))?;
+                                continue;
+                            }
+                        }
+                        let decoded = decode_mmio_insn(
+                            &self.vm.gstage,
+                            inner.vcpu.supp.csrs.vsatp,
+                            inner.vcpu.arch.status.sepc,
+                            exit.htinst,
+                            gpa_u64,
+                            is_store,
+                            &inner.vcpu.arch.regs,
+                        )?;
+                        if decoded.is_write
+                            && self.vm.try_signal_ioeventfd(
+                                decoded.phys_addr,
+                                decoded.len,
+                                decoded.data,
+                            )
+                        {
+                            inner.vcpu.arch.status.sepc =
+                                inner.vcpu.arch.status.sepc.wrapping_add(decoded.insn_len);
+                            continue;
+                        }
+                        inner.pending_mmio = Some(decoded);
+                        let mmio = KvmRunMmio {
+                            phys_addr: decoded.phys_addr,
+                            data: decoded.data,
+                            len: decoded.len,
+                            is_write: u8::from(decoded.is_write),
+                            _pad: [0; 3],
+                        };
+                        self.run_frame.write_val(KVM_RUN_UNION_OFFSET, &mmio)?;
+                        self.write_run_header(KVM_EXIT_MMIO)?;
+                        return Ok(0);
+                    }
+                    warn!(
+                        "kvm: vcpu {} unhandled access fault scause={:#x} sepc={:#x} stval={:#x} vsatp={:#x}",
+                        self.vcpu_id,
+                        exit.scause,
+                        inner.vcpu.arch.status.sepc,
+                        exit.stval,
+                        inner.vcpu.supp.csrs.vsatp
+                    );
+                    self.write_run_header(KVM_EXIT_UNKNOWN)?;
+                    return Ok(0);
+                }
                 SCAUSE_GUEST_INST_PAGE_FAULT
                 | SCAUSE_GUEST_LOAD_PAGE_FAULT
                 | SCAUSE_GUEST_STORE_PAGE_FAULT => {
@@ -769,13 +841,22 @@ impl KvmVcpuFile {
                     return Ok(0);
                 }
                 _ => {
+                    let gpa_probe = mmio::translate_gva_to_gpa(
+                        &self.vm.gstage,
+                        inner.vcpu.supp.csrs.vsatp,
+                        exit.stval,
+                    );
                     warn!(
-                        "kvm: vcpu {} unhandled exit scause={:#x} sepc={:#x} stval={:#x} htval={:#x}",
+                        "kvm: vcpu {} unhandled exit scause={:#x} sepc={:#x} stval={:#x} htval={:#x} htinst={:#x} vsatp={:#x} hstatus={:#x} gpa_probe={:x?}",
                         self.vcpu_id,
                         exit.scause,
                         inner.vcpu.arch.status.sepc,
                         exit.stval,
-                        exit.htval
+                        exit.htval,
+                        exit.htinst,
+                        inner.vcpu.supp.csrs.vsatp,
+                        inner.vcpu.arch.status.hstatus,
+                        gpa_probe
                     );
                     self.write_run_header(KVM_EXIT_UNKNOWN)?;
                     return Ok(0);
