@@ -116,8 +116,13 @@ impl Device for KvmCharDevice {
 
 fn check_extension(cap: usize) -> i32 {
     match cap {
-        KVM_CAP_USER_MEMORY | KVM_CAP_ONE_REG | KVM_CAP_IMMEDIATE_EXIT | KVM_CAP_MP_STATE
-        | KVM_CAP_READONLY_MEM => 1,
+        KVM_CAP_USER_MEMORY
+        | KVM_CAP_ONE_REG
+        | KVM_CAP_IMMEDIATE_EXIT
+        | KVM_CAP_MP_STATE
+        | KVM_CAP_READONLY_MEM
+        | KVM_CAP_DESTROY_MEMORY_REGION_WORKS
+        | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS => 1,
         KVM_CAP_NR_VCPUS => ostd::cpu::num_cpus().min(MAX_VCPUS as usize) as i32,
         KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => MAX_VCPUS as i32,
         KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i32,
@@ -369,6 +374,7 @@ impl FileLike for KvmVmFile {
                 }
                 install_anon_file(vcpu)
             }
+            KVM_GET_DIRTY_LOG => Ok(0),
             KVM_CREATE_DEVICE => Err(errno!(ENODEV, "in-kernel irqchip/device not supported")),
             _ => Err(errno!(ENOTTY, "unsupported kvm-vm ioctl")),
         }
@@ -1005,6 +1011,7 @@ impl FileLike for KvmVcpuFile {
                 }
                 Ok(0)
             }
+            KVM_SET_SIGNAL_MASK => Ok(0),
             KVM_GET_MP_STATE => {
                 let st = KvmMpState {
                     mp_state: self.inner.lock().mp_state,

@@ -25,6 +25,7 @@ pub(super) const KVM_CREATE_DEVICE: u32 = 0xc00c_aee0;
 // vCPU ioctls (`vcpu_fd`).
 pub(super) const KVM_RUN: u32 = 0xae80;
 pub(super) const KVM_INTERRUPT: u32 = 0x4004_ae86;
+pub(super) const KVM_SET_SIGNAL_MASK: u32 = 0x4004_ae8b;
 pub(super) const KVM_GET_MP_STATE: u32 = 0x8004_ae98;
 pub(super) const KVM_SET_MP_STATE: u32 = 0x4004_ae99;
 pub(super) const KVM_GET_ONE_REG: u32 = 0x4010_aeab;
@@ -39,6 +40,8 @@ pub(super) const KVM_CAP_NR_VCPUS: usize = 9;
 pub(super) const KVM_CAP_NR_MEMSLOTS: usize = 10;
 pub(super) const KVM_CAP_MP_STATE: usize = 14;
 pub(super) const KVM_CAP_COALESCED_MMIO: usize = 15;
+pub(super) const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: usize = 21;
+pub(super) const KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: usize = 30;
 pub(super) const KVM_CAP_MAX_VCPUS: usize = 66;
 pub(super) const KVM_CAP_ONE_REG: usize = 70;
 pub(super) const KVM_CAP_IOEVENTFD: usize = 36;
