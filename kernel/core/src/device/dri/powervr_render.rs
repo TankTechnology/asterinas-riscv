@@ -18,6 +18,10 @@ use ostd::{
     task::Task,
 };
 
+use super::powervr_bridge::{
+    DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
+    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState,
+};
 use crate::{
     context::current_userspace,
     device::{Device, DeviceType, DevtmpfsNodeMeta, registry::char},
@@ -305,14 +309,20 @@ impl FileLike for PvrDmaBufFile {
     }
 }
 
+pub(super) fn open_render_file() -> Box<dyn PerOpenFileOps> {
+    Box::new(PvrRenderFile::new())
+}
+
 struct PvrRenderFile {
     inner: Mutex<PvrRenderInner>,
+    bridge: Mutex<PvrBridgeState>,
 }
 
 impl PvrRenderFile {
     fn new() -> Self {
         Self {
             inner: Mutex::new(PvrRenderInner::new()),
+            bridge: Mutex::new(PvrBridgeState::new()),
         }
     }
 
@@ -464,6 +474,17 @@ impl PvrRenderFile {
 
 impl Mappable for PvrRenderFile {
     fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
+        // RockOS PVRSRV_MMap convention: vm_pgoff (offset / PAGE_SIZE) IS the
+        // secure PMR handle returned by PHYSMEMNEWRAMBACKEDPMR / ACQUIREINFOPAGE /
+        // ALLOCSYNCPRIMITIVEBLOCK.
+        let pmr_handle = (offset / PAGE_SIZE) as u64;
+        if let Some(pmr) = self.bridge.lock().lookup_pmr(pmr_handle) {
+            for (i, frame) in pmr.frames.iter().enumerate() {
+                handle.map_frame(i * PAGE_SIZE, frame.clone());
+            }
+            return Ok(Box::new(PvrMapHandle));
+        }
+
         let inner = self.inner.lock();
         let bo = inner
             .bos
@@ -522,19 +543,27 @@ impl PerOpenFileOps for PvrRenderFile {
         match raw_ioctl.cmd() {
             DRM_IOCTL_VERSION => {
                 let mut v: DrmVersion = current_userspace!().read_val(raw_ioctl.arg())?;
-                v.version_major = 1;
-                v.version_minor = 0;
-                v.version_patchlevel = 0;
-                v.name_len = Self::write_version_str(v.name, v.name_len, b"powervr")?;
-                v.date_len = Self::write_version_str(v.date, v.date_len, b"20261229")?;
+                v.version_major = 24;
+                v.version_minor = 2;
+                v.version_patchlevel = 6_643_903;
+                v.name_len = Self::write_version_str(v.name, v.name_len, b"pvr")?;
+                v.date_len = Self::write_version_str(v.date, v.date_len, b"20170530")?;
                 v.desc_len = Self::write_version_str(
                     v.desc,
                     v.desc_len,
-                    b"Imagination PowerVR AXM-8-256 (30.3.408.101)",
+                    b"Imagination Technologies PVR DRM",
                 )?;
                 current_userspace!().write_val(raw_ioctl.arg(), &v)?;
                 Ok(0)
             }
+            DRM_IOCTL_PVR_SRVKM_CMD => {
+                let pkg: DrmPvrSrvkmCmd = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.bridge.lock().dispatch(&pkg)?;
+                Ok(0)
+            }
+            DRM_IOCTL_PVR_SRVKM_INIT
+            | DRM_IOCTL_PVR_SYNC_RENAME_CMD
+            | DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD => Ok(0),
             DRM_IOCTL_GET_CAP => {
                 let mut cap: DrmGetCap = current_userspace!().read_val(raw_ioctl.arg())?;
                 cap.value = match cap.capability {

@@ -25,10 +25,14 @@ use super::{
 const DIE0_DRAM_START: usize = 0x8000_0000;
 const DIE0_DRAM_END: usize = 0x4_8000_0000;
 const GPU_DMA_LIMIT: usize = 1 << 40;
-const MAX_PROBE_PAGES: usize = 256;
+const MAX_PROBE_PAGES: usize = 1024;
 const STAGE_HEADER_SIZE: usize = 12;
 const STAGE_SEGMENT_SIZES: [usize; 4] = [52_064, 18_432, 73_312, 9_984];
 pub(super) const FW_HEAP_BASE: usize = 0xe1c0_000000;
+// Dynamic firmware objects (FWMemContext, RenderContext, FreeList, HWRTData,
+// SyncPrim blocks, Client CCBs) are allocated from this region of the 32 MiB
+// firmware raw heap, well above the static boot objects and below FW_CONFIG_START.
+const FW_DYNAMIC_HEAP_START: usize = FW_HEAP_BASE + 0x80000;
 // The pinned DDK accepts firmware heaps no smaller than 4 MiB. Keep this
 // selected layout within that minimum, even if RockOS configures a larger one.
 const FW_HEAP_MIN_END: usize = FW_HEAP_BASE + (1 << 22);
@@ -152,6 +156,23 @@ impl FirmwareStatus {
             self.ddk_build,
         )
     }
+
+    pub(super) fn fault_summary(&self) -> (u32, u32, u32, u32) {
+        (
+            self.firmware_faults,
+            self.hwr_state,
+            self.hwr_count,
+            self.connection_fw_state,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::device::dri) struct FwObject {
+    pub(in crate::device::dri) gpu_vaddr: usize,
+    pub(in crate::device::dri) fw_addr: u32,
+    pub(in crate::device::dri) paddr: usize,
+    pub(in crate::device::dri) size: usize,
 }
 
 #[derive(Default)]
@@ -160,6 +181,7 @@ pub(super) struct GpuFirmwareStage {
     staged_mask: u8,
     mmu: Option<GpuMmu4>,
     mmu_vaddrs: Option<[usize; 4]>,
+    fw_heap_cursor: usize,
     runtime_cfg_vaddr: Option<usize>,
     sysdata_vaddr: Option<usize>,
     hwr_info_vaddr: Option<usize>,
@@ -418,14 +440,31 @@ impl GpuFirmwareStage {
         self.mmu.as_ref().map(GpuMmu4::root_daddr)
     }
 
-    /// Writes a `ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK` command into the next KCCB
-    /// slot and advances `write_offset`. Caller must ring `RGX_CR_MTS_SCHEDULE`.
+    /// Writes a Volcanic `RGXFWIF_KCCB_CMD_HEALTH_CHECK` (111 | 0x2abc0000)
+    /// command into the next KCCB slot and advances `write_offset`.
+    /// Caller must ring `RGX_CR_MTS_SCHEDULE`.
     pub(super) fn submit_kccb_health_check(
         &mut self,
         check_val: u32,
     ) -> Result<(u32, u32), &'static str> {
-        const RGXFWIF_KCCB_CMD_HEALTH_CHECK: u32 = 0x2abc_0000 | 115;
+        const RGXFWIF_KCCB_CMD_HEALTH_CHECK: u32 = 0x2abc_0000 | 111;
+        let payload = check_val.to_le_bytes();
+        self.submit_kccb_cmd(RGXFWIF_KCCB_CMD_HEALTH_CHECK, 0, &payload)
+    }
+
+    /// Writes an arbitrary 64-byte Volcanic `RGXFWIF_KCCB_CMD` into the next
+    /// KCCB slot (`eCmdType` at +0, `ui32KCCBFlags` at +4, `uCmdData` at +8..+64)
+    /// and advances `write_offset`. Caller must ring `RGX_CR_MTS_SCHEDULE`.
+    pub(in crate::device::dri) fn submit_kccb_cmd(
+        &mut self,
+        cmd_type: u32,
+        _dm: u32,
+        payload: &[u8],
+    ) -> Result<(u32, u32), &'static str> {
         const KCCB_WRAP_MASK: u32 = (1 << 10) - 1;
+        if payload.len() > 56 {
+            return Err("gpu_kccb_payload_too_large");
+        }
         let mmu = self.mmu.as_mut().ok_or("gpu_kccb_mmu_missing")?;
         let ctl = self.kccb_ctl_vaddr.ok_or("gpu_kccb_ctl_missing")?;
         let cmds = self.kccb_cmd_vaddr.ok_or("gpu_kccb_cmds_missing")?;
@@ -433,13 +472,11 @@ impl GpuFirmwareStage {
 
         let write_off = mmu.read_mapped_u32(ctl)? & KCCB_WRAP_MASK;
         let cmd_vaddr = cmds + (write_off as usize) * 64;
-        // Zero all 16 dwords of the 64-byte KCCB command slot, then populate header.
-        for i in 0..16 {
-            mmu.write_mapped_u32(cmd_vaddr + i * 4, 0)?;
-        }
-        mmu.write_mapped_u32(cmd_vaddr, RGXFWIF_KCCB_CMD_HEALTH_CHECK)?;
-        mmu.write_mapped_u32(cmd_vaddr + 4, 0)?; // eDM = RGXFWIF_DM_GP
-        mmu.write_mapped_u32(cmd_vaddr + 8, check_val)?;
+        let mut slot_bytes = [0u8; 64];
+        slot_bytes[0..4].copy_from_slice(&cmd_type.to_le_bytes());
+        slot_bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
+        slot_bytes[8..8 + payload.len()].copy_from_slice(payload);
+        mmu.write_mapped_bytes(cmd_vaddr, &slot_bytes)?;
         mmu.write_mapped_u32(rtns + (write_off as usize) * 4, 0)?;
 
         let new_write_off = (write_off + 1) & KCCB_WRAP_MASK;
@@ -447,6 +484,86 @@ impl GpuFirmwareStage {
         mmu.write_mapped_u32(ctl, new_write_off)?;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         Ok((write_off, new_write_off))
+    }
+
+    fn alloc_fw_va(&mut self, size: usize) -> Result<usize, &'static str> {
+        if self.fw_heap_cursor == 0 {
+            self.fw_heap_cursor = FW_DYNAMIC_HEAP_START;
+        }
+        let aligned_size = size.next_multiple_of(PAGE_SIZE);
+        let vaddr = self.fw_heap_cursor;
+        let next = vaddr
+            .checked_add(aligned_size)
+            .and_then(|end| end.checked_add(PAGE_SIZE))
+            .ok_or("gpu_fw_heap_overflow")?;
+        if next > FW_CONFIG_START {
+            return Err("gpu_fw_heap_overflow");
+        }
+        self.fw_heap_cursor = next;
+        Ok(vaddr)
+    }
+
+    pub(in crate::device::dri) fn alloc_fw_object(
+        &mut self,
+        bytes: usize,
+        firmware_cached: bool,
+        gpu_cached: bool,
+        gpu_read_only: bool,
+    ) -> Result<FwObject, &'static str> {
+        let pages = bytes.max(1).div_ceil(PAGE_SIZE);
+        let allocation = GpuDmaAllocation::new(pages)?;
+        let paddr = allocation.paddr();
+        let size = allocation.size();
+        let vaddr = self.alloc_fw_va(size)?;
+        let fw_addr = meta_fwif_address(vaddr, firmware_cached, gpu_cached)?;
+        let mmu = self.mmu.as_mut().ok_or("gpu_fw_mmu_missing")?;
+        mmu.map_owned(vaddr, allocation, gpu_read_only, true)?;
+        Ok(FwObject {
+            gpu_vaddr: vaddr,
+            fw_addr,
+            paddr,
+            size,
+        })
+    }
+
+    /// Maps externally-owned physical pages (e.g. a user-mappable SyncPrim PMR)
+    /// into the firmware heap so both CPU userspace and META firmware share it.
+    pub(in crate::device::dri) fn map_fw_external_pages(
+        &mut self,
+        paddrs: &[usize],
+        firmware_cached: bool,
+        gpu_cached: bool,
+        gpu_read_only: bool,
+    ) -> Result<FwObject, &'static str> {
+        let size = paddrs.len() * PAGE_SIZE;
+        let vaddr = self.alloc_fw_va(size)?;
+        let fw_addr = meta_fwif_address(vaddr, firmware_cached, gpu_cached)?;
+        let mmu = self.mmu.as_mut().ok_or("gpu_fw_mmu_missing")?;
+        mmu.map_external_pages(vaddr, paddrs, gpu_read_only, false)?;
+        Ok(FwObject {
+            gpu_vaddr: vaddr,
+            fw_addr,
+            paddr: paddrs[0],
+            size,
+        })
+    }
+
+    pub(in crate::device::dri) fn write_fw_bytes(
+        &self,
+        gpu_vaddr: usize,
+        src: &[u8],
+    ) -> Result<(), &'static str> {
+        let mmu = self.mmu.as_ref().ok_or("gpu_fw_mmu_missing")?;
+        mmu.write_mapped_bytes(gpu_vaddr, src)
+    }
+
+    pub(in crate::device::dri) fn read_fw_bytes(
+        &self,
+        gpu_vaddr: usize,
+        dst: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let mmu = self.mmu.as_ref().ok_or("gpu_fw_mmu_missing")?;
+        mmu.read_mapped_bytes(gpu_vaddr, dst)
     }
 
     /// Reads `(write_off, read_off, rtn_slot_val)` for a previously submitted KCCB slot.
@@ -525,6 +642,18 @@ impl GpuFirmwareStage {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn read_hwr_first_record(&self) -> [u32; 8] {
+        let mut out = [0u32; 8];
+        if let Some(mmu) = self.mmu.as_ref()
+            && let Some(hwr) = self.hwr_info_vaddr
+        {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = mmu.read_mapped_u32(hwr + i * 4).unwrap_or(0);
+            }
+        }
+        out
     }
 
     pub(super) fn firmware_status(&self) -> Result<FirmwareStatus, &'static str> {
@@ -606,12 +735,12 @@ fn validate_dma_range(paddr: usize, daddr: usize, size: usize) -> Result<(), &'s
     Ok(())
 }
 
-pub(super) struct GpuDmaAllocation {
+pub(in crate::device::dri) struct GpuDmaAllocation {
     memory: DmaCoherent,
 }
 
 impl GpuDmaAllocation {
-    pub(super) fn new(pages: usize) -> Result<Self, &'static str> {
+    pub(in crate::device::dri) fn new(pages: usize) -> Result<Self, &'static str> {
         if pages == 0 || pages > MAX_PROBE_PAGES {
             return Err("gpu_dma_page_limit");
         }
@@ -677,10 +806,30 @@ impl GpuDmaAllocation {
             .map_err(|_| "gpu_dma_table_write_failed")
     }
 
-    pub(super) fn read_u64(&self, offset: usize) -> Result<u64, &'static str> {
+    pub(in crate::device::dri) fn read_u64(&self, offset: usize) -> Result<u64, &'static str> {
         self.memory
             .read_once(offset)
             .map_err(|_| "gpu_dma_table_read_failed")
+    }
+
+    pub(in crate::device::dri) fn read_bytes(
+        &self,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), &'static str> {
+        self.memory
+            .read_bytes(offset, dst)
+            .map_err(|_| "gpu_dma_bytes_read_failed")
+    }
+
+    pub(in crate::device::dri) fn write_bytes(
+        &self,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), &'static str> {
+        self.memory
+            .write_bytes(offset, src)
+            .map_err(|_| "gpu_dma_bytes_write_failed")
     }
 
     pub(super) fn uncached_alias_paddr(&self) -> Option<usize> {

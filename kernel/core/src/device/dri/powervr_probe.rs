@@ -7,10 +7,10 @@ use core::array;
 use ostd::{arch::boot::DEVICE_TREE, boot::boot_info, io::IoMem, mm::VmIoOnce};
 
 mod catalogue;
-mod dma;
+pub(super) mod dma;
 mod fwif;
-mod mmu;
-mod power;
+pub(super) mod mmu;
+pub(super) mod power;
 mod start;
 
 // Pinned to the prepared Megrez DTB. The GPU must not be touched until its

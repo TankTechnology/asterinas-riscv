@@ -31,6 +31,8 @@ mod eic7700_contract;
 #[expect(dead_code)]
 mod fence;
 #[cfg(target_arch = "riscv64")]
+mod powervr_bridge;
+#[cfg(target_arch = "riscv64")]
 mod powervr_probe;
 #[cfg(target_arch = "riscv64")]
 mod powervr_render;
@@ -214,6 +216,8 @@ const MAX_RESOLUTION: u32 = 8192;
 enum DriNode {
     Card,
     Render,
+    #[cfg(target_arch = "riscv64")]
+    PowerVrRender,
 }
 
 impl DriNode {
@@ -222,6 +226,8 @@ impl DriNode {
         match self {
             DriNode::Card => 0,
             DriNode::Render => 128,
+            #[cfg(target_arch = "riscv64")]
+            DriNode::PowerVrRender => 129,
         }
     }
 
@@ -229,6 +235,8 @@ impl DriNode {
         match self {
             DriNode::Card => "dri/card0",
             DriNode::Render => "dri/renderD128",
+            #[cfg(target_arch = "riscv64")]
+            DriNode::PowerVrRender => "dri/renderD129",
         }
     }
 
@@ -238,6 +246,8 @@ impl DriNode {
         match self {
             DriNode::Card => "card0",
             DriNode::Render => "renderD128",
+            #[cfg(target_arch = "riscv64")]
+            DriNode::PowerVrRender => "renderD129",
         }
     }
 }
@@ -1445,6 +1455,11 @@ fn is_render_allowed(raw_ioctl: RawIoctl) -> bool {
 
 impl Dri {
     fn open_handle(&self) -> Result<Box<dyn PerOpenFileOps>> {
+        #[cfg(target_arch = "riscv64")]
+        if self.node == DriNode::PowerVrRender {
+            return Ok(powervr_render::open_render_file());
+        }
+
         let (current_width, current_height) = self.display.scanout.dimensions();
 
         Ok(Box::new(DriHandle {
@@ -3459,7 +3474,7 @@ pub(super) fn init_in_first_kthread() {
         "renderD128",
         Dri {
             node: DriNode::Render,
-            display,
+            display: Arc::clone(&display),
         },
     )
     .parent(parent)
@@ -3479,7 +3494,28 @@ pub(super) fn init_in_first_kthread() {
             .split_whitespace()
             .any(|word| word == "asterinas.powervr=1")
         {
-            powervr_render::register_render_node();
+            let pvr_parent = BusDevice::builder(&platform_bus, "powervr-gpu", ()).build();
+            let _ = aster_device::add_device(&pvr_parent);
+            let pvr_render = DrmClassDevice::builder(
+                &drm_class,
+                "renderD129",
+                Dri {
+                    node: DriNode::PowerVrRender,
+                    display,
+                },
+            )
+            .parent(pvr_parent)
+            .devnum(DevNum::char(DeviceId::new(
+                MajorId::new(DRM_MAJOR),
+                MinorId::new(DriNode::PowerVrRender.minor()),
+            )))
+            .build();
+            let _ = aster_device::add_device(&pvr_render);
+            if char::register(pvr_render).is_ok() {
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_RENDER status=registered node=/dev/dri/renderD129 sysfs=/sys/class/drm/renderD129 bvnc=30.3.408.101"
+                );
+            }
         }
     }
 }

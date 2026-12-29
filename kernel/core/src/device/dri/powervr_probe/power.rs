@@ -17,7 +17,7 @@ use super::{
         clear_selected_catalogue, install_selected_catalogue, selected_catalogue_state,
         validate_selected_catalogue, CatalogueIo,
     },
-    dma::{GpuDmaAllocation, GpuFirmwareStage, FIRMWARE_STATUS_SIZE},
+    dma::{FwObject, GpuDmaAllocation, GpuFirmwareStage, FIRMWARE_STATUS_SIZE},
     inspect_gpu_crg_dt, print_gpu_crg_snapshot,
     start::{
         prepare_selected_meta, release_selected_meta, wait_selected_firmware, FirmwareStartIo,
@@ -59,8 +59,159 @@ const LEASE_CLAIMING: u8 = 1;
 const LEASE_ACTIVE: u8 = 2;
 const LEASE_POISONED: u8 = 3;
 
+const RGX_CR_MTS_SCHEDULE: usize = 0x0b00;
+const RGX_CR_META_SP_MSLVIRQSTATUS: usize = 0x0ac8;
+const RGXFWIF_KCCB_CMD_MMUCACHE: u32 = 0x2abc_0000 | 102;
+
 static POWER_LEASE: AtomicU8 = AtomicU8::new(LEASE_IDLE);
 static CONTROL_MAJOR: Once<char::MajorIdOwner> = Once::new();
+static POWERVR_RUNTIME: Mutex<Option<PowerVrRuntime>> = Mutex::new(None);
+static TQ_SHADER_BLOB: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
+
+pub(in crate::device::dri) fn get_tq_shaders() -> Option<(Vec<u8>, Vec<u8>)> {
+    TQ_SHADER_BLOB.lock().clone()
+}
+
+/// Persistent kernel-owned PowerVR AXM-8-256 live firmware runtime.
+/// Holds the active CRG power lease and META firmware stage across
+/// `/dev/dri/renderD129` client sessions.
+pub(in crate::device::dri) struct PowerVrRuntime {
+    initial: CrgSnapshot,
+    stage: GpuFirmwareStage,
+    next_freelist_id: u32,
+}
+
+impl PowerVrRuntime {
+    pub(in crate::device::dri) fn alloc_fw_object(
+        &mut self,
+        bytes: usize,
+        firmware_cached: bool,
+        gpu_cached: bool,
+        gpu_read_only: bool,
+    ) -> Result<FwObject, &'static str> {
+        let obj = self
+            .stage
+            .alloc_fw_object(bytes, firmware_cached, gpu_cached, gpu_read_only)?;
+        self.invalidate_mmu_cache(0)?;
+        Ok(obj)
+    }
+
+    pub(in crate::device::dri) fn map_fw_external_pages(
+        &mut self,
+        paddrs: &[usize],
+        firmware_cached: bool,
+        gpu_cached: bool,
+        gpu_read_only: bool,
+    ) -> Result<FwObject, &'static str> {
+        let obj = self
+            .stage
+            .map_fw_external_pages(paddrs, firmware_cached, gpu_cached, gpu_read_only)?;
+        self.invalidate_mmu_cache(0)?;
+        Ok(obj)
+    }
+
+    pub(in crate::device::dri) fn write_fw_bytes(
+        &self,
+        gpu_vaddr: usize,
+        src: &[u8],
+    ) -> Result<(), &'static str> {
+        self.stage.write_fw_bytes(gpu_vaddr, src)
+    }
+
+    pub(in crate::device::dri) fn read_fw_bytes(
+        &self,
+        gpu_vaddr: usize,
+        dst: &mut [u8],
+    ) -> Result<(), &'static str> {
+        self.stage.read_fw_bytes(gpu_vaddr, dst)
+    }
+
+    pub(in crate::device::dri) fn next_freelist_id(&mut self) -> u32 {
+        self.next_freelist_id = self.next_freelist_id.wrapping_add(1);
+        self.next_freelist_id
+    }
+
+    pub(in crate::device::dri) fn ring_mts_doorbell(&self) -> Result<(), &'static str> {
+        let owner = hardware_power_io()?;
+        let io = owner.lock();
+        // Volcanic rgxfwutils.c:__MTSScheduleWrite always writes RGXFWIF_DM_GP (0)
+        // for every KCCB kick and reads back to fence the AXI write.
+        io.gpu
+            .write_once(RGX_CR_MTS_SCHEDULE, &0u32)
+            .map_err(|_| "gpu_mts_doorbell_failed")?;
+        let _ = io.gpu.read_once::<u32>(RGX_CR_MTS_SCHEDULE);
+        Ok(())
+    }
+
+    pub(in crate::device::dri) fn submit_kccb_and_wait(
+        &mut self,
+        cmd_type: u32,
+        _dm: u32,
+        payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(u32, u32, u32), &'static str> {
+        let (slot, new_write_off) = self.stage.submit_kccb_cmd(cmd_type, 0, payload)?;
+        self.ring_mts_doorbell()?;
+        let deadline = aster_time::read_monotonic_time()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or("gpu_kccb_deadline_overflow")?;
+        let mut last = (new_write_off, 0u32, 0u32);
+        while aster_time::read_monotonic_time() < deadline {
+            last = self.stage.read_kccb_progress(slot)?;
+            if last.1 == new_write_off || (last.2 & 1) != 0 {
+                return Ok(last);
+            }
+            spin_loop();
+        }
+        Ok(last)
+    }
+
+    pub(in crate::device::dri) fn invalidate_mmu_cache(
+        &mut self,
+        _fw_mem_ctx_addr: u32,
+    ) -> Result<(), &'static str> {
+        // Volcanic RGXFWIF_MMUCACHEDATA:
+        // +0 ui32CacheFlags = PT(1) | PD(2) | PC(4) | CTX_ALL(0x800) = 0x807
+        // +4 sMMUCacheSync = 0 (NULL; MUST NOT pass fw_mem_ctx_addr or META
+        //    overwrites RGXFWIF_FWMEMCONTEXT.sPCDevPAddr with 0!)
+        // +8 ui32MMUCacheSyncUpdateValue = 0
+        let mut payload = [0u8; 12];
+        payload[0..4].copy_from_slice(&0x0000_0807u32.to_le_bytes());
+        let _ = self.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_MMUCACHE, 0, &payload, 50)?;
+        Ok(())
+    }
+
+    pub(in crate::device::dri) fn read_mmu_faults(&self) -> (u64, u64) {
+        let Ok(owner) = hardware_power_io() else {
+            return (0, 0);
+        };
+        let io = owner.lock();
+        let f1 = io.gpu.read_once::<u64>(0xE150).unwrap_or(0);
+        let fpm = io.gpu.read_once::<u64>(0xE130).unwrap_or(0);
+        (f1, fpm)
+    }
+
+    pub(in crate::device::dri) fn firmware_status_summary(&self) -> Result<(u32, u32, u32, u32), &'static str> {
+        Ok(self.stage.firmware_status()?.fault_summary())
+    }
+
+    pub(in crate::device::dri) fn hwr_first_record(&self) -> [u32; 8] {
+        self.stage.read_hwr_first_record()
+    }
+}
+
+pub(in crate::device::dri) fn is_runtime_active() -> bool {
+    POWERVR_RUNTIME.lock().is_some()
+}
+
+pub(in crate::device::dri) fn with_runtime<R, F>(f: F) -> Result<R, &'static str>
+where
+    F: FnOnce(&mut PowerVrRuntime) -> Result<R, &'static str>,
+{
+    let mut guard = POWERVR_RUNTIME.lock();
+    let rt = guard.as_mut().ok_or("powervr_runtime_not_started")?;
+    f(rt)
+}
 
 trait PowerIo {
     fn snapshot(&mut self) -> Result<CrgSnapshot, &'static str>;
@@ -372,6 +523,7 @@ impl Device for PowerControlDevice {
             staging: None,
             catalogue_touched: AtomicBool::new(false),
             meta_release_attempted: AtomicBool::new(false),
+            promoted: AtomicBool::new(false),
         };
         if ostd::boot::boot_info()
             .kernel_cmdline
@@ -412,6 +564,9 @@ struct PowerControlFile {
     // Set immediately before the first write that may release META. Until
     // then the live-catalogue cleanup path remains safe for preflight.
     meta_release_attempted: AtomicBool,
+    // Set when ownership of the live firmware session is transferred to
+    // `POWERVR_RUNTIME` via `PVRK`, so Drop does not reset CRG.
+    promoted: AtomicBool,
 }
 
 fn is_release_command(command: &[u8]) -> bool {
@@ -449,6 +604,12 @@ impl FirmwareStartIo for FirmwareWait<'_> {
 
 impl Drop for PowerControlFile {
     fn drop(&mut self) {
+        if self.promoted.load(Ordering::Acquire) {
+            aster_logger::println!(
+                "ASTERINAS_POWERVR_OWNER session=promoted_persistent crg_restored=0"
+            );
+            return;
+        }
         let Ok(owner) = hardware_power_io() else {
             POWER_LEASE.store(LEASE_POISONED, Ordering::Release);
             core::mem::forget((self.dma.take(), self.staging.take()));
@@ -569,12 +730,38 @@ impl PowerControlFile {
         Ok(4)
     }
 
-    /// Submits a `ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK` command, rings the
+    /// Promotes the booted META firmware session into the global persistent
+    /// `POWERVR_RUNTIME` so `/dev/dri/renderD129` clients can execute real
+    /// GPU workloads after `/dev/powervr-control` is closed.
+    fn promote_runtime(&self) -> Result<usize> {
+        if !self.meta_release_attempted.load(Ordering::Acquire) {
+            self.release_firmware()?;
+        }
+        let Some(staging) = &self.staging else {
+            return Err(Error::new(Errno::EOPNOTSUPP));
+        };
+        let mut rt_guard = POWERVR_RUNTIME.lock();
+        if rt_guard.is_some() {
+            return Err(Error::new(Errno::EBUSY));
+        }
+        let mut staging_guard = staging.lock();
+        let live_stage = core::mem::take(&mut *staging_guard);
+        *rt_guard = Some(PowerVrRuntime {
+            initial: self.initial,
+            stage: live_stage,
+            next_freelist_id: 0,
+        });
+        self.promoted.store(true, Ordering::Release);
+        aster_logger::println!(
+            "ASTERINAS_POWERVR_RUNTIME status=active bvnc=30.3.408.101 render_node=/dev/dri/renderD129"
+        );
+        Ok(4)
+    }
+
+    /// Submits a Volcanic `RGXFWIF_KCCB_CMD_HEALTH_CHECK` command, rings the
     /// hardware MTS doorbell (`RGX_CR_MTS_SCHEDULE = 0x0B00`), and polls
     /// KCCB `read_offset`, return slot, and `RGX_CR_META_SP_MSLVIRQSTATUS`.
     fn ping_firmware(&self) -> Result<usize> {
-        const RGX_CR_MTS_SCHEDULE: usize = 0x0b00;
-        const RGX_CR_META_SP_MSLVIRQSTATUS: usize = 0x0ac8;
         let Some(staging) = &self.staging else {
             return Err(Error::new(Errno::EOPNOTSUPP));
         };
@@ -672,151 +859,101 @@ impl FileOps for PowerControlFile {
             if &command == b"PVRP" {
                 return self.ping_firmware();
             }
+            if &command == b"PVRK" {
+                return self.promote_runtime();
+            }
             return Err(Error::new(Errno::EINVAL));
         }
-        if !(12..=12 + 73_312).contains(&len) {
-            return Err(Error::new(Errno::EINVAL));
-        }
-        let mut frame = vec![0; len];
-        reader.read_fallible(&mut VmWriter::from(frame.as_mut_slice()))?;
-        let mut staging = staging.lock();
-        let staged = staging.stage_frame(&frame).map_err(|reason| {
-            Error::new(if reason == "gpu_dma_stage_duplicate_segment" {
-                Errno::EBUSY
-            } else if reason.starts_with("gpu_dma_stage_invalid") {
-                Errno::EINVAL
-            } else {
-                Errno::EIO
-            })
-        })?;
-        aster_logger::println!(
-            "ASTERINAS_POWERVR_DMA_STAGE segment={} bytes={} pages={} daddr={:#x} cpu_readback=ok gpu_visibility=unverified",
-            staged.segment,
-            staged.bytes,
-            staged.pages,
-            staged.daddr,
-        );
-        if let Some(root) = staged.mmu_code_root {
-            // Re-read the active clock under the exclusive GPU power lease;
-            // staged firmware objects must not inherit an assumed frequency.
-            let clock_hz = {
-                let owner = hardware_power_io()
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                let mut io = owner.lock();
-                let snapshot = io
-                    .snapshot()
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                selected_powered_core_clock_hz(snapshot)
-                    .map_err(|reason| Error::new(Errno::EIO))?
-            };
-            staging
-                .set_core_clock_hz(clock_hz)
-                .map_err(|reason| Error::new(Errno::EIO))?;
-            let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos())
-                .map_err(|_| Error::new(Errno::EIO))?;
-            staging
-                .initialize_gpu_util_ns(now_ns)
-                .map_err(|reason| Error::new(Errno::EIO))?;
+        if len > 8 && len <= 1024 * 1024 {
+            let mut magic = [0u8; 4];
+            reader.read_fallible(&mut VmWriter::from(magic.as_mut_slice()))?;
+            if &magic == b"PVSH" {
+                let mut len_bytes = [0u8; 4];
+                reader.read_fallible(&mut VmWriter::from(len_bytes.as_mut_slice()))?;
+                let payload_len = u32::from_le_bytes(len_bytes) as usize;
+                if payload_len < 16 || payload_len != len - 8 {
+                    return Err(Error::new(Errno::EINVAL));
+                }
+                let mut payload = vec![0u8; payload_len];
+                reader.read_fallible(&mut VmWriter::from(payload.as_mut_slice()))?;
+                // RGX_SHADER_HEADER (rgxtransfer_shader.h):
+                // +0 ui32Version, +4 ui32NumFragment, +8 ui32SizeFragment (USC), +12 ui32SizeClientMem (CLI).
+                // File layout: [0..cli_sz] = CLI metadata, [cli_sz..cli_sz+usc_sz] = USC shader binary.
+                let usc_sz = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+                let cli_sz = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                if cli_sz == 0 || usc_sz == 0 || cli_sz.checked_add(usc_sz) != Some(payload_len) {
+                    return Err(Error::new(Errno::EINVAL));
+                }
+                let cli = payload[..cli_sz].to_vec();
+                let usc = payload[cli_sz..].to_vec();
+                *TQ_SHADER_BLOB.lock() = Some((cli, usc));
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_SHADERS status=loaded cli_bytes={} usc_bytes={}",
+                    cli_sz,
+                    usc_sz,
+                );
+                return Ok(len);
+            }
+            // Fall through for PVR1 segment frames (already consumed first 4 bytes).
+            if !(12..=12 + 73_312).contains(&len) {
+                return Err(Error::new(Errno::EINVAL));
+            }
+            let mut frame = vec![0; len];
+            frame[..4].copy_from_slice(&magic);
+            reader.read_fallible(&mut VmWriter::from(&mut frame[4..]))?;
+            let mut staging = staging.lock();
+            let staged = staging.stage_frame(&frame).map_err(|reason| {
+                Error::new(if reason == "gpu_dma_stage_duplicate_segment" {
+                    Errno::EBUSY
+                } else if reason.starts_with("gpu_dma_stage_invalid") {
+                    Errno::EINVAL
+                } else {
+                    Errno::EIO
+                })
+            })?;
             aster_logger::println!(
-                "ASTERINAS_POWERVR_GPU_UTIL status=cpu_initialized monotonic_ns={} native_drivers=1 dms=8 gpu_visibility=unverified",
-                now_ns,
+                "ASTERINAS_POWERVR_DMA_STAGE segment={} bytes={} pages={} daddr={:#x} cpu_readback=ok gpu_visibility=unverified",
+                staged.segment,
+                staged.bytes,
+                staged.pages,
+                staged.daddr,
             );
-            aster_logger::println!(
-                "ASTERINAS_POWERVR_FWIF_CLOCK core_hz={} source=gpu_aclk_readback gpu_visibility=unverified",
-                clock_hz,
-            );
-            let Some(vaddrs) = staging.mapped_firmware_vaddrs() else {
-                return Err(Error::new(Errno::EIO));
-            };
-            let Some(config_vaddrs) = staging.mapped_fw_config_vaddrs() else {
-                return Err(Error::new(Errno::EIO));
-            };
-            let config_fwaddrs = staging
-                .mapped_fw_config_fwaddrs()
-                .map_err(|reason| Error::new(Errno::EIO))?;
-            if ostd::boot::boot_info()
-                .kernel_cmdline
-                .split_whitespace()
-                .any(|word| word == "asterinas.powervr_boot_config_preflight=1")
-            {
+            if let Some(root) = staged.mmu_code_root {
+                let clock_hz = {
+                    let owner = hardware_power_io()
+                        .map_err(|_reason| Error::new(Errno::EIO))?;
+                    let mut io = owner.lock();
+                    let snapshot = io
+                        .snapshot()
+                        .map_err(|_reason| Error::new(Errno::EIO))?;
+                    selected_powered_core_clock_hz(snapshot)
+                        .map_err(|_reason| Error::new(Errno::EIO))?
+                };
                 staging
-                    .validate_meta_boot_config()
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_META_BOOT status=cpu_config_checked bytes=296 gpu_visibility=unverified meta_release=not_attempted"
-                );
-            }
-            aster_logger::println!(
-                "ASTERINAS_POWERVR_MMU status=all_tables_prepared root_daddr={:#x} code_vaddr={:#x} data_vaddr={:#x} coremem_code_vaddr={:#x} coremem_data_vaddr={:#x} connection_vaddr={:#x} osinit_vaddr={:#x} sysinit_vaddr={:#x} connection_fwaddr={:#x} osinit_fwaddr={:#x} sysinit_fwaddr={:#x} fw_config_initialized=0 gpu_root_installed=0 gpu_visibility=unverified",
-                root,
-                vaddrs[0],
-                vaddrs[1],
-                vaddrs[2],
-                vaddrs[3],
-                config_vaddrs[0],
-                config_vaddrs[1],
-                config_vaddrs[2],
-                config_fwaddrs[0],
-                config_fwaddrs[1],
-                config_fwaddrs[2],
-            );
-            if ostd::boot::boot_info()
-                .kernel_cmdline
-                .split_whitespace()
-                .any(|word| word == "asterinas.powervr_reset_preflight=1")
-            {
-                let owner = hardware_power_io()
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                let mut io = owner.lock();
-                selected_powered_core_clock_hz(
-                    io.snapshot()
-                        .map_err(|reason| Error::new(Errno::EIO))?,
-                )
-                .map_err(|reason| Error::new(Errno::EIO))?;
-                prepare_selected_meta(&mut *io)
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_META status=reset_prepared meta_held=1 release=not_attempted gpu_visibility=unverified"
-                );
-            }
-            if ostd::boot::boot_info()
-                .kernel_cmdline
-                .split_whitespace()
-                .any(|word| word == "asterinas.powervr_mmu_preflight=1")
-            {
-                let owner = hardware_power_io()
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                let mut io = owner.lock();
-                let (initial_context, initial_base) = selected_catalogue_state(&mut *io)
-                    .map_err(|reason| Error::new(Errno::EIO))?;
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_MMU status=catalogue_prestate context={:#010x} base={:#010x}",
-                    initial_context,
-                    initial_base,
-                );
-                let mut touched = false;
-                let installed = install_selected_catalogue(&mut *io, root, &mut touched);
-                if touched {
-                    self.catalogue_touched.store(true, Ordering::Release);
-                }
-                if let Err(reason) = installed {
-                    let observed = selected_catalogue_state(&mut *io).ok();
-                    aster_logger::println!(
-                        "ASTERINAS_POWERVR_MMU status=catalogue_install_failed reason={} touched={} root_daddr={:#x} observed={:?}",
-                        reason,
-                        touched,
-                        root,
-                        observed,
-                    );
-                    return Err(Error::new(Errno::EIO));
+                    .set_core_clock_hz(clock_hz)
+                    .map_err(|_reason| Error::new(Errno::EIO))?;
+                let now_ns = u64::try_from(aster_time::read_monotonic_time().as_nanos())
+                    .map_err(|_| Error::new(Errno::EIO))?;
+                staging
+                    .initialize_gpu_util_ns(now_ns)
+                    .map_err(|_reason| Error::new(Errno::EIO))?;
+                if ostd::boot::boot_info()
+                    .kernel_cmdline
+                    .split_whitespace()
+                    .any(|word| word == "asterinas.powervr_boot_config_preflight=1")
+                {
+                    staging
+                        .validate_meta_boot_config()
+                        .map_err(|_reason| Error::new(Errno::EIO))?;
                 }
                 aster_logger::println!(
-                    "ASTERINAS_POWERVR_MMU status=catalogue_register_readback root_daddr={:#x} context=0 gpu_visibility=unverified",
+                    "ASTERINAS_POWERVR_MMU status=all_tables_prepared root_daddr={:#x}",
                     root,
                 );
             }
+            return Ok(len);
         }
-        Ok(len)
+        return Err(Error::new(Errno::EINVAL));
     }
 }
 

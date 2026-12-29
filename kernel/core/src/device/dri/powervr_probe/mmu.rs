@@ -13,6 +13,7 @@ use super::dma::GpuDmaAllocation;
 // The 30.0.408.101 feature row for BVNC 30.3.408.101 selects MMU_VERSION=4
 // and has MH_PARITY=0.
 const ADDRESS_LIMIT: usize = 1 << 40;
+const AXCACHE_NORMNONBUFF: u64 = 0x0800_0000_0000_0000;
 const AXCACHE_WBRWALLOC: u64 = 0x3c00_0000_0000_0000;
 
 fn check_page_address(addr: usize) -> Result<(), &'static str> {
@@ -74,6 +75,19 @@ fn encode_pt_entry(
         | 1)
 }
 
+fn encode_pt_entry_uncached(
+    page_phys: usize,
+    read_only: bool,
+    pm_meta_protect: bool,
+) -> Result<u64, &'static str> {
+    check_page_address(page_phys)?;
+    Ok(AXCACHE_NORMNONBUFF
+        | (u64::from(pm_meta_protect) << 62)
+        | page_phys as u64
+        | (u64::from(read_only) << 1)
+        | 1)
+}
+
 struct PageTable {
     pd_index: usize,
     page: GpuDmaAllocation,
@@ -102,7 +116,7 @@ pub(super) struct GpuMmuMapReceipt {
 
 /// Owns the DMA pages referenced by the GPU page tables. The root remains
 /// uninstalled unless the separate, opt-in catalogue preflight succeeds.
-pub(super) struct GpuMmu4 {
+pub(in crate::device::dri) struct GpuMmu4 {
     root: GpuDmaAllocation,
     directories: Vec<PageDirectory>,
     mapped: Vec<OwnedMap>,
@@ -110,7 +124,7 @@ pub(super) struct GpuMmu4 {
 }
 
 impl GpuMmu4 {
-    pub(super) fn new() -> Result<Self, &'static str> {
+    pub(in crate::device::dri) fn new() -> Result<Self, &'static str> {
         Ok(Self {
             root: GpuDmaAllocation::new(1)?,
             directories: Vec::new(),
@@ -119,7 +133,7 @@ impl GpuMmu4 {
         })
     }
 
-    pub(super) fn root_daddr(&self) -> usize {
+    pub(in crate::device::dri) fn root_daddr(&self) -> usize {
         self.root.daddr()
     }
 
@@ -178,6 +192,159 @@ impl GpuMmu4 {
         mapping.allocation.write_u64(offset, value)?;
         if mapping.allocation.read_u64(offset)? != value {
             return Err("gpu_mmu_field_readback_mismatch");
+        }
+        Ok(())
+    }
+
+    pub(in crate::device::dri) fn read_mapped_bytes(
+        &self,
+        virt: usize,
+        dst: &mut [u8],
+    ) -> Result<(), &'static str> {
+        if self.poisoned {
+            return Err("gpu_mmu_table_poisoned");
+        }
+        let end = virt
+            .checked_add(dst.len())
+            .ok_or("gpu_mmu_invalid_field_address")?;
+        let mapping = self
+            .mapped
+            .iter()
+            .find(|mapping| mapping.start <= virt && end <= mapping.end)
+            .ok_or("gpu_mmu_unmapped_field")?;
+        mapping.allocation.read_bytes(virt - mapping.start, dst)
+    }
+
+    pub(in crate::device::dri) fn write_mapped_bytes(
+        &self,
+        virt: usize,
+        src: &[u8],
+    ) -> Result<(), &'static str> {
+        if self.poisoned {
+            return Err("gpu_mmu_table_poisoned");
+        }
+        let end = virt
+            .checked_add(src.len())
+            .ok_or("gpu_mmu_invalid_field_address")?;
+        let mapping = self
+            .mapped
+            .iter()
+            .find(|mapping| mapping.start <= virt && end <= mapping.end)
+            .ok_or("gpu_mmu_unmapped_field")?;
+        mapping.allocation.write_bytes(virt - mapping.start, src)
+    }
+
+    /// Maps externally-owned physical 4 KiB pages into this GPU page table.
+    /// Used for user-space PMRs mapped into a client's device memory context
+    /// and for shared SyncPrim blocks mapped into the firmware MMU.
+    pub(in crate::device::dri) fn map_external_pages(
+        &mut self,
+        virt: usize,
+        paddrs: &[usize],
+        read_only: bool,
+        pm_meta_protect: bool,
+    ) -> Result<(), &'static str> {
+        if self.poisoned {
+            return Err("gpu_mmu_table_poisoned");
+        }
+        if paddrs.is_empty() {
+            return Err("gpu_mmu_invalid_map_size");
+        }
+        check_page_address(virt)?;
+        let bytes = paddrs
+            .len()
+            .checked_mul(PAGE_SIZE)
+            .ok_or("gpu_mmu_invalid_map_size")?;
+        if virt
+            .checked_add(bytes)
+            .is_none_or(|end| end > ADDRESS_LIMIT)
+        {
+            return Err("gpu_mmu_invalid_map_size");
+        }
+        for (page_number, &page_phys) in paddrs.iter().enumerate() {
+            check_page_address(page_phys)?;
+            let page_virt = virt + page_number * PAGE_SIZE;
+            let (pc_index, pd_index, pt_index) = page_indices(page_virt)?;
+
+            let directory_index = match self
+                .directories
+                .iter()
+                .position(|directory| directory.pc_index == pc_index)
+            {
+                Some(index) => index,
+                None => {
+                    let page = GpuDmaAllocation::new(1)?;
+                    let entry = encode_pc_entry(page.daddr())?;
+                    self.root.write_u32(pc_index * 4, entry)?;
+                    if self.root.read_u32(pc_index * 4)? != entry {
+                        self.poisoned = true;
+                        return Err("gpu_mmu_pc_readback_mismatch");
+                    }
+                    self.directories.push(PageDirectory {
+                        pc_index,
+                        page,
+                        tables: Vec::new(),
+                    });
+                    self.directories.len() - 1
+                }
+            };
+            let directory = &mut self.directories[directory_index];
+            let table_index = match directory
+                .tables
+                .iter()
+                .position(|table| table.pd_index == pd_index)
+            {
+                Some(index) => index,
+                None => {
+                    let page = GpuDmaAllocation::new(1)?;
+                    let entry = encode_pd_entry(page.daddr())?;
+                    directory.page.write_u64(pd_index * 8, entry)?;
+                    if directory.page.read_u64(pd_index * 8)? != entry {
+                        self.poisoned = true;
+                        return Err("gpu_mmu_pd_readback_mismatch");
+                    }
+                    directory.tables.push(PageTable { pd_index, page });
+                    directory.tables.len() - 1
+                }
+            };
+            let table = &directory.tables[table_index];
+            let entry = encode_pt_entry_uncached(page_phys, read_only, pm_meta_protect)?;
+            table.page.write_u64(pt_index * 8, entry)?;
+            if table.page.read_u64(pt_index * 8)? != entry {
+                self.poisoned = true;
+                return Err("gpu_mmu_pt_readback_mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::device::dri) fn unmap_external_pages(
+        &mut self,
+        virt: usize,
+        pages: usize,
+    ) -> Result<(), &'static str> {
+        if self.poisoned {
+            return Err("gpu_mmu_table_poisoned");
+        }
+        check_page_address(virt)?;
+        for page_number in 0..pages {
+            let page_virt = virt + page_number * PAGE_SIZE;
+            let (pc_index, pd_index, pt_index) = page_indices(page_virt)?;
+            let Some(directory) = self
+                .directories
+                .iter()
+                .find(|directory| directory.pc_index == pc_index)
+            else {
+                continue;
+            };
+            let Some(table) = directory
+                .tables
+                .iter()
+                .find(|table| table.pd_index == pd_index)
+            else {
+                continue;
+            };
+            table.page.write_u64(pt_index * 8, 0)?;
         }
         Ok(())
     }

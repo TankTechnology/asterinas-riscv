@@ -1,0 +1,1661 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! RockOS/Volcanic `PVR_SRVKM_CMD` (`0xc020_6440`) kernel bridge for
+//! PowerVR AXM-8-256 (`bvnc=30.3.408.101`) on `/dev/dri/renderD129`.
+//!
+//! Translates the 26 traced userspace bridge calls from `libsrv_um.so` /
+//! `libGLESv2_PVR_MESA.so` into real GPU 4-level MMU mappings, Die-0 PMR
+//! allocations, EIC7700 L3 cache flushes, and live META KCCB / Client-CCB
+//! hardware submissions (`RGXKickTA3D2` / `RGXTDMSubmitTransfer2`).
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use ostd::mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo};
+
+static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+use super::powervr_probe::{
+    dma::FwObject,
+    mmu::GpuMmu4,
+    power::{PowerVrRuntime, get_tq_shaders, with_runtime},
+};
+use crate::{context::current_userspace, prelude::*};
+
+pub(super) const DRM_IOCTL_PVR_SRVKM_CMD: u32 = 0xc020_6440;
+pub(super) const DRM_IOCTL_PVR_SYNC_RENAME_CMD: u32 = 0x4020_6441;
+pub(super) const DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD: u32 = 0x0000_6442;
+pub(super) const DRM_IOCTL_PVR_SRVKM_INIT: u32 = 0x4004_6445;
+
+/// Real hardware BVNC read from EIC7700X (`30.3.408.101`).
+const POWERVR_BVNC: u64 = 0x001e_0003_0198_0065;
+
+// Bridge group IDs
+const BRIDGE_SRVCORE: u32 = 1;
+const BRIDGE_SYNC: u32 = 2;
+const BRIDGE_MM: u32 = 6;
+const BRIDGE_CACHE: u32 = 13;
+const BRIDGE_RGXTA3D: u32 = 130;
+const BRIDGE_RGXTQ2: u32 = 137;
+
+// Volcanic FWIF DM enums
+const RGXFWIF_DM_TDM: u32 = 1;
+const RGXFWIF_DM_GEOM: u32 = 2;
+const RGXFWIF_DM_3D: u32 = 3;
+
+// Volcanic FWIF Client CCB command types
+const RGXFWIF_CCB_CMD_TYPE_GEOM: u32 = 0x2abc_80c9;
+const RGXFWIF_CCB_CMD_TYPE_3D: u32 = 0x2abc_80cb;
+const RGXFWIF_CCB_CMD_TYPE_3D_PR: u32 = 0x2abc_80cc;
+const RGXFWIF_CCB_CMD_TYPE_TQ_TDM: u32 = 0x2abc_80ce;
+const RGXFWIF_CCB_CMD_TYPE_FENCE: u32 = 0x2abc_00d4;
+const RGXFWIF_CCB_CMD_TYPE_UPDATE: u32 = 0x2abc_00d5;
+const RGXFWIF_CCB_CMD_TYPE_FENCE_PR: u32 = 0x2abc_00d7;
+const RGXFWIF_CCB_CMD_TYPE_PADDING: u32 = 0x2abc_00dd;
+
+// Volcanic FWIF Kernel CCB command types
+const RGXFWIF_KCCB_CMD_KICK: u32 = 0x2abc_0065;
+const RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK: u32 = 0x2abc_0071;
+
+const CLIENT_CCB_SIZE: usize = 32 * 1024;
+const CLIENT_CCB_WRAP_MASK: u32 = (CLIENT_CCB_SIZE - 1) as u32;
+
+const PVRSRV_OK: u32 = 0;
+const PVRSRV_ERROR_INVALID_PARAMS: u32 = 2;
+const PVRSRV_ERROR_OUT_OF_MEMORY: u32 = 1;
+const PVRSRV_ERROR_NOT_SUPPORTED: u32 = 5;
+const PVRSRV_ERROR_HANDLE_NOT_FOUND: u32 = 41;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+pub(super) struct DrmPvrSrvkmCmd {
+    pub(super) bridge_id: u32,
+    pub(super) bridge_func_id: u32,
+    pub(super) in_data_ptr: u64,
+    pub(super) out_data_ptr: u64,
+    pub(super) in_data_size: u32,
+    pub(super) out_data_size: u32,
+}
+
+struct HeapDef {
+    name: &'static str,
+    base: u64,
+    length: u64,
+    reserved: u64,
+    log2_page_size: u32,
+}
+
+const VOLCANIC_HEAPS: [HeapDef; 14] = [
+    HeapDef {
+        name: "General SVM",
+        base: 0x0000_0000_8000,
+        length: 0x007f_ffff_8000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "General",
+        base: 0x0080_0000_0000,
+        length: 0x0020_0000_0000,
+        reserved: 0x10000,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "General NON-4K",
+        base: 0x00b8_0000_0000,
+        length: 0x0008_0000_0000,
+        reserved: 0,
+        log2_page_size: 14,
+    },
+    HeapDef {
+        name: "PDS Code and Data",
+        base: 0x00da_0000_0000,
+        length: 0x0001_0000_0000,
+        reserved: 0x10000,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "USC Code",
+        base: 0x00e0_0000_0000,
+        length: 0x0000_fe00_0000,
+        reserved: 0x210000,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Vulkan Capture Replay",
+        base: 0x00e9_0000_0000,
+        length: 0x0000_4000_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Component Control",
+        base: 0x00eb_0000_0000,
+        length: 0x0001_0000_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "FBCDC",
+        base: 0x00ec_0000_0000,
+        length: 0x0000_0020_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Large FBCDC",
+        base: 0x00ec_4000_0000,
+        length: 0x0000_0020_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "PDS Indirect State",
+        base: 0x00ed_0000_0000,
+        length: 0x0000_0100_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Compute Mission RMW",
+        base: 0x00ee_0000_0000,
+        length: 0x0000_4000_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Compute Safety RMW",
+        base: 0x00ef_0000_0000,
+        length: 0x0000_4000_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Texture State",
+        base: 0x00f0_0000_0000,
+        length: 0x0001_0000_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+    HeapDef {
+        name: "Visibility Test",
+        base: 0x00f2_0000_0000,
+        length: 0x0000_0020_0000,
+        reserved: 0,
+        log2_page_size: 12,
+    },
+];
+
+pub(super) struct PvrPmr {
+    pub(super) size: usize,
+    pub(super) frames: Vec<UFrame>,
+    pub(super) paddrs: Vec<usize>,
+    pub(super) flags: u64,
+}
+
+impl PvrPmr {
+    fn alloc(size: usize, flags: u64) -> Result<Arc<Self>> {
+        let num_pages = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
+        let mut frames = Vec::with_capacity(num_pages);
+        let mut paddrs = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            let frame = FrameAllocOptions::new()
+                .zeroed(true)
+                .alloc_frame()
+                .map_err(|_| Error::new(Errno::ENOMEM))?;
+            let paddr = frame.paddr();
+            paddrs.push(paddr);
+            frames.push(frame.into());
+        }
+        Ok(Arc::new(Self {
+            size: num_pages * PAGE_SIZE,
+            frames,
+            paddrs,
+            flags,
+        }))
+    }
+
+    fn write_bytes_at(&self, mut offset: usize, data: &[u8]) {
+        let mut src_off = 0usize;
+        while src_off < data.len() {
+            let page_idx = offset / PAGE_SIZE;
+            let page_off = offset % PAGE_SIZE;
+            let Some(frame) = self.frames.get(page_idx) else {
+                break;
+            };
+            let step = (data.len() - src_off).min(PAGE_SIZE - page_off);
+            let _ = frame.write_bytes(page_off, &data[src_off..src_off + step]);
+            offset += step;
+            src_off += step;
+        }
+    }
+
+    fn write_all_bytes(&self, data: &[u8]) {
+        self.write_bytes_at(0, data);
+        self.flush_cache();
+    }
+
+    fn flush_cache(&self) {
+        for &paddr in &self.paddrs {
+            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
+        }
+    }
+}
+
+struct SyncBlock {
+    pmr_handle: u64,
+    fw_obj: FwObject,
+}
+
+struct DevMemCtx {
+    mmu: GpuMmu4,
+    fw_mem_ctx: FwObject,
+    mapped_pmrs: Vec<u64>,
+}
+
+struct DevMemHeap {
+    ctx_handle: u64,
+    _heap_index: u32,
+}
+
+struct Reservation {
+    ctx_handle: u64,
+    dev_vaddr: u64,
+    size: u64,
+    pmr_handle: u64,
+}
+
+struct ClientCcb {
+    ctl: FwObject,
+    buf: FwObject,
+    write_offset: u32,
+}
+
+impl ClientCcb {
+    fn alloc(rt: &mut PowerVrRuntime) -> core::result::Result<Self, &'static str> {
+        // Volcanic RGXFWIF_CCCB_CTL is 32 bytes:
+        // +0 ui32WriteOffset, +4 ui32ReadOffset, +8 ui32DepOffset, +12 ui32WrapMask,
+        // +16 ui32ReadOffset2, +20 ui32ReadOffset3, +24 ui32ReadOffset4.
+        let ctl = rt.alloc_fw_object(32, false, false, false)?;
+        let buf = rt.alloc_fw_object(CLIENT_CCB_SIZE, false, false, false)?;
+        let mut ctl_bytes = [0u8; 32];
+        ctl_bytes[12..16].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+        rt.write_fw_bytes(ctl.gpu_vaddr, &ctl_bytes)?;
+        Ok(Self {
+            ctl,
+            buf,
+            write_offset: 0,
+        })
+    }
+
+    fn append_cmd(
+        &mut self,
+        rt: &mut PowerVrRuntime,
+        cmd_type: u32,
+        payload: &[u8],
+        ext_job_ref: u32,
+        int_job_ref: u32,
+    ) -> core::result::Result<(), &'static str> {
+        // Volcanic RGXFWIF_FWALLOC_ALIGN == sizeof(IMG_UINT64) == 8 bytes.
+        let aligned_payload = payload.len().next_multiple_of(8);
+        let total = 16 + aligned_payload;
+        let cur = self.write_offset as usize;
+        if cur + total > CLIENT_CCB_SIZE {
+            // Emit PADDING command to wrap cleanly to offset 0.
+            let pad_payload = CLIENT_CCB_SIZE - cur - 16;
+            let mut pad_hdr = [0u8; 16];
+            pad_hdr[0..4].copy_from_slice(&RGXFWIF_CCB_CMD_TYPE_PADDING.to_le_bytes());
+            pad_hdr[4..8].copy_from_slice(&(pad_payload as u32).to_le_bytes());
+            rt.write_fw_bytes(self.buf.gpu_vaddr + cur, &pad_hdr)?;
+            self.write_offset = 0;
+        }
+        let off = self.write_offset as usize;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&cmd_type.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(aligned_payload as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&ext_job_ref.to_le_bytes());
+        hdr[12..16].copy_from_slice(&int_job_ref.to_le_bytes());
+        rt.write_fw_bytes(self.buf.gpu_vaddr + off, &hdr)?;
+        if !payload.is_empty() {
+            rt.write_fw_bytes(self.buf.gpu_vaddr + off + 16, payload)?;
+        }
+        if aligned_payload > payload.len() {
+            let zeros = [0u8; 8];
+            rt.write_fw_bytes(
+                self.buf.gpu_vaddr + off + 16 + payload.len(),
+                &zeros[..aligned_payload - payload.len()],
+            )?;
+        }
+        self.write_offset = ((off + total) & (CLIENT_CCB_SIZE - 1)) as u32;
+        Ok(())
+    }
+
+    fn commit_woff(&self, rt: &mut PowerVrRuntime) -> core::result::Result<u32, &'static str> {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        rt.write_fw_bytes(self.ctl.gpu_vaddr, &self.write_offset.to_le_bytes())?;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        Ok(self.write_offset)
+    }
+
+    fn wait_drained(&self, rt: &PowerVrRuntime, target: u32, timeout_ms: u64) -> u32 {
+        let deadline = aster_time::read_monotonic_time()
+            + core::time::Duration::from_millis(timeout_ms);
+        let mut roff = 0u32;
+        while aster_time::read_monotonic_time() < deadline {
+            let mut ctl = [0u8; 8];
+            if rt.read_fw_bytes(self.ctl.gpu_vaddr, &mut ctl).is_ok() {
+                roff = u32::from_le_bytes(ctl[4..8].try_into().unwrap());
+                if roff == target {
+                    return roff;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        roff
+    }
+}
+
+struct RenderContext {
+    ctx_handle: u64,
+    fw_render_ctx: FwObject,
+    ta_ccb: ClientCcb,
+    r3d_ccb: ClientCcb,
+    _ta_state: FwObject,
+    _r3d_state: FwObject,
+    _rf_cmd: Option<FwObject>,
+    int_job_ref: u32,
+}
+
+struct TransferContext {
+    ctx_handle: u64,
+    fw_tdm_ctx: FwObject,
+    tdm_ccb: ClientCcb,
+    _tdm_state: FwObject,
+    _rf_cmd: Option<FwObject>,
+    int_job_ref: u32,
+}
+
+struct FreeListObj {
+    fw_obj: FwObject,
+    _pb_pmr: Arc<PvrPmr>,
+}
+
+struct HwRtDataObj {
+    fw_obj: FwObject,
+}
+
+pub(super) struct PvrBridgeState {
+    next_handle: u64,
+    info_page_pmr: Option<u64>,
+    tdm_shared_pmr: Option<u64>,
+    pmrs: BTreeMap<u64, Arc<PvrPmr>>,
+    sync_blocks: BTreeMap<u64, SyncBlock>,
+    mem_ctxs: BTreeMap<u64, DevMemCtx>,
+    heaps: BTreeMap<u64, DevMemHeap>,
+    reservations: BTreeMap<u64, Reservation>,
+    freelists: BTreeMap<u64, FreeListObj>,
+    hw_rt_datas: BTreeMap<u64, HwRtDataObj>,
+    render_ctxs: BTreeMap<u64, RenderContext>,
+    transfer_ctxs: BTreeMap<u64, TransferContext>,
+}
+
+impl PvrBridgeState {
+    pub(super) fn new() -> Self {
+        Self {
+            next_handle: 1,
+            info_page_pmr: None,
+            tdm_shared_pmr: None,
+            pmrs: BTreeMap::new(),
+            sync_blocks: BTreeMap::new(),
+            mem_ctxs: BTreeMap::new(),
+            heaps: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            freelists: BTreeMap::new(),
+            hw_rt_datas: BTreeMap::new(),
+            render_ctxs: BTreeMap::new(),
+            transfer_ctxs: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_handle(&mut self) -> u64 {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        h
+    }
+
+    pub(super) fn lookup_pmr(&self, handle: u64) -> Option<Arc<PvrPmr>> {
+        self.pmrs.get(&handle).cloned()
+    }
+
+    pub(super) fn dispatch(&mut self, pkg: &DrmPvrSrvkmCmd) -> Result<()> {
+        let in_len = pkg.in_data_size as usize;
+        let out_len = pkg.out_data_size as usize;
+        if in_len > 65536 || out_len > 65536 {
+            return Err(Error::new(Errno::EINVAL));
+        }
+
+        let mut in_buf = vec![0u8; in_len];
+        if in_len > 0 && pkg.in_data_ptr != 0 {
+            current_userspace!().read_bytes(pkg.in_data_ptr as usize, &mut in_buf)?;
+        }
+
+        let mut out_buf = vec![0u8; out_len];
+        match (pkg.bridge_id, pkg.bridge_func_id) {
+            // ===== Bridge 1: srvcore =====
+            (BRIDGE_SRVCORE, 0) => self.srvcore_connect(&in_buf, &mut out_buf),
+            (BRIDGE_SRVCORE, 1) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DISCONNECT
+            (BRIDGE_SRVCORE, 2) => {
+                // ACQUIREGLOBALEVENTOBJECT: out { hGlobalEventObject: u64, eError: u32 }
+                write_u64(&mut out_buf, 0, 1);
+                write_u32(&mut out_buf, 8, PVRSRV_OK);
+            }
+            (BRIDGE_SRVCORE, 3) => write_u32(&mut out_buf, 0, PVRSRV_OK), // RELEASEGLOBALEVENTOBJECT
+            (BRIDGE_SRVCORE, 4) => {
+                // EVENTOBJECTOPEN: out { hOSEvent: u64, eError: u32 }
+                let h = self.alloc_handle();
+                write_u64(&mut out_buf, 0, h);
+                write_u32(&mut out_buf, 8, PVRSRV_OK);
+            }
+            (BRIDGE_SRVCORE, 5) | (BRIDGE_SRVCORE, 13) => {
+                // EVENTOBJECTWAIT / EVENTOBJECTWAITTIMEOUT
+                let deadline = aster_time::read_monotonic_time()
+                    + core::time::Duration::from_millis(1);
+                while aster_time::read_monotonic_time() < deadline {
+                    core::hint::spin_loop();
+                }
+                // Invalidate CPU caches on sync blocks and mapped PMRs so CPU reads
+                // fresh GPU-written SyncPrim values and rendered/blitted pixels.
+                for pmr in self.pmrs.values() {
+                    if pmr.size <= 4 * 1024 * 1024 {
+                        pmr.flush_cache();
+                    }
+                }
+                write_u32(&mut out_buf, 0, PVRSRV_OK);
+            }
+            (BRIDGE_SRVCORE, 6) => write_u32(&mut out_buf, 0, PVRSRV_OK), // EVENTOBJECTCLOSE
+            (BRIDGE_SRVCORE, 10) => write_u32(&mut out_buf, 0, PVRSRV_OK), // ALIGNMENTCHECK
+            (BRIDGE_SRVCORE, 15) => self.srvcore_acquire_info_page(&mut out_buf)?,
+            (BRIDGE_SRVCORE, 16) => write_u32(&mut out_buf, 0, PVRSRV_OK), // RELEASEINFOPAGE
+
+            // ===== Bridge 2: sync =====
+            (BRIDGE_SYNC, 0) => self.sync_alloc_primitive_block(&mut out_buf)?,
+            (BRIDGE_SYNC, 1) => write_u32(&mut out_buf, 0, PVRSRV_OK), // FREESYNCPRIMITIVEBLOCK
+            (BRIDGE_SYNC, 2) => self.sync_prim_set(&in_buf, &mut out_buf),
+            (BRIDGE_SYNC, 7) => write_u32(&mut out_buf, 0, PVRSRV_OK), // SYNCALLOCEVENT
+
+            // ===== Bridge 6: mm =====
+            (BRIDGE_MM, 1) | (BRIDGE_MM, 7) => write_u32(&mut out_buf, 0, PVRSRV_OK), // PMRUNEXPORTPMR / PMRUNREFPMR
+            (BRIDGE_MM, 3) => {
+                // PMRMAKELOCALIMPORTHANDLE: in { hBuffer: u64 }, out { hExtMem: u64, eError: u32 }
+                let h_buf = read_u64(&in_buf, 0);
+                write_u64(&mut out_buf, 0, h_buf);
+                write_u32(&mut out_buf, 8, PVRSRV_OK);
+            }
+            (BRIDGE_MM, 4) => write_u32(&mut out_buf, 0, PVRSRV_OK), // PMRUNMAKELOCALIMPORTHANDLE
+            (BRIDGE_MM, 6) => self.mm_local_import_pmr(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 8) => self.mm_new_ram_backed_pmr(&in_buf, &mut out_buf)?,
+            (BRIDGE_MM, 9) => self.mm_devmem_ctx_create(&mut out_buf),
+            (BRIDGE_MM, 10) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTCTXDESTROY
+            (BRIDGE_MM, 11) => self.mm_devmem_heap_create(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 12) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTHEAPDESTROY
+            (BRIDGE_MM, 14) | (BRIDGE_MM, 17) | (BRIDGE_MM, 25) => {
+                write_u32(&mut out_buf, 0, PVRSRV_OK)
+            }
+            (BRIDGE_MM, 15) => {
+                // DEVMEMINTRESERVERANGE: out { hReservation: u64, eError: u32 }
+                let h = self.alloc_handle();
+                write_u64(&mut out_buf, 0, h);
+                write_u32(&mut out_buf, 8, PVRSRV_OK);
+            }
+            (BRIDGE_MM, 16) => self.mm_reserve_and_map_pmr(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 18) => write_u32(&mut out_buf, 0, PVRSRV_OK), // CHANGESPARSEMEM
+            (BRIDGE_MM, 22) => {
+                // HEAPCFGHEAPCOUNT: out { eError: u32, ui32NumHeaps: u32 }
+                write_u32(&mut out_buf, 0, PVRSRV_OK);
+                write_u32(&mut out_buf, 4, VOLCANIC_HEAPS.len() as u32);
+            }
+            (BRIDGE_MM, 24) => self.mm_heap_cfg_details(&in_buf, &mut out_buf)?,
+            (BRIDGE_MM, 27) => {
+                // GETDEFAULTPHYSICALHEAP: out { eError: u32, ui32Heap: u32 }
+                write_u32(&mut out_buf, 0, PVRSRV_OK);
+                write_u32(&mut out_buf, 4, 0);
+            }
+
+            // ===== Bridge 13: cache =====
+            (BRIDGE_CACHE, 0) => self.cache_op_queue(&in_buf, &mut out_buf)?,
+
+            // ===== Bridge 130: rgxta3d =====
+            (BRIDGE_RGXTA3D, 10) => self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTA3D, 13) => self.rgx_create_freelist(&in_buf, &mut out_buf),
+            (BRIDGE_RGXTA3D, 14) => self.rgx_create_render_context(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTA3D, 15) => self.rgx_create_hw_rt_data_set2(&in_buf, &mut out_buf)?,
+
+            // ===== Bridge 137: rgxtq2 =====
+            (BRIDGE_RGXTQ2, 0) => self.rgx_tdm_create_transfer_context(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTQ2, 4) => self.rgx_tdm_submit_transfer2(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTQ2, 5) => self.rgx_tdm_get_shared_memory(&mut out_buf)?,
+
+            (bid, fid) => {
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_BRIDGE unhandled bridge={} func={} in={} out={}",
+                    bid,
+                    fid,
+                    in_len,
+                    out_len,
+                );
+                if out_len >= 4 {
+                    write_u32(&mut out_buf, 0, PVRSRV_ERROR_NOT_SUPPORTED);
+                }
+            }
+        }
+
+        if out_len > 0 && pkg.out_data_ptr != 0 {
+            current_userspace!().write_bytes(pkg.out_data_ptr as usize, &out_buf)?;
+        }
+        Ok(())
+    }
+
+    fn srvcore_connect(&self, _in_buf: &[u8], out_buf: &mut [u8]) {
+        // out: { ui64PackedBvnc: u64 (0), eError: u32 (8), ui32CapabilityFlags: u32 (12), ui8KernelArch: u8 (16) }
+        write_u64(out_buf, 0, POWERVR_BVNC);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        write_u32(out_buf, 12, 0);
+        if out_buf.len() > 16 {
+            out_buf[16] = 64;
+        }
+    }
+
+    fn srvcore_acquire_info_page(&mut self, out_buf: &mut [u8]) -> Result<()> {
+        let handle = if let Some(h) = self.info_page_pmr {
+            h
+        } else {
+            let pmr = PvrPmr::alloc(PAGE_SIZE, 0)?;
+            let mut page = [0u32; 64];
+            page[0] = 0; // CACHEOP_INFO_UMKMTHRESHLD: always route to KM
+            page[1] = 1 << 20; // CACHEOP_INFO_KMDFTHRESHLD
+            page[2] = 64; // CACHEOP_INFO_LINESIZE
+            page[3] = PAGE_SIZE as u32; // CACHEOP_INFO_PGSIZE
+            page[16] = 100; // TIMEOUT_INFO_VALUE_RETRIES
+            page[17] = 10_000; // TIMEOUT_INFO_VALUE_TIMEOUT_MS
+            page[18] = 5; // TIMEOUT_INFO_CONDITION_RETRIES
+            page[19] = 500; // TIMEOUT_INFO_CONDITION_TIMEOUT_MS
+            page[20] = 10; // TIMEOUT_INFO_TASK_QUEUE_RETRIES
+            page[21] = 1000; // TIMEOUT_INFO_TASK_QUEUE_FLUSH_TIMEOUT_MS
+            page[32] = 0x0000_0b57; // BRIDGE_INFO_RGX_BRIDGES (exact RockOS gui32RGXBridges)
+            page[33] = 0x02c8_a847; // BRIDGE_INFO_PVR_BRIDGES (exact RockOS gui32PVRBridges)
+            page[40] = 0; // DEBUG_FEATURE_FLAGS
+            page[48] = 256 * 1024 * 1024; // DEVMEM_INFO_PHYS_BUF_MAX_SIZE
+            let mut bytes = [0u8; 256];
+            for (i, w) in page.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let _ = pmr.frames[0].write_bytes(0, &bytes);
+            pmr.flush_cache();
+            let h = self.alloc_handle();
+            self.pmrs.insert(h, pmr);
+            self.info_page_pmr = Some(h);
+            h
+        };
+        write_u64(out_buf, 0, handle);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        Ok(())
+    }
+
+    fn sync_alloc_primitive_block(&mut self, out_buf: &mut [u8]) -> Result<()> {
+        let pmr = PvrPmr::alloc(PAGE_SIZE, 0)?;
+        let paddr = pmr.paddrs[0];
+        let fw_obj = match with_runtime(|rt| {
+            rt.map_fw_external_pages(&[paddr], false, false, false)
+        }) {
+            Ok(obj) => obj,
+            Err(_) => {
+                write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
+                return Ok(());
+            }
+        };
+        let pmr_handle = self.alloc_handle();
+        self.pmrs.insert(pmr_handle, pmr);
+        let sync_handle = self.alloc_handle();
+        let fw_addr = fw_obj.fw_addr;
+        self.sync_blocks.insert(
+            sync_handle,
+            SyncBlock {
+                pmr_handle,
+                fw_obj,
+            },
+        );
+        // out: { hSyncHandle: u64 (0), hhSyncPMR: u64 (8), eError: u32 (16), ui32SyncPrimBlockSize: u32 (20), ui32SyncPrimVAddr: u32 (24) }
+        write_u64(out_buf, 0, sync_handle);
+        write_u64(out_buf, 8, pmr_handle);
+        write_u32(out_buf, 16, PVRSRV_OK);
+        write_u32(out_buf, 20, PAGE_SIZE as u32);
+        write_u32(out_buf, 24, fw_addr);
+        Ok(())
+    }
+
+    fn sync_prim_set(&self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in: { hSyncHandle: u64 (0), ui32Index: u32 (8), ui32Value: u32 (12) }
+        let h_sync = read_u64(in_buf, 0);
+        let idx = read_u32(in_buf, 8) as usize;
+        let val = read_u32(in_buf, 12);
+        let Some(sb) = self.sync_blocks.get(&h_sync) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        if let Some(pmr) = self.pmrs.get(&sb.pmr_handle)
+            && idx * 4 + 4 <= pmr.size
+        {
+            let _ = pmr.frames[0].write_bytes(idx * 4, &val.to_le_bytes());
+            pmr.flush_cache();
+        }
+        write_u32(out_buf, 0, PVRSRV_OK);
+    }
+
+    fn mm_local_import_pmr(&self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in: { hExtHandle: u64 (0) }
+        // out: { uiAlign: u64 (0), uiSize: u64 (8), hPMR: u64 (16), eError: u32 (24) }
+        let h = read_u64(in_buf, 0);
+        let Some(pmr) = self.pmrs.get(&h) else {
+            write_u32(out_buf, 24, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        write_u64(out_buf, 0, PAGE_SIZE as u64);
+        write_u64(out_buf, 8, pmr.size as u64);
+        write_u64(out_buf, 16, h);
+        write_u32(out_buf, 24, PVRSRV_OK);
+    }
+
+    fn mm_new_ram_backed_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (56 B): uiSize (0, u64), ..., uiFlags (48, u64)
+        let ui_size = read_u64(in_buf, 0) as usize;
+        let ui_flags = read_u64(in_buf, 48);
+        let pmr = PvrPmr::alloc(ui_size, ui_flags)?;
+        let handle = self.alloc_handle();
+        self.pmrs.insert(handle, pmr);
+        // out (20 B): hPMRPtr (0, u64), eError (8, u32), uiOutFlags (12, u64)
+        write_u64(out_buf, 0, handle);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        write_u64(out_buf, 12, ui_flags);
+        Ok(())
+    }
+
+    fn mm_devmem_ctx_create(&mut self, out_buf: &mut [u8]) {
+        let Ok(mut mmu) = GpuMmu4::new() else {
+            write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
+            return;
+        };
+        let mut mapped_pmrs = Vec::new();
+        // Map the TQ USC shader code binary (rgx.sh.30.3.408.101 fragment section)
+        // at RGX_USCCODE_HEAP_BASE + 0x10000 (0xe0_0001_0000), matching USCHeapInit.
+        if let Some((_cli, usc)) = get_tq_shaders()
+            && let Ok(usc_pmr) = PvrPmr::alloc(usc.len(), 0)
+        {
+            usc_pmr.write_all_bytes(&usc);
+            if mmu
+                .map_external_pages(0x00e0_0001_0000, &usc_pmr.paddrs, true, false)
+                .is_ok()
+            {
+                let usc_h = self.alloc_handle();
+                self.pmrs.insert(usc_h, usc_pmr);
+                mapped_pmrs.push(usc_h);
+            }
+        }
+        let pc_daddr = mmu.root_daddr() as u64;
+        let fw_mem_ctx = match with_runtime(|rt| {
+            let obj = rt.alloc_fw_object(48, false, false, false)?;
+            let mut buf = [0u8; 48];
+            buf[0..8].copy_from_slice(&pc_daddr.to_le_bytes());
+            buf[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // RGXFW_BIF_INVALID_PCSET
+            rt.write_fw_bytes(obj.gpu_vaddr, &buf)?;
+            Ok(obj)
+        }) {
+            Ok(obj) => obj,
+            Err(_) => {
+                write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
+                return;
+            }
+        };
+        let h = self.alloc_handle();
+        self.mem_ctxs.insert(
+            h,
+            DevMemCtx {
+                mmu,
+                fw_mem_ctx,
+                mapped_pmrs,
+            },
+        );
+        // out (24 B): hDevMemServerContext (0, u64), hPrivData (8, u64), eError (16, u32), ui32CPUCacheLineSize (20, u32)
+        write_u64(out_buf, 0, h);
+        write_u64(out_buf, 8, h);
+        write_u32(out_buf, 16, PVRSRV_OK);
+        write_u32(out_buf, 20, 64);
+    }
+
+    fn mm_devmem_heap_create(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in (16 B): hDevmemCtx (0, u64), ui32HeapConfigIndex (8, u32), ui32HeapIndex (12, u32)
+        let ctx_handle = read_u64(in_buf, 0);
+        let heap_index = read_u32(in_buf, 12);
+        let h = self.alloc_handle();
+        self.heaps.insert(
+            h,
+            DevMemHeap {
+                ctx_handle,
+                _heap_index: heap_index,
+            },
+        );
+        // out (12 B): hDevmemHeapPtr (0, u64), eError (8, u32)
+        write_u64(out_buf, 0, h);
+        write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_reserve_and_map_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in (40 B): sAddress (0, u64), uiLength (8, u64), hDevmemServerHeap (16, u64), hPMR (24, u64), uiFlags (32, u64)
+        let dev_vaddr = read_u64(in_buf, 0);
+        let length = read_u64(in_buf, 8);
+        let heap_handle = read_u64(in_buf, 16);
+        let pmr_handle = read_u64(in_buf, 24);
+        let flags = read_u64(in_buf, 32);
+
+        let Some(heap) = self.heaps.get(&heap_handle) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let ctx_handle = heap.ctx_handle;
+        let Some(pmr) = self.pmrs.get(&pmr_handle).cloned() else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let Some(ctx) = self.mem_ctxs.get_mut(&ctx_handle) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+
+        // Map client PMRs read-write in GpuMmu4 so render targets, staging
+        // buffers, and sparse allocations are always writable by TA/3D/TDM.
+        let read_only = false;
+        let _ = flags;
+        if ctx
+            .mmu
+            .map_external_pages(dev_vaddr as usize, &pmr.paddrs, read_only, false)
+            .is_err()
+        {
+            write_u32(out_buf, 8, PVRSRV_ERROR_INVALID_PARAMS);
+            return;
+        }
+        ctx.mapped_pmrs.push(pmr_handle);
+        let fw_mem_ctx_addr = ctx.fw_mem_ctx.fw_addr;
+        let _ = with_runtime(|rt| rt.invalidate_mmu_cache(fw_mem_ctx_addr));
+
+        let res_handle = self.alloc_handle();
+        self.reservations.insert(
+            res_handle,
+            Reservation {
+                ctx_handle,
+                dev_vaddr,
+                size: length,
+                pmr_handle,
+            },
+        );
+        // out (12 B): hReservation (0, u64), eError (8, u32)
+        write_u64(out_buf, 0, res_handle);
+        write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_heap_cfg_details(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (20 B): puiHeapNameOut (0, u64), ui32HeapConfigIndex (8, u32), ui32HeapIndex (12, u32), ui32HeapNameBufSz (16, u32)
+        let name_ptr = read_u64(in_buf, 0) as usize;
+        let heap_idx = read_u32(in_buf, 12) as usize;
+        let name_buf_sz = read_u32(in_buf, 16) as usize;
+        let Some(def) = VOLCANIC_HEAPS.get(heap_idx) else {
+            write_u32(out_buf, 32, PVRSRV_ERROR_INVALID_PARAMS);
+            return Ok(());
+        };
+        if name_ptr != 0 && name_buf_sz > 0 {
+            let mut name_bytes = def.name.as_bytes().to_vec();
+            name_bytes.push(0);
+            let copy_len = name_bytes.len().min(name_buf_sz);
+            current_userspace!().write_bytes(name_ptr, &name_bytes[..copy_len])?;
+        }
+        // out (44 B): sDevVAddrBase (0, u64), uiHeapLength (8, u64), uiReservedRegionLength (16, u64),
+        //             puiHeapNameOut (24, u64), eError (32, u32), ui32Log2DataPageSizeOut (36, u32), ui32Log2ImportAlignmentOut (40, u32)
+        write_u64(out_buf, 0, def.base);
+        write_u64(out_buf, 8, def.length);
+        write_u64(out_buf, 16, def.reserved);
+        write_u64(out_buf, 24, name_ptr as u64);
+        write_u32(out_buf, 32, PVRSRV_OK);
+        write_u32(out_buf, 36, def.log2_page_size);
+        write_u32(out_buf, 40, 0);
+        Ok(())
+    }
+
+    fn cache_op_queue(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (48 B): phPMR ptr at offset 32 (u64), ui32NumCacheOps at offset 40 (u32)
+        let pmr_arr_ptr = read_u64(in_buf, 32) as usize;
+        let num_ops = (read_u32(in_buf, 40) as usize).min(256);
+        if pmr_arr_ptr != 0 && num_ops > 0 {
+            let mut handles_raw = vec![0u8; num_ops * 8];
+            current_userspace!().read_bytes(pmr_arr_ptr, &mut handles_raw)?;
+            for i in 0..num_ops {
+                let h = u64::from_le_bytes(handles_raw[i * 8..i * 8 + 8].try_into().unwrap());
+                if let Some(pmr) = self.pmrs.get(&h) {
+                    pmr.flush_cache();
+                }
+            }
+        }
+        write_u32(out_buf, 0, PVRSRV_OK);
+        Ok(())
+    }
+
+    fn rgx_create_freelist(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in (41 B): hFreeListAndStateReservation (0, u64), hMemCtxPrivData (8, u64),
+        //            hsGlobalFreeList (16, u64), ui32GrowFLPages (24, u32),
+        //            ui32GrowParamThreshold (28, u32), ui32InitFLPages (32, u32),
+        //            ui32MaxFLPages (36, u32), bbFreeListCheck (40, u8)
+        let res_handle = read_u64(in_buf, 0);
+        let grow_pages = read_u32(in_buf, 24);
+        let grow_threshold = read_u32(in_buf, 28);
+        let init_pages = read_u32(in_buf, 32).max(1);
+        let max_pages = read_u32(in_buf, 36).max(init_pages);
+        let Some(res) = self.reservations.get(&res_handle) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let Some(fl_pmr) = self.pmrs.get(&res.pmr_handle).cloned() else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+
+        // Volcanic RGXCreateFreeList layout (30.3.408.101, SLC cache line = 1024 bits = 128 B):
+        // - Offset 0..32: RGX_PM_FREELISTSTATE_BUFFER (sFreeListStateDevVAddr)
+        // - Offset 128..: FreeList physical page-index array (sFreeListBaseDevVAddr)
+        const FREELIST_OFFSET: u64 = 128;
+        let state_va = res.dev_vaddr;
+        let base_va = state_va.saturating_add(FREELIST_OFFSET);
+
+        let mut ready_pages =
+            ((init_pages.saturating_mul(grow_threshold)) / 100) & !7u32;
+        if ready_pages > grow_pages {
+            ready_pages = grow_pages;
+        }
+        if ready_pages >= init_pages {
+            ready_pages = 0;
+        }
+        let current_pages = init_pages - ready_pages;
+
+        // Allocate real 4 KiB Die-0 physical Parameter Buffer pages and populate
+        // the FreeList page-entry array with (paddr >> 12) u32 entries.
+        let Ok(pb_pmr) = PvrPmr::alloc((init_pages as usize) * PAGE_SIZE, 0) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+            return;
+        };
+        let start_page = max_pages.saturating_sub(init_pages) as usize;
+        let entries_off = (FREELIST_OFFSET as usize) + ((start_page * 4) & !31usize);
+        let mut entries = Vec::with_capacity((init_pages as usize) * 4);
+        for &paddr in pb_pmr.paddrs.iter().take(init_pages as usize) {
+            let pfn = (paddr >> 12) as u32;
+            entries.extend_from_slice(&pfn.to_le_bytes());
+        }
+        fl_pmr.write_bytes_at(entries_off, &entries);
+
+        // Write RGX_PM_FREELISTSTATE_BUFFER at offset 0 of fl_pmr.
+        // On 30.3.408.101, RGX_FEATURE_PM_BYTE_ALIGNED_BASE_ADDRESSES is set:
+        // ALIGNSHIFT=5, SHIFT=5 => u32_0..u32_1 holds (sFLBaseAddr & !31) directly.
+        let fl_base_addr = (base_va
+            + ((max_pages - init_pages + ready_pages) as u64) * 4)
+            & !31u64;
+        let mut fl_state = [0u8; 32];
+        fl_state[0..8].copy_from_slice(&fl_base_addr.to_le_bytes());
+        fl_state[8..12].copy_from_slice(&current_pages.saturating_sub(1).to_le_bytes());
+        fl_pmr.write_bytes_at(0, &fl_state);
+        fl_pmr.flush_cache();
+
+        let fw_obj = match with_runtime(|rt| {
+            let obj = rt.alloc_fw_object(64, false, false, false)?;
+            let fl_id = rt.next_freelist_id();
+            let mut buf = [0u8; 64];
+            buf[0..8].copy_from_slice(&base_va.to_le_bytes());
+            buf[8..16].copy_from_slice(&state_va.to_le_bytes());
+            buf[16..24].copy_from_slice(&0u64.to_le_bytes());
+            buf[24..28].copy_from_slice(&max_pages.to_le_bytes());
+            buf[28..32].copy_from_slice(&grow_pages.to_le_bytes());
+            buf[32..36].copy_from_slice(&current_pages.to_le_bytes());
+            buf[36..40].copy_from_slice(&fl_id.to_le_bytes());
+            buf[44..48].copy_from_slice(&ready_pages.to_le_bytes());
+            rt.write_fw_bytes(obj.gpu_vaddr, &buf)?;
+            Ok(obj)
+        }) {
+            Ok(obj) => obj,
+            Err(_) => {
+                write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+                return;
+            }
+        };
+        let h = self.alloc_handle();
+        self.freelists.insert(
+            h,
+            FreeListObj {
+                fw_obj,
+                _pb_pmr: pb_pmr,
+            },
+        );
+        write_u64(out_buf, 0, h);
+        write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn rgx_create_hw_rt_data_set2(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (58 B): sVHeapTableDevVAddr (0, u64), hMListsReservation (8, u64),
+        //            hPMSecureStatesReservation (16, u64), hPMStatesReservation (24, u64),
+        //            psTailPtrsDevVAddr (32, u64 ptr), phKmHwRTDataSet (40, u64 ptr),
+        //            phapsFreeLists (48, u64 ptr), ui16MaxRTs (56, u16)
+        let vheap_va = read_u64(in_buf, 0);
+        let mlists_res_h = read_u64(in_buf, 8);
+        let pm_sec_res_h = read_u64(in_buf, 16);
+        let pm_state_res_h = read_u64(in_buf, 24);
+        let tail_ptrs_ptr = read_u64(in_buf, 32) as usize;
+        let out_handles_ptr = read_u64(in_buf, 40) as usize;
+        let fl_ptrs_ptr = read_u64(in_buf, 48) as usize;
+        let max_rts = if in_buf.len() >= 58 {
+            u16::from_le_bytes([in_buf[56], in_buf[57]]) as u32
+        } else {
+            1
+        };
+
+        let (pm_state_va, pm_state_size, pm_state_pmr_h) = self
+            .reservations
+            .get(&pm_state_res_h)
+            .map_or((0, 0, 0), |r| (r.dev_vaddr, r.size, r.pmr_handle));
+        let (pm_sec_va, pm_sec_size) = self
+            .reservations
+            .get(&pm_sec_res_h)
+            .map_or((0, 0), |r| (r.dev_vaddr, r.size));
+        let (mlists_va, mlists_size) = self
+            .reservations
+            .get(&mlists_res_h)
+            .map_or((0, 0), |r| (r.dev_vaddr, r.size));
+
+        // Each HWRTData slot (RGXMKIF_NUM_RTDATAS = 2) owns half of PMState,
+        // PMSecureState, and MLists. Aligned RenderState size is 256 B (184 B
+        // aligned to 128 B SLC cache line).
+        let pm_state_stride = (pm_state_size / 2).max(256);
+        let pm_sec_stride = (pm_sec_size / 2).max(256);
+        let mlists_stride = mlists_size / 2;
+
+        let mut tail_raw = [0u8; 16];
+        if tail_ptrs_ptr != 0 {
+            let _ = current_userspace!().read_bytes(tail_ptrs_ptr, &mut tail_raw);
+        }
+        let mut fl_raw = [0u8; 16];
+        if fl_ptrs_ptr != 0 {
+            let _ = current_userspace!().read_bytes(fl_ptrs_ptr, &mut fl_raw);
+        }
+        let fl0_h = u64::from_le_bytes(fl_raw[0..8].try_into().unwrap());
+        let fl1_h = u64::from_le_bytes(fl_raw[8..16].try_into().unwrap());
+        let fl0_fw = self.freelists.get(&fl0_h).map_or(0, |f| f.fw_obj.fw_addr);
+        let fl1_fw = self.freelists.get(&fl1_h).map_or(0, |f| f.fw_obj.fw_addr);
+
+        let pm_state_pmr = self.pmrs.get(&pm_state_pmr_h).cloned();
+        let mut rt_handles = [0u64; 2];
+        for i in 0..2 {
+            let slot_pm_state_va = pm_state_va.saturating_add(pm_state_stride * i as u64);
+            let slot_pm_sec_va = pm_sec_va.saturating_add(pm_sec_stride * i as u64);
+            let slot_mlist_va = mlists_va.saturating_add(mlists_stride * i as u64);
+
+            // Volcanic _WritePMStateBuffer (rgxdefs_km.h):
+            // 46 dwords (184 B), u32[2..4] = MListBaseAddr & !0xf, u32[6..8] = VHeapBaseAddr & !0xf.
+            if let Some(ref pmr) = pm_state_pmr {
+                let mut rstate = [0u8; 184];
+                rstate[8..16].copy_from_slice(&(slot_mlist_va & !0xfu64).to_le_bytes());
+                rstate[24..32].copy_from_slice(&(vheap_va & !0xfu64).to_le_bytes());
+                pmr.write_bytes_at((pm_state_stride as usize) * i, &rstate);
+            }
+
+            let tail_va = u64::from_le_bytes(tail_raw[i * 8..i * 8 + 8].try_into().unwrap());
+            let fw_obj = match with_runtime(|rt| {
+                let obj = rt.alloc_fw_object(256, false, false, false)?;
+                let mut buf = [0u8; 256];
+                // Compiler-verified Volcanic RGXFWIF_HWRTDATA (256 B) offsets:
+                // sPMRenderStateDevVAddr=+80, sPMSecureRenderStateDevVAddr=+88,
+                // apsFreeLists[0..2]=+96..+104, bRenderStateNeedsReset=+112 (0=FALSE),
+                // sRTACtl.ui32MaxRTs=+148, sTailPtrsDevVAddr=+160.
+                buf[80..88].copy_from_slice(&slot_pm_state_va.to_le_bytes());
+                buf[88..96].copy_from_slice(&slot_pm_sec_va.to_le_bytes());
+                buf[96..100].copy_from_slice(&fl0_fw.to_le_bytes());
+                buf[100..104].copy_from_slice(&fl1_fw.to_le_bytes());
+                buf[112] = 0; // bRenderStateNeedsReset = IMG_FALSE
+                buf[148..152].copy_from_slice(&max_rts.to_le_bytes());
+                buf[160..168].copy_from_slice(&tail_va.to_le_bytes());
+                rt.write_fw_bytes(obj.gpu_vaddr, &buf)?;
+                Ok(obj)
+            }) {
+                Ok(obj) => obj,
+                Err(_) => {
+                    write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+                    return Ok(());
+                }
+            };
+            let h = self.alloc_handle();
+            self.hw_rt_datas.insert(h, HwRtDataObj { fw_obj });
+            rt_handles[i] = h;
+        }
+        if let Some(ref pmr) = pm_state_pmr {
+            pmr.flush_cache();
+        }
+
+        if out_handles_ptr != 0 {
+            let mut out_h_bytes = [0u8; 16];
+            out_h_bytes[0..8].copy_from_slice(&rt_handles[0].to_le_bytes());
+            out_h_bytes[8..16].copy_from_slice(&rt_handles[1].to_le_bytes());
+            current_userspace!().write_bytes(out_handles_ptr, &out_h_bytes)?;
+        }
+        // out (12 B): phKmHwRTDataSet (0, u64), eError (8, u32)
+        write_u64(out_buf, 0, out_handles_ptr as u64);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        Ok(())
+    }
+
+    fn rgx_create_render_context(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (60 B): ui64RobustnessAddress (0, u64), hPrivData (8, u64),
+        //            pui8FrameworkCmd (16, u64), pui8StaticRenderContextState (24, u64),
+        //            i32Priority (32, i32), ui32ContextFlags (36, u32),
+        //            ui32FrameworkCmdSize (40, u32), ui32Max3DDeadlineMS (44, u32),
+        //            ui32MaxTADeadlineMS (48, u32), ui32PackedCCBSizeU8888 (52, u32),
+        //            ui32StaticRenderContextStateSize (56, u32)
+        let ctx_handle = read_u64(in_buf, 8);
+        let rf_ptr = read_u64(in_buf, 16) as usize;
+        let static_state_ptr = read_u64(in_buf, 24) as usize;
+        let priority = read_u32(in_buf, 32);
+        let rf_size = (read_u32(in_buf, 40) as usize).min(4096);
+        let max_3d_ms = read_u32(in_buf, 44);
+        let max_ta_ms = read_u32(in_buf, 48);
+        let static_state_size = (read_u32(in_buf, 56) as usize).min(248);
+
+        let Some(mem_ctx) = self.mem_ctxs.get(&ctx_handle) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return Ok(());
+        };
+        let fw_mem_ctx_addr = mem_ctx.fw_mem_ctx.fw_addr;
+
+        let mut rf_bytes = vec![0u8; rf_size];
+        if rf_ptr != 0 && rf_size > 0 {
+            current_userspace!().read_bytes(rf_ptr, &mut rf_bytes)?;
+        }
+        let mut static_state = vec![0u8; static_state_size];
+        if static_state_ptr != 0 && static_state_size > 0 {
+            current_userspace!().read_bytes(static_state_ptr, &mut static_state)?;
+        }
+
+        let created = with_runtime(|rt| {
+            let ta_ccb = ClientCcb::alloc(rt)?;
+            let r3d_ccb = ClientCcb::alloc(rt)?;
+            let ta_state = rt.alloc_fw_object(256, false, false, false)?;
+            let r3d_state = rt.alloc_fw_object(256, false, false, false)?;
+            let rf_cmd = if !rf_bytes.is_empty() {
+                let obj = rt.alloc_fw_object(rf_bytes.len(), false, false, false)?;
+                rt.write_fw_bytes(obj.gpu_vaddr, &rf_bytes)?;
+                Some(obj)
+            } else {
+                None
+            };
+            let rf_fw = rf_cmd.map_or(0, |o| o.fw_addr);
+            let fw_render_ctx = rt.alloc_fw_object(792, false, false, false)?;
+            let mut buf = [0u8; 792];
+            populate_common_ctx(
+                &mut buf[0..232],
+                &ta_ccb,
+                ta_state.fw_addr,
+                priority,
+                rf_fw,
+                RGXFWIF_DM_GEOM,
+                fw_mem_ctx_addr,
+                max_ta_ms,
+            );
+            populate_common_ctx(
+                &mut buf[232..464],
+                &r3d_ccb,
+                r3d_state.fw_addr,
+                priority,
+                rf_fw,
+                RGXFWIF_DM_3D,
+                fw_mem_ctx_addr,
+                max_3d_ms,
+            );
+            if !static_state.is_empty() {
+                buf[464..464 + static_state.len()].copy_from_slice(&static_state);
+            }
+            rt.write_fw_bytes(fw_render_ctx.gpu_vaddr, &buf)?;
+            Ok(RenderContext {
+                ctx_handle,
+                fw_render_ctx,
+                ta_ccb,
+                r3d_ccb,
+                _ta_state: ta_state,
+                _r3d_state: r3d_state,
+                _rf_cmd: rf_cmd,
+                int_job_ref: 1,
+            })
+        });
+
+        match created {
+            Ok(rc) => {
+                let h = self.alloc_handle();
+                self.render_ctxs.insert(h, rc);
+                write_u64(out_buf, 0, h);
+                write_u32(out_buf, 8, PVRSRV_OK);
+            }
+            Err(_) => {
+                write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+            }
+        }
+        Ok(())
+    }
+
+    fn rgx_kick_ta3d2(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // Key offsets in packed 256-byte PVRSRV_BRIDGE_IN_RGXKICKTA3D2:
+        // hRenderContext: +32 (u64)
+        // pui32Client3DUpdateSyncOffset: +48, pui32Client3DUpdateValue: +56
+        // pui32ClientTAFenceSyncOffset: +64, pui32ClientTAFenceValue: +72
+        // pui32ClientTAUpdateSyncOffset: +80, pui32ClientTAUpdateValue: +88
+        // pui83DCmd: +104, pui83DPRCmd: +112, pui8TACmd: +120
+        // phClient3DUpdateSyncPrimBlock: +144
+        // phClientTAFenceSyncPrimBlock: +152
+        // phClientTAUpdateSyncPrimBlock: +160
+        // ui323DCmdSize: +192, ui323DPRCmdSize: +196
+        // ui32Client3DUpdateCount: +200, ui32ClientTAFenceCount: +204, ui32ClientTAUpdateCount: +208
+        // ui32ExtJobRef: +212
+        // ui32TACmdSize: +248
+        // bbAbort: +252, bbKick3D: +253, bbKickPR: +254, bbKickTA: +255
+        if in_buf.len() < 256 {
+            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
+            return Ok(());
+        }
+        let h_hw_rt_data_set = read_u64(in_buf, 8);
+        let h_pr_fence_blk = read_u64(in_buf, 24);
+        let h_rc = read_u64(in_buf, 32);
+        let p_3d_cmd = read_u64(in_buf, 104) as usize;
+        let p_3dpr_cmd = read_u64(in_buf, 112) as usize;
+        let p_ta_cmd = read_u64(in_buf, 120) as usize;
+        let sz_3d = (read_u32(in_buf, 192) as usize).min(16384);
+        let sz_3dpr = (read_u32(in_buf, 196) as usize).min(16384);
+        let cnt_3d_upd = (read_u32(in_buf, 200) as usize).min(32);
+        let cnt_ta_fnc = (read_u32(in_buf, 204) as usize).min(32);
+        let cnt_ta_upd = (read_u32(in_buf, 208) as usize).min(32);
+        let ext_job_ref = read_u32(in_buf, 212);
+        let pr_fence_off = read_u32(in_buf, 232);
+        let pr_fence_val = read_u32(in_buf, 236);
+        let sz_ta = (read_u32(in_buf, 248) as usize).min(16384);
+        let kick_3d = in_buf[253] != 0;
+        let kick_pr = in_buf[254] != 0;
+        let kick_ta = in_buf[255] != 0;
+
+        let pr_fence_ufo = self.sync_blocks.get(&h_pr_fence_blk).map(|sb| {
+            let mut ufo = [0u8; 8];
+            let fw_addr = sb.fw_obj.fw_addr.wrapping_add(pr_fence_off);
+            ufo[0..4].copy_from_slice(&fw_addr.to_le_bytes());
+            ufo[4..8].copy_from_slice(&pr_fence_val.to_le_bytes());
+            ufo
+        });
+
+        let hw_rt_fw = self
+            .hw_rt_datas
+            .get(&h_hw_rt_data_set)
+            .map_or(0, |rt| rt.fw_obj.fw_addr);
+
+        let mut ta_cmd = vec![0u8; sz_ta];
+        if kick_ta && p_ta_cmd != 0 && sz_ta > 0 {
+            current_userspace!().read_bytes(p_ta_cmd, &mut ta_cmd)?;
+            // Patch Volcanic CMDTA3D_SHARED.sHWRTData (+4) and zero asPRBuffer (+8..+16).
+            if ta_cmd.len() >= 16 {
+                ta_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
+                ta_cmd[8..16].fill(0);
+            }
+        }
+        let mut r3d_cmd = vec![0u8; sz_3d];
+        if kick_3d && p_3d_cmd != 0 && sz_3d > 0 {
+            current_userspace!().read_bytes(p_3d_cmd, &mut r3d_cmd)?;
+            if r3d_cmd.len() >= 16 {
+                r3d_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
+                r3d_cmd[8..16].fill(0);
+            }
+        }
+        let mut r3dpr_cmd = vec![0u8; sz_3dpr];
+        if kick_pr && p_3dpr_cmd != 0 && sz_3dpr > 0 {
+            current_userspace!().read_bytes(p_3dpr_cmd, &mut r3dpr_cmd)?;
+            if r3dpr_cmd.len() >= 16 {
+                r3dpr_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
+                r3dpr_cmd[8..16].fill(0);
+            }
+        }
+
+        let ta_fences = self.read_ufo_list(
+            read_u64(in_buf, 152) as usize,
+            read_u64(in_buf, 64) as usize,
+            read_u64(in_buf, 72) as usize,
+            cnt_ta_fnc,
+        )?;
+        let ta_updates = self.read_ufo_list(
+            read_u64(in_buf, 160) as usize,
+            read_u64(in_buf, 80) as usize,
+            read_u64(in_buf, 88) as usize,
+            cnt_ta_upd,
+        )?;
+        let r3d_updates = self.read_ufo_list(
+            read_u64(in_buf, 144) as usize,
+            read_u64(in_buf, 48) as usize,
+            read_u64(in_buf, 56) as usize,
+            cnt_3d_upd,
+        )?;
+
+        // Flush all mapped PMR pages for this context so GPU sees latest CPU writes.
+        if let Some(rc) = self.render_ctxs.get(&h_rc)
+            && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
+        {
+            for &pmr_h in &ctx.mapped_pmrs {
+                if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                    pmr.flush_cache();
+                }
+            }
+        }
+
+        let Some(rc) = self.render_ctxs.get_mut(&h_rc) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return Ok(());
+        };
+        let int_ref = rc.int_job_ref;
+        rc.int_job_ref = rc.int_job_ref.wrapping_add(1);
+        let ta_fw_ctx = rc.fw_render_ctx.fw_addr;
+        let r3d_fw_ctx = rc.fw_render_ctx.fw_addr + 232;
+
+        let res = with_runtime(|rt| {
+            let mut ta_woff = 0u32;
+            let mut r3d_woff = 0u32;
+            if kick_ta {
+                if !ta_fences.is_empty() {
+                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_FENCE, &ta_fences, ext_job_ref, int_ref)?;
+                }
+                if !ta_cmd.is_empty() {
+                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_GEOM, &ta_cmd, ext_job_ref, int_ref)?;
+                }
+                if !ta_updates.is_empty() {
+                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &ta_updates, ext_job_ref, int_ref)?;
+                }
+                ta_woff = rc.ta_ccb.commit_woff(rt)?;
+            }
+            if kick_3d {
+                if kick_pr {
+                    if let Some(ref ufo) = pr_fence_ufo {
+                        rc.r3d_ccb.append_cmd(
+                            rt,
+                            RGXFWIF_CCB_CMD_TYPE_FENCE_PR,
+                            ufo,
+                            ext_job_ref,
+                            int_ref,
+                        )?;
+                    }
+                    let pr_payload = if !r3dpr_cmd.is_empty() {
+                        &r3dpr_cmd
+                    } else {
+                        &r3d_cmd
+                    };
+                    if !pr_payload.is_empty() {
+                        rc.r3d_ccb.append_cmd(
+                            rt,
+                            RGXFWIF_CCB_CMD_TYPE_3D_PR,
+                            pr_payload,
+                            ext_job_ref,
+                            int_ref,
+                        )?;
+                    }
+                }
+                if !r3d_cmd.is_empty() {
+                    rc.r3d_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_3D, &r3d_cmd, ext_job_ref, int_ref)?;
+                }
+                if !r3d_updates.is_empty() {
+                    rc.r3d_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &r3d_updates, ext_job_ref, int_ref)?;
+                }
+                r3d_woff = rc.r3d_ccb.commit_woff(rt)?;
+            }
+
+            if kick_ta && kick_3d {
+                let mut payload = [0u8; 56];
+                payload[0..4].copy_from_slice(&ta_fw_ctx.to_le_bytes());
+                payload[4..8].copy_from_slice(&ta_woff.to_le_bytes());
+                payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+                payload[28..32].copy_from_slice(&r3d_fw_ctx.to_le_bytes());
+                payload[32..36].copy_from_slice(&r3d_woff.to_le_bytes());
+                payload[36..40].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+                let (w, r, rtn) = rt.submit_kccb_and_wait(
+                    RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK,
+                    RGXFWIF_DM_GEOM,
+                    &payload,
+                    500,
+                )?;
+                let ta_roff = rc.ta_ccb.wait_drained(rt, ta_woff, 250);
+                let r3d_roff = rc.r3d_ccb.wait_drained(rt, r3d_woff, 250);
+                if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                    let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
+                    let (f1, fpm) = rt.read_mmu_faults();
+                    aster_logger::println!(
+                        "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
+                        ta_woff, ta_roff, r3d_woff, r3d_roff, w, r, rtn, st, f1, fpm
+                    );
+                }
+            } else if kick_ta {
+                let mut payload = [0u8; 28];
+                payload[0..4].copy_from_slice(&ta_fw_ctx.to_le_bytes());
+                payload[4..8].copy_from_slice(&ta_woff.to_le_bytes());
+                payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+                let (w, r, rtn) = rt.submit_kccb_and_wait(
+                    RGXFWIF_KCCB_CMD_KICK,
+                    RGXFWIF_DM_GEOM,
+                    &payload,
+                    500,
+                )?;
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_KICK type=TA ta_woff={} kccb_w={} kccb_r={} rtn={:#x}",
+                    ta_woff, w, r, rtn
+                );
+            } else if kick_3d {
+                let mut payload = [0u8; 28];
+                payload[0..4].copy_from_slice(&r3d_fw_ctx.to_le_bytes());
+                payload[4..8].copy_from_slice(&r3d_woff.to_le_bytes());
+                payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+                let (w, r, rtn) = rt.submit_kccb_and_wait(
+                    RGXFWIF_KCCB_CMD_KICK,
+                    RGXFWIF_DM_3D,
+                    &payload,
+                    500,
+                )?;
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_KICK type=3D r3d_woff={} kccb_w={} kccb_r={} rtn={:#x}",
+                    r3d_woff, w, r, rtn
+                );
+            }
+            Ok(())
+        });
+
+        // Invalidate CPU caches after TA/3D completes so CPU sees rendered pixels.
+        if let Some(rc) = self.render_ctxs.get(&h_rc)
+            && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
+        {
+            for &pmr_h in &ctx.mapped_pmrs {
+                if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                    pmr.flush_cache();
+                }
+            }
+        }
+
+        write_u32(
+            out_buf,
+            0,
+            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+        );
+        write_u32(out_buf, 4, u32::MAX); // hUpdateFence = -1
+        write_u32(out_buf, 8, u32::MAX); // hUpdateFence3D = -1
+        Ok(())
+    }
+
+    fn rgx_tdm_get_shared_memory(&mut self, out_buf: &mut [u8]) -> Result<()> {
+        let h = if let Some(h) = self.tdm_shared_pmr {
+            h
+        } else {
+            let pmr = if let Some((cli, _usc)) = get_tq_shaders() {
+                let pmr = PvrPmr::alloc(cli.len(), 0)?;
+                pmr.write_all_bytes(&cli);
+                pmr
+            } else {
+                PvrPmr::alloc(PAGE_SIZE, 0)?
+            };
+            let h = self.alloc_handle();
+            self.pmrs.insert(h, pmr);
+            self.tdm_shared_pmr = Some(h);
+            h
+        };
+        write_u64(out_buf, 0, h);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        Ok(())
+    }
+
+    fn rgx_tdm_create_transfer_context(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (44 B): ui64RobustnessAddress (0, u64), hPrivData (8, u64),
+        //            pui8FrameworkCmd (16, u64), i32Priority (24, i32),
+        //            ui32ContextFlags (28, u32), ui32FrameworkCmdSize (32, u32),
+        //            ui32MaxDeadlineMS (36, u32), ui32PackedCCBSizeU88 (40, u32)
+        let ctx_handle = read_u64(in_buf, 8);
+        let rf_ptr = read_u64(in_buf, 16) as usize;
+        let priority = read_u32(in_buf, 24);
+        let rf_size = (read_u32(in_buf, 32) as usize).min(4096);
+        let max_ms = read_u32(in_buf, 36);
+
+        let Some(mem_ctx) = self.mem_ctxs.get(&ctx_handle) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return Ok(());
+        };
+        let fw_mem_ctx_addr = mem_ctx.fw_mem_ctx.fw_addr;
+        let mut rf_bytes = vec![0u8; rf_size];
+        if rf_ptr != 0 && rf_size > 0 {
+            current_userspace!().read_bytes(rf_ptr, &mut rf_bytes)?;
+        }
+
+        let created = with_runtime(|rt| {
+            let tdm_ccb = ClientCcb::alloc(rt)?;
+            let tdm_state = rt.alloc_fw_object(256, false, false, false)?;
+            let rf_cmd = if !rf_bytes.is_empty() {
+                let obj = rt.alloc_fw_object(rf_bytes.len(), false, false, false)?;
+                rt.write_fw_bytes(obj.gpu_vaddr, &rf_bytes)?;
+                Some(obj)
+            } else {
+                None
+            };
+            let rf_fw = rf_cmd.map_or(0, |o| o.fw_addr);
+            let fw_tdm_ctx = rt.alloc_fw_object(240, false, false, false)?;
+            let mut buf = [0u8; 240];
+            populate_common_ctx(
+                &mut buf[0..232],
+                &tdm_ccb,
+                tdm_state.fw_addr,
+                priority,
+                rf_fw,
+                RGXFWIF_DM_TDM,
+                fw_mem_ctx_addr,
+                max_ms,
+            );
+            rt.write_fw_bytes(fw_tdm_ctx.gpu_vaddr, &buf)?;
+            Ok(TransferContext {
+                ctx_handle,
+                fw_tdm_ctx,
+                tdm_ccb,
+                _tdm_state: tdm_state,
+                _rf_cmd: rf_cmd,
+                int_job_ref: 1,
+            })
+        });
+
+        match created {
+            Ok(tc) => {
+                let h = self.alloc_handle();
+                self.transfer_ctxs.insert(h, tc);
+                write_u64(out_buf, 0, h);
+                write_u32(out_buf, 8, PVRSRV_OK);
+            }
+            Err(_) => {
+                write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+            }
+        }
+        Ok(())
+    }
+
+    fn rgx_tdm_submit_transfer2(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // in (108 B): hTransferContext (8, u64), pui32UpdateSyncOffset (24, u64),
+        //             pui32UpdateValue (32, u64), pui8FWCommand (40, u64),
+        //             phUpdateUFOSyncPrimBlock (64, u64),
+        //             ui32ClientUpdateCount (88, u32), ui32CommandSize (92, u32),
+        //             ui32ExternalJobReference (96, u32)
+        if in_buf.len() < 108 {
+            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
+            return Ok(());
+        }
+        let h_tc = read_u64(in_buf, 8);
+        let p_cmd = read_u64(in_buf, 40) as usize;
+        let cnt_upd = (read_u32(in_buf, 88) as usize).min(32);
+        let sz_cmd = (read_u32(in_buf, 92) as usize).min(16384);
+        let ext_job_ref = read_u32(in_buf, 96);
+
+        let mut cmd = vec![0u8; sz_cmd];
+        if p_cmd != 0 && sz_cmd > 0 {
+            current_userspace!().read_bytes(p_cmd, &mut cmd)?;
+        }
+        let updates = self.read_ufo_list(
+            read_u64(in_buf, 64) as usize,
+            read_u64(in_buf, 24) as usize,
+            read_u64(in_buf, 32) as usize,
+            cnt_upd,
+        )?;
+
+        let mapped_ids: Vec<u64> = self
+            .transfer_ctxs
+            .get(&h_tc)
+            .and_then(|tc| self.mem_ctxs.get(&tc.ctx_handle))
+            .map(|ctx| ctx.mapped_pmrs.clone())
+            .unwrap_or_default();
+        for &pmr_h in &mapped_ids {
+            if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                pmr.flush_cache();
+            }
+        }
+
+        let Some(tc) = self.transfer_ctxs.get_mut(&h_tc) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return Ok(());
+        };
+        let int_ref = tc.int_job_ref;
+        tc.int_job_ref = tc.int_job_ref.wrapping_add(1);
+        let tdm_fw_ctx = tc.fw_tdm_ctx.fw_addr;
+
+        let res = with_runtime(|rt| {
+            if !cmd.is_empty() {
+                tc.tdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_TQ_TDM, &cmd, ext_job_ref, int_ref)?;
+            }
+            if !updates.is_empty() {
+                tc.tdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &updates, ext_job_ref, int_ref)?;
+            }
+            let woff = tc.tdm_ccb.commit_woff(rt)?;
+            let mut payload = [0u8; 28];
+            payload[0..4].copy_from_slice(&tdm_fw_ctx.to_le_bytes());
+            payload[4..8].copy_from_slice(&woff.to_le_bytes());
+            payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+            let (w, r, rtn) = rt.submit_kccb_and_wait(
+                RGXFWIF_KCCB_CMD_KICK,
+                RGXFWIF_DM_TDM,
+                &payload,
+                500,
+            )?;
+            let tdm_roff = tc.tdm_ccb.wait_drained(rt, woff, 250);
+            if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
+                let (f1, fpm) = rt.read_mmu_faults();
+                aster_logger::println!(
+                    "ASTERINAS_POWERVR_KICK type=TDM w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
+                    woff, tdm_roff, w, r, rtn, st, f1, fpm
+                );
+            }
+            Ok(())
+        });
+
+        // Invalidate CPU caches after TDM completes so CPU reads fresh GPU-blitted pixels.
+        for &pmr_h in &mapped_ids {
+            if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                pmr.flush_cache();
+            }
+        }
+
+        write_u32(
+            out_buf,
+            0,
+            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+        );
+        write_u32(out_buf, 4, u32::MAX);
+        Ok(())
+    }
+
+    fn read_ufo_list(
+        &self,
+        blocks_ptr: usize,
+        offsets_ptr: usize,
+        values_ptr: usize,
+        count: usize,
+    ) -> Result<Vec<u8>> {
+        if count == 0 || blocks_ptr == 0 || offsets_ptr == 0 || values_ptr == 0 {
+            return Ok(Vec::new());
+        }
+        let mut blocks_raw = vec![0u8; count * 8];
+        let mut offsets_raw = vec![0u8; count * 4];
+        let mut values_raw = vec![0u8; count * 4];
+        current_userspace!().read_bytes(blocks_ptr, &mut blocks_raw)?;
+        current_userspace!().read_bytes(offsets_ptr, &mut offsets_raw)?;
+        current_userspace!().read_bytes(values_ptr, &mut values_raw)?;
+
+        // Each RGXFWIF_UFO is 8 bytes: { puiAddrInUFOAddressSpace: u32, ui32Value: u32 }
+        let mut out = Vec::with_capacity(count * 8);
+        for i in 0..count {
+            let blk_h = u64::from_le_bytes(blocks_raw[i * 8..i * 8 + 8].try_into().unwrap());
+            let off = u32::from_le_bytes(offsets_raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let val = u32::from_le_bytes(values_raw[i * 4..i * 4 + 4].try_into().unwrap());
+            if let Some(sb) = self.sync_blocks.get(&blk_h) {
+                let fw_addr = sb.fw_obj.fw_addr.wrapping_add(off);
+                out.extend_from_slice(&fw_addr.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_common_ctx(
+    dst: &mut [u8],
+    ccb: &ClientCcb,
+    ctx_state_fw: u32,
+    priority: u32,
+    rf_cmd_fw: u32,
+    dm: u32,
+    fw_mem_ctx_fw: u32,
+    max_deadline_ms: u32,
+) {
+    // Verified Volcanic offsets in RGXFWIF_FWCOMMONCONTEXT (232 B):
+    // .psCCBCtl = 0 (4), .psCCB = 4 (4), .sCCBMetaDMAAddr = 8 (16: dev_va:u64, fw_addr:u32),
+    // .psContextState = 24 (4), .i32Priority = 32 (4), .psRFCmd = 40 (4),
+    // .eDM = 60 (4), .ui32MaxDeadlineMS = 88 (4), .psFWMemContext = 120 (4)
+    dst[0..4].copy_from_slice(&ccb.ctl.fw_addr.to_le_bytes());
+    dst[4..8].copy_from_slice(&ccb.buf.fw_addr.to_le_bytes());
+    dst[8..16].copy_from_slice(&(ccb.buf.gpu_vaddr as u64).to_le_bytes());
+    dst[16..20].copy_from_slice(&ccb.buf.fw_addr.to_le_bytes());
+    dst[24..28].copy_from_slice(&ctx_state_fw.to_le_bytes());
+    dst[32..36].copy_from_slice(&priority.to_le_bytes());
+    dst[40..44].copy_from_slice(&rf_cmd_fw.to_le_bytes());
+    dst[60..64].copy_from_slice(&dm.to_le_bytes());
+    dst[88..92].copy_from_slice(&max_deadline_ms.to_le_bytes());
+    dst[120..124].copy_from_slice(&fw_mem_ctx_fw.to_le_bytes());
+}
+
+fn read_u32(buf: &[u8], off: usize) -> u32 {
+    buf.get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+fn read_u64(buf: &[u8], off: usize) -> u64 {
+    buf.get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
+fn write_u32(buf: &mut [u8], off: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(off..off + 4) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_u64(buf: &mut [u8], off: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(off..off + 8) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
