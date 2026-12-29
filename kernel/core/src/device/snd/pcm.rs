@@ -316,9 +316,12 @@ impl PcmParams {
 
 /// Converts user PCM bytes (S16_LE or S32_LE, mono or stereo) into native
 /// hardware stereo S16_LE frames.
-pub(crate) fn convert_to_s16le_stereo(src: &[u8], format: u32, channels: u32) -> Vec<u8> {
+/// Converts interleaved PCM samples (`S16_LE` or `S32_LE`, mono or stereo)
+/// into native `S16_LE` stereo frames, reusing `src` without allocating when
+/// the input is already `S16_LE` stereo.
+pub(crate) fn convert_to_s16le_stereo(src: Vec<u8>, format: u32, channels: u32) -> Vec<u8> {
     if format == SNDRV_PCM_FORMAT_S16_LE && channels == 2 {
-        return src.to_vec();
+        return src;
     }
     let sample_bytes = if format == SNDRV_PCM_FORMAT_S32_LE {
         4

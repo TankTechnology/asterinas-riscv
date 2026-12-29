@@ -206,7 +206,7 @@ impl SoundPcmFile {
         // `current_userspace!()` temporary cannot outlive a single statement.
         let mut raw_data = vec![0u8; len];
         current_userspace!().read_bytes(xferi.buf as usize, &mut raw_data)?;
-        let mut data = convert_to_s16le_stereo(&raw_data, format, channels);
+        let mut data = convert_to_s16le_stereo(raw_data, format, channels);
         control::apply_volume_s16le(&mut data);
 
         let mut total_bytes = 0usize;
@@ -265,7 +265,7 @@ impl SoundPcmFile {
                 None,
             )?;
         }
-        let mut data = convert_to_s16le_stereo(&raw, format, channels);
+        let mut data = convert_to_s16le_stereo(raw, format, channels);
         control::apply_volume_s16le(&mut data);
         let mut total = 0usize;
         while total < data.len() {

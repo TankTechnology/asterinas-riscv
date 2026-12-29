@@ -147,6 +147,7 @@ const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 6;
 const DRM_CAP_CURSOR_WIDTH: u64 = 8;
 const DRM_CAP_CURSOR_HEIGHT: u64 = 9;
 const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
 
 /// `DRM_PRIME_CAP_*`: which directions of buffer sharing this device offers.
 ///
@@ -392,6 +393,41 @@ impl ScanoutBackend for VirtioGpuScanoutBackend {
         self.0
             .present_2d(paddr, size, width, height)
             .map_err(|_| errno!(EIO, "virtio-gpu 2D present failed"))
+    }
+
+    fn dirty_framebuffer(&self, buffer: ScanoutBuffer, damage: &[DamageRect]) -> Result<()> {
+        if damage.is_empty() {
+            return self.present_framebuffer(buffer);
+        }
+        let paddr = buffer.paddr()?;
+        let (width, height) = buffer.dimensions();
+        let size = buffer.size_bytes() as u32;
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for rect in damage {
+            let (x1, y1, x2, y2) = rect.bounds();
+            min_x = min_x.min(x1);
+            min_y = min_y.min(y1);
+            max_x = max_x.max(x2);
+            max_y = max_y.max(y2);
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return Ok(());
+        }
+        self.0
+            .present_2d_rect(
+                paddr,
+                size,
+                width,
+                height,
+                min_x,
+                min_y,
+                max_x - min_x,
+                max_y - min_y,
+            )
+            .map_err(|_| errno!(EIO, "virtio-gpu 2D dirty present failed"))
     }
 }
 
@@ -2703,6 +2739,7 @@ impl PerOpenFileOps for DriHandle {
                         u64::from(cursor::MAX_CURSOR_SIZE)
                     }
                     DRM_CAP_ADDFB2_MODIFIERS => 1,
+                    DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
                     _ => return Err(errno!(EINVAL, "unsupported DRM capability")),
                 };
                 cmd.write(&cap)?;

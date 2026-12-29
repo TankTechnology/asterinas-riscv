@@ -8,7 +8,7 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    process::posix_thread::AsPosixThread,
+    process::posix_thread::{AsPosixThread, ThreadName},
     thread::Thread,
 };
 
@@ -42,11 +42,35 @@ impl ProcFileOps for CommFileOps {
         Ok(bytes_read)
     }
 
-    fn write_at(&self, _offset: usize, _reader: &mut VmReader) -> Result<usize> {
-        warn!("writing to `/proc/[pid]/comm` is not supported");
-        Err(errno!(
-            EOPNOTSUPP,
-            "writing to `/proc/[pid]/comm` is not supported"
-        ))
+    fn write_at(&self, _offset: usize, reader: &mut VmReader) -> Result<usize> {
+        let Some(thread) = self.0.thread() else {
+            return Err(errno!(ESRCH, "the thread does not exist"));
+        };
+
+        let total = reader.remain();
+        let mut buf = [0u8; ThreadName::MAX_BYTES];
+        let to_read = total.min(ThreadName::MAX_BYTES - 1);
+        if to_read > 0 {
+            let mut writer = VmWriter::from(&mut buf[..to_read]).to_fallible();
+            reader.read_fallible(&mut writer)?;
+        }
+        // Drain any remaining bytes beyond MAX_BYTES - 1 to match Linux `comm_write`.
+        if total > to_read {
+            reader.skip(total - to_read);
+        }
+
+        // Stop at the first NUL or trailing newline.
+        let end = buf[..to_read]
+            .iter()
+            .position(|&b| b == 0 || b == b'\n')
+            .unwrap_or(to_read);
+        buf[end] = 0;
+
+        let cstr = CStr::from_bytes_until_nul(&buf[..=end])
+            .map_err(|_| errno!(EINVAL, "invalid thread name"))?;
+        let posix_thread = thread.as_posix_thread().unwrap();
+        *posix_thread.thread_name().lock() = ThreadName::from_cstr_truncated(cstr);
+
+        Ok(total)
     }
 }

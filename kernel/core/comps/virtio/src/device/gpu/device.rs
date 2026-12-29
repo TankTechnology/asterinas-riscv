@@ -2,7 +2,7 @@
 
 //! VirtIO-GPU 2D device implementation.
 
-use alloc::{format, sync::Arc};
+use alloc::{format, sync::Arc, vec::Vec};
 use core::{
     hint::spin_loop,
     sync::atomic::{AtomicUsize, Ordering},
@@ -30,13 +30,15 @@ const CTRL_REQ_OFFSET: usize = 0;
 const CTRL_RESP_OFFSET: usize = 512;
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 800;
+const MAX_CACHED_RESOURCES: usize = 8;
 
 static GPU_DEVICE_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ActiveResource {
+struct CachedResource {
     resource_id: u32,
     paddr: u64,
+    size_bytes: u32,
     width: u32,
     height: u32,
 }
@@ -44,7 +46,8 @@ struct ActiveResource {
 struct GpuState {
     control_queue: VirtQueue,
     next_resource_id: u32,
-    active: Option<ActiveResource>,
+    resources: Vec<CachedResource>,
+    scanout_resource_id: Option<u32>,
 }
 
 /// A VirtIO-GPU 2D device instance.
@@ -83,7 +86,8 @@ impl GpuDevice {
             state: SpinLock::new(GpuState {
                 control_queue,
                 next_resource_id: 1,
-                active: None,
+                resources: Vec::with_capacity(MAX_CACHED_RESOURCES),
+                scanout_resource_id: None,
             }),
             control_buf,
             width,
@@ -113,74 +117,110 @@ impl GpuDevice {
         width: u32,
         height: u32,
     ) -> Result<(), Error> {
+        self.present_2d_rect(paddr, size_bytes, width, height, 0, 0, width, height)
+    }
+
+    /// Presents a sub-rectangle of a contiguous linear XRGB8888/BGRX8888 framebuffer on scanout 0.
+    ///
+    /// Caches up to `MAX_CACHED_RESOURCES` host 2D resources keyed by `(paddr, size_bytes, width, height)`
+    /// so double/triple-buffered page flips avoid recreating host resources on every frame, and only
+    /// transfers/flushes the damaged rectangle.
+    #[expect(clippy::too_many_arguments)]
+    pub fn present_2d_rect(
+        &self,
+        paddr: u64,
+        size_bytes: u32,
+        width: u32,
+        height: u32,
+        rect_x: u32,
+        rect_y: u32,
+        rect_w: u32,
+        rect_h: u32,
+    ) -> Result<(), Error> {
         let mut state = self.state.lock();
-        let rect = Rect {
+        let full_rect = Rect {
             x: 0,
             y: 0,
             width,
             height,
         };
-
-        let resource_id = match state.active {
-            Some(act) if act.paddr == paddr && act.width == width && act.height == height => {
-                act.resource_id
-            }
-            old => {
-                let new_id = state.next_resource_id;
-                state.next_resource_id = state.next_resource_id.wrapping_add(1).max(1);
-
-                let create = ResourceCreate2d {
-                    hdr: CtrlHdr::with_type(CMD_RESOURCE_CREATE_2D),
-                    resource_id: new_id,
-                    format: FORMAT_B8G8R8X8_UNORM,
-                    width,
-                    height,
-                };
-                send_nodata(&mut state.control_queue, &self.control_buf, &create)?;
-
-                let attach = ResourceAttachBackingOne {
-                    hdr: CtrlHdr::with_type(CMD_RESOURCE_ATTACH_BACKING),
-                    resource_id: new_id,
-                    nr_entries: 1,
-                    entry: MemEntry {
-                        addr: paddr,
-                        length: size_bytes,
-                        padding: 0,
-                    },
-                };
-                send_nodata(&mut state.control_queue, &self.control_buf, &attach)?;
-
-                let scanout = SetScanout {
-                    hdr: CtrlHdr::with_type(CMD_SET_SCANOUT),
-                    r: rect,
-                    scanout_id: 0,
-                    resource_id: new_id,
-                };
-                send_nodata(&mut state.control_queue, &self.control_buf, &scanout)?;
-
-                if let Some(prev) = old {
-                    let unref = ResourceUnref {
-                        hdr: CtrlHdr::with_type(CMD_RESOURCE_UNREF),
-                        resource_id: prev.resource_id,
-                        padding: 0,
-                    };
-                    let _ = send_nodata(&mut state.control_queue, &self.control_buf, &unref);
-                }
-
-                state.active = Some(ActiveResource {
-                    resource_id: new_id,
-                    paddr,
-                    width,
-                    height,
-                });
-                new_id
-            }
+        let dirty_rect = Rect {
+            x: rect_x,
+            y: rect_y,
+            width: rect_w,
+            height: rect_h,
         };
 
+        let resource_id = if let Some(pos) = state.resources.iter().position(|r| {
+            r.paddr == paddr && r.size_bytes == size_bytes && r.width == width && r.height == height
+        }) {
+            let entry = state.resources.remove(pos);
+            state.resources.push(entry);
+            entry.resource_id
+        } else {
+            if state.resources.len() >= MAX_CACHED_RESOURCES {
+                let evicted = state.resources.remove(0);
+                if state.scanout_resource_id == Some(evicted.resource_id) {
+                    state.scanout_resource_id = None;
+                }
+                let unref = ResourceUnref {
+                    hdr: CtrlHdr::with_type(CMD_RESOURCE_UNREF),
+                    resource_id: evicted.resource_id,
+                    padding: 0,
+                };
+                let _ = send_nodata(&mut state.control_queue, &self.control_buf, &unref);
+            }
+
+            let new_id = state.next_resource_id;
+            state.next_resource_id = state.next_resource_id.wrapping_add(1).max(1);
+
+            let create = ResourceCreate2d {
+                hdr: CtrlHdr::with_type(CMD_RESOURCE_CREATE_2D),
+                resource_id: new_id,
+                format: FORMAT_B8G8R8X8_UNORM,
+                width,
+                height,
+            };
+            send_nodata(&mut state.control_queue, &self.control_buf, &create)?;
+
+            let attach = ResourceAttachBackingOne {
+                hdr: CtrlHdr::with_type(CMD_RESOURCE_ATTACH_BACKING),
+                resource_id: new_id,
+                nr_entries: 1,
+                entry: MemEntry {
+                    addr: paddr,
+                    length: size_bytes,
+                    padding: 0,
+                },
+            };
+            send_nodata(&mut state.control_queue, &self.control_buf, &attach)?;
+
+            state.resources.push(CachedResource {
+                resource_id: new_id,
+                paddr,
+                size_bytes,
+                width,
+                height,
+            });
+            new_id
+        };
+
+        if state.scanout_resource_id != Some(resource_id) {
+            let scanout = SetScanout {
+                hdr: CtrlHdr::with_type(CMD_SET_SCANOUT),
+                r: full_rect,
+                scanout_id: 0,
+                resource_id,
+            };
+            send_nodata(&mut state.control_queue, &self.control_buf, &scanout)?;
+            state.scanout_resource_id = Some(resource_id);
+        }
+
+        let offset = u64::from(rect_y) * u64::from(width) * 4 + u64::from(rect_x) * 4;
         let xfer = TransferToHost2d {
             hdr: CtrlHdr::with_type(CMD_TRANSFER_TO_HOST_2D),
-            r: rect,
-            offset: 0,
+            r: dirty_rect,
+            offset,
             resource_id,
             padding: 0,
         };
@@ -188,7 +228,7 @@ impl GpuDevice {
 
         let flush = ResourceFlush {
             hdr: CtrlHdr::with_type(CMD_RESOURCE_FLUSH),
-            r: rect,
+            r: dirty_rect,
             resource_id,
             padding: 0,
         };

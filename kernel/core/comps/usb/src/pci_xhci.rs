@@ -2,7 +2,7 @@
 
 //! PCI xHCI host controller driver exposing USB Mass Storage as a block device.
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     fmt::Debug,
     sync::atomic::{AtomicU32, Ordering},
@@ -57,10 +57,19 @@ impl BulkTransport for XhciBulkTransport {
     }
 }
 
+// Maximum bytes per coalesced USB Mass Storage SCSI READ_10/WRITE_10 transfer.
+// Kept under 64 KiB so every bulk data phase fits in a single xHCI TRB (max 64 KiB - 1).
+const MAX_XFER_BYTES: usize = 60 * 1024;
+
+struct UsbBlockInner {
+    disk: UsbMassStorageDevice<XhciBulkTransport>,
+    bounce: Vec<u8>,
+}
+
 struct UsbBlockDevice {
     name: String,
     id: DeviceId,
-    disk: Mutex<UsbMassStorageDevice<XhciBulkTransport>>,
+    inner: Mutex<UsbBlockInner>,
     nr_sectors: usize,
 }
 
@@ -76,9 +85,9 @@ impl Debug for UsbBlockDevice {
 impl BlockDevice for UsbBlockDevice {
     fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError> {
         let bio_type = bio.type_();
-        let disk = self.disk.lock();
+        let mut inner = self.inner.lock();
         if bio_type == BioType::Flush {
-            let status = if disk.sync_cache().is_ok() {
+            let status = if inner.disk.sync_cache().is_ok() {
                 BioStatus::Complete
             } else {
                 BioStatus::IoError
@@ -87,28 +96,105 @@ impl BlockDevice for UsbBlockDevice {
             return Ok(());
         }
 
+        let segments = bio.segments();
         let mut lba = bio.sid_range().start.to_raw() as u32;
-        for segment in bio.segments() {
-            let nbytes = segment.nbytes();
-            let count = (nbytes / SECTOR_SIZE) as u16;
-            if count == 0 {
+        let mut idx = 0usize;
+
+        while idx < segments.len() {
+            // Skip any zero-sector segment.
+            let seg_len = segments[idx].nbytes();
+            if seg_len < SECTOR_SIZE {
+                idx += 1;
                 continue;
             }
-            let mut tmp = vec![0u8; nbytes];
+
+            // If a single segment exceeds MAX_XFER_BYTES, stream it in MAX_XFER_BYTES chunks.
+            if seg_len > MAX_XFER_BYTES {
+                let mut off = 0usize;
+                while off < seg_len {
+                    let chunk = (seg_len - off).min(MAX_XFER_BYTES);
+                    let count = (chunk / SECTOR_SIZE) as u16;
+                    if count == 0 {
+                        break;
+                    }
+                    let xfer_bytes = usize::from(count) * SECTOR_SIZE;
+                    let UsbBlockInner { disk, bounce } = &mut *inner;
+                    let ok = match bio_type {
+                        BioType::Read => {
+                            disk.read_blocks(lba, count, &mut bounce[..xfer_bytes])
+                                .is_ok()
+                                && segments[idx]
+                                    .dma_slice()
+                                    .write_bytes(off, &bounce[..xfer_bytes])
+                                    .is_ok()
+                        }
+                        BioType::Write => {
+                            segments[idx]
+                                .dma_slice()
+                                .read_bytes(off, &mut bounce[..xfer_bytes])
+                                .is_ok()
+                                && disk.write_blocks(lba, count, &bounce[..xfer_bytes]).is_ok()
+                        }
+                        _ => true,
+                    };
+                    if !ok {
+                        bio.complete(BioStatus::IoError);
+                        return Ok(());
+                    }
+                    lba = lba.wrapping_add(u32::from(count));
+                    off += xfer_bytes;
+                }
+                idx += 1;
+                continue;
+            }
+
+            // Coalesce consecutive BIO segments up to MAX_XFER_BYTES into one SCSI transfer.
+            let start_idx = idx;
+            let mut total_bytes = 0usize;
+            while idx < segments.len() {
+                let n = segments[idx].nbytes();
+                if n < SECTOR_SIZE || total_bytes + n > MAX_XFER_BYTES {
+                    break;
+                }
+                total_bytes += n;
+                idx += 1;
+            }
+
+            let count = (total_bytes / SECTOR_SIZE) as u16;
+            let UsbBlockInner { disk, bounce } = &mut *inner;
             let ok = match bio_type {
                 BioType::Read => {
-                    if disk.read_blocks(lba, count, &mut tmp).is_ok() {
-                        segment.dma_slice().write_bytes(0, &tmp).is_ok()
+                    if disk
+                        .read_blocks(lba, count, &mut bounce[..total_bytes])
+                        .is_ok()
+                    {
+                        let mut off = 0usize;
+                        let mut all_ok = true;
+                        for seg in &segments[start_idx..idx] {
+                            let n = seg.nbytes();
+                            if seg.dma_slice().write_bytes(0, &bounce[off..off + n]).is_err() {
+                                all_ok = false;
+                                break;
+                            }
+                            off += n;
+                        }
+                        all_ok
                     } else {
                         false
                     }
                 }
                 BioType::Write => {
-                    if segment.dma_slice().read_bytes(0, &mut tmp).is_ok() {
-                        disk.write_blocks(lba, count, &tmp).is_ok()
-                    } else {
-                        false
+                    let mut off = 0usize;
+                    let mut all_ok = true;
+                    for seg in &segments[start_idx..idx] {
+                        let n = seg.nbytes();
+                        if seg.dma_slice().read_bytes(0, &mut bounce[off..off + n]).is_err() {
+                            all_ok = false;
+                            break;
+                        }
+                        off += n;
                     }
+                    all_ok && disk.write_blocks(lba, count, &bounce[..total_bytes]).is_ok()
                 }
                 _ => true,
             };
@@ -199,7 +285,10 @@ impl Driver<PciBus> for PciXhciDriver {
         let blk = Arc::new(UsbBlockDevice {
             name,
             id: DeviceId::new(major, MinorId::new(minor)),
-            disk: Mutex::new(disk),
+            inner: Mutex::new(UsbBlockInner {
+                disk,
+                bounce: vec![0u8; MAX_XFER_BYTES],
+            }),
             nr_sectors,
         });
         let _ = aster_block::register(blk);
