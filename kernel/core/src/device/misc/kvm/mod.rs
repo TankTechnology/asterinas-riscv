@@ -681,17 +681,15 @@ impl KvmVcpuFile {
                 }
             }
 
-            // Sync cross-vCPU external/software interrupt bits into `hvip`.
-            let ext_bits = self.pending_irq_bits.load(Ordering::Acquire);
+            // Atomically consume pending edge-triggered VSSIP before entering guest mode so
+            // a new IPI arriving during `vcpu.run()` is never erased on exit; mirror level VSEIP.
+            let consumed_vssip =
+                self.pending_irq_bits.fetch_and(!HVIP_VSSIP, Ordering::AcqRel) & HVIP_VSSIP;
+            let level_vseip = self.pending_irq_bits.load(Ordering::Acquire) & HVIP_VSEIP;
             inner.vcpu.supp.csrs.hvip =
-                (inner.vcpu.supp.csrs.hvip & !(HVIP_VSEIP | HVIP_VSSIP)) | ext_bits;
+                (inner.vcpu.supp.csrs.hvip & !HVIP_VSEIP) | level_vseip | consumed_vssip;
 
             let exit = inner.vcpu.run(&self.vm.gstage, &self.running_cpu);
-
-            // Sync cleared VSSIP back if guest cleared it (or keep VSEIP latched by userspace).
-            if (inner.vcpu.supp.csrs.hvip & HVIP_VSSIP) == 0 && (ext_bits & HVIP_VSSIP) != 0 {
-                self.clear_pending_irq_bit(HVIP_VSSIP);
-            }
 
             // Host interrupt: already delivered upon IRQ re-enable in `RiscvVcpu::run`.
             if (exit.scause & SCAUSE_INTERRUPT_BIT) != 0 {
