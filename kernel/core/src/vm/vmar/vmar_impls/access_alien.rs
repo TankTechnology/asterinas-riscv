@@ -139,6 +139,21 @@ impl Vmar {
         Ok(bytes)
     }
 
+    /// Resolves and pins the backing RAM frame for a page-aligned user virtual address.
+    ///
+    /// Demand-pages the address if it is not yet populated in the hardware page table.
+    pub(crate) fn pin_user_page(&self, vaddr: Vaddr, writable: bool) -> Result<UFrame> {
+        if !is_userspace_vaddr(vaddr) || !vaddr.is_multiple_of(PAGE_SIZE) {
+            return Err(errno!(EINVAL, "invalid user page address"));
+        }
+        let flags = if writable {
+            PageFlags::RW
+        } else {
+            PageFlags::R
+        };
+        self.query_page_with_required_flags(vaddr, flags)
+    }
+
     fn query_page_with_required_flags(
         &self,
         vaddr: Vaddr,

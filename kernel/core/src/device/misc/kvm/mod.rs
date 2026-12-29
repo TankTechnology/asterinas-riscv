@@ -1,0 +1,1037 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! Linux `/dev/kvm` hardware virtualization device for RISC-V H-extension (`10:232`).
+
+mod mmio;
+mod sbi;
+mod uapi;
+
+use core::{
+    fmt::{self, Display},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use device_id::{DeviceId, MinorId};
+use ostd::{
+    arch::{
+        cpu::extension::{IsaExtensions, cpu_machine_info, has_extensions},
+        vm::{GStageSpace, RiscvVcpu, is_supported, read_time},
+    },
+    mm::{UFrame, VmIo},
+    task::Task,
+};
+
+use self::{
+    mmio::{DecodedMmio, complete_mmio_load, decode_mmio_insn, read_gpr, write_gpr},
+    sbi::{HVIP_VSEIP, HVIP_VSSIP, HVIP_VSTIP, SbiOutcome},
+    uapi::*,
+};
+use crate::{
+    context::current_userspace,
+    device::{Device, DeviceType, registry::char},
+    events::IoEvents,
+    fs::{
+        devtmpfs::DevtmpfsNodeMeta,
+        file::{
+            AccessMode, FileCommon, FileLike, MappableObject, PerOpenFileOps, StatusFlags,
+            file_table::{FdFlags, FileTableInsert},
+            mkmod,
+        },
+        pseudofs::AnonInodeFs,
+        vfs::{inode::FileOps, path::Path},
+    },
+    prelude::*,
+    process::{
+        Process,
+        posix_thread::AsPosixThread,
+        signal::{HandlePendingSignal, PollHandle, Pollable},
+    },
+    util::ioctl::RawIoctl,
+    vm::{
+        page_cache::{VmoHandle, VmoMapMode, VmoOptions},
+        vmar::FileMmapRequest,
+    },
+};
+
+const MAX_VCPUS: u32 = 8;
+const MAX_MEMSLOTS: usize = 32;
+
+// RISC-V `scause` codes for H-extension traps.
+const SCAUSE_INTERRUPT_BIT: usize = 1usize << 63;
+const SCAUSE_VIRTUAL_SUPERVISOR_ECALL: usize = 10;
+const SCAUSE_GUEST_INST_PAGE_FAULT: usize = 20;
+const SCAUSE_GUEST_LOAD_PAGE_FAULT: usize = 21;
+const SCAUSE_VIRTUAL_INSTRUCTION: usize = 22;
+const SCAUSE_GUEST_STORE_PAGE_FAULT: usize = 23;
+
+const INSN_WFI: u32 = 0x1050_0073;
+
+/// Registers `/dev/kvm` (`10:232`) if the host RISC-V CPU supports the H-extension.
+pub(super) fn init_in_first_kthread() {
+    if !is_supported() {
+        info!("kvm: RISC-V H-extension not detected; skipping /dev/kvm registration");
+        return;
+    }
+
+    let dev = KvmCharDevice::new();
+    if let Err(err) = char::register(dev) {
+        warn!("kvm: failed to register /dev/kvm: {:?}", err);
+    } else {
+        info!("kvm: registered /dev/kvm (RISC-V H-extension Sv39x4)");
+    }
+}
+
+#[derive(Debug)]
+struct KvmCharDevice {
+    id: DeviceId,
+}
+
+impl KvmCharDevice {
+    fn new() -> Arc<Self> {
+        let major = super::MISC_MAJOR.get().unwrap().get();
+        let minor = MinorId::new(KVM_MINOR);
+        Arc::new(Self {
+            id: DeviceId::new(major, minor),
+        })
+    }
+}
+
+impl Device for KvmCharDevice {
+    fn type_(&self) -> DeviceType {
+        DeviceType::Char
+    }
+
+    fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
+        DevtmpfsNodeMeta::with_mode("kvm", mkmod!(a+rw)).ok()
+    }
+
+    fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
+        Ok(Box::new(KvmDevFile))
+    }
+}
+
+fn check_extension(cap: usize) -> i32 {
+    match cap {
+        KVM_CAP_USER_MEMORY | KVM_CAP_ONE_REG | KVM_CAP_IMMEDIATE_EXIT | KVM_CAP_MP_STATE
+        | KVM_CAP_READONLY_MEM => 1,
+        KVM_CAP_NR_VCPUS => ostd::cpu::num_cpus().min(MAX_VCPUS as usize) as i32,
+        KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => MAX_VCPUS as i32,
+        KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i32,
+        _ => 0,
+    }
+}
+
+fn install_anon_file(file: Arc<dyn FileLike>) -> Result<i32> {
+    let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
+    let thread_local = current_task
+        .as_thread_local()
+        .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
+    let file_table = thread_local.borrow_file_table();
+    Ok(file_table.lock_and_insert(file, FdFlags::CLOEXEC)?.into())
+}
+
+/// Per-open handle for `/dev/kvm`.
+struct KvmDevFile;
+
+impl Pollable for KvmDevFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileOps for KvmDevFile {
+    fn read_at(
+        &self,
+        _offset: usize,
+        _writer: &mut VmWriter,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        Err(errno!(EINVAL, "/dev/kvm does not support read"))
+    }
+
+    fn write_at(
+        &self,
+        _offset: usize,
+        _reader: &mut VmReader,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        Err(errno!(EINVAL, "/dev/kvm does not support write"))
+    }
+}
+
+impl PerOpenFileOps for KvmDevFile {
+    fn check_seekable(&self) -> Result<()> {
+        Err(errno!(ESPIPE, "/dev/kvm is not seekable"))
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        false
+    }
+
+    fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
+        match raw_ioctl.cmd() {
+            KVM_GET_API_VERSION => Ok(KVM_API_VERSION),
+            KVM_CHECK_EXTENSION => Ok(check_extension(raw_ioctl.arg())),
+            KVM_GET_VCPU_MMAP_SIZE => Ok(PAGE_SIZE as i32),
+            KVM_CREATE_VM => {
+                let vm = KvmVmFile::new()?;
+                install_anon_file(vm)
+            }
+            _ => Err(errno!(ENOTTY, "unsupported /dev/kvm ioctl")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MemSlot {
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+    readonly: bool,
+}
+
+struct KvmVmState {
+    gstage: GStageSpace,
+    memslots: Mutex<BTreeMap<u32, MemSlot>>,
+    vcpus: Mutex<BTreeMap<u32, Arc<KvmVcpuFile>>>,
+    /// `htimedelta` so guest `time` starts near 0 at VM creation.
+    time_offset: u64,
+}
+
+impl KvmVmState {
+    fn new() -> Result<Arc<Self>> {
+        let gstage = GStageSpace::new().map_err(|_| errno!(ENOMEM, "failed to allocate G-stage"))?;
+        let time_offset = 0u64.wrapping_sub(read_time());
+        Ok(Arc::new(Self {
+            gstage,
+            memslots: Mutex::new(BTreeMap::new()),
+            vcpus: Mutex::new(BTreeMap::new()),
+            time_offset,
+        }))
+    }
+
+    fn set_user_memory_region(&self, region: KvmUserspaceMemoryRegion) -> Result<()> {
+        let slot_id = region.slot & 0xffff;
+        if slot_id as usize >= MAX_MEMSLOTS {
+            return Err(errno!(EINVAL, "memslot id out of range"));
+        }
+        if !region.guest_phys_addr.is_multiple_of(PAGE_SIZE as u64)
+            || !region.memory_size.is_multiple_of(PAGE_SIZE as u64)
+            || !region.userspace_addr.is_multiple_of(PAGE_SIZE as u64)
+        {
+            return Err(errno!(EINVAL, "memslot address/size must be page-aligned"));
+        }
+
+        let mut slots = self.memslots.lock();
+        if let Some(old) = slots.remove(&slot_id) {
+            self.gstage
+                .unmap_range(old.guest_phys_addr as usize, old.memory_size as usize);
+        }
+
+        if region.memory_size == 0 {
+            return Ok(());
+        }
+
+        let new_end = region
+            .guest_phys_addr
+            .checked_add(region.memory_size)
+            .ok_or_else(|| errno!(EINVAL, "memslot overflow"))?;
+        for other in slots.values() {
+            let other_end = other.guest_phys_addr + other.memory_size;
+            if region.guest_phys_addr < other_end && new_end > other.guest_phys_addr {
+                return Err(errno!(EEXIST, "overlapping KVM memory region"));
+            }
+        }
+
+        slots.insert(
+            slot_id,
+            MemSlot {
+                guest_phys_addr: region.guest_phys_addr,
+                memory_size: region.memory_size,
+                userspace_addr: region.userspace_addr,
+                readonly: (region.flags & KVM_MEM_READONLY) != 0,
+            },
+        );
+        Ok(())
+    }
+
+    fn find_memslot(&self, gpa: u64) -> Option<MemSlot> {
+        let slots = self.memslots.lock();
+        for slot in slots.values() {
+            if gpa >= slot.guest_phys_addr && gpa < slot.guest_phys_addr + slot.memory_size {
+                return Some(*slot);
+            }
+        }
+        None
+    }
+
+    fn inject_ipi_mask(&self, hart_mask: u64, hart_mask_base: u64) {
+        let vcpus = self.vcpus.lock();
+        for (&id, vcpu) in vcpus.iter() {
+            let id_u64 = id as u64;
+            if hart_mask_base == u64::MAX
+                || (id_u64 >= hart_mask_base
+                    && (id_u64 - hart_mask_base) < 64
+                    && ((hart_mask >> (id_u64 - hart_mask_base)) & 1) != 0)
+            {
+                vcpu.set_pending_irq_bit(HVIP_VSSIP);
+            }
+        }
+    }
+
+    fn hsm_start(&self, hart_id: u64, start_addr: u64, opaque: u64) -> isize {
+        let vcpus = self.vcpus.lock();
+        let Some(vcpu) = vcpus.get(&(hart_id as u32)) else {
+            return -3; // SBI_ERR_INVALID_PARAM
+        };
+        let mut inner = vcpu.inner.lock();
+        if inner.mp_state == KVM_MP_STATE_RUNNABLE {
+            return -7; // SBI_ERR_ALREADY_AVAILABLE
+        }
+        inner.vcpu.arch.status.sepc = start_addr as usize;
+        inner.vcpu.arch.regs.a0 = hart_id as usize;
+        inner.vcpu.arch.regs.a1 = opaque as usize;
+        inner.mp_state = KVM_MP_STATE_RUNNABLE;
+        0
+    }
+
+    fn hsm_status(&self, hart_id: u64) -> isize {
+        let vcpus = self.vcpus.lock();
+        let Some(vcpu) = vcpus.get(&(hart_id as u32)) else {
+            return -3; // SBI_ERR_INVALID_PARAM
+        };
+        let inner = vcpu.inner.lock();
+        if inner.mp_state == KVM_MP_STATE_RUNNABLE {
+            0 // STARTED
+        } else {
+            1 // STOPPED
+        }
+    }
+}
+
+/// Anonymous file descriptor for a KVM VM (`KVM_CREATE_VM`).
+struct KvmVmFile {
+    state: Arc<KvmVmState>,
+    common: FileCommon,
+}
+
+impl KvmVmFile {
+    fn new() -> Result<Arc<Self>> {
+        let state = KvmVmState::new()?;
+        let path = AnonInodeFs::new_path(|_| "anon_inode:kvm-vm".to_string());
+        Ok(Arc::new(Self {
+            state,
+            common: FileCommon::new(path, AccessMode::O_RDWR, StatusFlags::empty()),
+        }))
+    }
+}
+
+impl Pollable for KvmVmFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileLike for KvmVmFile {
+    fn read(&self, _writer: &mut VmWriter) -> Result<usize> {
+        Err(errno!(EINVAL, "kvm-vm fd does not support read"))
+    }
+
+    fn write(&self, _reader: &mut VmReader) -> Result<usize> {
+        Err(errno!(EINVAL, "kvm-vm fd does not support write"))
+    }
+
+    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        match raw_ioctl.cmd() {
+            KVM_CHECK_EXTENSION => Ok(check_extension(raw_ioctl.arg())),
+            KVM_SET_USER_MEMORY_REGION | KVM_SET_USER_MEMORY_REGION2 => {
+                let region: KvmUserspaceMemoryRegion =
+                    current_userspace!().read_val(raw_ioctl.arg())?;
+                self.state.set_user_memory_region(region)?;
+                Ok(0)
+            }
+            KVM_CREATE_VCPU => {
+                let vcpu_id = raw_ioctl.arg() as u32;
+                if vcpu_id >= MAX_VCPUS {
+                    return Err(errno!(EINVAL, "vCPU id exceeds MAX_VCPUS"));
+                }
+                let vcpu = KvmVcpuFile::new(vcpu_id, self.state.clone())?;
+                {
+                    let mut vcpus = self.state.vcpus.lock();
+                    if vcpus.contains_key(&vcpu_id) {
+                        return Err(errno!(EEXIST, "vCPU id already exists"));
+                    }
+                    vcpus.insert(vcpu_id, vcpu.clone());
+                }
+                install_anon_file(vcpu)
+            }
+            KVM_CREATE_DEVICE => Err(errno!(ENODEV, "in-kernel irqchip/device not supported")),
+            _ => Err(errno!(ENOTTY, "unsupported kvm-vm ioctl")),
+        }
+    }
+
+    fn common(&self) -> &FileCommon {
+        &self.common
+    }
+
+    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn Display> {
+        struct FdInfo;
+        impl Display for FdInfo {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writeln!(f, "pos:\t0")
+            }
+        }
+        Box::new(FdInfo)
+    }
+}
+
+struct KvmVcpuInner {
+    vcpu: RiscvVcpu,
+    mp_state: u32,
+    pending_mmio: Option<DecodedMmio>,
+    pending_sbi_userspace: bool,
+    timer_deadline: Option<u64>,
+    fp_regs: [u64; 32],
+    fcsr: u32,
+    satp_mode: u64,
+}
+
+/// Anonymous file descriptor for a KVM vCPU (`KVM_CREATE_VCPU`).
+struct KvmVcpuFile {
+    vcpu_id: u32,
+    vm: Arc<KvmVmState>,
+    run_vmo: VmoHandle,
+    run_frame: UFrame,
+    /// Cross-vCPU pending IRQ bits (`HVIP_VSEIP`, `HVIP_VSSIP`).
+    pending_irq_bits: AtomicUsize,
+    inner: Mutex<KvmVcpuInner>,
+    common: FileCommon,
+}
+
+impl KvmVcpuFile {
+    fn new(vcpu_id: u32, vm: Arc<KvmVmState>) -> Result<Arc<Self>> {
+        let mut vcpu =
+            RiscvVcpu::new().map_err(|_| errno!(ENODEV, "H-extension unavailable"))?;
+        vcpu.htimedelta = vm.time_offset;
+        let run_vmo = VmoOptions::new(PAGE_SIZE).alloc()?;
+        let (run_page, _) = run_vmo
+            .try_commit_page(0, VmoMapMode::SharedWrite)
+            .map_err(|_| errno!(ENOMEM, "failed to commit kvm_run page"))?;
+        let run_frame: UFrame = run_page.into();
+        let path = AnonInodeFs::new_path(|_| "anon_inode:kvm-vcpu".to_string());
+        let mp_state = if vcpu_id == 0 {
+            KVM_MP_STATE_RUNNABLE
+        } else {
+            KVM_MP_STATE_STOPPED
+        };
+
+        Ok(Arc::new(Self {
+            vcpu_id,
+            vm,
+            run_vmo,
+            run_frame,
+            pending_irq_bits: AtomicUsize::new(0),
+            inner: Mutex::new(KvmVcpuInner {
+                vcpu,
+                mp_state,
+                pending_mmio: None,
+                pending_sbi_userspace: false,
+                timer_deadline: None,
+                fp_regs: [0; 32],
+                fcsr: 0,
+                satp_mode: 8, // Sv39
+            }),
+            common: FileCommon::new(path, AccessMode::O_RDWR, StatusFlags::empty()),
+        }))
+    }
+
+    fn set_pending_irq_bit(&self, bit: usize) {
+        self.pending_irq_bits.fetch_or(bit, Ordering::Release);
+    }
+
+    fn clear_pending_irq_bit(&self, bit: usize) {
+        self.pending_irq_bits.fetch_and(!bit, Ordering::Release);
+    }
+
+    fn write_run_header(&self, exit_reason: u32) -> Result<()> {
+        let mut hdr: KvmRunHeader = self.run_frame.read_val(0)?;
+        hdr.exit_reason = exit_reason;
+        self.run_frame.write_val(0, &hdr)?;
+        Ok(())
+    }
+
+    fn run_vcpu(&self) -> Result<i32> {
+        let mut inner = self.inner.lock();
+
+        // Check `immediate_exit` set by userspace before entry.
+        let hdr: KvmRunHeader = self.run_frame.read_val(0)?;
+        if hdr.immediate_exit != 0 {
+            self.write_run_header(KVM_EXIT_INTR)?;
+            return Err(errno!(EINTR, "KVM immediate_exit requested"));
+        }
+
+        // Complete pending userspace MMIO load/store from the previous exit.
+        if let Some(pending) = inner.pending_mmio.take() {
+            if !pending.is_write {
+                let mmio: KvmRunMmio = self.run_frame.read_val(KVM_RUN_UNION_OFFSET)?;
+                complete_mmio_load(&mut inner.vcpu.arch.regs, pending, mmio.data);
+            }
+            inner.vcpu.arch.status.sepc =
+                inner.vcpu.arch.status.sepc.wrapping_add(pending.insn_len);
+        }
+
+        // Complete pending userspace SBI call from the previous exit.
+        if inner.pending_sbi_userspace {
+            inner.pending_sbi_userspace = false;
+            let sbi: KvmRunRiscvSbi = self.run_frame.read_val(KVM_RUN_UNION_OFFSET)?;
+            inner.vcpu.arch.regs.a0 = sbi.ret[0] as usize;
+            inner.vcpu.arch.regs.a1 = sbi.ret[1] as usize;
+        }
+
+        let current_process =
+            Process::current().ok_or_else(|| errno!(EAGAIN, "no current process"))?;
+        let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
+
+        loop {
+            // Check pending POSIX signals for the vCPU thread.
+            if let Some(posix_thread) = current_task.as_posix_thread()
+                && posix_thread.has_pending()
+            {
+                self.write_run_header(KVM_EXIT_INTR)?;
+                return Err(errno!(EINTR, "signal pending during KVM_RUN"));
+            }
+
+            // If secondary vCPU is STOPPED (HSM), yield until started or signaled.
+            if inner.mp_state != KVM_MP_STATE_RUNNABLE {
+                drop(inner);
+                Task::yield_now();
+                inner = self.inner.lock();
+                continue;
+            }
+
+            // Check software timer deadline for hosts without Sstc.
+            if let Some(deadline) = inner.timer_deadline {
+                let now = read_time().wrapping_add(inner.vcpu.htimedelta);
+                if now >= deadline {
+                    inner.vcpu.supp.csrs.hvip |= HVIP_VSTIP;
+                    inner.timer_deadline = None;
+                }
+            }
+
+            // Sync cross-vCPU external/software interrupt bits into `hvip`.
+            let ext_bits = self.pending_irq_bits.load(Ordering::Acquire);
+            inner.vcpu.supp.csrs.hvip =
+                (inner.vcpu.supp.csrs.hvip & !(HVIP_VSEIP | HVIP_VSSIP)) | ext_bits;
+
+            let exit = inner.vcpu.run(&self.vm.gstage);
+
+            // Sync cleared VSSIP back if guest cleared it (or keep VSEIP latched by userspace).
+            if (inner.vcpu.supp.csrs.hvip & HVIP_VSSIP) == 0 && (ext_bits & HVIP_VSSIP) != 0 {
+                self.clear_pending_irq_bit(HVIP_VSSIP);
+            }
+
+            // Host interrupt: already delivered upon IRQ re-enable in `RiscvVcpu::run`.
+            if (exit.scause & SCAUSE_INTERRUPT_BIT) != 0 {
+                Task::yield_now();
+                continue;
+            }
+
+            match exit.scause {
+                SCAUSE_VIRTUAL_SUPERVISOR_ECALL => {
+                    let vm = self.vm.clone();
+                    let mut deadline = inner.timer_deadline;
+                    let outcome = sbi::handle_ecall(
+                        &mut inner.vcpu,
+                        &mut deadline,
+                        &mut |mask, base| vm.inject_ipi_mask(mask, base),
+                        &mut |hart, addr, opaque| vm.hsm_start(hart, addr, opaque),
+                        &mut |hart| vm.hsm_status(hart),
+                    );
+                    inner.timer_deadline = deadline;
+                    match outcome {
+                        SbiOutcome::Resume => continue,
+                        SbiOutcome::SystemEvent(ev) => {
+                            self.run_frame.write_val(KVM_RUN_UNION_OFFSET, &ev)?;
+                            self.write_run_header(KVM_EXIT_SYSTEM_EVENT)?;
+                            return Ok(0);
+                        }
+                        SbiOutcome::ForwardUserspace(sbi_req) => {
+                            inner.pending_sbi_userspace = true;
+                            self.run_frame.write_val(KVM_RUN_UNION_OFFSET, &sbi_req)?;
+                            self.write_run_header(KVM_EXIT_RISCV_SBI)?;
+                            return Ok(0);
+                        }
+                    }
+                }
+                SCAUSE_GUEST_INST_PAGE_FAULT
+                | SCAUSE_GUEST_LOAD_PAGE_FAULT
+                | SCAUSE_GUEST_STORE_PAGE_FAULT => {
+                    let is_store = exit.scause == SCAUSE_GUEST_STORE_PAGE_FAULT;
+                    let gpa = if exit.scause == SCAUSE_GUEST_INST_PAGE_FAULT {
+                        (exit.htval as u64) << 2
+                    } else {
+                        ((exit.htval as u64) << 2) | ((exit.stval as u64) & 0x3)
+                    };
+
+                    if let Some(slot) = self.vm.find_memslot(gpa) {
+                        if is_store && slot.readonly {
+                            // Store to read-only memslot -> treat as MMIO exit.
+                            let decoded = decode_mmio_insn(
+                                &self.vm.gstage,
+                                inner.vcpu.supp.csrs.vsatp,
+                                inner.vcpu.arch.status.sepc,
+                                exit.htinst,
+                                gpa,
+                                true,
+                                &inner.vcpu.arch.regs,
+                            )?;
+                            inner.pending_mmio = Some(decoded);
+                            let mmio = KvmRunMmio {
+                                phys_addr: decoded.phys_addr,
+                                data: decoded.data,
+                                len: decoded.len,
+                                is_write: 1,
+                                _pad: [0; 3],
+                            };
+                            self.run_frame.write_val(KVM_RUN_UNION_OFFSET, &mmio)?;
+                            self.write_run_header(KVM_EXIT_MMIO)?;
+                            return Ok(0);
+                        }
+
+                        // Demand-page the RAM memslot into G-stage Sv39x4.
+                        let gpa_page = (gpa as usize) & !(PAGE_SIZE - 1);
+                        let hva = (slot.userspace_addr as usize)
+                            + (gpa_page - slot.guest_phys_addr as usize);
+                        let frame = {
+                            let vmar_guard = current_process.lock_vmar();
+                            let vmar = vmar_guard
+                                .as_ref()
+                                .ok_or_else(|| errno!(EFAULT, "process has no VMAR"))?;
+                            vmar.pin_user_page(hva, !slot.readonly)?
+                        };
+                        self.vm
+                            .gstage
+                            .map_page(gpa_page, frame, !slot.readonly, true)
+                            .map_err(|_| errno!(ENOMEM, "failed to map G-stage page"))?;
+                        continue;
+                    }
+
+                    if exit.scause == SCAUSE_GUEST_INST_PAGE_FAULT {
+                        self.write_run_header(KVM_EXIT_FAIL_ENTRY)?;
+                        return Ok(0);
+                    }
+
+                    // Unmapped GPA load/store -> decode MMIO and exit to userspace VMM!
+                    let decoded = decode_mmio_insn(
+                        &self.vm.gstage,
+                        inner.vcpu.supp.csrs.vsatp,
+                        inner.vcpu.arch.status.sepc,
+                        exit.htinst,
+                        gpa,
+                        is_store,
+                        &inner.vcpu.arch.regs,
+                    )?;
+                    inner.pending_mmio = Some(decoded);
+                    let mmio = KvmRunMmio {
+                        phys_addr: decoded.phys_addr,
+                        data: decoded.data,
+                        len: decoded.len,
+                        is_write: u8::from(decoded.is_write),
+                        _pad: [0; 3],
+                    };
+                    self.run_frame.write_val(KVM_RUN_UNION_OFFSET, &mmio)?;
+                    self.write_run_header(KVM_EXIT_MMIO)?;
+                    return Ok(0);
+                }
+                SCAUSE_VIRTUAL_INSTRUCTION => {
+                    // Handle guest `wfi` (`0x10500073`): advance `sepc += 4` and yield.
+                    if (exit.stval as u32) == INSN_WFI {
+                        inner.vcpu.arch.status.sepc =
+                            inner.vcpu.arch.status.sepc.wrapping_add(4);
+                        if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0 {
+                            Task::yield_now();
+                        }
+                        continue;
+                    }
+                    warn!(
+                        "kvm: vcpu {} unhandled virtual instruction sepc={:#x} stval={:#x}",
+                        self.vcpu_id, inner.vcpu.arch.status.sepc, exit.stval
+                    );
+                    self.write_run_header(KVM_EXIT_UNKNOWN)?;
+                    return Ok(0);
+                }
+                _ => {
+                    warn!(
+                        "kvm: vcpu {} unhandled exit scause={:#x} sepc={:#x} stval={:#x} htval={:#x}",
+                        self.vcpu_id,
+                        exit.scause,
+                        inner.vcpu.arch.status.sepc,
+                        exit.stval,
+                        exit.htval
+                    );
+                    self.write_run_header(KVM_EXIT_UNKNOWN)?;
+                    return Ok(0);
+                }
+            }
+        }
+    }
+
+    fn guest_isa_bitmap() -> u64 {
+        let mut isa = 0u64;
+        for (bit, ext) in [
+            (0, IsaExtensions::A),
+            (2, IsaExtensions::C),
+            (3, IsaExtensions::D),
+            (5, IsaExtensions::F),
+            (8, IsaExtensions::I),
+            (12, IsaExtensions::M),
+        ] {
+            if has_extensions(ext) {
+                isa |= 1u64 << bit;
+            }
+        }
+        // Always ensure I is set.
+        isa | (1u64 << 8)
+    }
+
+    fn get_one_reg(&self, reg_id: u64) -> Result<u64> {
+        let inner = self.inner.lock();
+        let reg_type = reg_id & KVM_REG_RISCV_TYPE_MASK;
+        let subtype = reg_id & KVM_REG_RISCV_SUBTYPE_MASK;
+        let idx = reg_id & 0xffff;
+
+        match reg_type {
+            KVM_REG_RISCV_CONFIG => {
+                let info = cpu_machine_info();
+                match idx {
+                    KVM_REG_RISCV_CONFIG_ISA => Ok(Self::guest_isa_bitmap()),
+                    KVM_REG_RISCV_CONFIG_ZICBOM_BLOCK_SIZE => Ok(64),
+                    KVM_REG_RISCV_CONFIG_MVENDORID => Ok(info.mvendorid),
+                    KVM_REG_RISCV_CONFIG_MARCHID => Ok(info.marchid),
+                    KVM_REG_RISCV_CONFIG_MIMPID => Ok(info.mimpid),
+                    KVM_REG_RISCV_CONFIG_ZICBOZ_BLOCK_SIZE => Ok(info.zicboz_block_size as u64),
+                    KVM_REG_RISCV_CONFIG_SATP_MODE => Ok(inner.satp_mode),
+                    _ => Err(errno!(ENOENT, "unknown RISCV CONFIG reg")),
+                }
+            }
+            KVM_REG_RISCV_CORE => match idx {
+                KVM_REG_RISCV_CORE_PC => Ok(inner.vcpu.arch.status.sepc as u64),
+                1..=31 => Ok(read_gpr(&inner.vcpu.arch.regs, idx as usize) as u64),
+                KVM_REG_RISCV_CORE_MODE => {
+                    Ok(u64::from((inner.vcpu.arch.status.sstatus & (1 << 8)) != 0))
+                }
+                _ => Err(errno!(ENOENT, "unknown RISCV CORE reg")),
+            },
+            KVM_REG_RISCV_CSR => {
+                if subtype != KVM_REG_RISCV_CSR_GENERAL {
+                    return Err(errno!(ENOENT, "unsupported RISCV CSR subtype"));
+                }
+                match idx {
+                    KVM_REG_RISCV_CSR_SSTATUS => Ok(inner.vcpu.supp.csrs.vsstatus as u64),
+                    KVM_REG_RISCV_CSR_SIE => Ok(inner.vcpu.supp.csrs.vsie as u64),
+                    KVM_REG_RISCV_CSR_STVEC => Ok(inner.vcpu.supp.csrs.vstvec as u64),
+                    KVM_REG_RISCV_CSR_SSCRATCH => Ok(inner.vcpu.supp.csrs.vsscratch as u64),
+                    KVM_REG_RISCV_CSR_SEPC => Ok(inner.vcpu.supp.csrs.vsepc as u64),
+                    KVM_REG_RISCV_CSR_SCAUSE => Ok(inner.vcpu.supp.csrs.vscause as u64),
+                    KVM_REG_RISCV_CSR_STVAL => Ok(inner.vcpu.supp.csrs.vstval as u64),
+                    KVM_REG_RISCV_CSR_SIP => Ok(inner.vcpu.supp.csrs.hvip as u64),
+                    KVM_REG_RISCV_CSR_SATP => Ok(inner.vcpu.supp.csrs.vsatp as u64),
+                    KVM_REG_RISCV_CSR_SCOUNTEREN => Ok(inner.vcpu.arch.status.scounteren as u64),
+                    KVM_REG_RISCV_CSR_SENVCFG => Ok(inner.vcpu.arch.status.senvcfg as u64),
+                    _ => Err(errno!(ENOENT, "unknown RISCV CSR reg")),
+                }
+            }
+            KVM_REG_RISCV_TIMER => match idx {
+                KVM_REG_RISCV_TIMER_FREQUENCY => Ok(ostd::arch::tsc_freq()),
+                KVM_REG_RISCV_TIMER_TIME => {
+                    Ok(read_time().wrapping_add(inner.vcpu.htimedelta))
+                }
+                KVM_REG_RISCV_TIMER_COMPARE => Ok(inner.vcpu.vstimecmp),
+                KVM_REG_RISCV_TIMER_STATE => Ok(u64::from(inner.timer_deadline.is_some())),
+                _ => Err(errno!(ENOENT, "unknown RISCV TIMER reg")),
+            },
+            KVM_REG_RISCV_FP_F | KVM_REG_RISCV_FP_D => match idx {
+                0..=31 => Ok(inner.fp_regs[idx as usize]),
+                32 => Ok(inner.fcsr as u64),
+                _ => Err(errno!(ENOENT, "unknown RISCV FP reg")),
+            },
+            KVM_REG_RISCV_ISA_EXT => {
+                if subtype == KVM_REG_RISCV_ISA_SINGLE {
+                    let avail = match idx {
+                        KVM_RISCV_ISA_EXT_A => has_extensions(IsaExtensions::A),
+                        KVM_RISCV_ISA_EXT_C => has_extensions(IsaExtensions::C),
+                        KVM_RISCV_ISA_EXT_D => has_extensions(IsaExtensions::D),
+                        KVM_RISCV_ISA_EXT_F => has_extensions(IsaExtensions::F),
+                        KVM_RISCV_ISA_EXT_I => true,
+                        KVM_RISCV_ISA_EXT_M => has_extensions(IsaExtensions::M),
+                        KVM_RISCV_ISA_EXT_SSTC => has_extensions(IsaExtensions::SSTC),
+                        KVM_RISCV_ISA_EXT_SVPBMT => has_extensions(IsaExtensions::SVPBMT),
+                        KVM_RISCV_ISA_EXT_ZICNTR => has_extensions(IsaExtensions::ZICNTR),
+                        KVM_RISCV_ISA_EXT_ZIHPM => has_extensions(IsaExtensions::ZIHPM),
+                        KVM_RISCV_ISA_EXT_ZICBOM => has_extensions(IsaExtensions::ZICBOM),
+                        KVM_RISCV_ISA_EXT_ZICBOZ => has_extensions(IsaExtensions::ZICBOZ),
+                        _ => false,
+                    };
+                    Ok(u64::from(avail))
+                } else {
+                    Ok(0)
+                }
+            }
+            KVM_REG_RISCV_SBI_EXT => {
+                if subtype == KVM_REG_RISCV_SBI_SINGLE {
+                    let avail = matches!(
+                        idx,
+                        KVM_RISCV_SBI_EXT_V01
+                            | KVM_RISCV_SBI_EXT_TIME
+                            | KVM_RISCV_SBI_EXT_IPI
+                            | KVM_RISCV_SBI_EXT_RFENCE
+                            | KVM_RISCV_SBI_EXT_SRST
+                            | KVM_RISCV_SBI_EXT_HSM
+                    );
+                    Ok(u64::from(avail))
+                } else {
+                    Ok(0)
+                }
+            }
+            _ => Err(errno!(ENOENT, "unknown KVM_REG_RISCV register")),
+        }
+    }
+
+    fn set_one_reg(&self, reg_id: u64, val: u64) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let reg_type = reg_id & KVM_REG_RISCV_TYPE_MASK;
+        let subtype = reg_id & KVM_REG_RISCV_SUBTYPE_MASK;
+        let idx = reg_id & 0xffff;
+
+        match reg_type {
+            KVM_REG_RISCV_CONFIG => match idx {
+                KVM_REG_RISCV_CONFIG_ISA
+                | KVM_REG_RISCV_CONFIG_ZICBOM_BLOCK_SIZE
+                | KVM_REG_RISCV_CONFIG_MVENDORID
+                | KVM_REG_RISCV_CONFIG_MARCHID
+                | KVM_REG_RISCV_CONFIG_MIMPID
+                | KVM_REG_RISCV_CONFIG_ZICBOZ_BLOCK_SIZE => Ok(()),
+                KVM_REG_RISCV_CONFIG_SATP_MODE => {
+                    inner.satp_mode = val;
+                    Ok(())
+                }
+                _ => Err(errno!(ENOENT, "unknown RISCV CONFIG reg")),
+            },
+            KVM_REG_RISCV_CORE => match idx {
+                KVM_REG_RISCV_CORE_PC => {
+                    inner.vcpu.arch.status.sepc = val as usize;
+                    Ok(())
+                }
+                1..=31 => {
+                    write_gpr(&mut inner.vcpu.arch.regs, idx as usize, val as usize);
+                    Ok(())
+                }
+                KVM_REG_RISCV_CORE_MODE => {
+                    if val != 0 {
+                        inner.vcpu.arch.status.sstatus |= 1 << 8; // SPP = VS
+                    } else {
+                        inner.vcpu.arch.status.sstatus &= !(1 << 8); // SPP = VU
+                    }
+                    Ok(())
+                }
+                _ => Err(errno!(ENOENT, "unknown RISCV CORE reg")),
+            },
+            KVM_REG_RISCV_CSR => {
+                if subtype != KVM_REG_RISCV_CSR_GENERAL {
+                    return Err(errno!(ENOENT, "unsupported RISCV CSR subtype"));
+                }
+                match idx {
+                    KVM_REG_RISCV_CSR_SSTATUS => inner.vcpu.supp.csrs.vsstatus = val as usize,
+                    KVM_REG_RISCV_CSR_SIE => inner.vcpu.supp.csrs.vsie = val as usize,
+                    KVM_REG_RISCV_CSR_STVEC => inner.vcpu.supp.csrs.vstvec = val as usize,
+                    KVM_REG_RISCV_CSR_SSCRATCH => inner.vcpu.supp.csrs.vsscratch = val as usize,
+                    KVM_REG_RISCV_CSR_SEPC => inner.vcpu.supp.csrs.vsepc = val as usize,
+                    KVM_REG_RISCV_CSR_SCAUSE => inner.vcpu.supp.csrs.vscause = val as usize,
+                    KVM_REG_RISCV_CSR_STVAL => inner.vcpu.supp.csrs.vstval = val as usize,
+                    KVM_REG_RISCV_CSR_SIP => inner.vcpu.supp.csrs.hvip = val as usize,
+                    KVM_REG_RISCV_CSR_SATP => inner.vcpu.supp.csrs.vsatp = val as usize,
+                    KVM_REG_RISCV_CSR_SCOUNTEREN => {
+                        inner.vcpu.arch.status.scounteren = val as usize;
+                    }
+                    KVM_REG_RISCV_CSR_SENVCFG => inner.vcpu.arch.status.senvcfg = val as usize,
+                    _ => return Err(errno!(ENOENT, "unknown RISCV CSR reg")),
+                }
+                Ok(())
+            }
+            KVM_REG_RISCV_TIMER => match idx {
+                KVM_REG_RISCV_TIMER_FREQUENCY => Ok(()),
+                KVM_REG_RISCV_TIMER_TIME => {
+                    inner.vcpu.htimedelta = val.wrapping_sub(read_time());
+                    Ok(())
+                }
+                KVM_REG_RISCV_TIMER_COMPARE => {
+                    inner.vcpu.vstimecmp = val;
+                    Ok(())
+                }
+                KVM_REG_RISCV_TIMER_STATE => {
+                    if val != 0 {
+                        inner.timer_deadline = Some(inner.vcpu.vstimecmp);
+                    } else {
+                        inner.timer_deadline = None;
+                    }
+                    Ok(())
+                }
+                _ => Err(errno!(ENOENT, "unknown RISCV TIMER reg")),
+            },
+            KVM_REG_RISCV_FP_F | KVM_REG_RISCV_FP_D => match idx {
+                0..=31 => {
+                    inner.fp_regs[idx as usize] = val;
+                    Ok(())
+                }
+                32 => {
+                    inner.fcsr = val as u32;
+                    Ok(())
+                }
+                _ => Err(errno!(ENOENT, "unknown RISCV FP reg")),
+            },
+            KVM_REG_RISCV_ISA_EXT | KVM_REG_RISCV_SBI_EXT => Ok(()),
+            _ => Err(errno!(ENOENT, "unknown KVM_REG_RISCV register")),
+        }
+    }
+
+    fn build_reg_list() -> Vec<u64> {
+        let mut regs = Vec::new();
+        let base = KVM_REG_RISCV | KVM_REG_SIZE_U64;
+        for idx in 0..=6 {
+            regs.push(base | KVM_REG_RISCV_CONFIG | idx);
+        }
+        for idx in 0..=32 {
+            regs.push(base | KVM_REG_RISCV_CORE | idx);
+        }
+        for idx in 0..=10 {
+            regs.push(base | KVM_REG_RISCV_CSR | KVM_REG_RISCV_CSR_GENERAL | idx);
+        }
+        for idx in 0..=3 {
+            regs.push(base | KVM_REG_RISCV_TIMER | idx);
+        }
+        for idx in [
+            KVM_RISCV_ISA_EXT_A,
+            KVM_RISCV_ISA_EXT_C,
+            KVM_RISCV_ISA_EXT_D,
+            KVM_RISCV_ISA_EXT_F,
+            KVM_RISCV_ISA_EXT_I,
+            KVM_RISCV_ISA_EXT_M,
+        ] {
+            regs.push(base | KVM_REG_RISCV_ISA_EXT | KVM_REG_RISCV_ISA_SINGLE | idx);
+        }
+        for idx in [
+            KVM_RISCV_SBI_EXT_V01,
+            KVM_RISCV_SBI_EXT_TIME,
+            KVM_RISCV_SBI_EXT_IPI,
+            KVM_RISCV_SBI_EXT_RFENCE,
+            KVM_RISCV_SBI_EXT_SRST,
+            KVM_RISCV_SBI_EXT_HSM,
+        ] {
+            regs.push(base | KVM_REG_RISCV_SBI_EXT | KVM_REG_RISCV_SBI_SINGLE | idx);
+        }
+        regs
+    }
+}
+
+impl Pollable for KvmVcpuFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileLike for KvmVcpuFile {
+    fn read(&self, _writer: &mut VmWriter) -> Result<usize> {
+        Err(errno!(EINVAL, "kvm-vcpu fd does not support read"))
+    }
+
+    fn write(&self, _reader: &mut VmReader) -> Result<usize> {
+        Err(errno!(EINVAL, "kvm-vcpu fd does not support write"))
+    }
+
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        if request.offset() != 0 || request.size() > PAGE_SIZE {
+            return Err(errno!(EINVAL, "invalid kvm_run mmap offset or size"));
+        }
+        Ok(MappableObject::Vmo(self.run_vmo.clone_handle()))
+    }
+
+    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        match raw_ioctl.cmd() {
+            KVM_RUN => self.run_vcpu(),
+            KVM_GET_ONE_REG => {
+                let req: KvmOneReg = current_userspace!().read_val(raw_ioctl.arg())?;
+                let val = self.get_one_reg(req.id)?;
+                if (req.id & KVM_REG_SIZE_MASK) == 0x0020_0000_0000_0000 {
+                    current_userspace!().write_val(req.addr as usize, &(val as u32))?;
+                } else {
+                    current_userspace!().write_val(req.addr as usize, &val)?;
+                }
+                Ok(0)
+            }
+            KVM_SET_ONE_REG => {
+                let req: KvmOneReg = current_userspace!().read_val(raw_ioctl.arg())?;
+                let val = if (req.id & KVM_REG_SIZE_MASK) == 0x0020_0000_0000_0000 {
+                    let v: u32 = current_userspace!().read_val(req.addr as usize)?;
+                    v as u64
+                } else {
+                    current_userspace!().read_val(req.addr as usize)?
+                };
+                self.set_one_reg(req.id, val)?;
+                Ok(0)
+            }
+            KVM_GET_REG_LIST => {
+                let user_ptr = raw_ioctl.arg();
+                let n: u64 = current_userspace!().read_val(user_ptr)?;
+                let regs = Self::build_reg_list();
+                current_userspace!().write_val(user_ptr, &(regs.len() as u64))?;
+                if (n as usize) < regs.len() {
+                    return Err(errno!(E2BIG, "kvm_reg_list buffer too small"));
+                }
+                for (i, reg) in regs.iter().enumerate() {
+                    current_userspace!().write_val(user_ptr + 8 + i * 8, reg)?;
+                }
+                Ok(0)
+            }
+            KVM_INTERRUPT => {
+                let req: KvmInterrupt = current_userspace!().read_val(raw_ioctl.arg())?;
+                match req.irq {
+                    KVM_INTERRUPT_SET => self.set_pending_irq_bit(HVIP_VSEIP),
+                    KVM_INTERRUPT_UNSET => self.clear_pending_irq_bit(HVIP_VSEIP),
+                    _ => return Err(errno!(EINVAL, "invalid RISC-V KVM_INTERRUPT value")),
+                }
+                Ok(0)
+            }
+            KVM_GET_MP_STATE => {
+                let st = KvmMpState {
+                    mp_state: self.inner.lock().mp_state,
+                };
+                current_userspace!().write_val(raw_ioctl.arg(), &st)?;
+                Ok(0)
+            }
+            KVM_SET_MP_STATE => {
+                let st: KvmMpState = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.inner.lock().mp_state = st.mp_state;
+                Ok(0)
+            }
+            _ => Err(errno!(ENOTTY, "unsupported kvm-vcpu ioctl")),
+        }
+    }
+
+    fn common(&self) -> &FileCommon {
+        &self.common
+    }
+
+    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn Display> {
+        struct FdInfo;
+        impl Display for FdInfo {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writeln!(f, "pos:\t0")
+            }
+        }
+        Box::new(FdInfo)
+    }
+}
