@@ -889,6 +889,30 @@ impl Ext4 {
         }
         .min(nr_block_groups - 1);
 
+        // Pass 1: when allocating multiple blocks, prefer a group that can
+        // satisfy the full contiguous run before falling back to fragmented
+        // allocations in the goal group.
+        if count > 1 {
+            for group_search_offset in 0..nr_block_groups {
+                let group_idx = (goal_group + group_search_offset) % nr_block_groups;
+                let group = &self.block_groups[group_idx];
+
+                let range = group.alloc_blocks_contiguous(count)?;
+                if !range.is_empty() {
+                    let allocated_count = range.end - range.start;
+                    let mut state = sb.write_state();
+                    if let Err(error) = state.dec_free_blocks(allocated_count) {
+                        let first = group.first_block();
+                        group.free_blocks((range.start - first)..(range.end - first))?;
+                        return Err(error);
+                    }
+                    reservation.consume(allocated_count);
+                    return Ok(range);
+                }
+            }
+        }
+
+        // Pass 2: fallback to halving allocation within any group with free blocks.
         for group_search_offset in 0..nr_block_groups {
             let group_idx = (goal_group + group_search_offset) % nr_block_groups;
             let group = &self.block_groups[group_idx];

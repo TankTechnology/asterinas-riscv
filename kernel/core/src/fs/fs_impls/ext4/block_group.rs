@@ -371,6 +371,41 @@ impl BlockGroup {
     ///
     /// Returns `Ok(range)` with filesystem-wide block numbers on success, or an empty range
     /// if no allocatable blocks are available. Returns `Err(EIO)` on bitmap corruption.
+    /// Attempts to allocate `count` contiguous blocks within this group without
+    /// falling back to smaller fragmented runs.
+    pub(super) fn alloc_blocks_contiguous(&self, count: u32) -> Result<Range<Ext4Bid>> {
+        let group_size = self.last_block - self.first_block + 1;
+        debug_assert!(group_size <= IdBitmap::capacity() as u32);
+        if count == 0 || count > group_size {
+            return Ok(0..0);
+        }
+
+        let mut metadata = self.metadata.write();
+        if (metadata.desc.free_blocks_count as u32) < count {
+            return Ok(0..0);
+        }
+
+        let Some(range) = metadata.block_bitmap.alloc_consecutive(count as u16) else {
+            return Ok(0..0);
+        };
+
+        let range_start = range.start as u32;
+        let alloc_count = range.len() as u32;
+        let abs_range =
+            (self.first_block + range_start)..(self.first_block + range_start + alloc_count);
+        if self.overlaps_system_zone(abs_range)
+            || (metadata.desc.free_blocks_count as u32) < alloc_count
+        {
+            metadata.block_bitmap.free_consecutive(range);
+            return Err(errno!(EIO, "block bitmap corruption detected"));
+        }
+
+        metadata.desc.free_blocks_count -= alloc_count as u16;
+        let range_start_block = self.first_block + range.start as u32;
+        let range_end_block = self.first_block + range.end as u32;
+        Ok(range_start_block..range_end_block)
+    }
+
     pub(super) fn alloc_blocks(&self, count: u32) -> Result<Range<Ext4Bid>> {
         let group_size = self.last_block - self.first_block + 1;
         debug_assert!(group_size <= IdBitmap::capacity() as u32);
