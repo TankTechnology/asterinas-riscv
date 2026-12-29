@@ -15,7 +15,7 @@ use device_id::{DeviceId, MinorId};
 use ostd::{
     arch::{
         cpu::extension::{IsaExtensions, cpu_machine_info, has_extensions},
-        vm::{GStageSpace, RiscvVcpu, is_supported, read_time},
+        vm::{DEFAULT_HSTATUS, DEFAULT_SSTATUS, GStageSpace, RiscvVcpu, is_supported, read_time},
     },
     mm::{UFrame, VmIo},
     task::Task,
@@ -387,6 +387,11 @@ impl KvmVmState {
             return -7; // SBI_ERR_ALREADY_AVAILABLE
         }
         inner.vcpu.arch.status.sepc = start_addr as usize;
+        inner.vcpu.arch.status.sstatus = DEFAULT_SSTATUS;
+        inner.vcpu.arch.status.hstatus = DEFAULT_HSTATUS;
+        inner.vcpu.supp.csrs.vsatp = 0;
+        inner.vcpu.supp.csrs.vsie = 0;
+        inner.vcpu.supp.csrs.vsstatus = 1 << 13;
         inner.vcpu.arch.regs.a0 = hart_id as usize;
         inner.vcpu.arch.regs.a1 = opaque as usize;
         inner.mp_state = KVM_MP_STATE_RUNNABLE;
