@@ -22,7 +22,8 @@ pub(super) fn sys_wait4(
         wait_pid as i32, status_ptr, wait_options
     );
     debug!("wait4 current pid = {}", ctx.process.pid());
-    let process_filter = ProcessFilter::from_id(wait_pid as _)?;
+    let process_filter = ProcessFilter::from_id(wait_pid as _)
+        .map_err(|_| errno!(ECHILD, "the target process or group does not exist"))?;
 
     if wait_options.intersects(WaitOptions::WSTOPPED | WaitOptions::WCONTINUED)
         && wait_options.contains(WaitOptions::WNOWAIT)

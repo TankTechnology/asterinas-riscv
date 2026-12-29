@@ -120,6 +120,21 @@ impl EpollFile {
     ) -> Result<()> {
         self.warn_unsupported_flags(&ep_flags);
 
+        if ep_flags.contains(EpollFlags::EXCLUSIVE) {
+            if ep_flags.intersects(EpollFlags::ONE_SHOT | EpollFlags::WAKE_UP) {
+                return Err(errno!(
+                    EINVAL,
+                    "EPOLLEXCLUSIVE cannot be combined with EPOLLONESHOT or EPOLLWAKEUP"
+                ));
+            }
+            if file.downcast_ref::<EpollFile>().is_some() {
+                return Err(errno!(
+                    EINVAL,
+                    "EPOLLEXCLUSIVE is not allowed on an epoll file descriptor"
+                ));
+            }
+        }
+
         // Add the new entry to the interest list and start monitoring its events
         let ready_entry = {
             let mut interest = self.interest.lock();
@@ -177,6 +192,13 @@ impl EpollFile {
     ) -> Result<()> {
         self.warn_unsupported_flags(&new_ep_flags);
 
+        if new_ep_flags.contains(EpollFlags::EXCLUSIVE) {
+            return Err(errno!(
+                EINVAL,
+                "EPOLLEXCLUSIVE cannot be used with EPOLL_CTL_MOD"
+            ));
+        }
+
         // Update the epoll entry
         let ready_entry = {
             let interest = self.interest.lock();
@@ -184,6 +206,12 @@ impl EpollFile {
             let EntryHolder(entry) = interest
                 .get(&EntryKey::from((fd, &file)))
                 .ok_or_else(|| errno!(ENOENT, "the file is not in the interest list"))?;
+            if entry.is_exclusive() {
+                return Err(errno!(
+                    EINVAL,
+                    "cannot modify an epoll entry added with EPOLLEXCLUSIVE"
+                ));
+            }
             let events = entry.update(new_ep_event, new_ep_flags);
 
             if !events.is_empty() {
@@ -270,7 +298,7 @@ impl EpollFile {
     }
 
     fn warn_unsupported_flags(&self, flags: &EpollFlags) {
-        if flags.intersects(EpollFlags::EXCLUSIVE | EpollFlags::WAKE_UP) {
+        if flags.intersects(EpollFlags::WAKE_UP) {
             warn!("{:?} contains unsupported flags", flags);
         }
     }

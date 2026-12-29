@@ -10,7 +10,8 @@ use crate::{
             StaticEntryWithOps,
             pid::task::{
                 asterinas_syscall::SyscallFileOps, auxv::AuxvFileOps, cgroup::CgroupFileOps,
-                cmdline::CmdlineFileOps, comm::CommFileOps, environ::EnvironFileOps,
+                cmdline::CmdlineFileOps, comm::CommFileOps, coredump_filter::CoredumpFilterFileOps,
+                environ::EnvironFileOps,
                 exe::ExeSymOps, fd::FdDirOps, fs_path::FsPathSymOps, id_map::IdMapFileOps,
                 maps::MapsFileOps, mem::MemFileOps, mountinfo::MountInfoFileOps,
                 mounts::MountsFileOps, mountstats::MountStatsFileOps, net::NetDirOps, ns::NsDirOps,
@@ -36,6 +37,7 @@ mod auxv;
 mod cgroup;
 mod cmdline;
 mod comm;
+mod coredump_filter;
 mod environ;
 mod exe;
 mod fd;
@@ -126,6 +128,11 @@ impl TidDirOps {
         ("cgroup", InodeType::File, CgroupFileOps::new_inode),
         ("cmdline", InodeType::File, CmdlineFileOps::new_inode),
         ("comm", InodeType::File, CommFileOps::new_inode),
+        (
+            "coredump_filter",
+            InodeType::File,
+            CoredumpFilterFileOps::new_inode,
+        ),
         ("environ", InodeType::File, EnvironFileOps::new_inode),
         ("cwd", InodeType::SymLink, FsPathSymOps::new_cwd_inode),
         ("exe", InodeType::SymLink, ExeSymOps::new_inode),

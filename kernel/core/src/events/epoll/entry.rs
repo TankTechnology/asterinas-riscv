@@ -149,6 +149,11 @@ impl Entry {
         Some((ep_event, is_still_ready))
     }
 
+    /// Returns whether this epoll entry was registered with `EPOLLEXCLUSIVE`.
+    pub(super) fn is_exclusive(&self) -> bool {
+        self.inner.lock().flags.contains(EpollFlags::EXCLUSIVE)
+    }
+
     /// Updates the epoll entry by the given event masks and flags.
     ///
     /// This method needs to be called in response to `EpollCtl::Add` and `EpollCtl::Mod`.

@@ -123,6 +123,8 @@ pub struct Process {
     /// The adjustment value of the out-of-memory (OOM) killer score.
     // FIXME: Support OOM killer.
     oom_score_adj: AtomicI16,
+    /// Per-process coredump filter bitmask (`/proc/[pid]/coredump_filter`).
+    coredump_filter: AtomicU32,
 
     // Child reaper attribute
     /// Whether the process is a child subreaper.
@@ -268,6 +270,7 @@ impl Process {
                 resource_limits,
                 cgroup: RcuOption::new(None),
                 oom_score_adj: AtomicI16::new(oom_score_adj),
+                coredump_filter: AtomicU32::new(0x33),
                 is_child_subreaper: AtomicBool::new(false),
                 cpu_signal_second: AtomicU64::new(0),
                 dumpable: AtomicBool::new(true),
@@ -395,6 +398,10 @@ impl Process {
 
     pub(crate) fn oom_score_adj(&self) -> &AtomicI16 {
         &self.oom_score_adj
+    }
+
+    pub(crate) fn coredump_filter(&self) -> &AtomicU32 {
+        &self.coredump_filter
     }
 
     // *********** Parent and child ***********

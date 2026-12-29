@@ -60,15 +60,18 @@ pub(super) fn sys_splice(
         return Err(errno!(EBADF, "fd_out is not open for writing"));
     }
 
-    let input = in_file
-        .downcast_ref::<InodeHandle>()
-        .ok_or_else(|| errno!(EINVAL))?;
-    let output = out_file
-        .downcast_ref::<InodeHandle>()
-        .ok_or_else(|| errno!(EINVAL))?;
-    let in_pipe = input.downcast_open_file::<PipeHandle>()?;
-    let out_pipe = output.downcast_open_file::<PipeHandle>()?;
+    let in_inode = in_file.downcast_ref::<InodeHandle>();
+    let out_inode = out_file.downcast_ref::<InodeHandle>();
+    let in_pipe = in_inode
+        .map(|h| h.downcast_open_file::<PipeHandle>())
+        .transpose()?
+        .flatten();
+    let out_pipe = out_inode
+        .map(|h| h.downcast_open_file::<PipeHandle>())
+        .transpose()?
+        .flatten();
     if let Some(pipe) = out_pipe
+        && let Some(input) = in_inode
         && let Some(channel) = input.downcast_open_file::<fs::fuse::Channel>()?
     {
         if off_in_ptr != 0 || off_out_ptr != 0 {
@@ -90,25 +93,34 @@ pub(super) fn sys_splice(
         fs::vfs::notify::on_modify(&out_file);
         return Ok(SyscallReturn::Return(moved as _));
     }
+
     let in_is_pipe = in_pipe.is_some();
     let out_is_pipe = out_pipe.is_some();
+    let in_is_socket = in_file.as_socket().is_some();
+    let out_is_socket = out_file.as_socket().is_some();
+    let in_is_reg = in_inode.is_some_and(|h| h.path().inode().type_() == InodeType::File);
+    let out_is_reg = out_inode.is_some_and(|h| h.path().inode().type_() == InodeType::File);
+    let same_inode = matches!(
+        (in_inode, out_inode),
+        (Some(i), Some(o)) if Arc::ptr_eq(i.path().inode(), o.path().inode())
+    );
     if (!in_is_pipe && !out_is_pipe)
-        || (!in_is_pipe && input.path().inode().type_() != InodeType::File)
-        || (!out_is_pipe && output.path().inode().type_() != InodeType::File)
-        || Arc::ptr_eq(input.path().inode(), output.path().inode())
+        || (!in_is_pipe && !in_is_reg && !in_is_socket)
+        || (!out_is_pipe && !out_is_reg && !out_is_socket)
+        || same_inode
     {
         return Err(errno!(
             EINVAL,
-            "expected a pipe and a distinct pipe or regular file"
+            "expected a pipe and a distinct pipe, regular file, or socket"
         ));
     }
 
-    let read_offset = |ptr: Vaddr, is_pipe: bool| -> Result<Option<usize>> {
+    let read_offset = |ptr: Vaddr, no_offset: bool| -> Result<Option<usize>> {
         if ptr == 0 {
             return Ok(None);
         }
-        if is_pipe {
-            return Err(errno!(ESPIPE, "a pipe has no file offset"));
+        if no_offset {
+            return Err(errno!(ESPIPE, "pipes and sockets have no file offset"));
         }
         let offset: i64 = ctx.user_space().read_val(ptr)?;
         if offset < 0 {
@@ -116,10 +128,10 @@ pub(super) fn sys_splice(
         }
         Ok(Some(offset as usize))
     };
-    let off_in = read_offset(off_in_ptr, in_is_pipe)?;
-    let off_out = read_offset(off_out_ptr, out_is_pipe)?;
+    let off_in = read_offset(off_in_ptr, in_is_pipe || in_is_socket)?;
+    let off_out = read_offset(off_out_ptr, out_is_pipe || out_is_socket)?;
     let out_flags = out_file.status_flags();
-    if !out_is_pipe && out_flags.contains(StatusFlags::O_APPEND) {
+    if !out_is_pipe && !out_is_socket && out_flags.contains(StatusFlags::O_APPEND) {
         return Err(errno!(EINVAL, "cannot splice to an append-mode file"));
     }
 
@@ -135,8 +147,8 @@ pub(super) fn sys_splice(
     }
     let mut buffer = vec![0u8; size].into_boxed_slice();
     let nonblocking = nonblocking
-        || (in_is_pipe && in_file.status_flags().contains(StatusFlags::O_NONBLOCK))
-        || (out_is_pipe && out_flags.contains(StatusFlags::O_NONBLOCK));
+        || ((in_is_pipe || in_is_socket) && in_file.status_flags().contains(StatusFlags::O_NONBLOCK))
+        || ((out_is_pipe || out_is_socket) && out_flags.contains(StatusFlags::O_NONBLOCK));
 
     let mut transfer = || {
         let write = |bytes: &[u8]| {
@@ -144,6 +156,15 @@ pub(super) fn sys_splice(
                 // Retry outside the source reservation or file position lock.
                 let mut reader = VmReader::from(bytes).to_fallible();
                 pipe.write(&mut reader, out_flags | StatusFlags::O_NONBLOCK)
+            } else if out_is_socket {
+                if nonblocking
+                    && out_file
+                        .poll(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP, None)
+                        .is_empty()
+                {
+                    return Err(errno!(EAGAIN, "socket is not ready for writing"));
+                }
+                out_file.write_bytes(bytes)
             } else if let Some(offset) = off_out {
                 out_file.write_bytes_at(offset, bytes)
             } else {
@@ -153,6 +174,24 @@ pub(super) fn sys_splice(
         if let Some(pipe) = in_pipe {
             return pipe.splice_to(&mut buffer, nonblocking, write);
         }
+        if in_is_socket {
+            if nonblocking
+                && in_file
+                    .poll(
+                        IoEvents::IN | IoEvents::ERR | IoEvents::HUP | IoEvents::RDHUP,
+                        None,
+                    )
+                    .is_empty()
+            {
+                return Err(errno!(EAGAIN, "socket is not ready for reading"));
+            }
+            let n = in_file.read_bytes(&mut buffer)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            return write(&buffer[..n]);
+        }
+        let input = in_inode.unwrap();
         let mut copy = |offset| {
             check_offset(offset)?;
             let n = in_file.read_bytes_at(offset, &mut buffer)?;
