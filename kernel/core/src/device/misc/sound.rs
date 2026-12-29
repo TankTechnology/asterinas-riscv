@@ -102,9 +102,88 @@ impl Device for SoundPcmDevice {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+use crate::device::snd::eic7700_i2s::Eic7700I2sAudio;
+
+#[derive(Clone)]
+enum PlaybackBackend {
+    Virtio(Arc<SoundDevice>),
+    #[cfg(target_arch = "riscv64")]
+    Eic7700I2s(Arc<Eic7700I2sAudio>),
+}
+
+impl PlaybackBackend {
+    fn set_params_and_prepare(&self) -> Result<()> {
+        match self {
+            Self::Virtio(dev) => {
+                dev.set_params(
+                    DEV_CHANNELS as u8,
+                    sound::FMT_S16,
+                    sound::RATE_48000,
+                    DEV_BUFFER_BYTES,
+                    DEV_PERIOD_BYTES,
+                )?;
+                dev.prepare()?;
+                Ok(())
+            }
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => dev.prepare(),
+        }
+    }
+
+    fn start(&self) -> Result<()> {
+        match self {
+            Self::Virtio(dev) => Ok(dev.start()?),
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => dev.start(),
+        }
+    }
+
+    fn stop(&self) -> Result<()> {
+        match self {
+            Self::Virtio(dev) => Ok(dev.stop()?),
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => dev.stop(),
+        }
+    }
+
+    fn release(&self) -> Result<()> {
+        match self {
+            Self::Virtio(dev) => Ok(dev.release()?),
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => dev.stop(),
+        }
+    }
+
+    fn write_bytes(&self, data: &[u8]) -> Result<usize> {
+        match self {
+            Self::Virtio(dev) => Ok(dev.write_bytes(data)?),
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => dev.write_bytes(data),
+        }
+    }
+
+    fn write_frames(&self, reader: &mut VmReader) -> Result<usize> {
+        match self {
+            Self::Virtio(dev) => Ok(dev.write_frames(reader)?),
+            #[cfg(target_arch = "riscv64")]
+            Self::Eic7700I2s(dev) => {
+                let len = reader.remain().min(DEV_BUFFER_BYTES as usize) & !3;
+                if len == 0 {
+                    return Ok(0);
+                }
+                let mut buf = vec![0u8; len];
+                let mut writer = VmWriter::from(&mut buf[..]).to_fallible();
+                reader.read_fallible(&mut writer)?;
+                dev.write_bytes(&buf)
+            }
+        }
+    }
+}
+
 /// A file handle opened from `/dev/snd/pcmC0D0p`.
 struct SoundPcmFile {
-    device: Arc<SoundDevice>,
+    device: PlaybackBackend,
     pcm: Mutex<PcmStream>,
     io: Mutex<()>,
     configured: AtomicBool,
@@ -128,15 +207,8 @@ impl SoundPcmFile {
     /// Runs the `PREPARE` handshake: parameterize + prepare the stream.
     fn prepare_device(&self) -> Result<()> {
         self.release()?;
-        self.device.set_params(
-            DEV_CHANNELS as u8,
-            sound::FMT_S16,
-            sound::RATE_48000,
-            DEV_BUFFER_BYTES,
-            DEV_PERIOD_BYTES,
-        )?;
+        self.device.set_params_and_prepare()?;
         self.configured.store(true, Ordering::Release);
-        self.device.prepare()?;
         self.pcm.lock().on_prepare();
         Ok(())
     }
@@ -626,8 +698,17 @@ impl PerOpenFileOps for SoundControlFile {
     }
 }
 
-fn current_device() -> Option<Arc<SoundDevice>> {
-    sound::first_device()
+fn current_device() -> Option<PlaybackBackend> {
+    if let Some(dev) = sound::first_device() {
+        if dev.playback_stream().is_some() {
+            return Some(PlaybackBackend::Virtio(dev));
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    if let Some(dev) = Eic7700I2sAudio::probe() {
+        return Some(PlaybackBackend::Eic7700I2s(dev));
+    }
+    None
 }
 
 /// The `/dev/snd/pcmC0D0c` capture device.
@@ -659,7 +740,7 @@ impl Device for SoundCaptureDevice {
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
-        let device = match current_device() {
+        let device = match sound::first_device() {
             Some(device) if device.capture_stream().is_some() => device,
             _ => return Err(errno!(ENODEV, "no virtio-sound capture stream")),
         };
@@ -922,9 +1003,19 @@ impl PerOpenFileOps for SoundCaptureFile {
 
 /// Returns `true` when the ALSA playback card (`card 0`) is present.
 pub(crate) fn has_sound_card() -> bool {
-    sound::first_device()
+    current_device().is_some()
+}
+
+/// Returns the short ALSA card identifier for `/proc/asound/cards`.
+pub(crate) fn sound_card_name() -> &'static str {
+    if sound::first_device()
         .and_then(|d| d.playback_stream())
         .is_some()
+    {
+        "virtio-sound"
+    } else {
+        "eic7700-hdmi-i2s"
+    }
 }
 
 /// Returns `true` when the ALSA capture stream (`pcmC0D0c`) is present.
@@ -958,10 +1049,7 @@ impl Class for SoundClass {
 }
 
 pub(super) fn init_in_first_kthread() {
-    if sound::first_device()
-        .and_then(|d| d.playback_stream())
-        .is_some()
-    {
+    if has_sound_card() {
         let pcm = SoundPcmDevice::new();
         let ctl = SoundControlDevice::new();
         let pcm_id = pcm.id();

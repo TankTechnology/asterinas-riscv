@@ -5,7 +5,7 @@
 use aster_util::printer::VmPrinter;
 
 use crate::{
-    device::misc::sound::{has_capture_stream, has_sound_card},
+    device::misc::sound::{has_capture_stream, has_sound_card, sound_card_name},
     fs::{
         file::{InodeType, mkmod},
         procfs::{
@@ -57,11 +57,13 @@ impl ProcFileOps for CardsFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
         if has_sound_card() {
+            let name = sound_card_name();
             writeln!(
                 printer,
-                " 0 [virtio-sound   ]: virtio-sound - Asterinas Virtio Sound"
+                " 0 [{:<15}]: {} - Asterinas {}",
+                name, name, name
             )?;
-            writeln!(printer, "                      Asterinas virtio-sound")?;
+            writeln!(printer, "                      Asterinas {}", name)?;
         } else {
             writeln!(printer, "--- no soundcards ---")?;
         }
