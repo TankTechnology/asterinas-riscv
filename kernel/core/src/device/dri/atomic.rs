@@ -47,6 +47,7 @@ pub(super) const PROP_PLANE_CRTC_X: u32 = 37;
 pub(super) const PROP_PLANE_CRTC_Y: u32 = 38;
 pub(super) const PROP_PLANE_CRTC_W: u32 = 39;
 pub(super) const PROP_PLANE_CRTC_H: u32 = 40;
+pub(super) const PROP_PLANE_FB_DAMAGE_CLIPS: u32 = 41;
 
 pub(super) const MAX_PROP_BLOB_LEN: usize = 64 * 1024;
 pub(super) const MAX_ATOMIC_OBJS: usize = 32;
@@ -116,6 +117,16 @@ pub(super) struct DrmModeCreateBlob {
 #[derive(Clone, Copy, Debug, Default, Pod)]
 pub(super) struct DrmModeDestroyBlob {
     pub blob_id: u32,
+}
+
+/// `struct drm_mode_rect` (16 bytes) used by `FB_DAMAGE_CLIPS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+pub(super) struct DrmModeRect {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
 }
 
 /// `struct drm_mode_atomic` (56 bytes).
@@ -254,6 +265,12 @@ pub(super) fn prop_spec(prop_id: u32) -> Option<PropSpec> {
             values: &RANGE_I32_POS,
             enums: &[],
         },
+        PROP_PLANE_FB_DAMAGE_CLIPS => PropSpec {
+            name: b"FB_DAMAGE_CLIPS",
+            flags: DRM_MODE_PROP_BLOB | DRM_MODE_PROP_ATOMIC,
+            values: &[],
+            enums: &[],
+        },
         _ => return None,
     })
 }
@@ -275,6 +292,7 @@ pub(super) struct AtomicState {
     pub plane_crtc_y: u64,
     pub plane_crtc_w: u64,
     pub plane_crtc_h: u64,
+    pub plane_fb_damage_clips: u64,
 }
 
 impl AtomicState {
@@ -294,6 +312,7 @@ impl AtomicState {
             plane_crtc_y: 0,
             plane_crtc_w: u64::from(width),
             plane_crtc_h: u64::from(height),
+            plane_fb_damage_clips: 0,
         }
     }
 
@@ -339,6 +358,7 @@ impl AtomicState {
                 (PROP_PLANE_CRTC_Y, self.plane_crtc_y),
                 (PROP_PLANE_CRTC_W, self.plane_crtc_w),
                 (PROP_PLANE_CRTC_H, self.plane_crtc_h),
+                (PROP_PLANE_FB_DAMAGE_CLIPS, 0),
             ]);
         }
         None
@@ -421,6 +441,12 @@ impl AtomicState {
                 PROP_PLANE_CRTC_Y => self.plane_crtc_y = value,
                 PROP_PLANE_CRTC_W => self.plane_crtc_w = value,
                 PROP_PLANE_CRTC_H => self.plane_crtc_h = value,
+                PROP_PLANE_FB_DAMAGE_CLIPS => {
+                    if value != 0 && !has_blob(value as u32) {
+                        return Err(errno!(ENOENT, "unknown plane FB_DAMAGE_CLIPS blob"));
+                    }
+                    self.plane_fb_damage_clips = value;
+                }
                 _ => return Err(errno!(EINVAL, "unknown plane property")),
             }
             return Ok(());

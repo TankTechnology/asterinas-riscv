@@ -2454,9 +2454,10 @@ impl DriHandle {
             }
         }
 
-        let staged = {
+        let (mut staged, damage_blob, had_scanout) = {
             let inner = self.inner.lock();
             let mut st = inner.atomic;
+            st.plane_fb_damage_clips = 0;
             for &(obj_id, prop_id, prop_val) in &updates {
                 st.stage_property(
                     obj_id,
@@ -2469,7 +2470,16 @@ impl DriHandle {
                     |blob_id| inner.prop_blobs.contains_key(&blob_id),
                 )?;
             }
-            st
+            let damage_blob = if st.plane_fb_damage_clips != 0 {
+                inner
+                    .prop_blobs
+                    .get(&(st.plane_fb_damage_clips as u32))
+                    .cloned()
+            } else {
+                None
+            };
+            let had_scanout = inner.current_fb_id.is_some();
+            (st, damage_blob, had_scanout)
         };
 
         if (req.flags & atomic::DRM_MODE_ATOMIC_TEST_ONLY) != 0 {
@@ -2477,8 +2487,38 @@ impl DriHandle {
         }
 
         if staged.crtc_active != 0 && staged.plane_fb_id != 0 {
-            self.present_fb(staged.plane_fb_id as u32)?;
+            let fb_id = staged.plane_fb_id as u32;
+            let mut used_damage = false;
+            if had_scanout
+                && let Some(blob) = damage_blob.as_ref()
+                && !blob.is_empty()
+                && blob.len().is_multiple_of(size_of::<atomic::DrmModeRect>())
+            {
+                let (buffer, width, height) = self.scanout_buffer(fb_id)?;
+                let mut damage = Vec::new();
+                for chunk in blob.chunks_exact(size_of::<atomic::DrmModeRect>()) {
+                    let rect = atomic::DrmModeRect::from_bytes(chunk);
+                    let x1 = rect.x1.clamp(0, width as i32) as u32;
+                    let y1 = rect.y1.clamp(0, height as i32) as u32;
+                    let x2 = rect.x2.clamp(0, width as i32) as u32;
+                    let y2 = rect.y2.clamp(0, height as i32) as u32;
+                    if x1 < x2 && y1 < y2 {
+                        damage.push(DamageRect::new(x1, y1, x2, y2, width, height)?);
+                    }
+                }
+                if !damage.is_empty() {
+                    self.display.scanout.dirty_framebuffer(buffer, &damage)?;
+                    self.note_current_scanout(fb_id, width, height);
+                    note_vblank();
+                    used_damage = true;
+                }
+            }
+            if !used_damage {
+                self.present_fb(fb_id)?;
+            }
         }
+        // Linux DRM resets FB_DAMAGE_CLIPS to 0 after each atomic commit.
+        staged.plane_fb_damage_clips = 0;
         self.inner.lock().atomic = staged;
 
         if (req.flags & PAGE_FLIP_EVENT) != 0 {

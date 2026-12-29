@@ -172,7 +172,7 @@ pub(super) enum ReadaheadTrigger {
 // TODO: Replace this fixed cap with a per-open-file limit initialized from the
 // backing device's configurable readahead setting, and honor fadvise overrides.
 // Reference: <https://elixir.bootlin.com/linux/v6.12.113/source/mm/readahead.c#L138-L143>.
-const MAX_READAHEAD_PAGES: usize = 32;
+const MAX_READAHEAD_PAGES: usize = 64;
 
 /// Per-open-file readahead heuristic state.
 #[derive(Debug, Default)]
