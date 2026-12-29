@@ -72,6 +72,7 @@ macro_rules! import_generic_syscall_entries {
             getuid::sys_getuid,
             getxattr::{sys_fgetxattr, sys_getxattr, sys_lgetxattr},
             inotify::{sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch},
+            io_uring::{sys_io_uring_enter, sys_io_uring_register, sys_io_uring_setup},
             ioctl::sys_ioctl,
             kcmp::sys_kcmp,
             keyctl::{sys_add_key, sys_keyctl, sys_request_key},
@@ -504,6 +505,9 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_STATX = 291                  => sys_statx(args[..5]);
             SYS_RSEQ = 293                   => sys_rseq(args[..4]);
             SYS_PIDFD_SEND_SIGNAL = 424      => sys_pidfd_send_signal(args[..4]);
+            SYS_IO_URING_SETUP = 425         => sys_io_uring_setup(args[..2]);
+            SYS_IO_URING_ENTER = 426         => sys_io_uring_enter(args[..6]);
+            SYS_IO_URING_REGISTER = 427      => sys_io_uring_register(args[..4]);
             SYS_OPEN_TREE = 428              => sys_open_tree(args[..3]);
             SYS_MOVE_MOUNT = 429             => sys_move_mount(args[..5]);
             SYS_FSOPEN = 430                 => sys_fsopen(args[..2]);
