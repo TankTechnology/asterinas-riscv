@@ -8,7 +8,7 @@ mod uapi;
 
 use core::{
     fmt::{self, Display},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use device_id::{DeviceId, MinorId};
@@ -68,7 +68,10 @@ const SCAUSE_VIRTUAL_INSTRUCTION: usize = 22;
 const SCAUSE_GUEST_STORE_PAGE_FAULT: usize = 23;
 
 const INSN_WFI: u32 = 0x1050_0073;
+const CSR_SEED: u32 = 0x015;
 const CSR_STIMECMP: u32 = 0x14d;
+
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
 /// Registers `/dev/kvm` (`10:232`) if the host RISC-V CPU supports the H-extension.
 pub(super) fn init_in_first_kthread() {
@@ -834,6 +837,21 @@ impl KvmVcpuFile {
                         if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0 {
                             Task::yield_now();
                         }
+                        continue;
+                    }
+                    // Emulate Zkr `seed` (CSR 0x015): return OPST=ES16 (0b10 << 30) | 16-bit entropy.
+                    if (insn & 0x7f) == 0x73 && ((insn >> 20) & 0xfff) == CSR_SEED {
+                        let rd = ((insn >> 7) & 0x1f) as usize;
+                        if rd != 0 {
+                            let c = SEED_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+                            let mut x = read_time().wrapping_add(c);
+                            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                            let ent16 = ((x ^ (x >> 31)) & 0xffff) as usize;
+                            write_gpr(&mut inner.vcpu.arch.regs, rd, (0b10usize << 30) | ent16);
+                        }
+                        inner.vcpu.arch.status.sepc =
+                            inner.vcpu.arch.status.sepc.wrapping_add(4);
                         continue;
                     }
                     // Emulate `stimecmp` (CSR 0x14d) for hosts without hardware Sstc (e.g. EIC7700).
