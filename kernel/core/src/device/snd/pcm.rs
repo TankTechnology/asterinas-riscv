@@ -274,13 +274,17 @@ pub(crate) mod ioctl_defs {
     pub(crate) type SwParams = ioc!(SNDRV_PCM_IOCTL_SW_PARAMS, b'A', 0x13, InOutData<SndPcmSwParams>);
     pub(crate) type Status = ioc!(SNDRV_PCM_IOCTL_STATUS, b'A', 0x20, OutData<SndPcmStatus>);
     pub(crate) type Delay = ioc!(SNDRV_PCM_IOCTL_DELAY, b'A', 0x21, OutData<i64>);
+    pub(crate) type Hwsync = ioc!(SNDRV_PCM_IOCTL_HWSYNC, b'A', 0x22, NoData);
+    pub(crate) type SyncPtr = ioc!(SNDRV_PCM_IOCTL_SYNC_PTR, b'A', 0x23, InOutData<SndPcmSyncPtr>);
+    pub(crate) type StatusExt = ioc!(SNDRV_PCM_IOCTL_STATUS_EXT, b'A', 0x24, InOutData<SndPcmStatus>);
     pub(crate) type ChannelInfo = ioc!(SNDRV_PCM_IOCTL_CHANNEL_INFO, b'A', 0x32, OutData<SndPcmChannelInfo>);
     pub(crate) type Prepare = ioc!(SNDRV_PCM_IOCTL_PREPARE, b'A', 0x40, NoData);
+    pub(crate) type Reset = ioc!(SNDRV_PCM_IOCTL_RESET, b'A', 0x41, NoData);
     pub(crate) type Start = ioc!(SNDRV_PCM_IOCTL_START, b'A', 0x42, NoData);
     pub(crate) type Drop = ioc!(SNDRV_PCM_IOCTL_DROP, b'A', 0x43, NoData);
     pub(crate) type Drain = ioc!(SNDRV_PCM_IOCTL_DRAIN, b'A', 0x44, NoData);
+    pub(crate) type Pause = ioc!(SNDRV_PCM_IOCTL_PAUSE, b'A', 0x45, InData<i32>);
     pub(crate) type WriteiFrames = ioc!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, b'A', 0x50, InData<SndXferi>);
-    pub(crate) type SyncPtr = ioc!(SNDRV_PCM_IOCTL_SYNC_PTR, b'A', 0x23, InOutData<SndPcmSyncPtr>);
 }
 
 /// Negotiated hardware parameters for the playback stream.
@@ -416,6 +420,23 @@ impl PcmStream {
     pub(crate) fn on_stop(&mut self) {
         self.state = SNDRV_PCM_STATE_SETUP;
         self.started = false;
+    }
+
+    /// Handles `RESET`: zeroes the hardware pointer.
+    pub(crate) fn on_reset(&mut self) {
+        self.hw_ptr = 0;
+    }
+
+    /// Handles `PAUSE`: transitions between `PAUSED` (6) and `RUNNING`.
+    pub(crate) fn on_pause(&mut self, paused: bool) {
+        const SNDRV_PCM_STATE_PAUSED: i32 = 6;
+        if paused {
+            self.state = SNDRV_PCM_STATE_PAUSED;
+            self.started = false;
+        } else {
+            self.state = SNDRV_PCM_STATE_RUNNING;
+            self.started = true;
+        }
     }
 
     /// Whether the stream has been started.

@@ -12,7 +12,7 @@ use super::registry::char::{MajorIdOwner, acquire_major};
 mod hwrng;
 #[cfg(target_arch = "riscv64")]
 mod kvm;
-mod sound;
+pub(crate) mod sound;
 #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
 pub(crate) mod tdxguest;
 pub(crate) mod tun;

@@ -46,17 +46,22 @@ static EVDEV_MINOR_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Global registry of evdev devices.
 static EVDEV_DEVICES: Mutex<BTreeMap<MinorId, Arc<EvdevDevice>>> = Mutex::new(BTreeMap::new());
 
+struct EvdevClients {
+    opened_files: Vec<(Arc<EvdevFileInner>, RbProducer<EvdevEvent>)>,
+    grabber: Option<Arc<EvdevFileInner>>,
+}
+
 struct EvdevDevice {
     /// Input device associated with this evdev.
     device: Arc<dyn InputDevice>,
-    /// List of opened evdev files with their producers.
+    /// List of opened evdev files with their producers, plus optional exclusive grabber.
     ///
     /// # Deadlock Prevention
     ///
     /// This lock is acquired in both the task and interrupt contexts.
     /// We must make sure that this lock is taken with the local IRQs disabled.
     /// Otherwise, we would be vulnerable to deadlock.
-    opened_files: SpinLock<Vec<(Arc<EvdevFileInner>, RbProducer<EvdevEvent>)>>,
+    clients: SpinLock<EvdevClients>,
     /// Device ID.
     id: DeviceId,
 }
@@ -64,7 +69,7 @@ struct EvdevDevice {
 impl Debug for EvdevDevice {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         let device_name = self.device.name();
-        let opened_count = self.opened_files.disable_irq().lock().len();
+        let opened_count = self.clients.disable_irq().lock().opened_files.len();
         let id_minor = self.id.minor();
         f.debug_struct("EvdevDevice")
             .field("device_name", &device_name)
@@ -81,7 +86,10 @@ impl EvdevDevice {
 
         Self {
             device,
-            opened_files: SpinLock::new(Vec::new()),
+            clients: SpinLock::new(EvdevClients {
+                opened_files: Vec::new(),
+                grabber: None,
+            }),
             id: DeviceId::new(major, minor_id),
         }
     }
@@ -93,38 +101,74 @@ impl EvdevDevice {
 
     /// Adds an opened evdev file to this evdev device.
     fn attach_file(&self, file: Arc<EvdevFileInner>, producer: RbProducer<EvdevEvent>) {
-        let mut opened_files = self.opened_files.disable_irq().lock();
-        opened_files.push((file, producer));
+        let mut clients = self.clients.disable_irq().lock();
+        clients.opened_files.push((file, producer));
     }
 
     /// Removes the closed evdev file from this evdev device.
     pub(self) fn detach_closed_file(&self, file: &Arc<EvdevFileInner>) {
-        let mut opened_files = self.opened_files.disable_irq().lock();
-        let pos = opened_files
+        let mut clients = self.clients.disable_irq().lock();
+        if let Some(grabber) = &clients.grabber
+            && Arc::ptr_eq(grabber, file)
+        {
+            clients.grabber = None;
+        }
+        let pos = clients
+            .opened_files
             .iter()
             .position(|(f, _)| Arc::ptr_eq(f, file))
             .unwrap();
-        opened_files.swap_remove(pos);
+        clients.opened_files.swap_remove(pos);
+    }
+
+    /// Acquires or releases an exclusive `EVIOCGRAB` on this evdev device.
+    pub(self) fn set_grab(&self, file: &Arc<EvdevFileInner>, grab: bool) -> Result<()> {
+        let mut clients = self.clients.disable_irq().lock();
+        if grab {
+            if let Some(existing) = &clients.grabber {
+                if !Arc::ptr_eq(existing, file) {
+                    return Err(errno!(EBUSY, "evdev device is already grabbed"));
+                }
+            } else {
+                clients.grabber = Some(Arc::clone(file));
+            }
+            Ok(())
+        } else {
+            if let Some(existing) = &clients.grabber {
+                if !Arc::ptr_eq(existing, file) {
+                    return Err(errno!(EINVAL, "evdev device is not grabbed by this client"));
+                }
+                clients.grabber = None;
+            }
+            Ok(())
+        }
     }
 
     pub(self) fn with_producer_locked<F>(&self, file: &Arc<EvdevFileInner>, f: F)
     where
         F: FnOnce(&mut RbProducer<EvdevEvent>),
     {
-        let mut opened_files = self.opened_files.disable_irq().lock();
-        let pos = opened_files
+        let mut clients = self.clients.disable_irq().lock();
+        let pos = clients
+            .opened_files
             .iter()
             .position(|(f, _)| Arc::ptr_eq(f, file))
             .unwrap();
-        f(&mut opened_files[pos].1)
+        f(&mut clients.opened_files[pos].1)
     }
 
-    /// Distributes events to all opened evdev files.
+    /// Distributes events to all opened evdev files (or solely the grabber when grabbed).
     fn pass_events(&self, events: &[InputEvent]) {
-        let mut opened_files = self.opened_files.disable_irq().lock();
+        let mut clients = self.clients.disable_irq().lock();
+        let grabber = clients.grabber.clone();
 
         // Send events to all opened evdev files using their producers.
-        for (file, producer) in opened_files.iter_mut() {
+        for (file, producer) in clients.opened_files.iter_mut() {
+            if let Some(ref g) = grabber
+                && !Arc::ptr_eq(file, g)
+            {
+                continue;
+            }
             for event in events {
                 // Read the current time according to the opened evdev file's clock type.
                 let time = file.read_clock();

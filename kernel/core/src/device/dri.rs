@@ -141,8 +141,10 @@ const DRM_CAP_DUMB_BUFFER: u64 = 1;
 const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 3;
 const DRM_CAP_DUMB_PREFER_SHADOW: u64 = 4;
 const DRM_CAP_PRIME: u64 = 5;
+const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 6;
 const DRM_CAP_CURSOR_WIDTH: u64 = 8;
 const DRM_CAP_CURSOR_HEIGHT: u64 = 9;
+const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
 
 /// `DRM_PRIME_CAP_*`: which directions of buffer sharing this device offers.
 ///
@@ -514,6 +516,9 @@ struct Framebuffer {
     object_id: u32,
     width: u32,
     height: u32,
+    pitch: u32,
+    pixel_format: u32,
+    flags: u32,
 }
 
 /// `struct drm_version`; `size_t` is 8 bytes on RISC-V.
@@ -678,6 +683,22 @@ struct DrmModeFbCmd {
     bpp: u32,
     depth: u32,
     handle: u32,
+}
+
+/// `struct drm_mode_fb_cmd2` (104 bytes on LP64).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+struct DrmModeFbCmd2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    _pad: u32,
+    modifier: [u64; 4],
 }
 
 /// `struct drm_mode_create_dumb`.
@@ -1203,7 +1224,7 @@ mod ioctl_defs {
     use super::{
         DrmAuth, DrmGemClose, DrmGemFlink, DrmGemOpen, DrmGetCap, DrmModeCardRes,
         DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip, DrmModeCursor, DrmModeCursor2,
-        DrmModeDestroyDumb, DrmModeFbCmd, DrmModeFbDirtyCmd, DrmModeGetConnector,
+        DrmModeDestroyDumb, DrmModeFbCmd, DrmModeFbCmd2, DrmModeFbDirtyCmd, DrmModeGetConnector,
         DrmModeGetEncoder, DrmModeGetPlane, DrmModeGetPlaneRes, DrmModeMapDumb,
         DrmModeObjGetProperties, DrmPrimeHandle, DrmSetClientCap, DrmVersion,
         DrmVirtgpuContextInit, DrmVirtgpuExecbuffer, DrmVirtgpuGetCaps, DrmVirtgpuGetparam,
@@ -1273,6 +1294,8 @@ mod ioctl_defs {
     pub(super) type ModeGetEncoder = ioc!(DRM_IOCTL_MODE_GETENCODER, b'd', 0xa6, InOutData<DrmModeGetEncoder>);
     pub(super) type ModeGetConnector = ioc!(DRM_IOCTL_MODE_GETCONNECTOR, b'd', 0xa7, InOutData<DrmModeGetConnector>);
     pub(super) type ModeAddFb = ioc!(DRM_IOCTL_MODE_ADDFB, b'd', 0xae, InOutData<DrmModeFbCmd>);
+    pub(super) type ModeAddFb2 = ioc!(DRM_IOCTL_MODE_ADDFB2, b'd', 0xb8, InOutData<DrmModeFbCmd2>);
+    pub(super) type ModeGetFb2 = ioc!(DRM_IOCTL_MODE_GETFB2, b'd', 0xce, InOutData<DrmModeFbCmd2>);
     pub(super) type ModePageFlip = ioc!(DRM_IOCTL_MODE_PAGE_FLIP, b'd', 0xb0, InOutData<DrmModeCrtcPageFlip>);
     pub(super) type WaitVblank = ioc!(DRM_IOCTL_WAIT_VBLANK, b'd', 0x3a, InOutData<DrmWaitVblank>);
     pub(super) type ModeDirtyFb = ioc!(DRM_IOCTL_MODE_DIRTYFB, b'd', 0xb1, InOutData<DrmModeFbDirtyCmd>);
@@ -1903,6 +1926,11 @@ impl DriHandle {
         // that says nothing about what actually happened.
         object.refs = object.refs.saturating_add(1);
 
+        let pixel_format = match (req.bpp, req.depth) {
+            (16, _) => u32::from_le_bytes(*b"RG16"),
+            (32, 32) => u32::from_le_bytes(*b"AR24"),
+            _ => u32::from_le_bytes(*b"XR24"),
+        };
         inner.next_fb_id += 1;
         inner.framebuffers.insert(
             fb_id,
@@ -1910,9 +1938,74 @@ impl DriHandle {
                 object_id,
                 width: req.width,
                 height: req.height,
+                pitch: req.pitch,
+                pixel_format,
+                flags: 0,
             },
         );
         Ok(fb_id)
+    }
+
+    fn add_fb2(&self, req: &DrmModeFbCmd2) -> Result<u32> {
+        // Accept standard 32-bit RGBX/RGBA/BGRX/BGRA and 16-bit RGB565 FourCCs.
+        const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+        const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+        const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+        const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+        const DRM_FORMAT_RGB565: u32 = u32::from_le_bytes(*b"RG16");
+        const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+
+        let (bpp, depth) = match req.pixel_format {
+            DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888 => (32, 24),
+            DRM_FORMAT_ARGB8888 | DRM_FORMAT_ABGR8888 => (32, 32),
+            DRM_FORMAT_RGB565 => (16, 16),
+            _ => return Err(errno!(EINVAL, "unsupported DRM pixel_format FourCC")),
+        };
+        if (req.flags & DRM_MODE_FB_MODIFIERS) != 0 && req.modifier[0] != 0 {
+            return Err(errno!(EINVAL, "unsupported DRM framebuffer modifier"));
+        }
+        if req.offsets[0] != 0 {
+            return Err(errno!(
+                EINVAL,
+                "non-zero DRM framebuffer plane offset unsupported"
+            ));
+        }
+        let legacy = DrmModeFbCmd {
+            fb_id: 0,
+            width: req.width,
+            height: req.height,
+            pitch: req.pitches[0],
+            bpp,
+            depth,
+            handle: req.handles[0],
+        };
+        let fb_id = self.add_fb(&legacy)?;
+        if let Some(fb) = self.inner.lock().framebuffers.get_mut(&fb_id) {
+            fb.pixel_format = req.pixel_format;
+            fb.flags = req.flags & DRM_MODE_FB_MODIFIERS;
+        }
+        Ok(fb_id)
+    }
+
+    fn get_fb2(&self, req: &DrmModeFbCmd2) -> Result<DrmModeFbCmd2> {
+        let inner = self.inner.lock();
+        let Some(fb) = inner.framebuffers.get(&req.fb_id) else {
+            return Err(errno!(ENOENT, "unknown DRM framebuffer id"));
+        };
+        let handle = inner
+            .handles
+            .iter()
+            .find_map(|(&h, &obj)| (obj == fb.object_id).then_some(h))
+            .unwrap_or(0);
+        let mut out = DrmModeFbCmd2::new_zeroed();
+        out.fb_id = req.fb_id;
+        out.width = fb.width;
+        out.height = fb.height;
+        out.pixel_format = fb.pixel_format;
+        out.flags = fb.flags;
+        out.handles[0] = handle;
+        out.pitches[0] = fb.pitch;
+        Ok(out)
     }
 
     fn rm_fb(&self, fb_id: u32) -> Result<()> {
@@ -2350,9 +2443,11 @@ impl PerOpenFileOps for DriHandle {
                     DRM_CAP_DUMB_PREFERRED_DEPTH => 24,
                     DRM_CAP_DUMB_PREFER_SHADOW => 0,
                     DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
+                    DRM_CAP_TIMESTAMP_MONOTONIC => 1,
                     DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => {
                         u64::from(cursor::MAX_CURSOR_SIZE)
                     }
+                    DRM_CAP_ADDFB2_MODIFIERS => 1,
                     _ => return Err(errno!(EINVAL, "unsupported DRM capability")),
                 };
                 cmd.write(&cap)?;
@@ -2604,6 +2699,17 @@ impl PerOpenFileOps for DriHandle {
                 let mut req = cmd.read()?;
                 req.fb_id = self.add_fb(&req)?;
                 cmd.write(&req)?;
+                Ok(0)
+            }
+            cmd @ ModeAddFb2 => {
+                let mut req = cmd.read()?;
+                req.fb_id = self.add_fb2(&req)?;
+                cmd.write(&req)?;
+                Ok(0)
+            }
+            cmd @ ModeGetFb2 => {
+                let req = cmd.read()?;
+                cmd.write(&self.get_fb2(&req)?)?;
                 Ok(0)
             }
             _cmd @ SetMaster => {
@@ -3009,6 +3115,8 @@ mod tests {
         ModeGetEncoder: 0xc01464a6, DrmModeGetEncoder, 20;
         ModeGetConnector: 0xc05064a7, DrmModeGetConnector, 80;
         ModeAddFb: 0xc01c64ae, DrmModeFbCmd, 28;
+        ModeAddFb2: 0xc06864b8, DrmModeFbCmd2, 104;
+        ModeGetFb2: 0xc06864ce, DrmModeFbCmd2, 104;
         ModePageFlip: 0xc01864b0, DrmModeCrtcPageFlip, 24;
         ModeDirtyFb: 0xc01864b1, DrmModeFbDirtyCmd, 24;
         ModeCreateDumb: 0xc02064b2, DrmModeCreateDumb, 32;
@@ -3176,6 +3284,9 @@ mod tests {
                     object_id,
                     width: 1,
                     height: 1,
+                    pitch: 4,
+                    pixel_format: u32::from_le_bytes(*b"XR24"),
+                    flags: 0,
                 },
             )])
         }

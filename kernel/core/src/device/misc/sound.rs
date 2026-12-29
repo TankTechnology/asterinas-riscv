@@ -189,6 +189,7 @@ impl SoundPcmFile {
         // `current_userspace!()` temporary cannot outlive a single statement.
         let mut data = vec![0u8; len];
         current_userspace!().read_bytes(xferi.buf as usize, &mut data)?;
+        control::apply_volume_s16le(&mut data);
 
         let mut total_bytes = 0usize;
         while total_bytes < len {
@@ -309,6 +310,15 @@ impl PerOpenFileOps for SoundPcmFile {
                 cmd.write(&status)?;
                 Ok(0)
             }
+            cmd @ StatusExt => {
+                let _ = cmd.read()?;
+                let status = self.pcm.lock().build_status();
+                cmd.write(&status)?;
+                Ok(0)
+            }
+            _cmd @ Hwsync => {
+                Ok(0)
+            }
             cmd @ Delay => {
                 cmd.write(&0i64)?;
                 Ok(0)
@@ -328,8 +338,25 @@ impl PerOpenFileOps for SoundPcmFile {
                 self.prepare_device()?;
                 Ok(0)
             }
+            _cmd @ Reset => {
+                self.pcm.lock().on_reset();
+                Ok(0)
+            }
             _cmd @ Start => {
                 self.start_device()?;
+                Ok(0)
+            }
+            _cmd @ Pause => {
+                // Linux encodes `SNDRV_PCM_IOCTL_PAUSE` as `_IOW('A', 0x45, int)`
+                // (0x40044145) but passes the push flag by value in `arg`.
+                let pause = raw_ioctl.arg() != 0;
+                if pause {
+                    self.stop_device()?;
+                    self.pcm.lock().on_pause(true);
+                } else {
+                    self.start_device()?;
+                    self.pcm.lock().on_pause(false);
+                }
                 Ok(0)
             }
             Drop | Drain => {
@@ -443,6 +470,70 @@ impl PerOpenFileOps for SoundControlFile {
                 cmd.write(&control::build_card_info())?;
                 Ok(0)
             }
+            cmd @ ElemList => {
+                let mut list = cmd.read()?;
+                list.count = control::ELEM_COUNT;
+                let start = list.offset;
+                let avail = control::ELEM_COUNT.saturating_sub(start);
+                let to_copy = list.space.min(avail);
+                list.used = to_copy;
+                if to_copy > 0 && list.pids != 0 {
+                    let elem_size = size_of::<control::SndCtlElemId>();
+                    for i in 0..to_copy {
+                        if let Some(id) = control::elem_id_for(start + i + 1) {
+                            current_userspace!()
+                                .write_val(list.pids as usize + (i as usize) * elem_size, &id)?;
+                        }
+                    }
+                }
+                cmd.write(&list)?;
+                Ok(0)
+            }
+            cmd @ ElemInfo => {
+                let req = cmd.read()?;
+                let numid = control::resolve_numid(&req.id)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                let info = control::build_elem_info(numid)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                cmd.write(&info)?;
+                Ok(0)
+            }
+            cmd @ ElemRead => {
+                let req = cmd.read()?;
+                let numid = control::resolve_numid(&req.id)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                let val = control::read_elem_value(numid)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                cmd.write(&val)?;
+                Ok(0)
+            }
+            cmd @ ElemWrite => {
+                let req = cmd.read()?;
+                let numid = control::resolve_numid(&req.id)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                let changed = control::write_elem_value(numid, &req)?;
+                let updated = control::read_elem_value(numid)
+                    .ok_or_else(|| errno!(ENOENT, "unknown ALSA mixer element"))?;
+                cmd.write(&updated)?;
+                Ok(changed)
+            }
+            cmd @ PcmNextDevice => {
+                let cur: i32 = current_userspace!().read_val(raw_ioctl.arg())?;
+                let next = if cur < 0 { 0 } else { -1 };
+                cmd.write(&next)?;
+                Ok(0)
+            }
+            cmd @ PcmInfo => {
+                let req = cmd.read()?;
+                if req.device != 0
+                    || req.stream != crate::device::snd::pcm::SNDRV_PCM_STREAM_PLAYBACK
+                {
+                    return Err(errno!(ENOENT, "no matching ALSA PCM subdevice"));
+                }
+                let info = PcmStream::new().build_info();
+                cmd.write(&info)?;
+                Ok(0)
+            }
             _cmd @ SubscribeEvents => {
                 // We generate no events; accept the subscription as a no-op.
                 Ok(0)
@@ -454,6 +545,13 @@ impl PerOpenFileOps for SoundControlFile {
 
 fn current_device() -> Option<Arc<SoundDevice>> {
     sound::first_device()
+}
+
+/// Returns `true` when the ALSA playback card (`card 0`) is present.
+pub(crate) fn has_sound_card() -> bool {
+    sound::first_device()
+        .and_then(|d| d.playback_stream())
+        .is_some()
 }
 
 pub(super) fn init_in_first_kthread() {

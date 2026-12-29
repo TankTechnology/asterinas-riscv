@@ -46,9 +46,11 @@ mod ioctl_defs {
     pub(super) type GetDeviceName = ioc!(EVIOCGNAME,    b'E', 0x06, OutData<[u8]>);
     pub(super) type GetDevicePhys = ioc!(EVIOCGPHYS,    b'E', 0x07, OutData<[u8]>);
     pub(super) type GetDeviceUniq = ioc!(EVIOCGUNIQ,    b'E', 0x08, OutData<[u8]>);
+    pub(super) type GetDeviceProp = ioc!(EVIOCGPROP,    b'E', 0x09, OutData<[u8]>);
     pub(super) type GetKeyState   = ioc!(EVIOCGKEY,     b'E', 0x18, OutData<[u8]>);
     pub(super) type GetLedState   = ioc!(EVIOCGLED,     b'E', 0x19, OutData<[u8]>);
     pub(super) type GetSwState    = ioc!(EVIOCGSW,      b'E', 0x1B, OutData<[u8]>);
+    pub(super) type GrabDevice    = ioc!(EVIOCGRAB,     b'E', 0x90, InData<i32>);
     pub(super) type SetClockId    = ioc!(EVIOCSCLOCKID, b'E', 0xA0, InData<i32>);
 
     /// The `EVIOCGBIT` ioctl enum.
@@ -478,6 +480,21 @@ impl PerOpenFileOps for EvdevFile {
                 cmd.with_writer(|mut writer| {
                     write_bytes_and_zeros_to_userspace(&mut writer, evdev.device.uniq().as_bytes())
                 })?;
+            }
+            cmd @ GetDeviceProp => {
+                let _evdev = self.upgrade_device()?;
+                cmd.with_writer(|mut writer| {
+                    writer.fill_zeros(writer.avail())?;
+                    Ok(())
+                })?;
+            }
+            _cmd @ GrabDevice => {
+                // Linux's `EVIOCGRAB` is encoded as `_IOW('E', 0x90, int)` (0x40044590)
+                // but passes the grab flag directly in `arg` by value, not by pointer.
+                // Reference: <https://elixir.bootlin.com/linux/v6.17/source/drivers/input/evdev.c#L1136>
+                let evdev = self.upgrade_device()?;
+                let grab = raw_ioctl.arg() != 0;
+                evdev.set_grab(&self.inner, grab)?;
             }
             cmd @ GetEventBits => {
                 let evdev = self.upgrade_device()?;

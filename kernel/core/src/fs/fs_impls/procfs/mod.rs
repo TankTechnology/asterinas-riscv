@@ -43,6 +43,7 @@ use crate::{
     },
 };
 
+mod asound;
 mod buddyinfo;
 mod cgroups;
 mod cmdline;
@@ -247,6 +248,7 @@ impl RootDirOps {
             InodeType::File,
             devices::InterruptsFileOps::new_inode,
         ),
+        ("asound", InodeType::Dir, asound::AsoundDirOps::new_inode),
         ("loadavg", InodeType::File, LoadAvgFileOps::new_inode),
         (
             "buddyinfo",

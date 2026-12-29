@@ -9,6 +9,7 @@ Verifies:
   4. KVM dirty-page tracking, FP snapshot/restore migration, ISA passthrough,
      2-vCPU live dirty-log stress (20 rounds), and 4-VM TLB isolation
   5. Core cross-subsystem LTP smoke battery (20 tests via target/ltp/ltp-initramfs.cpio.gz)
+  6. Desktop multimedia & peripherals (ALSA mixer/PCM + /proc/asound + evdev grab/prop + DRM ADDFB2/GETFB2)
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ def wait_for(proc: subprocess.Popen, buf: bytearray, pattern: bytes, timeout: fl
 
 
 def run_recovery_gate(kernel: Path) -> None:
-    print("[Gate 1/3] Recovery & Watchdog (watchdog liveness + zero-alloc serial_sysrq)...", flush=True)
+    print("[Gate 1/4] Recovery & Watchdog (watchdog liveness + zero-alloc serial_sysrq)...", flush=True)
     with tempfile.TemporaryDirectory(prefix="preboard_rec_") as td:
         overlay = Path(td) / "overlay.qcow2"
         subprocess.run(
@@ -94,7 +95,7 @@ def run_recovery_gate(kernel: Path) -> None:
 
 
 def run_kvm_and_syscall_gate(kernel: Path) -> None:
-    print("[Gate 2/3] Syscalls, Seccomp, KVM_IRQFD, Dirty-Log, FP Migration, 2-vCPU Stress, 4-VM Isolation...", flush=True)
+    print("[Gate 2/4] Syscalls, Seccomp, KVM_IRQFD, Dirty-Log, FP Migration, 2-vCPU Stress, 4-VM Isolation...", flush=True)
     guest_py = r"""
 import ctypes, errno, fcntl, mmap, os, socket, struct, threading, time
 
@@ -263,9 +264,9 @@ print("GATE2_ALL_PASS")
 
 def run_ltp_smoke_gate(kernel: Path) -> None:
     if not LTP_INITRD.exists():
-        print("[Gate 3/3] SKIP: target/ltp/ltp-initramfs.cpio.gz not present", flush=True)
+        print("[Gate 3/4] SKIP: target/ltp/ltp-initramfs.cpio.gz not present", flush=True)
         return
-    print("[Gate 3/3] Core 20-test cross-subsystem LTP smoke battery...", flush=True)
+    print("[Gate 3/4] Core 20-test cross-subsystem LTP smoke battery...", flush=True)
     tests = (
         "epoll_ctl01 epoll_ctl03 timerfd01 close_range01 pidfd_open01 pidfd_send_signal01 "
         "memfd_create01 clone304 unshare01 shmget02 semget01 msgget01 rt_sigaction01 "
@@ -310,6 +311,185 @@ echo "G3_FAILS""=$FAILS"
             proc.kill()
 
 
+def _build_virt_fb_dtb(td: Path, overlay: Path, kernel: Path) -> Path | None:
+    if not shutil.which("dtc"):
+        return None
+    raw_dtb = td / "virt.dtb"
+    dts_file = td / "virt.dts"
+    fb_dtb = td / "virt-fb.dtb"
+    dump_cmd = [
+        "qemu-system-riscv64", "-machine", f"virt,dumpdtb={raw_dtb}", "-cpu", QEMU_CPU,
+        "-smp", "4", "-m", "1024M", "-nographic", "-monitor", "none",
+        "-kernel", str(kernel),
+        "-drive", f"if=none,id=p2,file={overlay},format=qcow2,cache=writethrough",
+        "-device", "virtio-blk-device,drive=p2",
+        "-audiodev", "none,id=snd0",
+        "-device", "virtio-sound-device,audiodev=snd0",
+        "-device", "virtio-keyboard-device",
+        "-device", "virtio-tablet-device",
+    ]
+    subprocess.run(dump_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dts = subprocess.check_output(["dtc", "-I", "dtb", "-O", "dts", str(raw_dtb)], stderr=subprocess.DEVNULL).decode()
+    # Reserve 4 MiB at 0xbf000000 (top of 1 GiB RAM at 0x80000000..0xc0000000) for simple-framebuffer.
+    # In DTS, a trailing `/ { ... };` cleanly merges into existing root/chosen nodes.
+    fb_snippet = """
+/ {
+    reserved-memory {
+        #address-cells = <0x02>;
+        #size-cells = <0x02>;
+        ranges;
+        framebuffer@bf000000 {
+            reg = <0x00 0xbf000000 0x00 0x400000>;
+            no-map;
+        };
+    };
+    chosen {
+        #address-cells = <0x02>;
+        #size-cells = <0x02>;
+        ranges;
+        framebuffer@bf000000 {
+            compatible = "simple-framebuffer";
+            reg = <0x00 0xbf000000 0x00 0x400000>;
+            width = <1280>;
+            height = <800>;
+            stride = <5120>;
+            format = "x8r8g8b8";
+        };
+    };
+};
+"""
+    dts_file.write_text(dts + "\n" + fb_snippet)
+    subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(fb_dtb), str(dts_file)], check=True, stderr=subprocess.DEVNULL)
+    return fb_dtb
+
+
+def run_desktop_gate(kernel: Path) -> None:
+    print("[Gate 4/4] Desktop Audio (ALSA Mixer/PCM), Evdev (EVIOCGPROP/GRAB), DRM (ADDFB2/GETFB2)...", flush=True)
+    guest_py = r"""
+import ctypes, errno, fcntl, os, struct
+
+# 1. /proc/asound/*
+assert "virtio-sound" in open("/proc/asound/cards").read()
+assert "00-00:" in open("/proc/asound/pcm").read()
+
+# 2. ALSA control & stereo mixer
+ctl = os.open("/dev/snd/controlC0", os.O_RDWR)
+ver = bytearray(4); fcntl.ioctl(ctl, 0x80045500, ver, True)
+assert struct.unpack("<i", ver)[0] == 0x20009
+nd = bytearray(struct.pack("<i", -1))
+fcntl.ioctl(ctl, 0x80045530, nd, True); assert struct.unpack("<i", nd)[0] == 0
+fcntl.ioctl(ctl, 0x80045530, nd, True); assert struct.unpack("<i", nd)[0] == -1
+
+pids = (ctypes.c_uint8 * 128)()
+el = bytearray(struct.pack("<IIIIQ56s", 0, 2, 0, 0, ctypes.addressof(pids), b"\x00" * 56))
+fcntl.ioctl(ctl, 0xc0505510, el, True)
+assert struct.unpack_from("<IIII", el, 0)[2:4] == (2, 2)
+assert b"Master Playback Volume" in bytes(pids[:64])
+assert b"Master Playback Switch" in bytes(pids[64:128])
+
+ev = bytearray(1224); struct.pack_into("<I", ev, 0, 1)
+struct.pack_into("<qq", ev, 72, 60, 40)
+fcntl.ioctl(ctl, 0xc4c85513, ev, True)
+ev2 = bytearray(1224); struct.pack_into("<I", ev2, 0, 1)
+fcntl.ioctl(ctl, 0xc4c85512, ev2, True)
+assert struct.unpack_from("<qq", ev2, 72) == (60, 40)
+os.close(ctl)
+
+# 3. ALSA PCM playback + HWSYNC + STATUS_EXT + RESET + PAUSE
+pcm = os.open("/dev/snd/pcmC0D0p", os.O_WRONLY)
+assert os.write(pcm, b"\x00\x01\x00\xff" * 128) == 512
+fcntl.ioctl(pcm, 0x00004122)  # SNDRV_PCM_IOCTL_HWSYNC
+st = bytearray(152)
+fcntl.ioctl(pcm, 0xc0984124, st, True)  # SNDRV_PCM_IOCTL_STATUS_EXT
+fcntl.ioctl(pcm, 0x40044145, 1)  # SNDRV_PCM_IOCTL_PAUSE (pause)
+fcntl.ioctl(pcm, 0x40044145, 0)  # SNDRV_PCM_IOCTL_PAUSE (resume)
+fcntl.ioctl(pcm, 0x00004141)  # SNDRV_PCM_IOCTL_RESET
+os.close(pcm)
+
+# 4. Evdev EVIOCGPROP + EVIOCGRAB exclusive contention & release-on-close
+e1 = os.open("/dev/input/event0", os.O_RDONLY | os.O_NONBLOCK)
+e2 = os.open("/dev/input/event0", os.O_RDONLY | os.O_NONBLOCK)
+prop = bytearray(8)
+fcntl.ioctl(e1, 0x80084509, prop, True)  # EVIOCGPROP(8)
+fcntl.ioctl(e1, 0x40044590, 1)  # EVIOCGRAB(1)
+try:
+    fcntl.ioctl(e2, 0x40044590, 1)
+    assert False, "expected EBUSY on second grabber"
+except OSError as exc:
+    assert exc.errno == errno.EBUSY
+os.close(e1)  # must auto-release grab
+fcntl.ioctl(e2, 0x40044590, 1)
+fcntl.ioctl(e2, 0x40044590, 0)
+os.close(e2)
+
+# 5. DRM/KMS capabilities + ADDFB2 + GETFB2 + RMFB (when /dev/dri/card0 is present)
+if os.path.exists("/dev/dri/card0"):
+    dri = os.open("/dev/dri/card0", os.O_RDWR)
+    for cap_id, expected in ((6, 1), (0x10, 1)):  # TIMESTAMP_MONOTONIC, ADDFB2_MODIFIERS
+        cb = bytearray(struct.pack("<QQ", cap_id, 0))
+        fcntl.ioctl(dri, 0xc010640c, cb, True)
+        assert struct.unpack("<QQ", cb)[1] == expected, (cap_id, struct.unpack("<QQ", cb))
+    dumb = bytearray(struct.pack("<IIIIIIQ", 64, 64, 32, 0, 0, 0, 0))
+    fcntl.ioctl(dri, 0xc02064b2, dumb, True)
+    _, _, _, _, handle, pitch, _ = struct.unpack("<IIIIIIQ", dumb)
+    XR24 = int.from_bytes(b"XR24", "little")
+    fb2 = bytearray(struct.pack("<IIIII4I4I4II4Q",
+        0, 64, 64, XR24, 2, handle, 0, 0, 0, pitch, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    fcntl.ioctl(dri, 0xc06864b8, fb2, True)  # ADDFB2
+    fb_id = struct.unpack_from("<I", fb2, 0)[0]
+    assert fb_id != 0
+    gfb2 = bytearray(104); struct.pack_into("<I", gfb2, 0, fb_id)
+    fcntl.ioctl(dri, 0xc06864ce, gfb2, True)  # GETFB2
+    out = struct.unpack("<IIIII4I4I4II4Q", gfb2)
+    assert out[0] == fb_id and out[1] == 64 and out[2] == 64 and out[3] == XR24 and out[5] == handle
+    fcntl.ioctl(dri, 0xc00464af, fb_id)  # RMFB
+    fcntl.ioctl(dri, 0xc00464b4, struct.pack("<I", handle))  # DESTROY_DUMB
+    os.close(dri)
+    print("GATE4_DRM_TESTED=1")
+else:
+    print("GATE4_DRM_TESTED=0")
+print("GATE4_ALL_PASS")
+"""
+    with tempfile.TemporaryDirectory(prefix="preboard_desk_") as td_s:
+        td = Path(td_s)
+        overlay = td / "overlay.qcow2"
+        subprocess.run(
+            ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(DEBIAN_ROOTFS), str(overlay)],
+            check=True,
+        )
+        fb_dtb = _build_virt_fb_dtb(td, overlay, kernel)
+        cmd = [
+            "qemu-system-riscv64", "-machine", "virt", "-cpu", QEMU_CPU,
+            "-smp", "4", "-m", "1024M", "-nographic", "-no-reboot", "-monitor", "none",
+            "-kernel", str(kernel),
+            "-append", "console=ttyS0 loglevel=warn root=/dev/vda rootfstype=ext2 rw init=/bin/bash",
+            "-drive", f"if=none,id=p2,file={overlay},format=qcow2,cache=writethrough",
+            "-device", "virtio-blk-device,drive=p2",
+            "-audiodev", "none,id=snd0",
+            "-device", "virtio-sound-device,audiodev=snd0",
+            "-device", "virtio-keyboard-device",
+            "-device", "virtio-tablet-device",
+        ]
+        if fb_dtb is not None:
+            cmd.extend(["-dtb", str(fb_dtb)])
+        buf = bytearray()
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            wait_for(proc, buf, rb"root@[^#]*# |bash-[0-9.]+# ", 45)
+            proc.stdin.write(b"mount -t proc proc /proc 2>/dev/null || true\n")
+            proc.stdin.write(b"cat > /tmp/g4.py <<'EOF'\n" + guest_py.encode() + b"\nEOF\n")
+            proc.stdin.write(b'python3 /tmp/g4.py; echo G4_RC""=$?\n')
+            proc.stdin.flush()
+            wait_for(proc, buf, rb"G4_RC=[0-9]+", 45)
+            text = buf.decode(errors="replace")
+            assert "GATE4_ALL_PASS" in text and "G4_RC=0" in text, text[-2000:]
+            assert "GATE4_DRM_TESTED=1" in text, text[-2000:]
+            print("  PASS: ALSA mixer/PCM + evdev EVIOCGPROP/GRAB + DRM ADDFB2/GETFB2", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, default=DEFAULT_KERNEL)
@@ -321,6 +501,7 @@ def main() -> int:
     run_recovery_gate(args.kernel)
     run_kvm_and_syscall_gate(args.kernel)
     run_ltp_smoke_gate(args.kernel)
+    run_desktop_gate(args.kernel)
     print(f"=== ALL PRE-BOARD LOCAL QEMU GATES PASSED ({time.monotonic() - t0:.1f}s) ===")
     return 0
 
