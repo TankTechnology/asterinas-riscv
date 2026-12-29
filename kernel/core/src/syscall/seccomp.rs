@@ -309,7 +309,10 @@ pub(super) fn sys_seccomp(
                     })
                 {
                     if flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
-                        return Err(errno!(ESRCH, "cannot synchronize seccomp filter to sibling"));
+                        return Err(errno!(
+                            ESRCH,
+                            "cannot synchronize seccomp filter to sibling"
+                        ));
                     }
                     return Ok(SyscallReturn::Return(thread.tid() as _));
                 }

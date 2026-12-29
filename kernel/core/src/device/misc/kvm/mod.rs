@@ -262,7 +262,9 @@ impl Observer<IoEvents> for IrqFdObserver {
         {
             // Avoid synchronous cross-CPU IPIs (`inter_processor_call`) while
             // an external eventfd spinlock may be held by the notifier.
-            vcpu0.pending_irq_bits.fetch_or(HVIP_VSEIP, Ordering::Release);
+            vcpu0
+                .pending_irq_bits
+                .fetch_or(HVIP_VSEIP, Ordering::Release);
             vcpu0.wake_wq.wake_all();
         }
     }
@@ -289,7 +291,8 @@ struct KvmVmState {
 
 impl KvmVmState {
     fn new() -> Result<Arc<Self>> {
-        let gstage = GStageSpace::new().map_err(|_| errno!(ENOMEM, "failed to allocate G-stage"))?;
+        let gstage =
+            GStageSpace::new().map_err(|_| errno!(ENOMEM, "failed to allocate G-stage"))?;
         let time_offset = 0u64.wrapping_sub(read_time());
         Ok(Arc::new(Self {
             gstage,
@@ -446,11 +449,17 @@ impl KvmVmState {
                 existing.log_dirty_pages = log_dirty_pages;
                 if log_dirty_pages && !was_logging {
                     existing.dirty_bitmap = vec![0u64; MemSlot::bitmap_words(existing.memory_size)];
-                    wp_range = Some((existing.guest_phys_addr as usize, existing.memory_size as usize));
+                    wp_range = Some((
+                        existing.guest_phys_addr as usize,
+                        existing.memory_size as usize,
+                    ));
                 } else if !log_dirty_pages && was_logging {
                     existing.dirty_bitmap.clear();
                 } else if readonly {
-                    wp_range = Some((existing.guest_phys_addr as usize, existing.memory_size as usize));
+                    wp_range = Some((
+                        existing.guest_phys_addr as usize,
+                        existing.memory_size as usize,
+                    ));
                 }
                 drop(slots);
                 if let Some((gpa, size)) = wp_range {
@@ -750,8 +759,7 @@ struct KvmVcpuFile {
 
 impl KvmVcpuFile {
     fn new(vcpu_id: u32, vm: Arc<KvmVmState>) -> Result<Arc<Self>> {
-        let mut vcpu =
-            RiscvVcpu::new().map_err(|_| errno!(ENODEV, "H-extension unavailable"))?;
+        let mut vcpu = RiscvVcpu::new().map_err(|_| errno!(ENODEV, "H-extension unavailable"))?;
         vcpu.htimedelta = vm.time_offset;
         let run_vmo = VmoOptions::new(PAGE_SIZE).alloc()?;
         let (run_page, _) = run_vmo
@@ -902,8 +910,10 @@ impl KvmVcpuFile {
 
             // Atomically consume pending edge-triggered VSSIP before entering guest mode so
             // a new IPI arriving during `vcpu.run()` is never erased on exit; mirror level VSEIP.
-            let consumed_vssip =
-                self.pending_irq_bits.fetch_and(!HVIP_VSSIP, Ordering::AcqRel) & HVIP_VSSIP;
+            let consumed_vssip = self
+                .pending_irq_bits
+                .fetch_and(!HVIP_VSSIP, Ordering::AcqRel)
+                & HVIP_VSSIP;
             let level_vseip = self.pending_irq_bits.load(Ordering::Acquire) & HVIP_VSEIP;
             inner.vcpu.supp.csrs.hvip =
                 (inner.vcpu.supp.csrs.hvip & !HVIP_VSEIP) | level_vseip | consumed_vssip;
@@ -1117,8 +1127,7 @@ impl KvmVcpuFile {
                     // Handle guest `wfi` (`0x10500073`): advance `sepc += 4` and sleep briefly
                     // on `wake_wq` so peer IPI / PLIC IRQ wakes this vCPU immediately.
                     if insn == INSN_WFI {
-                        inner.vcpu.arch.status.sepc =
-                            inner.vcpu.arch.status.sepc.wrapping_add(4);
+                        inner.vcpu.arch.status.sepc = inner.vcpu.arch.status.sepc.wrapping_add(4);
                         if (inner.vcpu.supp.csrs.hvip & inner.vcpu.supp.csrs.vsie) == 0
                             && self.pending_irq_bits.load(Ordering::Acquire) == 0
                         {
@@ -1141,15 +1150,15 @@ impl KvmVcpuFile {
                     if (insn & 0x7f) == 0x73 && ((insn >> 20) & 0xfff) == CSR_SEED {
                         let rd = ((insn >> 7) & 0x1f) as usize;
                         if rd != 0 {
-                            let c = SEED_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+                            let c =
+                                SEED_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
                             let mut x = read_time().wrapping_add(c);
                             x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                             x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
                             let ent16 = ((x ^ (x >> 31)) & 0xffff) as usize;
                             write_gpr(&mut inner.vcpu.arch.regs, rd, (0b10usize << 30) | ent16);
                         }
-                        inner.vcpu.arch.status.sepc =
-                            inner.vcpu.arch.status.sepc.wrapping_add(4);
+                        inner.vcpu.arch.status.sepc = inner.vcpu.arch.status.sepc.wrapping_add(4);
                         continue;
                     }
                     // Emulate `stimecmp` (CSR 0x14d) for hosts without hardware Sstc (e.g. EIC7700).
@@ -1160,9 +1169,9 @@ impl KvmVcpuFile {
                         let old = inner.vcpu.vstimecmp;
                         let src = read_gpr(&inner.vcpu.arch.regs, rs1) as u64;
                         let new_val = match funct3 {
-                            1 => Some(src),                                      // CSRRW
-                            2 => (rs1 != 0).then_some(old | src),                // CSRRS
-                            3 => (rs1 != 0).then_some(old & !src),               // CSRRC
+                            1 => Some(src),                        // CSRRW
+                            2 => (rs1 != 0).then_some(old | src),  // CSRRS
+                            3 => (rs1 != 0).then_some(old & !src), // CSRRC
                             _ => None,
                         };
                         if rd != 0 {
@@ -1179,8 +1188,7 @@ impl KvmVcpuFile {
                                 inner.timer_deadline = Some(cmp);
                             }
                         }
-                        inner.vcpu.arch.status.sepc =
-                            inner.vcpu.arch.status.sepc.wrapping_add(4);
+                        inner.vcpu.arch.status.sepc = inner.vcpu.arch.status.sepc.wrapping_add(4);
                         continue;
                     }
                     warn!(
@@ -1377,9 +1385,7 @@ impl KvmVcpuFile {
             }
             KVM_REG_RISCV_TIMER => match idx {
                 KVM_REG_RISCV_TIMER_FREQUENCY => Ok(ostd::arch::tsc_freq()),
-                KVM_REG_RISCV_TIMER_TIME => {
-                    Ok(read_time().wrapping_add(inner.vcpu.htimedelta))
-                }
+                KVM_REG_RISCV_TIMER_TIME => Ok(read_time().wrapping_add(inner.vcpu.htimedelta)),
                 KVM_REG_RISCV_TIMER_COMPARE => Ok(inner.vcpu.vstimecmp),
                 KVM_REG_RISCV_TIMER_STATE => Ok(u64::from(inner.timer_deadline.is_some())),
                 _ => Err(errno!(ENOENT, "unknown RISCV TIMER reg")),
@@ -1535,7 +1541,10 @@ impl KvmVcpuFile {
                         let bit = 1u64 << idx;
                         if val != 0 {
                             if (host_mask & bit) == 0 {
-                                return Err(errno!(ENOENT, "RISCV ISA extension not supported by host"));
+                                return Err(errno!(
+                                    ENOENT,
+                                    "RISCV ISA extension not supported by host"
+                                ));
                             }
                             inner.isa_ext_enabled |= bit;
                         } else {
