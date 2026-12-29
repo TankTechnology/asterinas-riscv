@@ -931,8 +931,8 @@ impl KvmVcpuFile {
                 isa |= 1u64 << bit;
             }
         }
-        // Always ensure I is set.
-        isa | (1u64 << 8)
+        // Always include I (bit 8), S (bit 18, Supervisor/MMU), and U (bit 20, User).
+        isa | (1u64 << 8) | (1u64 << 18) | (1u64 << 20)
     }
 
     fn get_one_reg(&self, reg_id: u64) -> Result<u64> {
