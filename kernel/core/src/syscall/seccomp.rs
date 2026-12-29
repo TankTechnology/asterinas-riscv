@@ -25,6 +25,9 @@ const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 
 /// Synchronize a newly installed filter to all threads in the process.
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1 << 0;
+const SECCOMP_FILTER_FLAG_LOG: u32 = 1 << 1;
+const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u32 = 1 << 2;
+const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u32 = 1 << 4;
 
 /// `si_code` value for a seccomp-generated `SIGSYS` (`asm-generic/siginfo.h`).
 const SYS_SECCOMP: i32 = 1;
@@ -231,11 +234,20 @@ pub(super) fn sys_seccomp(
             Ok(SyscallReturn::Return(0))
         }
         SECCOMP_SET_MODE_FILTER => {
-            // `SECCOMP_FILTER_FLAG_NEW_LISTENER` / `SECCOMP_FILTER_FLAG_LOG` /
-            // `SECCOMP_FILTER_FLAG_SPEC_ALLOW` / `SECCOMP_FILTER_FLAG_TSYNC_ESRCH` /
-            // `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` are not supported yet.
-            if flags & !SECCOMP_FILTER_FLAG_TSYNC != 0 {
+            const SUPPORTED_FLAGS: u32 = SECCOMP_FILTER_FLAG_TSYNC
+                | SECCOMP_FILTER_FLAG_LOG
+                | SECCOMP_FILTER_FLAG_SPEC_ALLOW
+                | SECCOMP_FILTER_FLAG_TSYNC_ESRCH;
+            if flags & !SUPPORTED_FLAGS != 0 {
                 return Err(errno!(EINVAL, "unsupported seccomp filter flags"));
+            }
+            if (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0
+                && (flags & SECCOMP_FILTER_FLAG_TSYNC) == 0
+            {
+                return Err(errno!(
+                    EINVAL,
+                    "SECCOMP_FILTER_FLAG_TSYNC_ESRCH requires SECCOMP_FILTER_FLAG_TSYNC"
+                ));
             }
             if args == 0 {
                 return Err(errno!(EFAULT, "null sock_fprog pointer"));
@@ -296,6 +308,9 @@ pub(super) fn sys_seccomp(
                         _ => true,
                     })
                 {
+                    if flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
+                        return Err(errno!(ESRCH, "cannot synchronize seccomp filter to sibling"));
+                    }
                     return Ok(SyscallReturn::Return(thread.tid() as _));
                 }
 
@@ -331,6 +346,7 @@ pub(super) fn sys_seccomp(
                 | SECCOMP_RET_KILL_PROCESS
                 | SECCOMP_RET_TRAP
                 | SECCOMP_RET_ERRNO
+                | SECCOMP_RET_LOG
                 | SECCOMP_RET_ALLOW => Ok(SyscallReturn::Return(0)),
                 _ => Err(errno!(EOPNOTSUPP, "unsupported seccomp action")),
             }

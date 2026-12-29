@@ -20,6 +20,7 @@ pub(super) const KVM_CREATE_VCPU: u32 = 0xae41;
 pub(super) const KVM_GET_DIRTY_LOG: u32 = 0x4010_ae42;
 pub(super) const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
 pub(super) const KVM_SET_USER_MEMORY_REGION2: u32 = 0x4038_ae49;
+pub(super) const KVM_IRQFD: u32 = 0x4020_ae76;
 pub(super) const KVM_IOEVENTFD: u32 = 0x4040_ae79;
 pub(super) const KVM_CREATE_DEVICE: u32 = 0xc00c_aee0;
 
@@ -43,6 +44,7 @@ pub(super) const KVM_CAP_MP_STATE: usize = 14;
 pub(super) const KVM_CAP_COALESCED_MMIO: usize = 15;
 pub(super) const KVM_CAP_DESTROY_MEMORY_REGION_WORKS: usize = 21;
 pub(super) const KVM_CAP_JOIN_MEMORY_REGIONS_WORKS: usize = 30;
+pub(super) const KVM_CAP_IRQFD: usize = 32;
 pub(super) const KVM_CAP_INTERNAL_ERROR_DATA: usize = 40;
 pub(super) const KVM_CAP_MAX_VCPUS: usize = 66;
 pub(super) const KVM_CAP_ONE_REG: usize = 70;
@@ -198,6 +200,19 @@ pub(super) const KVM_RISCV_SBI_EXT_SRST: u64 = 4;
 pub(super) const KVM_RISCV_SBI_EXT_HSM: u64 = 5;
 pub(super) const KVM_RISCV_SBI_EXT_PMU: u64 = 6;
 pub(super) const KVM_RISCV_SBI_EXT_DBCN: u64 = 7;
+
+// `KVM_IRQFD` flags.
+pub(super) const KVM_IRQFD_FLAG_DEASSIGN: u32 = 1 << 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod)]
+pub(super) struct KvmIrqFd {
+    pub fd: u32,
+    pub gsi: u32,
+    pub flags: u32,
+    pub resamplefd: u32,
+    pub pad: [u8; 16],
+}
 
 // `KVM_IOEVENTFD` flags.
 pub(super) const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;

@@ -34,7 +34,7 @@ use self::{
 use crate::{
     context::current_userspace,
     device::{Device, DeviceType, registry::char},
-    events::IoEvents,
+    events::{IoEvents, Observer},
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
         file::{
@@ -138,7 +138,8 @@ fn check_extension(cap: usize) -> i32 {
         | KVM_CAP_INTERNAL_ERROR_DATA
         | KVM_CAP_IOEVENTFD
         | KVM_CAP_IOEVENTFD_NO_LENGTH
-        | KVM_CAP_IOEVENTFD_ANY_LENGTH => 1,
+        | KVM_CAP_IOEVENTFD_ANY_LENGTH
+        | KVM_CAP_IRQFD => 1,
         KVM_CAP_NR_VCPUS => ostd::cpu::num_cpus().min(MAX_VCPUS as usize) as i32,
         KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => MAX_VCPUS as i32,
         KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i32,
@@ -249,11 +250,39 @@ struct IoEventFdEntry {
     file: Arc<dyn FileLike>,
 }
 
+struct IrqFdObserver {
+    vm: Weak<KvmVmState>,
+}
+
+impl Observer<IoEvents> for IrqFdObserver {
+    fn on_events(&self, events: &IoEvents) {
+        if events.contains(IoEvents::IN)
+            && let Some(vm) = self.vm.upgrade()
+            && let Some(vcpu0) = vm.vcpu0.lock().clone()
+        {
+            // Avoid synchronous cross-CPU IPIs (`inter_processor_call`) while
+            // an external eventfd spinlock may be held by the notifier.
+            vcpu0.pending_irq_bits.fetch_or(HVIP_VSEIP, Ordering::Release);
+            vcpu0.wake_wq.wake_all();
+        }
+    }
+}
+
+struct IrqFdEntry {
+    gsi: u32,
+    file: Arc<dyn FileLike>,
+    _observer: Arc<IrqFdObserver>,
+    _poller: PollHandle,
+}
+
 struct KvmVmState {
     gstage: GStageSpace,
     memslots: Mutex<BTreeMap<u32, MemSlot>>,
     vcpus: Mutex<BTreeMap<u32, Arc<KvmVcpuFile>>>,
+    /// Lock-free / IRQ-safe handle to vCPU 0 for `KVM_IRQFD` wakeup injection.
+    vcpu0: SpinLock<Option<Arc<KvmVcpuFile>>>,
     ioeventfds: Mutex<Vec<IoEventFdEntry>>,
+    irqfds: Mutex<Vec<IrqFdEntry>>,
     /// `htimedelta` so guest `time` starts near 0 at VM creation.
     time_offset: u64,
 }
@@ -266,9 +295,56 @@ impl KvmVmState {
             gstage,
             memslots: Mutex::new(BTreeMap::new()),
             vcpus: Mutex::new(BTreeMap::new()),
+            vcpu0: SpinLock::new(None),
             ioeventfds: Mutex::new(Vec::new()),
+            irqfds: Mutex::new(Vec::new()),
             time_offset,
         }))
+    }
+
+    fn handle_irqfd(self: &Arc<Self>, req: KvmIrqFd) -> Result<()> {
+        let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
+        let thread_local = current_task
+            .as_thread_local()
+            .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
+        let fd = FileDesc::try_from(req.fd as i32)?;
+        let file = {
+            let ft = thread_local.borrow_file_table();
+            ft.read().get_file(fd)?.clone()
+        };
+
+        let mut list = self.irqfds.lock();
+        if (req.flags & KVM_IRQFD_FLAG_DEASSIGN) != 0 {
+            list.retain(|e| !(e.gsi == req.gsi && Arc::ptr_eq(&e.file, &file)));
+            return Ok(());
+        }
+
+        if list
+            .iter()
+            .any(|e| e.gsi == req.gsi && Arc::ptr_eq(&e.file, &file))
+        {
+            return Err(errno!(EBUSY, "irqfd already assigned"));
+        }
+
+        let observer = Arc::new(IrqFdObserver {
+            vm: Arc::downgrade(self),
+        });
+        let mut poller = PollHandle::new(Arc::downgrade(&observer) as _);
+        let initial = file.poll(IoEvents::IN, Some(&mut poller));
+        list.push(IrqFdEntry {
+            gsi: req.gsi,
+            file,
+            _observer: observer,
+            _poller: poller,
+        });
+        drop(list);
+
+        if initial.contains(IoEvents::IN)
+            && let Some(vcpu0) = self.vcpu0.lock().clone()
+        {
+            vcpu0.set_pending_irq_bit(HVIP_VSEIP);
+        }
+        Ok(())
     }
 
     fn handle_ioeventfd(&self, req: KvmIoEventFd) -> Result<()> {
@@ -602,11 +678,19 @@ impl FileLike for KvmVmFile {
                     }
                     vcpus.insert(vcpu_id, vcpu.clone());
                 }
+                if vcpu_id == 0 {
+                    *self.state.vcpu0.lock() = Some(vcpu.clone());
+                }
                 install_anon_file(vcpu)
             }
             KVM_GET_DIRTY_LOG => {
                 let req: KvmDirtyLog = current_userspace!().read_val(raw_ioctl.arg())?;
                 self.state.get_dirty_log(req)?;
+                Ok(0)
+            }
+            KVM_IRQFD => {
+                let req: KvmIrqFd = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.state.handle_irqfd(req)?;
                 Ok(0)
             }
             KVM_IOEVENTFD => {
