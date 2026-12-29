@@ -30,6 +30,8 @@ mod eic7700;
 mod eic7700_contract;
 #[expect(dead_code)]
 mod fence;
+#[cfg(target_arch = "riscv64")]
+mod powervr_probe;
 mod prime;
 
 use core::{
@@ -3384,6 +3386,9 @@ pub(super) fn init_in_first_kthread() {
     .build();
     aster_device::add_device(&render).expect("failed to register DRM renderD128 device");
     char::register(render).expect("failed to register DRM renderD128 char device");
+
+    #[cfg(target_arch = "riscv64")]
+    powervr_probe::probe_on_request();
 }
 
 #[cfg(ktest)]
