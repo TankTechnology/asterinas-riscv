@@ -499,6 +499,16 @@ pub(crate) fn delete_veth(net_ns: &NetNamespace, iface: &Arc<Iface>) -> Result<(
     Ok(())
 }
 
+/// Returns `true` if `iface` is a `veth` interface.
+pub(crate) fn is_veth(iface: &Arc<Iface>) -> bool {
+    let records = VETH_REGISTRY.lock();
+    records.iter().any(|r| {
+        r.iface
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, iface))
+    })
+}
+
 /// Returns `(rx_queue, tx_queue)` for a `veth` interface (used by `bridge` port attachment).
 pub(super) fn veth_queues_for_iface(
     iface: &Arc<Iface>,

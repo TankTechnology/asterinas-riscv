@@ -477,17 +477,19 @@ pub(crate) fn master_index_of(iface: &Arc<Iface>) -> Option<u32> {
     binding.bridge.host_iface().map(|b| b.index())
 }
 
+/// Returns `true` if `iface` is a Linux-style software bridge.
+pub(crate) fn is_bridge(iface: &Arc<Iface>) -> bool {
+    let records = BRIDGE_REGISTRY.lock();
+    records.iter().any(|r| {
+        r.iface
+            .upgrade()
+            .is_some_and(|existing| Arc::ptr_eq(&existing, iface))
+    })
+}
+
 /// Synchronizes `LOWER_UP | RUNNING` on a bridge interface based on its admin state.
 pub(crate) fn sync_bridge_carrier(iface: &Arc<Iface>) {
-    let is_bridge = {
-        let records = BRIDGE_REGISTRY.lock();
-        records.iter().any(|r| {
-            r.iface
-                .upgrade()
-                .is_some_and(|existing| Arc::ptr_eq(&existing, iface))
-        })
-    };
-    if !is_bridge {
+    if !is_bridge(iface) {
         return;
     }
 

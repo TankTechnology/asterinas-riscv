@@ -507,6 +507,18 @@ fn validate_getlink_request(request_segment: &LinkSegment, strict_check: bool) -
     Ok(())
 }
 
+fn encode_link_info_kind(kind_with_nul: &[u8]) -> Vec<u8> {
+    const IFLA_INFO_KIND: u16 = 1;
+    let nla_len = 4 + kind_with_nul.len();
+    let padded_len = nla_len.align_up(4);
+    let mut buf = Vec::with_capacity(padded_len);
+    buf.extend_from_slice(&(nla_len as u16).to_ne_bytes());
+    buf.extend_from_slice(&IFLA_INFO_KIND.to_ne_bytes());
+    buf.extend_from_slice(kind_with_nul);
+    buf.resize(padded_len, 0);
+    buf
+}
+
 fn iface_to_new_link(request_header: &CMsgSegHdr, iface: &Arc<Iface>) -> LinkSegment {
     let header = CMsgSegHdr {
         len: 0,
@@ -529,7 +541,7 @@ fn iface_to_new_link(request_header: &CMsgSegHdr, iface: &Arc<Iface>) -> LinkSeg
     // See the reference below for the complete attribute list and ordering.
     // TODO: Asterinas currently reports only a subset of these attributes.
     // Reference: <https://elixir.bootlin.com/linux/v7.1/source/net/core/rtnetlink.c#L2050>.
-    let mut attrs = Vec::with_capacity(6);
+    let mut attrs = Vec::with_capacity(7);
     attrs.extend([
         LinkAttr::Name(*iface.name()),
         LinkAttr::TxqLen(DEFAULT_TX_QUEUE_LEN),
@@ -547,6 +559,11 @@ fn iface_to_new_link(request_header: &CMsgSegHdr, iface: &Arc<Iface>) -> LinkSeg
         LinkAttr::Address(link_addr),
         LinkAttr::Broadcast(link_broadcast_addr),
     ]);
+    if bridge::is_bridge(iface) {
+        attrs.push(LinkAttr::LinkInfo(encode_link_info_kind(b"bridge\0")));
+    } else if veth::is_veth(iface) {
+        attrs.push(LinkAttr::LinkInfo(encode_link_info_kind(b"veth\0")));
+    }
 
     LinkSegment::new(header, link_message, attrs)
 }
