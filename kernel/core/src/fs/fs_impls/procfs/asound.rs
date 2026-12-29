@@ -5,7 +5,7 @@
 use aster_util::printer::VmPrinter;
 
 use crate::{
-    device::misc::sound::has_sound_card,
+    device::misc::sound::{has_capture_stream, has_sound_card},
     fs::{
         file::{InodeType, mkmod},
         procfs::{
@@ -75,10 +75,17 @@ impl ProcFileOps for PcmFileOps {
     fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
         let mut printer = VmPrinter::new_skip(writer, offset);
         if has_sound_card() {
-            writeln!(
-                printer,
-                "00-00: virtio-sound : Asterinas Virtio Sound : playback 1"
-            )?;
+            if has_capture_stream() {
+                writeln!(
+                    printer,
+                    "00-00: virtio-sound : Asterinas Virtio Sound : playback 1 : capture 1"
+                )?;
+            } else {
+                writeln!(
+                    printer,
+                    "00-00: virtio-sound : Asterinas Virtio Sound : playback 1"
+                )?;
+            }
         }
         Ok(printer.bytes_written())
     }

@@ -24,9 +24,9 @@ use ostd::{
 };
 
 use super::{
-    D_OUTPUT, R_PCM_INFO, R_PCM_PREPARE, R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP, S_OK,
-    VQ_CONTROL, VQ_TX, VirtioSndHdr, VirtioSndPcmHdr, VirtioSndPcmInfo, VirtioSndPcmSetParams,
-    VirtioSndPcmStatus, VirtioSndPcmXfer, VirtioSndQueryInfo,
+    D_INPUT, D_OUTPUT, R_PCM_INFO, R_PCM_PREPARE, R_PCM_SET_PARAMS, R_PCM_START, R_PCM_STOP, S_OK,
+    VQ_CONTROL, VQ_RX, VQ_TX, VirtioSndHdr, VirtioSndPcmHdr, VirtioSndPcmInfo,
+    VirtioSndPcmSetParams, VirtioSndPcmStatus, VirtioSndPcmXfer, VirtioSndQueryInfo,
     config::{SoundFeatures, VirtioSoundConfig},
 };
 use crate::{
@@ -71,11 +71,15 @@ pub struct SoundDevice {
     transport: SpinLock<DeviceTransport>,
     control_queue: SpinLock<VirtQueue>,
     tx_queue: SpinLock<VirtQueue>,
+    rx_queue: SpinLock<VirtQueue>,
     control_buf: Arc<DmaStream>,
     tx_buf: Arc<DmaStream>,
+    rx_buf: Arc<DmaStream>,
     streams: Vec<StreamInfo>,
     /// The stream id used for playback (`u32::MAX` when no output stream exists).
     playback_stream: u32,
+    /// The stream id used for capture (`u32::MAX` when no input stream exists).
+    capture_stream: u32,
 }
 
 impl SoundDevice {
@@ -91,15 +95,19 @@ impl SoundDevice {
 
         let mut control_queue = VirtQueue::new(VQ_CONTROL, QUEUE_SIZE, device_transport.as_mut())?;
         let mut tx_queue = VirtQueue::new(VQ_TX, QUEUE_SIZE, device_transport.as_mut())?;
+        let mut rx_queue = VirtQueue::new(VQ_RX, QUEUE_SIZE, device_transport.as_mut())?;
 
         let control_buf =
             Arc::new(DmaStream::alloc(1, false).map_err(VirtioDeviceError::ResourceAlloc)?);
         let tx_buf =
             Arc::new(DmaStream::alloc(1, false).map_err(VirtioDeviceError::ResourceAlloc)?);
+        let rx_buf =
+            Arc::new(DmaStream::alloc(1, false).map_err(VirtioDeviceError::ResourceAlloc)?);
 
         // Mark the device ready before issuing the first control request.
         control_queue.disable_callback();
         tx_queue.disable_callback();
+        rx_queue.disable_callback();
         device_transport.finish_init();
 
         let streams = match query_streams(&mut control_queue, &control_buf, config.streams) {
@@ -111,8 +119,10 @@ impl SoundDevice {
                     device_transport,
                     control_queue,
                     tx_queue,
+                    rx_queue,
                     control_buf,
                     tx_buf,
+                    rx_buf,
                 ));
                 return Err(err);
             }
@@ -128,13 +138,29 @@ impl SoundDevice {
             })
             .map(|i| i as u32)
             .unwrap_or(u32::MAX);
+        let capture_stream = streams
+            .iter()
+            .position(|s| {
+                s.direction == D_INPUT
+                    && s.channels_min <= 2
+                    && s.channels_max >= 2
+                    && s.formats & (1 << super::FMT_S16) != 0
+                    && s.rates & (1 << super::RATE_48000) != 0
+            })
+            .map(|i| i as u32)
+            .unwrap_or(u32::MAX);
         ostd::debug!(
-            "virtio_snd: {} streams, playback stream id = {}",
+            "virtio_snd: {} streams, playback={} capture={}",
             streams.len(),
             if playback_stream == u32::MAX {
                 "none".to_string()
             } else {
                 format!("{}", playback_stream)
+            },
+            if capture_stream == u32::MAX {
+                "none".to_string()
+            } else {
+                format!("{}", capture_stream)
             }
         );
 
@@ -142,10 +168,13 @@ impl SoundDevice {
             transport: SpinLock::new(device_transport),
             control_queue: SpinLock::new(control_queue),
             tx_queue: SpinLock::new(tx_queue),
+            rx_queue: SpinLock::new(rx_queue),
             control_buf,
             tx_buf,
+            rx_buf,
             streams,
             playback_stream,
+            capture_stream,
         });
 
         register_device(
@@ -172,6 +201,113 @@ impl SoundDevice {
         } else {
             Some(self.playback_stream)
         }
+    }
+
+    /// Returns the capture stream id, or `None` when the device exposes no
+    /// input stream.
+    pub fn capture_stream(&self) -> Option<u32> {
+        if self.capture_stream == u32::MAX {
+            None
+        } else {
+            Some(self.capture_stream)
+        }
+    }
+
+    /// Reads up to one RX message worth of captured PCM bytes into `dst`.
+    pub fn read_bytes(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        let stream_id = match self.capture_stream() {
+            Some(id) => id,
+            None => return Err(Error::IoError),
+        };
+        let len = dst.len().min(TX_DATA_CAP) & !3;
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let xfer_slice = Slice::new(
+            self.rx_buf.clone(),
+            TX_XFER_OFFSET..TX_XFER_OFFSET + size_of::<VirtioSndPcmXfer>(),
+        );
+        xfer_slice
+            .write_val(0, &VirtioSndPcmXfer { stream_id })
+            .unwrap();
+        xfer_slice.sync_to_device().unwrap();
+
+        let data_slice = Slice::new(self.rx_buf.clone(), TX_DATA_OFFSET..TX_DATA_OFFSET + len);
+        let status_slice = Slice::new(
+            self.rx_buf.clone(),
+            TX_STATUS_OFFSET..TX_STATUS_OFFSET + size_of::<VirtioSndPcmStatus>(),
+        );
+
+        {
+            let mut queue = self.rx_queue.lock();
+            queue
+                .add_dma_bufs(&[&xfer_slice], &[&data_slice, &status_slice])
+                .expect("add rx queue buffers");
+            if queue.should_notify() {
+                queue.notify();
+            }
+        }
+
+        for _ in 0..POLL_BUDGET {
+            if self.rx_queue.lock().can_pop() {
+                break;
+            }
+            spin_loop();
+        }
+        self.rx_queue
+            .lock()
+            .pop_used_with_min_bytes(size_of::<VirtioSndPcmStatus>())
+            .map_err(|_| Error::IoError)?;
+
+        status_slice.sync_from_device().unwrap();
+        let status: VirtioSndPcmStatus = status_slice.read_val(0).unwrap();
+        if status.status != S_OK {
+            return Err(Error::IoError);
+        }
+        data_slice.sync_from_device().unwrap();
+        data_slice.read_bytes(0, &mut dst[..len]).unwrap();
+        Ok(len)
+    }
+
+    /// Parameterizes a specific stream (`VIRTIO_SND_R_PCM_SET_PARAMS`).
+    pub fn set_stream_params(
+        &self,
+        stream_id: u32,
+        channels: u8,
+        format: u8,
+        rate: u8,
+        buffer_bytes: u32,
+        period_bytes: u32,
+    ) -> Result<(), Error> {
+        let req = VirtioSndPcmSetParams {
+            hdr: VirtioSndPcmHdr {
+                hdr: VirtioSndHdr {
+                    code: R_PCM_SET_PARAMS,
+                },
+                stream_id,
+            },
+            buffer_bytes,
+            period_bytes,
+            features: 0,
+            channels,
+            format,
+            rate,
+            padding: 0,
+        };
+        let mut queue = self.control_queue.lock();
+        let code = control_cmd(&mut queue, &self.control_buf, &req, size_of::<u32>())
+            .map_err(virtio_err)?;
+        check_ok(code).map_err(virtio_err)
+    }
+
+    /// Sends a stream lifecycle control command (`PREPARE`/`START`/`STOP`/`RELEASE`).
+    pub fn stream_cmd(&self, stream_id: u32, code: u32) -> Result<(), Error> {
+        let req = pcm_hdr(code, stream_id);
+        let mut queue = self.control_queue.lock();
+        let status = control_cmd(&mut queue, &self.control_buf, &req, size_of::<u32>())
+            .map_err(virtio_err)?;
+        check_ok(status).map_err(virtio_err)
     }
 
     /// Writes up to one TX message worth of PCM frames and waits for the device

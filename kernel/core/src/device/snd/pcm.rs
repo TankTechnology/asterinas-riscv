@@ -18,23 +18,28 @@ pub(crate) const SNDRV_PCM_VERSION: i32 = 0x20011;
 
 // Stream directions (`SNDRV_PCM_STREAM_*`).
 pub(crate) const SNDRV_PCM_STREAM_PLAYBACK: i32 = 0;
+pub(crate) const SNDRV_PCM_STREAM_CAPTURE: i32 = 1;
 
 // Device classes (`SNDRV_PCM_CLASS_*` / `SNDRV_PCM_SUBCLASS_*`).
 pub(crate) const SNDRV_PCM_CLASS_GENERIC: i32 = 0;
 pub(crate) const SNDRV_PCM_SUBCLASS_GENERIC_MIX: i32 = 0;
 
 // Access types (`SNDRV_PCM_ACCESS_*`).
+pub(crate) const SNDRV_PCM_ACCESS_MMAP_INTERLEAVED: u32 = 0;
 pub(crate) const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
 
 // Sample formats (`SNDRV_PCM_FORMAT_*`).
 pub(crate) const SNDRV_PCM_FORMAT_S16_LE: u32 = 2;
+pub(crate) const SNDRV_PCM_FORMAT_S32_LE: u32 = 10;
 
 // Subformat (`SNDRV_PCM_SUBFORMAT_STD`).
 pub(crate) const SNDRV_PCM_SUBFORMAT_STD: u32 = 0;
 
-// Hardware info flags (`SNDRV_PCM_INFO_*`). We deliberately do not advertise
-// `MMAP` so libasound uses the `writei` (ioctl) data path.
+// Hardware info flags (`SNDRV_PCM_INFO_*`).
+pub(crate) const SNDRV_PCM_INFO_MMAP: u32 = 0x1;
+pub(crate) const SNDRV_PCM_INFO_MMAP_VALID: u32 = 0x2;
 pub(crate) const SNDRV_PCM_INFO_INTERLEAVED: u32 = 0x100;
+pub(crate) const SNDRV_PCM_INFO_PAUSE: u32 = 0x80000;
 
 // Stream states (`SNDRV_PCM_STATE_*`).
 pub(crate) const SNDRV_PCM_STATE_OPEN: i32 = 0;
@@ -69,7 +74,6 @@ pub(crate) const DEV_PERIOD_BYTES: u32 = 2048;
 /// Bytes per frame (2 channels × 2 bytes/sample for S16).
 pub(crate) const DEV_FRAME_BYTES: u32 = 4;
 pub(crate) const DEV_BUFFER_FRAMES: u32 = DEV_BUFFER_BYTES / DEV_FRAME_BYTES;
-pub(crate) const DEV_PERIOD_FRAMES: u32 = DEV_PERIOD_BYTES / DEV_FRAME_BYTES;
 
 /// `struct timespec` (LP64: two `long`s).
 #[repr(C)]
@@ -285,13 +289,65 @@ pub(crate) mod ioctl_defs {
     pub(crate) type Drain = ioc!(SNDRV_PCM_IOCTL_DRAIN, b'A', 0x44, NoData);
     pub(crate) type Pause = ioc!(SNDRV_PCM_IOCTL_PAUSE, b'A', 0x45, InData<i32>);
     pub(crate) type WriteiFrames = ioc!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, b'A', 0x50, InData<SndXferi>);
+    pub(crate) type ReadiFrames = ioc!(SNDRV_PCM_IOCTL_READI_FRAMES, b'A', 0x51, OutData<SndXferi>);
 }
 
-/// Negotiated hardware parameters for the playback stream.
+/// Negotiated hardware parameters for the PCM stream.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PcmParams {
+    pub format: u32,
     pub channels: u32,
     pub buffer_frames: u32,
+}
+
+impl PcmParams {
+    pub(crate) fn sample_bytes(&self) -> usize {
+        if self.format == SNDRV_PCM_FORMAT_S32_LE {
+            4
+        } else {
+            2
+        }
+    }
+
+    pub(crate) fn frame_bytes(&self) -> usize {
+        self.channels as usize * self.sample_bytes()
+    }
+}
+
+/// Converts user PCM bytes (S16_LE or S32_LE, mono or stereo) into native
+/// hardware stereo S16_LE frames.
+pub(crate) fn convert_to_s16le_stereo(src: &[u8], format: u32, channels: u32) -> Vec<u8> {
+    if format == SNDRV_PCM_FORMAT_S16_LE && channels == 2 {
+        return src.to_vec();
+    }
+    let sample_bytes = if format == SNDRV_PCM_FORMAT_S32_LE {
+        4
+    } else {
+        2
+    };
+    let frame_bytes = sample_bytes * (channels as usize).max(1);
+    let frames = src.len() / frame_bytes;
+    let mut out = Vec::with_capacity(frames * 4);
+    for f in 0..frames {
+        let base = f * frame_bytes;
+        let read_s16 = |off: usize| -> i16 {
+            if format == SNDRV_PCM_FORMAT_S32_LE {
+                let s32 = i32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+                (s32 >> 16) as i16
+            } else {
+                i16::from_le_bytes([src[off], src[off + 1]])
+            }
+        };
+        let l = read_s16(base);
+        let r = if channels >= 2 {
+            read_s16(base + sample_bytes)
+        } else {
+            l
+        };
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out
 }
 
 /// Per-open ALSA PCM stream state (mirrors the `SNDRV_PCM_STATE_*` machine).
@@ -317,12 +373,12 @@ impl PcmStream {
         self.params
     }
 
-    /// Builds the `SNDRV_PCM_IOCTL_INFO` reply.
-    pub(crate) fn build_info(&self) -> SndPcmInfo {
+    /// Builds the `SNDRV_PCM_IOCTL_INFO` reply for playback or capture.
+    pub(crate) fn build_info_for_stream(&self, stream: i32) -> SndPcmInfo {
         let mut info = SndPcmInfo::new_zeroed();
         info.device = 0;
         info.subdevice = 0;
-        info.stream = SNDRV_PCM_STREAM_PLAYBACK;
+        info.stream = stream;
         info.card = 0;
         info.dev_class = SNDRV_PCM_CLASS_GENERIC;
         info.dev_subclass = SNDRV_PCM_SUBCLASS_GENERIC_MIX;
@@ -330,39 +386,86 @@ impl PcmStream {
         info.subdevices_avail = 1;
         let id = b"virtio-sound";
         info.id[..id.len()].copy_from_slice(id);
-        let name = b"Asterinas virtio-sound playback";
+        let (name, subname): (&[u8], &[u8]) = if stream == SNDRV_PCM_STREAM_CAPTURE {
+            (b"Asterinas virtio-sound capture", b"pcmC0D0c")
+        } else {
+            (b"Asterinas virtio-sound playback", b"pcmC0D0p")
+        };
         info.name[..name.len()].copy_from_slice(name);
-        let subname = b"pcmC0D0p";
         info.subname[..subname.len()].copy_from_slice(subname);
         info
+    }
+
+    /// Builds the `SNDRV_PCM_IOCTL_INFO` reply.
+    pub(crate) fn build_info(&self) -> SndPcmInfo {
+        self.build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK)
+    }
+
+    pub(crate) fn hw_ptr(&self) -> u64 {
+        self.hw_ptr
     }
 
     /// Applies (and constrains) a `HW_REFINE`/`HW_PARAMS` request, returning the
     /// constrained copy to hand back to userspace.
     ///
-    /// We support exactly one configuration (S16LE / 48 kHz / stereo); any
-    /// request is clamped to it, so a single-valued or range request alike
-    /// converges to the same point.
+    /// Accepts `RW_INTERLEAVED` or `MMAP_INTERLEAVED`, `S16_LE` or `S32_LE`,
+    /// and 1 or 2 channels (software-converted to hardware stereo S16_LE).
     pub(crate) fn apply_hw_params(&mut self, p: &SndPcmHwParams) -> Result<SndPcmHwParams> {
+        let mask_has =
+            |m: &SndMask, bit: u32| -> bool { (m.0[(bit / 32) as usize] & (1 << (bit % 32))) != 0 };
+        let access = if mask_has(&p.masks[HW_PARAM_ACCESS], SNDRV_PCM_ACCESS_RW_INTERLEAVED) {
+            SNDRV_PCM_ACCESS_RW_INTERLEAVED
+        } else if mask_has(&p.masks[HW_PARAM_ACCESS], SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) {
+            SNDRV_PCM_ACCESS_MMAP_INTERLEAVED
+        } else {
+            return Err(Error::new(Errno::EINVAL));
+        };
+        let format = if mask_has(&p.masks[HW_PARAM_FORMAT], SNDRV_PCM_FORMAT_S16_LE) {
+            SNDRV_PCM_FORMAT_S16_LE
+        } else if mask_has(&p.masks[HW_PARAM_FORMAT], SNDRV_PCM_FORMAT_S32_LE) {
+            SNDRV_PCM_FORMAT_S32_LE
+        } else {
+            return Err(Error::new(Errno::EINVAL));
+        };
+        let ch_range = p.intervals[HW_PARAM_CHANNELS];
+        let channels = if ch_range.min <= 2 && ch_range.max >= 2 {
+            2
+        } else if ch_range.min <= 1 && ch_range.max >= 1 {
+            1
+        } else {
+            return Err(Error::new(Errno::EINVAL));
+        };
+        let sample_bits = if format == SNDRV_PCM_FORMAT_S32_LE {
+            32
+        } else {
+            16
+        };
+        let frame_bits = sample_bits * channels;
+        let frame_bytes = frame_bits / 8;
+        let buffer_frames = DEV_BUFFER_BYTES / frame_bytes;
+        let period_frames = DEV_PERIOD_BYTES / frame_bytes;
+
         let mut out = *p;
-        out.masks[HW_PARAM_ACCESS] = SndMask::single(SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-        out.masks[HW_PARAM_FORMAT] = SndMask::single(DEV_FORMAT);
+        out.masks[HW_PARAM_ACCESS] = SndMask::single(access);
+        out.masks[HW_PARAM_FORMAT] = SndMask::single(format);
         out.masks[HW_PARAM_SUBFORMAT] = SndMask::single(SNDRV_PCM_SUBFORMAT_STD);
-        out.intervals[HW_PARAM_SAMPLE_BITS] = SndInterval::single(16);
-        out.intervals[HW_PARAM_FRAME_BITS] = SndInterval::single(16 * DEV_CHANNELS);
-        out.intervals[HW_PARAM_CHANNELS] = SndInterval::single(DEV_CHANNELS);
+        out.intervals[HW_PARAM_SAMPLE_BITS] = SndInterval::single(sample_bits);
+        out.intervals[HW_PARAM_FRAME_BITS] = SndInterval::single(frame_bits);
+        out.intervals[HW_PARAM_CHANNELS] = SndInterval::single(channels);
         out.intervals[HW_PARAM_RATE] = SndInterval::single(DEV_RATE);
-        out.intervals[HW_PARAM_PERIOD_SIZE] = SndInterval::single(DEV_PERIOD_FRAMES);
+        out.intervals[HW_PARAM_PERIOD_SIZE] = SndInterval::single(period_frames);
         out.intervals[HW_PARAM_PERIOD_BYTES] = SndInterval::single(DEV_PERIOD_BYTES);
         out.intervals[HW_PARAM_PERIODS] = SndInterval::single(DEV_BUFFER_BYTES / DEV_PERIOD_BYTES);
-        out.intervals[HW_PARAM_BUFFER_SIZE] = SndInterval::single(DEV_BUFFER_FRAMES);
+        out.intervals[HW_PARAM_BUFFER_SIZE] = SndInterval::single(buffer_frames);
         out.intervals[HW_PARAM_BUFFER_BYTES] = SndInterval::single(DEV_BUFFER_BYTES);
-        out.info = SNDRV_PCM_INFO_INTERLEAVED;
-        out.msbits = 16;
+        out.info = SNDRV_PCM_INFO_MMAP
+            | SNDRV_PCM_INFO_MMAP_VALID
+            | SNDRV_PCM_INFO_INTERLEAVED
+            | SNDRV_PCM_INFO_PAUSE;
+        out.msbits = sample_bits;
         out.rate_num = DEV_RATE;
         out.rate_den = 1;
         out.fifo_size = 0;
-        // Claim we changed everything so libasound re-reads the constrained set.
         out.cmask = u32::MAX;
         out.rmask = 0;
 
@@ -391,8 +494,9 @@ impl PcmStream {
             }
         }
         self.params = Some(PcmParams {
-            channels: DEV_CHANNELS,
-            buffer_frames: DEV_BUFFER_FRAMES,
+            format,
+            channels,
+            buffer_frames,
         });
         self.state = SNDRV_PCM_STATE_SETUP;
         Ok(out)
@@ -465,6 +569,7 @@ impl PcmStream {
     /// Builds the `SNDRV_PCM_IOCTL_STATUS` reply.
     pub(crate) fn build_status(&self) -> SndPcmStatus {
         let params = self.params.unwrap_or(PcmParams {
+            format: DEV_FORMAT,
             channels: DEV_CHANNELS,
             buffer_frames: DEV_BUFFER_FRAMES,
         });

@@ -27,8 +27,9 @@ use crate::{
         snd::{
             control,
             pcm::{
-                DEV_BUFFER_BYTES, DEV_BUFFER_FRAMES, DEV_CHANNELS, DEV_PERIOD_BYTES, PcmStream,
-                SNDRV_PCM_VERSION, SndPcmChannelInfo, SndXferi, ioctl_defs,
+                DEV_BUFFER_BYTES, DEV_BUFFER_FRAMES, DEV_CHANNELS, DEV_FORMAT, DEV_PERIOD_BYTES,
+                PcmStream, SNDRV_PCM_STREAM_CAPTURE, SNDRV_PCM_STREAM_PLAYBACK, SNDRV_PCM_VERSION,
+                SndPcmChannelInfo, SndXferi, convert_to_s16le_stereo, ioctl_defs,
             },
         },
     },
@@ -36,16 +37,22 @@ use crate::{
     events::IoEvents,
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
-        file::{PerOpenFileOps, StatusFlags},
+        file::{MappableObject, PerOpenFileOps, StatusFlags},
         vfs::{inode::FileOps, path::Path},
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
     util::ioctl::RawIoctl,
+    vm::{
+        page_cache::{VmoHandle, VmoOptions},
+        vmar::FileMmapRequest,
+    },
 };
 
 static IN_USE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_IN_USE: AtomicBool = AtomicBool::new(false);
 const PCM_PLAYBACK_MINOR: u32 = 116;
+const PCM_CAPTURE_MINOR: u32 = 117;
 const CONTROL_MINOR: u32 = 0;
 
 /// The `/dev/snd/pcmC0D0p` playback device.
@@ -84,11 +91,13 @@ impl Device for SoundPcmDevice {
         if IN_USE.swap(true, Ordering::AcqRel) {
             return Err(Error::new(Errno::EBUSY));
         }
+        let mmap_buf = VmoOptions::new(DEV_BUFFER_BYTES as usize).alloc()?;
         Ok(Box::new(SoundPcmFile {
             io: Mutex::new(()),
             configured: AtomicBool::new(false),
             device,
             pcm: Mutex::new(PcmStream::new()),
+            mmap_buf,
         }))
     }
 }
@@ -99,6 +108,7 @@ struct SoundPcmFile {
     pcm: Mutex<PcmStream>,
     io: Mutex<()>,
     configured: AtomicBool,
+    mmap_buf: VmoHandle,
 }
 
 impl Drop for SoundPcmFile {
@@ -169,16 +179,18 @@ impl SoundPcmFile {
             return Err(Error::new(Errno::EBADFD));
         }
         self.start_device()?;
-        let (frame_bytes, buffer_frames) = {
+        let (format, channels, frame_bytes, buffer_frames) = {
             let pcm = self.pcm.lock();
             let params = pcm.params();
+            let fmt = params.map(|p| p.format).unwrap_or(DEV_FORMAT);
+            let ch = params.map(|p| p.channels).unwrap_or(DEV_CHANNELS);
             let fb = params
-                .map(|p| (p.channels * 2) as usize) // S16 = 2 bytes/sample
+                .map(|p| p.frame_bytes())
                 .unwrap_or((DEV_CHANNELS * 2) as usize);
             let bf = params
                 .map(|p| p.buffer_frames as usize)
                 .unwrap_or(DEV_BUFFER_FRAMES as usize);
-            (fb, bf)
+            (fmt, ch, fb, bf)
         };
         let effective_frames = (xferi.frames as usize).min(buffer_frames);
         let len = effective_frames
@@ -192,12 +204,13 @@ impl SoundPcmFile {
 
         // Copy the whole PCM buffer out of user space in one shot; the
         // `current_userspace!()` temporary cannot outlive a single statement.
-        let mut data = vec![0u8; len];
-        current_userspace!().read_bytes(xferi.buf as usize, &mut data)?;
+        let mut raw_data = vec![0u8; len];
+        current_userspace!().read_bytes(xferi.buf as usize, &mut raw_data)?;
+        let mut data = convert_to_s16le_stereo(&raw_data, format, channels);
         control::apply_volume_s16le(&mut data);
 
         let mut total_bytes = 0usize;
-        while total_bytes < len {
+        while total_bytes < data.len() {
             let copied = self.device.write_bytes(&data[total_bytes..])?;
             if copied == 0 {
                 break;
@@ -205,10 +218,64 @@ impl SoundPcmFile {
             total_bytes += copied;
         }
 
-        let frames_written = total_bytes / frame_bytes;
+        let frames_written = total_bytes / 4;
         self.pcm.lock().advance(frames_written as u64);
         xferi.result = frames_written as i64;
         current_userspace!().write_val(arg, &xferi.result)?;
+        Ok(())
+    }
+
+    /// Drains newly written MMAP ring-buffer frames up to `appl_ptr`.
+    fn drain_mmap_frames(&self, appl_ptr: u64) -> Result<()> {
+        if !self.configured.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (hw_ptr, format, channels, frame_bytes, buffer_frames) = {
+            let pcm = self.pcm.lock();
+            let params = pcm.params();
+            let fmt = params.map(|p| p.format).unwrap_or(DEV_FORMAT);
+            let ch = params.map(|p| p.channels).unwrap_or(DEV_CHANNELS);
+            let fb = params
+                .map(|p| p.frame_bytes())
+                .unwrap_or((DEV_CHANNELS * 2) as usize);
+            let bf = params
+                .map(|p| p.buffer_frames as usize)
+                .unwrap_or(DEV_BUFFER_FRAMES as usize);
+            (pcm.hw_ptr(), fmt, ch, fb, bf)
+        };
+        let pending = appl_ptr.saturating_sub(hw_ptr) as usize;
+        if pending == 0 || buffer_frames == 0 {
+            return Ok(());
+        }
+        self.start_device()?;
+        let frames_to_drain = pending.min(buffer_frames);
+        let ring_bytes = buffer_frames * frame_bytes;
+        let mut raw = vec![0u8; frames_to_drain * frame_bytes];
+        let start_byte = ((hw_ptr as usize) % buffer_frames) * frame_bytes;
+        let first_len = (ring_bytes - start_byte).min(raw.len());
+        self.mmap_buf.read(
+            start_byte,
+            &mut VmWriter::from(&mut raw[..first_len]).to_fallible(),
+            None,
+        )?;
+        if first_len < raw.len() {
+            self.mmap_buf.read(
+                0,
+                &mut VmWriter::from(&mut raw[first_len..]).to_fallible(),
+                None,
+            )?;
+        }
+        let mut data = convert_to_s16le_stereo(&raw, format, channels);
+        control::apply_volume_s16le(&mut data);
+        let mut total = 0usize;
+        while total < data.len() {
+            let copied = self.device.write_bytes(&data[total..])?;
+            if copied == 0 {
+                break;
+            }
+            total += copied;
+        }
+        self.pcm.lock().advance((total / 4) as u64);
         Ok(())
     }
 }
@@ -267,6 +334,10 @@ impl PerOpenFileOps for SoundPcmFile {
 
     fn is_offset_aware(&self) -> bool {
         false
+    }
+
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        Ok(MappableObject::Vmo(self.mmap_buf.clone_handle()))
     }
 
     fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
@@ -374,11 +445,10 @@ impl PerOpenFileOps for SoundPcmFile {
                 Ok(0)
             }
             cmd @ SyncPtr => {
-                // libasound pushes its `appl_ptr` and pulls back `state`/`hw_ptr`.
-                // Playback is synchronous (hw_ptr advances in `writei`), so the
-                // app's `appl_ptr` is informational; we just report our tracked
-                // position.
                 let mut sync_ptr = cmd.read()?;
+                if sync_ptr.control.appl_ptr > self.pcm.lock().hw_ptr() {
+                    let _ = self.drain_mmap_frames(sync_ptr.control.appl_ptr);
+                }
                 sync_ptr.status = self.pcm.lock().build_mmap_status();
                 cmd.write(&sync_ptr)?;
                 Ok(0)
@@ -530,14 +600,20 @@ impl PerOpenFileOps for SoundControlFile {
             }
             cmd @ PcmInfo => {
                 let req = cmd.read()?;
-                if req.device != 0
-                    || req.stream != crate::device::snd::pcm::SNDRV_PCM_STREAM_PLAYBACK
-                {
+                if req.device != 0 {
                     return Err(errno!(ENOENT, "no matching ALSA PCM subdevice"));
                 }
-                let info = PcmStream::new().build_info();
-                cmd.write(&info)?;
-                Ok(0)
+                if req.stream == SNDRV_PCM_STREAM_PLAYBACK {
+                    let info = PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK);
+                    cmd.write(&info)?;
+                    Ok(0)
+                } else if req.stream == SNDRV_PCM_STREAM_CAPTURE && has_capture_stream() {
+                    let info = PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE);
+                    cmd.write(&info)?;
+                    Ok(0)
+                } else {
+                    Err(errno!(ENOENT, "no matching ALSA PCM subdevice"))
+                }
             }
             _cmd @ SubscribeEvents => {
                 // We generate no events; accept the subscription as a no-op.
@@ -552,10 +628,307 @@ fn current_device() -> Option<Arc<SoundDevice>> {
     sound::first_device()
 }
 
+/// The `/dev/snd/pcmC0D0c` capture device.
+#[derive(Debug)]
+struct SoundCaptureDevice {
+    id: DeviceId,
+}
+
+impl SoundCaptureDevice {
+    fn new() -> Arc<Self> {
+        let major = super::MISC_MAJOR.get().unwrap().get();
+        let minor = MinorId::new(PCM_CAPTURE_MINOR);
+        let id = DeviceId::new(major, minor);
+        Arc::new(Self { id })
+    }
+}
+
+impl Device for SoundCaptureDevice {
+    fn type_(&self) -> DeviceType {
+        DeviceType::Char
+    }
+
+    fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
+        DevtmpfsNodeMeta::new("snd/pcmC0D0c").ok()
+    }
+
+    fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
+        let device = match current_device() {
+            Some(device) if device.capture_stream().is_some() => device,
+            _ => return Err(errno!(ENODEV, "no virtio-sound capture stream")),
+        };
+        if CAPTURE_IN_USE.swap(true, Ordering::AcqRel) {
+            return Err(Error::new(Errno::EBUSY));
+        }
+        Ok(Box::new(SoundCaptureFile {
+            io: Mutex::new(()),
+            configured: AtomicBool::new(false),
+            device,
+            pcm: Mutex::new(PcmStream::new()),
+        }))
+    }
+}
+
+struct SoundCaptureFile {
+    device: Arc<SoundDevice>,
+    pcm: Mutex<PcmStream>,
+    io: Mutex<()>,
+    configured: AtomicBool,
+}
+
+impl Drop for SoundCaptureFile {
+    fn drop(&mut self) {
+        let _ = self.release();
+        CAPTURE_IN_USE.store(false, Ordering::Release);
+    }
+}
+
+impl SoundCaptureFile {
+    fn stream_id(&self) -> Result<u32> {
+        self.device
+            .capture_stream()
+            .ok_or_else(|| errno!(ENODEV, "no capture stream"))
+    }
+
+    fn release(&self) -> Result<()> {
+        if self.configured.swap(false, Ordering::AcqRel) {
+            let sid = self.stream_id()?;
+            let _ = self.stop_device();
+            self.device.stream_cmd(sid, sound::R_PCM_RELEASE)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_device(&self) -> Result<()> {
+        self.release()?;
+        let sid = self.stream_id()?;
+        self.device.set_stream_params(
+            sid,
+            DEV_CHANNELS as u8,
+            sound::FMT_S16,
+            sound::RATE_48000,
+            DEV_BUFFER_BYTES,
+            DEV_PERIOD_BYTES,
+        )?;
+        self.configured.store(true, Ordering::Release);
+        self.device.stream_cmd(sid, sound::R_PCM_PREPARE)?;
+        self.pcm.lock().on_prepare();
+        Ok(())
+    }
+
+    fn start_device(&self) -> Result<()> {
+        if !self.configured.load(Ordering::Acquire) {
+            return Err(Error::new(Errno::EBADFD));
+        }
+        let sid = self.stream_id()?;
+        let mut pcm = self.pcm.lock();
+        if pcm.is_started() {
+            return Ok(());
+        }
+        self.device.stream_cmd(sid, sound::R_PCM_START)?;
+        pcm.on_start();
+        Ok(())
+    }
+
+    fn stop_device(&self) -> Result<()> {
+        let sid = self.stream_id()?;
+        let mut pcm = self.pcm.lock();
+        if !pcm.is_started() {
+            pcm.on_stop();
+            return Ok(());
+        }
+        self.device.stream_cmd(sid, sound::R_PCM_STOP)?;
+        pcm.on_stop();
+        Ok(())
+    }
+
+    fn readi(&self, mut xferi: SndXferi, arg: usize) -> Result<()> {
+        if !self.configured.load(Ordering::Acquire) {
+            return Err(Error::new(Errno::EBADFD));
+        }
+        self.start_device()?;
+        let frames = (xferi.frames as usize).min(DEV_BUFFER_FRAMES as usize);
+        let len = frames * 4;
+        if len == 0 {
+            xferi.result = 0;
+            current_userspace!().write_val(arg, &xferi.result)?;
+            return Ok(());
+        }
+        let mut data = vec![0u8; len];
+        let mut total = 0usize;
+        while total < len {
+            let n = self.device.read_bytes(&mut data[total..])?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        current_userspace!().write_bytes(xferi.buf as usize, &data[..total])?;
+        let frames_read = total / 4;
+        self.pcm.lock().advance(frames_read as u64);
+        xferi.result = frames_read as i64;
+        current_userspace!().write_val(arg, &xferi.result)?;
+        Ok(())
+    }
+}
+
+impl Pollable for SoundCaptureFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & IoEvents::IN
+    }
+}
+
+impl FileOps for SoundCaptureFile {
+    fn read_at(
+        &self,
+        _offset: usize,
+        writer: &mut VmWriter,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        let _guard = self.io.lock();
+        let len = writer.avail() & !3;
+        if len == 0 {
+            return Ok(0);
+        }
+        if !self.configured.load(Ordering::Acquire) {
+            self.prepare_device()?;
+        }
+        self.start_device()?;
+        let mut buf = vec![0u8; len.min(DEV_BUFFER_BYTES as usize)];
+        let n = self.device.read_bytes(&mut buf)?;
+        writer.write_fallible(&mut VmReader::from(&buf[..n]))?;
+        self.pcm.lock().advance((n / 4) as u64);
+        Ok(n)
+    }
+
+    fn write_at(
+        &self,
+        _offset: usize,
+        _reader: &mut VmReader,
+        _status_flags: StatusFlags,
+    ) -> Result<usize> {
+        Err(errno!(EOPNOTSUPP, "cannot write to PCM capture stream"))
+    }
+}
+
+impl PerOpenFileOps for SoundCaptureFile {
+    fn check_seekable(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_offset_aware(&self) -> bool {
+        false
+    }
+
+    fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
+        use ioctl_defs::*;
+
+        let _guard = self.io.lock();
+        dispatch_ioctl!(match raw_ioctl {
+            cmd @ Pversion => {
+                cmd.write(&SNDRV_PCM_VERSION)?;
+                Ok(0)
+            }
+            cmd @ Info => {
+                let info = self
+                    .pcm
+                    .lock()
+                    .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE);
+                cmd.write(&info)?;
+                Ok(0)
+            }
+            Tstamp | Ttstamp | UserPversion => {
+                Ok(0)
+            }
+            cmd @ HwRefine => {
+                let input = cmd.read()?;
+                let out = PcmStream::new().apply_hw_params(&input)?;
+                cmd.write(&out)?;
+                Ok(0)
+            }
+            cmd @ HwParams => {
+                let input = cmd.read()?;
+                let out = self.pcm.lock().apply_hw_params(&input)?;
+                cmd.write(&out)?;
+                Ok(0)
+            }
+            _cmd @ HwFree => {
+                self.release()?;
+                self.pcm.lock().hw_free();
+                Ok(0)
+            }
+            cmd @ SwParams => {
+                let sw = cmd.read()?;
+                cmd.write(&sw)?;
+                Ok(0)
+            }
+            cmd @ Status => {
+                let status = self.pcm.lock().build_status();
+                cmd.write(&status)?;
+                Ok(0)
+            }
+            cmd @ StatusExt => {
+                let _ = cmd.read()?;
+                let status = self.pcm.lock().build_status();
+                cmd.write(&status)?;
+                Ok(0)
+            }
+            _cmd @ Hwsync => {
+                Ok(0)
+            }
+            cmd @ Delay => {
+                cmd.write(&0i64)?;
+                Ok(0)
+            }
+            _cmd @ Prepare => {
+                self.prepare_device()?;
+                Ok(0)
+            }
+            _cmd @ Reset => {
+                self.pcm.lock().on_reset();
+                Ok(0)
+            }
+            _cmd @ Start => {
+                self.start_device()?;
+                Ok(0)
+            }
+            Drop | Drain => {
+                self.stop_device()?;
+                Ok(0)
+            }
+            _cmd @ ReadiFrames => {
+                let xferi: SndXferi = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.readi(xferi, raw_ioctl.arg())?;
+                Ok(0)
+            }
+            cmd @ SyncPtr => {
+                let mut sync_ptr = cmd.read()?;
+                sync_ptr.status = self.pcm.lock().build_mmap_status();
+                cmd.write(&sync_ptr)?;
+                Ok(0)
+            }
+            _ => {
+                Err(errno!(ENOTTY, "unknown ALSA PCM capture ioctl"))
+            }
+        })
+    }
+}
+
 /// Returns `true` when the ALSA playback card (`card 0`) is present.
 pub(crate) fn has_sound_card() -> bool {
     sound::first_device()
         .and_then(|d| d.playback_stream())
+        .is_some()
+}
+
+/// Returns `true` when the ALSA capture stream (`pcmC0D0c`) is present.
+pub(crate) fn has_capture_stream() -> bool {
+    sound::first_device()
+        .and_then(|d| d.capture_stream())
         .is_some()
 }
 
@@ -604,6 +977,16 @@ pub(super) fn init_in_first_kthread() {
                 .devnum(DevNum::char(pcm_id))
                 .build();
             let _ = aster_device::add_device(&pcm_sys);
+
+            if has_capture_stream() {
+                let cap = SoundCaptureDevice::new();
+                let cap_id = cap.id();
+                char::register(cap).unwrap();
+                let cap_sys = ClassDevice::builder(&sound_class, "pcmC0D0c", "snd/pcmC0D0c")
+                    .devnum(DevNum::char(cap_id))
+                    .build();
+                let _ = aster_device::add_device(&cap_sys);
+            }
         }
     }
 }

@@ -351,16 +351,34 @@ fcntl.ioctl(ctl, 0xc4c85512, ev2, True)
 assert struct.unpack_from("<qq", ev2, 72) == (60, 40)
 os.close(ctl)
 
-# 3. ALSA PCM playback + HWSYNC + STATUS_EXT + RESET + PAUSE
-pcm = os.open("/dev/snd/pcmC0D0p", os.O_WRONLY)
+# 3. ALSA PCM playback + HWSYNC + STATUS_EXT + RESET + PAUSE + MMAP ring + Capture
+pcm = os.open("/dev/snd/pcmC0D0p", os.O_RDWR)
 assert os.write(pcm, b"\x00\x01\x00\xff" * 128) == 512
 fcntl.ioctl(pcm, 0x00004122)  # SNDRV_PCM_IOCTL_HWSYNC
 st = bytearray(152)
 fcntl.ioctl(pcm, 0xc0984124, st, True)  # SNDRV_PCM_IOCTL_STATUS_EXT
 fcntl.ioctl(pcm, 0x40044145, 1)  # PAUSE
 fcntl.ioctl(pcm, 0x40044145, 0)  # RESUME
+# MMAP ring buffer test
+import mmap as _mmap
+ring = _mmap.mmap(pcm, 8192, _mmap.MAP_SHARED, _mmap.PROT_READ | _mmap.PROT_WRITE)
+ring[0:256] = b"\x00\x02\x00\xfe" * 64
+# SYNC_PTR (0xc0884123) advancing appl_ptr by 64 frames to trigger MMAP drain
+sp = bytearray(136)
+struct.pack_into("<Q", sp, 72, 64)  # control.appl_ptr = 64
+fcntl.ioctl(pcm, 0xc0884123, sp, True)
+ring.close()
 fcntl.ioctl(pcm, 0x00004141)  # RESET
 os.close(pcm)
+
+# Capture stream (/dev/snd/pcmC0D0c) if host virtio-sound exposes an input stream
+if os.path.exists("/dev/snd/pcmC0D0c"):
+    assert "capture 1" in open("/proc/asound/pcm").read()
+    assert "DEVNAME=snd/pcmC0D0c" in open("/sys/class/sound/pcmC0D0c/uevent").read()
+    cap = os.open("/dev/snd/pcmC0D0c", os.O_RDONLY)
+    cap_data = os.read(cap, 256)
+    assert len(cap_data) > 0
+    os.close(cap)
 
 # 4. Evdev EVIOCGPROP + EVIOCGRAB exclusive contention & release-on-close
 e1 = os.open("/dev/input/event0", os.O_RDONLY | os.O_NONBLOCK)
