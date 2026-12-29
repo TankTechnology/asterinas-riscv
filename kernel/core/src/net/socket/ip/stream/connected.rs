@@ -128,6 +128,7 @@ impl ConnectedStream {
                 reader.skip_some(sent_bytes.get());
                 Ok((sent_bytes.get(), need_poll))
             }
+            Err(IoError::NoProgress) if reader.sum_lens() == 0 => Ok((0, NeedIfacePoll::FALSE)),
             Err(IoError::NoProgress) => Err(errno!(EAGAIN, "the send buffer is full")),
             Err(IoError::Copy(e)) => Err(e.into()),
             Err(IoError::Socket(SendError::InvalidState)) => {

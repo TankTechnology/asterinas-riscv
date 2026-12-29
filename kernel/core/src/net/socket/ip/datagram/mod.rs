@@ -154,11 +154,21 @@ impl SocketPrivate for DatagramSocket {
     }
 
     fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
-        // Handle common IPv4/IPv6 ioctl commands.
-        // TODO: Handle IPv6 ioctls once UDP sockets support IPv6.
-        ipv4_ioctl(&self.net_ns, raw_ioctl)
+        use crate::{dispatch_ioctl, util::ioctl::common_defs::GetNumBytesToRead};
 
-        // Handle ioctl commands that require UDP-specific handling.
+        dispatch_ioctl!(match raw_ioctl {
+            cmd @ GetNumBytesToRead => {
+                let len = match &mut *self.inner.lock() {
+                    Inner::Bound(bound) => bound.peek_len(),
+                    Inner::Unbound(_) => 0,
+                };
+                cmd.write(&(len as i32))?;
+                Ok(0)
+            }
+            // Handle common IPv4/IPv6 ioctl commands.
+            // TODO: Handle IPv6 ioctls once UDP sockets support IPv6.
+            _ => ipv4_ioctl(&self.net_ns, raw_ioctl),
+        })
     }
 }
 

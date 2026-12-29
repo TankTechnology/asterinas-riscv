@@ -5,6 +5,7 @@ use aster_bigtcp::{
         IoError,
         udp::{RecvError, SendError},
     },
+    socket::ReceiveBehavior,
     wire::IpEndpoint,
 };
 
@@ -51,6 +52,12 @@ impl BoundDatagram {
 
     pub(super) fn bound_port(&self) -> &BoundUdpPort {
         self.bound_socket.bound_port()
+    }
+
+    pub(super) fn peek_len(&mut self) -> usize {
+        self.bound_socket
+            .recv(ReceiveBehavior::Peek, |packet, _| packet.remain())
+            .unwrap_or(0)
     }
 
     pub(super) fn try_recv(
