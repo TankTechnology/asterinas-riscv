@@ -202,7 +202,11 @@ impl InodeInner {
             self.resize_page_cache(end, old_size)?;
         }
 
-        self.allocate_range_blocks(offset, end)?;
+        // Allocate extent-backed holes as unwritten so buffered writes do not
+        // synchronously zero blocks on disk before the page cache overwrites
+        // them; writeback converts unwritten extents to written only after
+        // the dirty pages hit disk.
+        self.allocate_range_blocks_with_mode(offset, end, AllocationMode::Unwritten)?;
         Ok(())
     }
 
@@ -512,13 +516,19 @@ impl InodeInner {
 
     /// Allocates any missing data blocks covering the requested file byte range.
     fn allocate_range_blocks(&mut self, offset: usize, end: usize) -> Result<()> {
+        self.allocate_range_blocks_with_mode(offset, end, AllocationMode::Initialized)
+    }
+
+    fn allocate_range_blocks_with_mode(
+        &mut self,
+        offset: usize,
+        end: usize,
+        mode: AllocationMode,
+    ) -> Result<()> {
         let start_block = offset / BLOCK_SIZE;
         let end_block = end.div_ceil(BLOCK_SIZE);
-        self.block_manager()?.allocate_range_blocks(
-            start_block,
-            end_block,
-            AllocationMode::Initialized,
-        )
+        self.block_manager()?
+            .allocate_range_blocks(start_block, end_block, mode)
     }
 
     /// Rejects growth beyond the supported inode size before mutating state.

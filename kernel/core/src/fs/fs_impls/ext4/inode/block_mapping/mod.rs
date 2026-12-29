@@ -483,26 +483,25 @@ impl BlockAsPageCacheBackend for BlockMapping {
         }
         let iblock =
             Iblock::try_from(idx).map_err(|_| errno!(EINVAL, "logical block number overflow"))?;
+        let nblocks = bio_segment.nblocks();
         let fs = self.fs()?;
 
-        let bid = match self.lookup_block(iblock)? {
-            Some(bid) => bid,
-            None => {
-                let mut manager = self.manager.write();
-                // Allocation rechecks the mapping after acquiring the write lock.
-                manager.allocate_range(
-                    &fs,
-                    idx,
-                    idx + bio_segment.nblocks(),
-                    AllocationMode::Initialized,
-                )?;
-                manager
-                    .lookup_readable_block(&fs, iblock)?
-                    .ok_or_else(|| errno!(EIO, "block allocation produced a hole"))?
+        self.allocate_range_blocks(idx, idx + nblocks, AllocationMode::Unwritten)?;
+        let (bid, was_unwritten) = {
+            let mut io_ranges = self.iter_io_ranges(iblock..iblock + 1)?;
+            match io_ranges.next()?.map(|r| r.backing) {
+                Some(Backing::Written { physical_start }) => (physical_start, false),
+                Some(Backing::Unwritten { physical_start }) => (physical_start, true),
+                _ => return Err(errno!(EIO, "block allocation produced a hole")),
             }
         };
 
-        fs.write_blocks_async(bid, bio_segment, Some(complete_fn), io_batch)
+        fs.write_blocks_async(bid, bio_segment, Some(complete_fn), io_batch)?;
+        if was_unwritten {
+            io_batch.wait_all()?;
+            self.mark_direct_written(idx, idx + nblocks)?;
+        }
+        Ok(())
     }
 
     fn submit_write_page_run(&self, mut pages: PageRun<'_>, io_batch: &mut IoBatch) -> Result<()> {
@@ -512,25 +511,43 @@ impl BlockAsPageCacheBackend for BlockMapping {
             return Err(errno!(EINVAL, "invalid write size"));
         }
 
-        self.allocate_range_blocks(start_idx, end_idx, AllocationMode::Initialized)?;
+        self.allocate_range_blocks(start_idx, end_idx, AllocationMode::Unwritten)?;
         let fs = self.fs()?;
-        let mut io_ranges = self.iter_io_ranges(start_idx as Iblock..end_idx as Iblock)?;
-        while let Some(io_range) = io_ranges.next()? {
-            match io_range.backing {
-                Backing::Written { physical_start } => {
-                    let range_len = io_range.logical.len();
-                    pages.submit_contiguous_write_pages(
-                        fs.block_device(),
-                        Bid::new(physical_start as u64),
-                        range_len,
-                        self,
-                        io_batch,
-                    )?;
-                }
-                Backing::Hole | Backing::Unwritten { .. } => {
-                    return Err(errno!(EIO, "unexpected hole after writeback allocation"));
+        let mut has_unwritten = false;
+        {
+            let mut io_ranges = self.iter_io_ranges(start_idx as Iblock..end_idx as Iblock)?;
+            while let Some(io_range) = io_ranges.next()? {
+                match io_range.backing {
+                    Backing::Written { physical_start } => {
+                        let range_len = io_range.logical.len();
+                        pages.submit_contiguous_write_pages(
+                            fs.block_device(),
+                            Bid::new(physical_start as u64),
+                            range_len,
+                            self,
+                            io_batch,
+                        )?;
+                    }
+                    Backing::Unwritten { physical_start } => {
+                        has_unwritten = true;
+                        let range_len = io_range.logical.len();
+                        pages.submit_contiguous_write_pages(
+                            fs.block_device(),
+                            Bid::new(physical_start as u64),
+                            range_len,
+                            self,
+                            io_batch,
+                        )?;
+                    }
+                    Backing::Hole => {
+                        return Err(errno!(EIO, "unexpected hole after writeback allocation"));
+                    }
                 }
             }
+        }
+        if has_unwritten {
+            io_batch.wait_all()?;
+            self.mark_direct_written(start_idx, end_idx)?;
         }
         Ok(())
     }

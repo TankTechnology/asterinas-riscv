@@ -80,7 +80,10 @@ impl InodeInner {
     /// state available for retry. Successful staging clears inode-local dirty
     /// flags; the block group remains responsible for flushing the inode table.
     pub(super) fn write_back_inode_desc(&mut self, fs: &Ext4, ino: Ext4Ino) -> Result<()> {
-        if !self.is_dirty() {
+        let raw_block_ptrs = self.raw_block_ptrs();
+        let mapping_changed = self.desc.block_ptrs != raw_block_ptrs.block_ptrs
+            || self.desc.sector_count != raw_block_ptrs.sector_count;
+        if !self.is_dirty() && !mapping_changed {
             return Ok(());
         }
 
