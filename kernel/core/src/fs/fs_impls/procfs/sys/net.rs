@@ -61,6 +61,7 @@ static_dir!(
     Ipv4DirOps,
     &[
         ("conf", InodeType::Dir, ConfDirOps::new_inode),
+        ("ip_forward", InodeType::File, IpForwardFileOps::new_inode),
         (
             "ip_local_reserved_ports",
             InodeType::File,
@@ -88,6 +89,32 @@ static_dir!(
 enum TagKind {
     Default,
     Loopback,
+}
+
+struct IpForwardFileOps;
+
+impl IpForwardFileOps {
+    fn new_inode(parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
+        ProcFile::new(Self, parent, mkmod!(a+r, u+w))
+    }
+}
+
+impl ProcFileOps for IpForwardFileOps {
+    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let value = u8::from(current_net_ns().ipv4_forward());
+        let mut printer = VmPrinter::new_skip(writer, offset);
+        writeln!(printer, "{}", value)?;
+        Ok(printer.bytes_written())
+    }
+
+    fn write_at(&self, offset: usize, reader: &mut VmReader) -> Result<usize> {
+        if offset != 0 {
+            return Err(errno!(EINVAL, "sysctl writes must start at offset zero"));
+        }
+        let (value, read_bytes) = read_i32_from(reader)?;
+        current_net_ns().set_ipv4_forward(value != 0);
+        Ok(read_bytes)
+    }
 }
 
 struct ReservedPortsFileOps;

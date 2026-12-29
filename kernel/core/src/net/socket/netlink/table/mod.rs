@@ -85,6 +85,17 @@ pub(crate) trait SupportedNetlinkProtocol {
         socket_table.multicast(dst_groups, &message, &[]);
         Ok(())
     }
+
+    fn multicast_with(
+        net_ns: &crate::net::net_ns::NetNamespace,
+        dst_groups: GroupIdSet,
+        make_message: impl Fn() -> Self::Message,
+    ) where
+        Self::Message: QueueableMessage,
+    {
+        let socket_table = Self::socket_table(net_ns).read();
+        socket_table.multicast_with(dst_groups, make_message, &[]);
+    }
 }
 
 pub(crate) enum NetlinkDiagProtocol {}
@@ -230,6 +241,17 @@ impl<Message: 'static> ProtocolSocketTable<Message> {
     where
         Message: MulticastMessage,
     {
+        self.multicast_with(dst_groups, || message.clone(), excluded_ports);
+    }
+
+    fn multicast_with(
+        &self,
+        dst_groups: GroupIdSet,
+        make_message: impl Fn() -> Message,
+        excluded_ports: &[PortNum],
+    ) where
+        Message: QueueableMessage,
+    {
         for group in dst_groups.ids_iter() {
             let Some(group) = self.multicast_groups.get(group as usize) else {
                 continue;
@@ -243,7 +265,7 @@ impl<Message: 'static> ProtocolSocketTable<Message> {
                 let Some(receiver) = self.unicast_sockets.get(port_num) else {
                     continue;
                 };
-                receiver.enqueue_message_with_async_error(message.clone());
+                receiver.enqueue_message_with_async_error(make_message());
             }
         }
     }

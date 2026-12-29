@@ -59,7 +59,7 @@ impl datagram_common::SendRecv for BoundNetlinkRoute {
         }
 
         // TODO: Further check whether other socket address can be supported.
-        if *remote != NetlinkSocketAddr::new_unspecified() {
+        if remote.port() != 0 {
             return Err(errno!(
                 ECONNREFUSED,
                 "sending netlink route messages to user space is not supported"

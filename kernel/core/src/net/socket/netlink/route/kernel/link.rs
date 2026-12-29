@@ -18,8 +18,12 @@ use crate::{
         iface::{DEFAULT_TX_QUEUE_LEN, Iface, bridge, veth},
         net_ns::NetNamespace,
         socket::netlink::{
+            GroupIdSet,
             message::{CMsgSegHdr, CSegmentType, GetRequestFlags, SegHdrCommonFlags},
-            route::message::{CIfinfoMsg, LinkAttr, LinkAttrClass, LinkSegment, RtnlSegment},
+            route::message::{
+                CIfinfoMsg, LinkAttr, LinkAttrClass, LinkSegment, RtnlMessage, RtnlSegment,
+            },
+            table::{NetlinkRouteProtocol, SupportedNetlinkProtocol},
         },
     },
     prelude::*,
@@ -95,6 +99,26 @@ pub(super) fn do_new_link(
     }
 
     modify_existing_link(net_ns, request_segment, true)
+}
+
+/// Broadcasts an `RTM_NEWLINK` notification to `RTMGRP_LINK` subscribers in `net_ns`.
+fn notify_link_change(net_ns: &NetNamespace, iface: &Arc<Iface>) {
+    const RTMGRP_LINK_ID: u32 = 1;
+    let Ok(groups) = GroupIdSet::from_group_id(RTMGRP_LINK_ID) else {
+        return;
+    };
+    let zero_hdr = CMsgSegHdr {
+        len: 0,
+        type_: CSegmentType::NEWLINK as u16,
+        flags: 0,
+        seq: 0,
+        pid: 0,
+    };
+    NetlinkRouteProtocol::multicast_with(net_ns, groups, || {
+        RtnlMessage::new(vec![RtnlSegment::NewLink(iface_to_new_link(
+            &zero_hdr, iface,
+        ))])
+    });
 }
 
 /// Handles an `RTM_DELLINK` request (delete a `veth` pair or `bridge`).
@@ -207,6 +231,7 @@ fn modify_existing_link(
 
     if let Some(target_ns) = resolve_target_net_ns(net_ns_pid, net_ns_fd)? {
         iface = veth::move_veth_to_ns(net_ns, &iface, &target_ns, new_name)?;
+        notify_link_change(&target_ns, &iface);
     } else if let Some(master_index) = request_segment.attrs().iter().find_map(|attr| match attr {
         LinkAttr::Master(master) => Some(*master),
         _ => None,
@@ -232,6 +257,7 @@ fn modify_existing_link(
     iface.set_flags(new_flags);
     veth::sync_veth_carrier(&iface);
     bridge::sync_bridge_carrier(&iface);
+    notify_link_change(net_ns, &iface);
 
     Ok(Vec::new())
 }
@@ -296,6 +322,7 @@ fn create_link(
             br.set_flags(new_flags);
             bridge::sync_bridge_carrier(&br);
         }
+        notify_link_change(net_ns, &br);
         return Ok(Vec::new());
     }
 
@@ -347,7 +374,7 @@ fn create_link(
     let peer_target_ns =
         resolve_target_net_ns(peer_ns_pid, peer_ns_fd)?.unwrap_or_else(|| net_ns.clone());
 
-    let (iface_a, _iface_b) =
+    let (iface_a, iface_b) =
         veth::create_veth_pair(&primary_target_ns, primary_name, &peer_target_ns, peer_name)?;
 
     let body = request_segment.body();
@@ -358,6 +385,8 @@ fn create_link(
         iface_a.set_flags(new_flags);
         veth::sync_veth_carrier(&iface_a);
     }
+    notify_link_change(&primary_target_ns, &iface_a);
+    notify_link_change(&peer_target_ns, &iface_b);
 
     Ok(Vec::new())
 }

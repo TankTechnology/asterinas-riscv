@@ -13,7 +13,7 @@
 //! socket's namespace, captured at creation. Netlink port tables and multicast
 //! groups are also per namespace. Packet polling of real devices stays global.
 
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use spin::Once;
 
@@ -34,6 +34,7 @@ pub(crate) struct NetNamespace {
     bindings: Arc<SocketBindings>,
     default_ipv4_tag: AtomicI32,
     loopback_ipv4_tag: AtomicI32,
+    ipv4_forward: AtomicBool,
     routes: Once<super::route::RoutingTables>,
     pub(in crate::net) unix_abstract_names: Arc<super::socket::unix::AbstractNameTable>,
     pub(in crate::net) netlink_sockets: super::socket::netlink::NetlinkSocketTable,
@@ -63,6 +64,16 @@ impl NetNamespace {
         self.loopback_ipv4_tag.store(value, Ordering::Relaxed);
     }
 
+    /// Returns whether IPv4 packet forwarding is enabled in this network namespace.
+    pub(crate) fn ipv4_forward(&self) -> bool {
+        self.ipv4_forward.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables IPv4 packet forwarding in this network namespace.
+    pub(crate) fn set_ipv4_forward(&self, enabled: bool) {
+        self.ipv4_forward.store(enabled, Ordering::Relaxed);
+    }
+
     /// Returns a reference to the singleton initial network namespace.
     pub(crate) fn get_init_singleton() -> &'static Arc<NetNamespace> {
         INIT.call_once(|| {
@@ -77,6 +88,7 @@ impl NetNamespace {
                 routes: Once::new(),
                 default_ipv4_tag: AtomicI32::new(0),
                 loopback_ipv4_tag: AtomicI32::new(0),
+                ipv4_forward: AtomicBool::new(false),
                 unix_abstract_names: Arc::new(super::socket::unix::AbstractNameTable::new()),
                 netlink_sockets: super::socket::netlink::NetlinkSocketTable::new(),
             })
@@ -102,6 +114,7 @@ impl NetNamespace {
             routes: Once::new(),
             default_ipv4_tag: AtomicI32::new(0),
             loopback_ipv4_tag: AtomicI32::new(0),
+            ipv4_forward: AtomicBool::new(false),
             unix_abstract_names: Arc::new(super::socket::unix::AbstractNameTable::new()),
             netlink_sockets: super::socket::netlink::NetlinkSocketTable::new(),
         })

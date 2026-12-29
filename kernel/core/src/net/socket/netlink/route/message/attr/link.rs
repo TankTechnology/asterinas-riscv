@@ -173,6 +173,12 @@ impl Attribute for LinkAttr {
                 let name = InterfaceName::from_bytes_until_nul(&name_bytes);
                 Self::Name(name)
             }
+            (LinkAttrClass::ADDRESS, 6) => {
+                let mut bytes = [0u8; 6];
+                let mut writer = VmWriter::from(bytes.as_mut_slice());
+                reader.read(&mut writer)?;
+                Self::Address(EthernetAddress(bytes))
+            }
             (LinkAttrClass::MTU, 4) => Self::Mtu(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::MASTER, 4) => Self::Master(reader.read_val_opt::<u32>()?.unwrap()),
             (LinkAttrClass::TXQLEN, 4) => Self::TxqLen(reader.read_val_opt::<u32>()?.unwrap()),

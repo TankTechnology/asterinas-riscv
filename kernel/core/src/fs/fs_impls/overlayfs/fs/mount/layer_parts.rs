@@ -177,7 +177,8 @@ fn upper_path_is_read_only(upper: &Path) -> bool {
         || upper.mount_node().flags().contains(PerMountFlags::RDONLY)
 }
 
-/// Resolves one layer root path and rejects it when it is not a directory.
+/// Resolves one layer root path (following symlinks, matching Linux `ovl_mount_dir_noesc`)
+/// and rejects it when it is not a directory.
 fn resolve_root_dir(ctx: &Context, raw_path: &str, _not_dir_msg: &'static str) -> Result<Path> {
     let fs_path = FsPath::from_fd_at(AT_FDCWD, raw_path, EmptyPathStr::Reject)?;
     let path = ctx
@@ -185,7 +186,7 @@ fn resolve_root_dir(ctx: &Context, raw_path: &str, _not_dir_msg: &'static str) -
         .borrow_fs()
         .resolver()
         .read()
-        .lookup_no_follow(&fs_path)?;
+        .lookup(&fs_path)?;
     if !path.type_().is_directory() {
         return Err(errno!(ENOTDIR, _not_dir_msg));
     }
