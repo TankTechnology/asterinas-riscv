@@ -38,6 +38,29 @@ impl<D: WithDevice + 'static, E: Ext + 'static> IpIface<D, E> {
         type_: InterfaceType,
         flags: InterfaceFlags,
     ) -> Arc<Self> {
+        Self::new_optional(
+            driver,
+            bindings,
+            Some(ip_cidr),
+            ipv6_cidr,
+            name,
+            sched_poll,
+            type_,
+            flags,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_optional(
+        driver: D,
+        bindings: Arc<crate::iface::SocketBindings<E>>,
+        ip_cidr: Option<Ipv4Cidr>,
+        ipv6_cidr: Option<Ipv6Cidr>,
+        name: InterfaceName,
+        sched_poll: E::ScheduleNextPoll,
+        type_: InterfaceType,
+        flags: InterfaceFlags,
+    ) -> Arc<Self> {
         let interface = driver.with(|device| {
             let config = Config::new(wire::HardwareAddress::Ip);
             let now = get_network_timestamp();
@@ -45,7 +68,9 @@ impl<D: WithDevice + 'static, E: Ext + 'static> IpIface<D, E> {
             let mut interface = new_interface(config, device.capabilities(), now);
             interface.update_ip_addrs(|ip_addrs| {
                 debug_assert!(ip_addrs.is_empty());
-                ip_addrs.push(wire::IpCidr::Ipv4(ip_cidr)).unwrap();
+                if let Some(ip_cidr) = ip_cidr {
+                    ip_addrs.push(wire::IpCidr::Ipv4(ip_cidr)).unwrap();
+                }
                 if let Some(ipv6_cidr) = ipv6_cidr {
                     ip_addrs.push(wire::IpCidr::Ipv6(ipv6_cidr)).unwrap();
                 }

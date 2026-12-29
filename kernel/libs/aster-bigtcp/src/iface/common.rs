@@ -1126,6 +1126,8 @@ pub enum InterfaceType {
     TUNNEL6 = 769,
     /// Frame Relay Access Device
     FRAD = 770,
+    /// Zero header length (TUN / raw IP)
+    NONE = 65534,
     /// SKIP vif
     SKIP = 771,
     /// Loopback device

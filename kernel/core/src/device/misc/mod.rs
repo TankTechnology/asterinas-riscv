@@ -13,6 +13,7 @@ mod hwrng;
 mod sound;
 #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
 pub(crate) mod tdxguest;
+mod tun;
 
 static MISC_MAJOR: Once<MajorIdOwner> = Once::new();
 
@@ -22,6 +23,7 @@ pub(super) fn init_in_first_kthread() {
     hwrng::init_in_first_kthread();
     crate::fs::fuse::register_device(MISC_MAJOR.get().unwrap().get());
     sound::init_in_first_kthread();
+    tun::init_in_first_kthread();
 
     #[cfg(target_arch = "x86_64")]
     ostd::if_tdx_enabled!({

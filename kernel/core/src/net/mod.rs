@@ -11,7 +11,7 @@ mod iface;
 mod nat;
 mod route;
 
-pub(crate) use iface::Iface;
+pub(crate) use iface::{Iface, tun};
 pub(crate) use route::{
     Ipv4RouteSnapshot, add_ipv4_route, ipv4_route_snapshots, lookup_ipv4_route,
 };

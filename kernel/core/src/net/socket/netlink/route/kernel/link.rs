@@ -15,7 +15,7 @@ use crate::{
         pseudofs::NsFile,
     },
     net::{
-        iface::{DEFAULT_TX_QUEUE_LEN, Iface, bridge, veth},
+        iface::{DEFAULT_TX_QUEUE_LEN, Iface, bridge, tun, veth},
         net_ns::NetNamespace,
         socket::netlink::{
             GroupIdSet,
@@ -128,6 +128,9 @@ pub(super) fn do_del_link(
 ) -> Result<Vec<RtnlSegment>> {
     let iface = find_target_iface(net_ns, request_segment)?;
     if veth::delete_veth(net_ns, &iface).is_ok() {
+        return Ok(Vec::new());
+    }
+    if tun::delete_tun(net_ns, &iface).is_ok() {
         return Ok(Vec::new());
     }
     bridge::delete_bridge(net_ns, &iface)?;
@@ -262,6 +265,7 @@ fn modify_existing_link(
     iface.set_flags(new_flags);
     veth::sync_veth_carrier(&iface);
     bridge::sync_bridge_carrier(&iface);
+    tun::sync_tun_carrier(&iface);
     notify_link_change(net_ns, &iface);
 
     Ok(Vec::new())

@@ -22,7 +22,7 @@ use super::{
     poll::spawn_poll_thread,
     sched::PollScheduler,
 };
-use crate::{net::net_ns::NetNamespace, prelude::*};
+use crate::{events::IoEvents, net::net_ns::NetNamespace, prelude::*, process::signal::Pollee};
 
 const VETH_MTU: usize = 1500;
 const VETH_MAX_QUEUE_LEN: usize = 256;
@@ -46,25 +46,33 @@ pub(super) struct VethQueue {
     packets: SpinLock<VecDeque<RxPacket<LinkLayer>>, BottomHalfDisabled>,
     /// The interface that receives packets from this queue.
     receiver_iface: SpinLock<Option<Weak<Iface>>, BottomHalfDisabled>,
+    /// Optional userspace pollee notified when packets are queued (for TUN/TAP).
+    user_pollee: SpinLock<Option<Arc<Pollee>>, BottomHalfDisabled>,
     /// Optional master bridge intercepting frames arriving on this queue.
     bridge_master: SpinLock<Option<Arc<BridgePortBinding>>, BottomHalfDisabled>,
 }
 
 impl VethQueue {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             packets: SpinLock::new(VecDeque::new()),
             receiver_iface: SpinLock::new(None),
+            user_pollee: SpinLock::new(None),
             bridge_master: SpinLock::new(None),
         })
     }
 
-    fn set_receiver(&self, iface: Weak<Iface>) {
+    pub(super) fn set_receiver(&self, iface: Weak<Iface>) {
         *self.receiver_iface.lock() = Some(iface);
     }
 
-    fn clear_receiver(&self) {
+    pub(super) fn set_user_pollee(&self, pollee: Option<Arc<Pollee>>) {
+        *self.user_pollee.lock() = pollee;
+    }
+
+    pub(super) fn clear_receiver(&self) {
         *self.receiver_iface.lock() = None;
+        *self.user_pollee.lock() = None;
         *self.bridge_master.lock() = None;
         self.packets.lock().clear();
     }
@@ -82,6 +90,18 @@ impl VethQueue {
     }
 
     pub(super) fn push_and_wake(&self, packet: RxPacket<LinkLayer>) {
+        if let Some(pollee) = self.user_pollee.lock().clone() {
+            {
+                let mut queue = self.packets.lock();
+                if queue.len() >= VETH_MAX_QUEUE_LEN {
+                    return;
+                }
+                queue.push_back(packet);
+            }
+            pollee.notify(IoEvents::IN);
+            return;
+        }
+
         let receiver = {
             let receiver = self.receiver_iface.lock().as_ref().and_then(Weak::upgrade);
             let Some(receiver) = receiver else {
@@ -105,11 +125,11 @@ impl VethQueue {
         receiver.sched_poll().schedule_next_poll(Some(0));
     }
 
-    fn can_receive(&self) -> bool {
+    pub(super) fn can_receive(&self) -> bool {
         !self.packets.lock().is_empty()
     }
 
-    fn pop(&self) -> Result<RxPacket<LinkLayer>, NetError> {
+    pub(super) fn pop(&self) -> Result<RxPacket<LinkLayer>, NetError> {
         self.packets.lock().pop_front().ok_or(NetError::NotReady)
     }
 }

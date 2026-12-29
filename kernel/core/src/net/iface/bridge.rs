@@ -429,12 +429,14 @@ pub(crate) fn attach_port(bridge_iface: &Arc<Iface>, port_iface: &Arc<Iface>) ->
     // Detach from any previous bridge first.
     let _ = detach_port(port_iface);
 
-    let (rx_queue, tx_queue) = veth::veth_queues_for_iface(port_iface).ok_or_else(|| {
-        errno!(
-            EOPNOTSUPP,
-            "only veth interfaces can currently be attached to a bridge"
-        )
-    })?;
+    let (rx_queue, tx_queue) = veth::veth_queues_for_iface(port_iface)
+        .or_else(|| super::tun::tun_queues_for_iface(port_iface))
+        .ok_or_else(|| {
+            errno!(
+                EOPNOTSUPP,
+                "only veth and tap interfaces can currently be attached to a bridge"
+            )
+        })?;
 
     let port_id = NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed);
     bridge_state.ports.lock().push(BridgePort {
@@ -453,7 +455,9 @@ pub(crate) fn attach_port(bridge_iface: &Arc<Iface>, port_iface: &Arc<Iface>) ->
 
 /// Detaches a port interface from its master bridge (if any).
 pub(crate) fn detach_port(port_iface: &Arc<Iface>) -> Result<()> {
-    let Some((rx_queue, _)) = veth::veth_queues_for_iface(port_iface) else {
+    let Some((rx_queue, _)) = veth::veth_queues_for_iface(port_iface)
+        .or_else(|| super::tun::tun_queues_for_iface(port_iface))
+    else {
         return Ok(());
     };
     detach_port_rx_queue(&rx_queue);
@@ -472,7 +476,8 @@ pub(super) fn detach_port_rx_queue(rx_queue: &VethQueue) {
 
 /// Returns the interface index of the bridge that `iface` is enslaved to, if any.
 pub(crate) fn master_index_of(iface: &Arc<Iface>) -> Option<u32> {
-    let (rx_queue, _) = veth::veth_queues_for_iface(iface)?;
+    let (rx_queue, _) = veth::veth_queues_for_iface(iface)
+        .or_else(|| super::tun::tun_queues_for_iface(iface))?;
     let binding = rx_queue.bridge_master()?;
     binding.bridge.host_iface().map(|b| b.index())
 }

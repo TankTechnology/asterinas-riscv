@@ -5,6 +5,7 @@ mod ext;
 mod init;
 mod poll;
 mod sched;
+pub(crate) mod tun;
 pub(in crate::net) mod veth;
 
 pub(in crate::net) use init::{SocketBindings, init_bindings, new_ns_loopback};
