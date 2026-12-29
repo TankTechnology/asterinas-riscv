@@ -28,10 +28,12 @@ pub(super) const BOOT_MOUSE_LAYOUT: MouseReportLayout = MouseReportLayout {
     report_bytes: 3,
 };
 
-const BUTTONS: [(u8, KeyCode); 3] = [
+const BUTTONS: [(u8, KeyCode); 5] = [
     (1 << 0, KeyCode::BtnLeft),
     (1 << 1, KeyCode::BtnRight),
     (1 << 2, KeyCode::BtnMiddle),
+    (1 << 3, KeyCode::BtnSide),
+    (1 << 4, KeyCode::BtnExtra),
 ];
 
 /// Reads one little-endian bit field out of a report without interpreting it.
@@ -77,8 +79,9 @@ impl UsbBootMouseDevice {
     fn new(vendor_id: u16, product_id: u16, layout: MouseReportLayout) -> Self {
         let mut capability = InputCapability::new();
         capability.set_supported_event_type(EventTypes::SYN);
-        for (_, button) in BUTTONS {
-            capability.set_supported_key(button);
+        let advertised_buttons = usize::from(layout.buttons_bits).clamp(3, BUTTONS.len());
+        for (_, button) in &BUTTONS[..advertised_buttons] {
+            capability.set_supported_key(*button);
         }
         capability.set_supported_relative_axis(RelCode::X);
         capability.set_supported_relative_axis(RelCode::Y);
@@ -86,6 +89,7 @@ impl UsbBootMouseDevice {
         // mouse look like it had one, so the axis follows the layout.
         if layout.wheel_offset.is_some() {
             capability.set_supported_relative_axis(RelCode::Wheel);
+            capability.set_supported_relative_axis(RelCode::WheelHiRes);
         }
         Self {
             id: InputId::new(InputId::BUS_USB, vendor_id, product_id, 0x0001),
@@ -200,6 +204,10 @@ impl HidBootMouse {
                 .ok_or(MouseReportError::InvalidLength)?;
             if wheel != 0 {
                 events.push(InputEvent::from_relative_move(RelCode::Wheel, wheel));
+                events.push(InputEvent::from_relative_move(
+                    RelCode::WheelHiRes,
+                    wheel.saturating_mul(120),
+                ));
             }
         }
         if !events.is_empty() {
@@ -277,6 +285,7 @@ mod tests {
                 InputEvent::from_relative_move(RelCode::X, 5),
                 InputEvent::from_relative_move(RelCode::Y, -3),
                 InputEvent::from_relative_move(RelCode::Wheel, 1),
+                InputEvent::from_relative_move(RelCode::WheelHiRes, 120),
                 InputEvent::from_sync_event(SynEvent::Report),
             ])
         );

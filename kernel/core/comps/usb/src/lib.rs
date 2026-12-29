@@ -21,6 +21,7 @@ macro_rules! __log_prefix {
 mod arch;
 #[cfg(target_arch = "riscv64")]
 mod keyboard;
+pub mod mass_storage;
 #[cfg(target_arch = "riscv64")]
 mod mouse;
 
