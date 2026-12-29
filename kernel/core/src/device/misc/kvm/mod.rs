@@ -34,7 +34,7 @@ use crate::{
         devtmpfs::DevtmpfsNodeMeta,
         file::{
             AccessMode, FileCommon, FileLike, MappableObject, PerOpenFileOps, StatusFlags,
-            file_table::{FdFlags, FileTableInsert},
+            file_table::{FdFlags, FileDesc, FileTableInsert},
             mkmod,
         },
         pseudofs::AnonInodeFs,
@@ -123,7 +123,10 @@ fn check_extension(cap: usize) -> i32 {
         | KVM_CAP_READONLY_MEM
         | KVM_CAP_DESTROY_MEMORY_REGION_WORKS
         | KVM_CAP_JOIN_MEMORY_REGIONS_WORKS
-        | KVM_CAP_INTERNAL_ERROR_DATA => 1,
+        | KVM_CAP_INTERNAL_ERROR_DATA
+        | KVM_CAP_IOEVENTFD
+        | KVM_CAP_IOEVENTFD_NO_LENGTH
+        | KVM_CAP_IOEVENTFD_ANY_LENGTH => 1,
         KVM_CAP_NR_VCPUS => ostd::cpu::num_cpus().min(MAX_VCPUS as usize) as i32,
         KVM_CAP_MAX_VCPUS | KVM_CAP_MAX_VCPU_ID => MAX_VCPUS as i32,
         KVM_CAP_NR_MEMSLOTS => MAX_MEMSLOTS as i32,
@@ -200,10 +203,19 @@ struct MemSlot {
     readonly: bool,
 }
 
+struct IoEventFdEntry {
+    addr: u64,
+    len: u32,
+    datamatch: u64,
+    has_datamatch: bool,
+    file: Arc<dyn FileLike>,
+}
+
 struct KvmVmState {
     gstage: GStageSpace,
     memslots: Mutex<BTreeMap<u32, MemSlot>>,
     vcpus: Mutex<BTreeMap<u32, Arc<KvmVcpuFile>>>,
+    ioeventfds: Mutex<Vec<IoEventFdEntry>>,
     /// `htimedelta` so guest `time` starts near 0 at VM creation.
     time_offset: u64,
 }
@@ -216,8 +228,77 @@ impl KvmVmState {
             gstage,
             memslots: Mutex::new(BTreeMap::new()),
             vcpus: Mutex::new(BTreeMap::new()),
+            ioeventfds: Mutex::new(Vec::new()),
             time_offset,
         }))
+    }
+
+    fn handle_ioeventfd(&self, req: KvmIoEventFd) -> Result<()> {
+        if (req.flags & KVM_IOEVENTFD_FLAG_PIO) != 0 {
+            return Err(errno!(EINVAL, "PIO ioeventfd not supported on RISC-V"));
+        }
+        if !matches!(req.len, 0 | 1 | 2 | 4 | 8) {
+            return Err(errno!(EINVAL, "invalid ioeventfd length"));
+        }
+        let has_datamatch = (req.flags & KVM_IOEVENTFD_FLAG_DATAMATCH) != 0;
+        let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
+        let thread_local = current_task
+            .as_thread_local()
+            .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
+        let fd = FileDesc::try_from(req.fd)?;
+        let file = {
+            let ft = thread_local.borrow_file_table();
+            ft.read().get_file(fd)?.clone()
+        };
+
+        let mut list = self.ioeventfds.lock();
+        if (req.flags & KVM_IOEVENTFD_FLAG_DEASSIGN) != 0 {
+            list.retain(|e| {
+                !(e.addr == req.addr
+                    && e.len == req.len
+                    && e.has_datamatch == has_datamatch
+                    && (!has_datamatch || e.datamatch == req.datamatch)
+                    && Arc::ptr_eq(&e.file, &file))
+            });
+            return Ok(());
+        }
+
+        list.push(IoEventFdEntry {
+            addr: req.addr,
+            len: req.len,
+            datamatch: req.datamatch,
+            has_datamatch,
+            file,
+        });
+        Ok(())
+    }
+
+    fn try_signal_ioeventfd(&self, addr: u64, len: u32, data: [u8; 8]) -> bool {
+        let mask = match len {
+            1 => 0xffu64,
+            2 => 0xffffu64,
+            4 => 0xffff_ffffu64,
+            _ => u64::MAX,
+        };
+        let val = u64::from_le_bytes(data) & mask;
+        let matched: Option<Arc<dyn FileLike>> = {
+            let list = self.ioeventfds.lock();
+            list.iter()
+                .find(|e| {
+                    e.addr == addr
+                        && (e.len == 0 || e.len == len)
+                        && (!e.has_datamatch || (e.datamatch & mask) == val)
+                })
+                .map(|e| e.file.clone())
+        };
+        if let Some(file) = matched {
+            let inc = 1u64.to_le_bytes();
+            let mut reader = VmReader::from(inc.as_slice()).to_fallible();
+            let _ = file.write(&mut reader);
+            true
+        } else {
+            false
+        }
     }
 
     fn set_user_memory_region(&self, region: KvmUserspaceMemoryRegion) -> Result<()> {
@@ -376,6 +457,11 @@ impl FileLike for KvmVmFile {
                 install_anon_file(vcpu)
             }
             KVM_GET_DIRTY_LOG => Ok(0),
+            KVM_IOEVENTFD => {
+                let req: KvmIoEventFd = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.state.handle_ioeventfd(req)?;
+                Ok(0)
+            }
             KVM_CREATE_DEVICE => Err(errno!(ENODEV, "in-kernel irqchip/device not supported")),
             _ => Err(errno!(ENOTTY, "unsupported kvm-vm ioctl")),
         }
@@ -632,7 +718,7 @@ impl KvmVcpuFile {
                         return Ok(0);
                     }
 
-                    // Unmapped GPA load/store -> decode MMIO and exit to userspace VMM!
+                    // Unmapped GPA load/store -> decode MMIO and check ioeventfd / exit to VMM.
                     let decoded = decode_mmio_insn(
                         &self.vm.gstage,
                         inner.vcpu.supp.csrs.vsatp,
@@ -642,6 +728,17 @@ impl KvmVcpuFile {
                         is_store,
                         &inner.vcpu.arch.regs,
                     )?;
+                    if decoded.is_write
+                        && self.vm.try_signal_ioeventfd(
+                            decoded.phys_addr,
+                            decoded.len,
+                            decoded.data,
+                        )
+                    {
+                        inner.vcpu.arch.status.sepc =
+                            inner.vcpu.arch.status.sepc.wrapping_add(decoded.insn_len);
+                        continue;
+                    }
                     inner.pending_mmio = Some(decoded);
                     let mmio = KvmRunMmio {
                         phys_addr: decoded.phys_addr,

@@ -17,9 +17,10 @@ pub(super) const KVM_GET_VCPU_MMAP_SIZE: u32 = 0xae04;
 
 // VM ioctls (`vm_fd`).
 pub(super) const KVM_CREATE_VCPU: u32 = 0xae41;
+pub(super) const KVM_GET_DIRTY_LOG: u32 = 0x4010_ae42;
 pub(super) const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
 pub(super) const KVM_SET_USER_MEMORY_REGION2: u32 = 0x4038_ae49;
-pub(super) const KVM_GET_DIRTY_LOG: u32 = 0x4010_ae42;
+pub(super) const KVM_IOEVENTFD: u32 = 0x4040_ae79;
 pub(super) const KVM_CREATE_DEVICE: u32 = 0xc00c_aee0;
 
 // vCPU ioctls (`vcpu_fd`).
@@ -46,6 +47,8 @@ pub(super) const KVM_CAP_INTERNAL_ERROR_DATA: usize = 40;
 pub(super) const KVM_CAP_MAX_VCPUS: usize = 66;
 pub(super) const KVM_CAP_ONE_REG: usize = 70;
 pub(super) const KVM_CAP_IOEVENTFD: usize = 36;
+pub(super) const KVM_CAP_IOEVENTFD_NO_LENGTH: usize = 100;
+pub(super) const KVM_CAP_IOEVENTFD_ANY_LENGTH: usize = 122;
 pub(super) const KVM_CAP_MAX_VCPU_ID: usize = 128;
 pub(super) const KVM_CAP_IMMEDIATE_EXIT: usize = 136;
 pub(super) const KVM_CAP_READONLY_MEM: usize = 81;
@@ -166,6 +169,22 @@ pub(super) const KVM_RISCV_SBI_EXT_HSM: u64 = 5;
 pub(super) const KVM_RISCV_SBI_EXT_PMU: u64 = 6;
 pub(super) const KVM_RISCV_SBI_EXT_DBCN: u64 = 7;
 
+// `KVM_IOEVENTFD` flags.
+pub(super) const KVM_IOEVENTFD_FLAG_DATAMATCH: u32 = 1 << 0;
+pub(super) const KVM_IOEVENTFD_FLAG_PIO: u32 = 1 << 1;
+pub(super) const KVM_IOEVENTFD_FLAG_DEASSIGN: u32 = 1 << 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod)]
+pub(super) struct KvmIoEventFd {
+    pub datamatch: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub fd: i32,
+    pub flags: u32,
+    pub pad: [u8; 36],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]
 pub(super) struct KvmUserspaceMemoryRegion {
@@ -244,4 +263,5 @@ pub(super) const KVM_RUN_UNION_OFFSET: usize = 32;
 
 const _: () = {
     assert!(size_of::<KvmRunHeader>() == KVM_RUN_UNION_OFFSET);
+    assert!(size_of::<KvmIoEventFd>() == 64);
 };
