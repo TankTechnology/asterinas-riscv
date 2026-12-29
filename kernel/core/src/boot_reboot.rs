@@ -25,6 +25,7 @@ const GRACEFUL_REBOOT_GRACE: Duration = Duration::from_secs(10);
 
 static REBOOT_AFTER_SECONDS: AtomicU32 = AtomicU32::new(0);
 static PANIC_REBOOT: AtomicBool = AtomicBool::new(false);
+static EMERGENCY_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static RECOVERY_STATE: RecoveryState = RecoveryState::new();
 static GRACEFUL_REBOOT_WORK: Once<Arc<WorkItem>> = Once::new();
 
@@ -83,6 +84,12 @@ pub(crate) fn is_armed() -> bool {
     RECOVERY_STATE.is_armed()
 }
 
+/// Returns `true` once the software reboot timer has escalated to emergency restart,
+/// signaling the hardware watchdog to stop petting WDT0 as a hardware backup.
+pub(crate) fn emergency_triggered() -> bool {
+    EMERGENCY_TRIGGERED.load(Ordering::Acquire)
+}
+
 pub(crate) fn disarm() -> bool {
     let was_armed = RECOVERY_STATE.disarm();
     if was_armed {
@@ -116,6 +123,7 @@ fn on_timer_interrupt() {
         }
         TimerAction::Emergency => {
             if RECOVERY_STATE.is_armed() {
+                EMERGENCY_TRIGGERED.store(true, Ordering::Release);
                 power::emergency_restart(ExitCode::Failure);
             }
         }

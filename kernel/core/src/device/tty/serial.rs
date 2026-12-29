@@ -132,17 +132,22 @@ pub(super) fn init_in_first_process() -> Result<()> {
 
         serial_console.register_callback(Box::leak(Box::new(
             move |mut reader: VmReader<Infallible>| {
-                let mut chs = vec![0u8; reader.remain()];
-                reader.read(&mut VmWriter::from(chs.as_mut_slice()));
-                if SERIAL_SYSRQ_ENABLED.load(Ordering::Relaxed) {
-                    for &ch in &chs {
-                        if let Some(exit_code) = advance_serial_sysrq(&SERIAL_SYSRQ_STATE, ch) {
-                            ostd::early_println!("ASTERINAS_SERIAL_SYSRQ_REBOOT");
-                            power::emergency_restart(exit_code);
+                // Use a fixed stack buffer so `serial_sysrq` never depends on
+                // the global heap allocator lock inside the UART IRQ path.
+                let mut stack_buf = [0u8; 64];
+                while reader.has_remain() {
+                    let chunk_len = reader.remain().min(stack_buf.len());
+                    reader.read(&mut VmWriter::from(&mut stack_buf[..chunk_len]));
+                    if SERIAL_SYSRQ_ENABLED.load(Ordering::Relaxed) {
+                        for &ch in &stack_buf[..chunk_len] {
+                            if let Some(exit_code) = advance_serial_sysrq(&SERIAL_SYSRQ_STATE, ch) {
+                                ostd::early_println!("ASTERINAS_SERIAL_SYSRQ_REBOOT");
+                                power::emergency_restart(exit_code);
+                            }
                         }
                     }
+                    let _ = serial0.push_input(&stack_buf[..chunk_len]);
                 }
-                let _ = serial0.push_input(chs.as_slice());
             },
         )));
     }

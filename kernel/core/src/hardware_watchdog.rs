@@ -9,12 +9,24 @@
 //! watchdog window after the command line request and device-tree compatible
 //! have both been checked.
 
-use alloc::string::String;
-use core::time::Duration;
+use alloc::{boxed::Box, string::String, sync::Arc};
+use core::{
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use aster_cmdline::define_kv_param;
-use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::io::VmIoOnce, timer};
+use aster_time::read_monotonic_time;
+use ostd::{
+    arch::boot::DEVICE_TREE,
+    io::IoMem,
+    mm::io::VmIoOnce,
+    power::{self, ExitCode},
+    timer,
+};
 use spin::Once;
+
+use crate::thread::work_queue::{self, WorkPriority, work_item::WorkItem};
 
 const WATCHDOG_BASE: usize = 0x5080_0000;
 const WATCHDOG_LIMIT: usize = 0x100;
@@ -26,8 +38,20 @@ const COUNTER_RESTART_VALUE: u32 = 0x76;
 const COMPONENT_TYPE: u32 = 0x4457_0120;
 const KICK_PERIOD: Duration = Duration::from_secs(1);
 
+/// Interval between scheduler liveness work-item probes (milliseconds).
+const SCHED_PROBE_INTERVAL_MS: u64 = 2_000;
+/// Maximum allowed delay without scheduler/workqueue progress before declaring a stall.
+const SCHED_STALL_TIMEOUT_MS: u64 = 15_000;
+
 static REQUESTED: Once<String> = Once::new();
 define_kv_param!("asterinas.hardware_watchdog_handoff", REQUESTED);
+
+static LIVENESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static STALLED: AtomicBool = AtomicBool::new(false);
+static LAST_SCHED_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SUBMIT_MS: AtomicU64 = AtomicU64::new(0);
+static HEARTBEAT_WORK: Once<Arc<WorkItem>> = Once::new();
 
 fn requested() -> bool {
     REQUESTED
@@ -85,10 +109,68 @@ pub(super) fn handoff_if_requested() {
     }
 
     let heartbeat = move || {
+        // If software emergency reboot already triggered or a stall was detected,
+        // stop petting WDT0 so the hardware watchdog resets the SoC as a backup.
+        if crate::boot_reboot::emergency_triggered() || STALLED.load(Ordering::Acquire) {
+            return;
+        }
+
+        if LIVENESS_ACTIVE.load(Ordering::Acquire) {
+            let now_ms = read_monotonic_time().as_millis() as u64;
+            let last_ms = LAST_SCHED_MS.load(Ordering::Acquire);
+            let stalled_ms = now_ms.saturating_sub(last_ms);
+            if stalled_ms > SCHED_STALL_TIMEOUT_MS {
+                STALLED.store(true, Ordering::Release);
+                ostd::early_println!(
+                    "ASTERINAS_HARDWARE_WATCHDOG_STALL stalled_ms={} threshold_ms={}",
+                    stalled_ms,
+                    SCHED_STALL_TIMEOUT_MS
+                );
+                power::emergency_restart(ExitCode::Failure);
+            }
+
+            let last_submit = LAST_SUBMIT_MS.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last_submit) >= SCHED_PROBE_INTERVAL_MS
+                && WORK_IN_FLIGHT
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                LAST_SUBMIT_MS.store(now_ms, Ordering::Release);
+                if let Some(work) = HEARTBEAT_WORK.get()
+                    && !work_queue::submit_work_item(work.clone(), WorkPriority::High)
+                {
+                    WORK_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+        }
+
         let _ = registers.write_once(COUNTER_RESTART_OFFSET, &COUNTER_RESTART_VALUE);
         timer::request_interrupt_after(KICK_PERIOD);
     };
     timer::register_high_resolution_callback_on_cpu(heartbeat);
     timer::request_interrupt_after(KICK_PERIOD);
     ostd::early_println!("ASTERINAS_HARDWARE_WATCHDOG_HANDOFF status=active period_seconds=1");
+}
+
+/// Enables scheduler/workqueue liveness monitoring once the kernel scheduler and
+/// workqueue are online. Without this, timer-IRQ-only petting can mask softlocks.
+pub(super) fn enable_liveness_monitor() {
+    if !requested() {
+        return;
+    }
+    let now_ms = read_monotonic_time().as_millis() as u64;
+    LAST_SCHED_MS.store(now_ms, Ordering::Release);
+    LAST_SUBMIT_MS.store(now_ms, Ordering::Release);
+    HEARTBEAT_WORK.call_once(|| {
+        WorkItem::new(Box::new(|| {
+            let now = read_monotonic_time().as_millis() as u64;
+            LAST_SCHED_MS.store(now, Ordering::Release);
+            WORK_IN_FLIGHT.store(false, Ordering::Release);
+        }))
+    });
+    LIVENESS_ACTIVE.store(true, Ordering::Release);
+    ostd::early_println!(
+        "ASTERINAS_HARDWARE_WATCHDOG_LIVENESS status=active timeout_ms={}",
+        SCHED_STALL_TIMEOUT_MS
+    );
 }

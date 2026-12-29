@@ -46,6 +46,8 @@ pub(super) fn main() {
 pub(super) fn on_first_process_startup(ctx: &Context) {
     component::init_all(InitStage::Process, component::parse_metadata!()).unwrap();
     #[cfg(target_arch = "riscv64")]
+    crate::hardware_watchdog::enable_liveness_monitor();
+    #[cfg(target_arch = "riscv64")]
     crate::first_process_diag::on_process_components_ready();
     crate::device::init_in_first_process().unwrap();
     #[cfg(target_arch = "riscv64")]
