@@ -17,7 +17,7 @@ use bitflags::bitflags;
 use component::{ComponentInitError, init_component};
 use device::{
     VirtioDeviceType, block::device::BlockDevice, console::device::ConsoleDevice,
-    entropy::device::EntropyDevice, filesystem::device::FileSystemDevice,
+    entropy::device::EntropyDevice, filesystem::device::FileSystemDevice, gpu::device::GpuDevice,
     input::device::InputDevice, network::device::NetworkDevice, socket::device::SocketDevice,
     sound::device::SoundDevice,
 };
@@ -50,6 +50,7 @@ fn virtio_component_init() -> Result<(), ComponentInitError> {
     transport::init();
 
     device::entropy::init();
+    device::gpu::init();
     device::network::init();
     device::socket::init();
     device::sound::init();
@@ -105,6 +106,7 @@ fn virtio_component_init() -> Result<(), ComponentInitError> {
         let res = match device_type {
             VirtioDeviceType::Block => BlockDevice::init(device_transport),
             VirtioDeviceType::Console => ConsoleDevice::init(device_transport),
+            VirtioDeviceType::Gpu => GpuDevice::init(device_transport),
             VirtioDeviceType::Sound => SoundDevice::init(device_transport),
             VirtioDeviceType::Entropy => EntropyDevice::init(device_transport),
             VirtioDeviceType::Input => InputDevice::init(device_transport),
@@ -145,6 +147,7 @@ fn negotiate_features(transport: &mut Box<dyn VirtioTransport>) {
         VirtioDeviceType::Block => BlockDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Input => InputDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Console => ConsoleDevice::negotiate_features(device_specified_features),
+        VirtioDeviceType::Gpu => GpuDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Sound => SoundDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::Socket => SocketDevice::negotiate_features(device_specified_features),
         VirtioDeviceType::FileSystem => {

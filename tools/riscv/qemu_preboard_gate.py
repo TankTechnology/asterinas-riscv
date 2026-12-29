@@ -311,66 +311,22 @@ echo "G3_FAILS""=$FAILS"
             proc.kill()
 
 
-def _build_virt_fb_dtb(td: Path, overlay: Path, kernel: Path) -> Path | None:
-    if not shutil.which("dtc"):
-        return None
-    raw_dtb = td / "virt.dtb"
-    dts_file = td / "virt.dts"
-    fb_dtb = td / "virt-fb.dtb"
-    dump_cmd = [
-        "qemu-system-riscv64", "-machine", f"virt,dumpdtb={raw_dtb}", "-cpu", QEMU_CPU,
-        "-smp", "4", "-m", "1024M", "-nographic", "-monitor", "none",
-        "-kernel", str(kernel),
-        "-drive", f"if=none,id=p2,file={overlay},format=qcow2,cache=writethrough",
-        "-device", "virtio-blk-device,drive=p2",
-        "-audiodev", "none,id=snd0",
-        "-device", "virtio-sound-device,audiodev=snd0",
-        "-device", "virtio-keyboard-device",
-        "-device", "virtio-tablet-device",
-    ]
-    subprocess.run(dump_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    dts = subprocess.check_output(["dtc", "-I", "dtb", "-O", "dts", str(raw_dtb)], stderr=subprocess.DEVNULL).decode()
-    # Reserve 4 MiB at 0xbf000000 (top of 1 GiB RAM at 0x80000000..0xc0000000) for simple-framebuffer.
-    # In DTS, a trailing `/ { ... };` cleanly merges into existing root/chosen nodes.
-    fb_snippet = """
-/ {
-    reserved-memory {
-        #address-cells = <0x02>;
-        #size-cells = <0x02>;
-        ranges;
-        framebuffer@bf000000 {
-            reg = <0x00 0xbf000000 0x00 0x400000>;
-            no-map;
-        };
-    };
-    chosen {
-        #address-cells = <0x02>;
-        #size-cells = <0x02>;
-        ranges;
-        framebuffer@bf000000 {
-            compatible = "simple-framebuffer";
-            reg = <0x00 0xbf000000 0x00 0x400000>;
-            width = <1280>;
-            height = <800>;
-            stride = <5120>;
-            format = "x8r8g8b8";
-        };
-    };
-};
-"""
-    dts_file.write_text(dts + "\n" + fb_snippet)
-    subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(fb_dtb), str(dts_file)], check=True, stderr=subprocess.DEVNULL)
-    return fb_dtb
-
-
 def run_desktop_gate(kernel: Path) -> None:
-    print("[Gate 4/4] Desktop Audio (ALSA Mixer/PCM), Evdev (EVIOCGPROP/GRAB), DRM (ADDFB2/GETFB2)...", flush=True)
+    print("[Gate 4/4] Desktop Audio (ALSA), Evdev, /sys/class, VirtIO-GPU + Atomic KMS...", flush=True)
     guest_py = r"""
-import ctypes, errno, fcntl, os, struct
+import ctypes, errno, fcntl, os, select, struct
 
-# 1. /proc/asound/*
+# 1. /proc/asound/* and /sys/class/{drm,input,sound} uevent discovery
 assert "virtio-sound" in open("/proc/asound/cards").read()
 assert "00-00:" in open("/proc/asound/pcm").read()
+for p, marker in (
+    ("/sys/class/drm/card0/uevent", "DEVNAME=dri/card0"),
+    ("/sys/class/input/event0/uevent", "DEVNAME=input/event0"),
+    ("/sys/class/sound/controlC0/uevent", "DEVNAME=snd/controlC0"),
+    ("/sys/class/sound/pcmC0D0p/uevent", "DEVNAME=snd/pcmC0D0p"),
+):
+    txt = open(p).read()
+    assert marker in txt, f"{p}: {txt!r}"
 
 # 2. ALSA control & stereo mixer
 ctl = os.open("/dev/snd/controlC0", os.O_RDWR)
@@ -401,9 +357,9 @@ assert os.write(pcm, b"\x00\x01\x00\xff" * 128) == 512
 fcntl.ioctl(pcm, 0x00004122)  # SNDRV_PCM_IOCTL_HWSYNC
 st = bytearray(152)
 fcntl.ioctl(pcm, 0xc0984124, st, True)  # SNDRV_PCM_IOCTL_STATUS_EXT
-fcntl.ioctl(pcm, 0x40044145, 1)  # SNDRV_PCM_IOCTL_PAUSE (pause)
-fcntl.ioctl(pcm, 0x40044145, 0)  # SNDRV_PCM_IOCTL_PAUSE (resume)
-fcntl.ioctl(pcm, 0x00004141)  # SNDRV_PCM_IOCTL_RESET
+fcntl.ioctl(pcm, 0x40044145, 1)  # PAUSE
+fcntl.ioctl(pcm, 0x40044145, 0)  # RESUME
+fcntl.ioctl(pcm, 0x00004141)  # RESET
 os.close(pcm)
 
 # 4. Evdev EVIOCGPROP + EVIOCGRAB exclusive contention & release-on-close
@@ -422,32 +378,97 @@ fcntl.ioctl(e2, 0x40044590, 1)
 fcntl.ioctl(e2, 0x40044590, 0)
 os.close(e2)
 
-# 5. DRM/KMS capabilities + ADDFB2 + GETFB2 + RMFB (when /dev/dri/card0 is present)
-if os.path.exists("/dev/dri/card0"):
-    dri = os.open("/dev/dri/card0", os.O_RDWR)
-    for cap_id, expected in ((6, 1), (0x10, 1)):  # TIMESTAMP_MONOTONIC, ADDFB2_MODIFIERS
-        cb = bytearray(struct.pack("<QQ", cap_id, 0))
-        fcntl.ioctl(dri, 0xc010640c, cb, True)
-        assert struct.unpack("<QQ", cb)[1] == expected, (cap_id, struct.unpack("<QQ", cb))
-    dumb = bytearray(struct.pack("<IIIIIIQ", 64, 64, 32, 0, 0, 0, 0))
-    fcntl.ioctl(dri, 0xc02064b2, dumb, True)
-    _, _, _, _, handle, pitch, _ = struct.unpack("<IIIIIIQ", dumb)
-    XR24 = int.from_bytes(b"XR24", "little")
-    fb2 = bytearray(struct.pack("<IIIII4I4I4II4Q",
-        0, 64, 64, XR24, 2, handle, 0, 0, 0, pitch, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-    fcntl.ioctl(dri, 0xc06864b8, fb2, True)  # ADDFB2
-    fb_id = struct.unpack_from("<I", fb2, 0)[0]
-    assert fb_id != 0
-    gfb2 = bytearray(104); struct.pack_into("<I", gfb2, 0, fb_id)
-    fcntl.ioctl(dri, 0xc06864ce, gfb2, True)  # GETFB2
-    out = struct.unpack("<IIIII4I4I4II4Q", gfb2)
-    assert out[0] == fb_id and out[1] == 64 and out[2] == 64 and out[3] == XR24 and out[5] == handle
-    fcntl.ioctl(dri, 0xc00464af, fb_id)  # RMFB
-    fcntl.ioctl(dri, 0xc00464b4, struct.pack("<I", handle))  # DESTROY_DUMB
-    os.close(dri)
-    print("GATE4_DRM_TESTED=1")
-else:
-    print("GATE4_DRM_TESTED=0")
+# 5. VirtIO-GPU DRM/KMS + Capabilities + ADDFB2/GETFB2 + Properties + Blobs + Atomic Commit
+dri = os.open("/dev/dri/card0", os.O_RDWR)
+
+# Driver version must report virtio_gpu
+name_buf = ctypes.create_string_buffer(32)
+ver_req = bytearray(struct.pack("<iiiIQQQQQQ", 0, 0, 0, 0, 32, ctypes.addressof(name_buf), 0, 0, 0, 0))
+fcntl.ioctl(dri, 0xc0406400, ver_req, True)
+assert name_buf.value == b"virtio_gpu", f"unexpected driver: {name_buf.value!r}"
+
+# Capabilities & Client Caps (UNIVERSAL_PLANES + ATOMIC)
+for cap_id, expected in ((6, 1), (0x10, 1)):
+    cb = bytearray(struct.pack("<QQ", cap_id, 0))
+    fcntl.ioctl(dri, 0xc010640c, cb, True)
+    assert struct.unpack("<QQ", cb)[1] == expected
+for ccap in (2, 3):  # UNIVERSAL_PLANES, ATOMIC
+    fcntl.ioctl(dri, 0x4010640d, struct.pack("<QQ", ccap, 1))
+
+# Plane formats
+fmts = (ctypes.c_uint32 * 8)()
+pl = bytearray(struct.pack("<IIIIIIQ", 4, 0, 0, 0, 0, 8, ctypes.addressof(fmts)))
+fcntl.ioctl(dri, 0xc02064b6, pl, True)
+nfmts = struct.unpack_from("<I", pl, 20)[0]
+assert nfmts == 5 and int.from_bytes(b"XR24", "little") in list(fmts[:nfmts])
+
+# Property enumeration on Plane (id=4, type=0xeeeeeeee) + GETPROPERTY
+p_ids = (ctypes.c_uint32 * 16)()
+p_vals = (ctypes.c_uint64 * 16)()
+op = bytearray(struct.pack("<QQIIIi", ctypes.addressof(p_ids), ctypes.addressof(p_vals), 16, 4, 0xeeeeeeee, 0))
+fcntl.ioctl(dri, 0xc02064b9, op, True)
+nprops = struct.unpack_from("<I", op, 16)[0]
+assert nprops >= 10
+prop_names = {}
+for i in range(nprops):
+    gp = bytearray(struct.pack("<QQII32sII", 0, 0, p_ids[i], 0, b"\x00" * 32, 0, 0))
+    fcntl.ioctl(dri, 0xc04064aa, gp, True)
+    pname = gp[24:56].split(b"\x00", 1)[0].decode()
+    prop_names[pname] = p_ids[i]
+assert "FB_ID" in prop_names and "CRTC_ID" in prop_names and "type" in prop_names
+
+# Property blob create / get / destroy
+blob_in = b"ASTERINAS_MODE_BLOB_TEST_1234567"
+cb_buf = ctypes.create_string_buffer(blob_in)
+cblob = bytearray(struct.pack("<QII", ctypes.addressof(cb_buf), len(blob_in), 0))
+fcntl.ioctl(dri, 0xc01064bd, cblob, True)
+blob_id = struct.unpack_from("<I", cblob, 12)[0]
+assert blob_id >= 100
+out_buf = ctypes.create_string_buffer(len(blob_in))
+gblob = bytearray(struct.pack("<IIQ", blob_id, len(blob_in), ctypes.addressof(out_buf)))
+fcntl.ioctl(dri, 0xc01064ac, gblob, True)
+assert out_buf.raw == blob_in
+
+# Dumb buffer (height=800, width=1280, bpp=32) + ADDFB2 + GETFB2
+dumb = bytearray(struct.pack("<IIIIIIQ", 800, 1280, 32, 0, 0, 0, 0))
+fcntl.ioctl(dri, 0xc02064b2, dumb, True)
+_, _, _, _, handle, pitch, _ = struct.unpack("<IIIIIIQ", dumb)
+XR24 = int.from_bytes(b"XR24", "little")
+fb2 = bytearray(struct.pack("<IIIII4I4I4II4Q",
+    0, 1280, 800, XR24, 2, handle, 0, 0, 0, pitch, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+fcntl.ioctl(dri, 0xc06864b8, fb2, True)
+fb_id = struct.unpack_from("<I", fb2, 0)[0]
+assert fb_id != 0
+gfb2 = bytearray(104); struct.pack_into("<I", gfb2, 0, fb_id)
+fcntl.ioctl(dri, 0xc06864ce, gfb2, True)
+out = struct.unpack("<IIIII4I4I4II4Q", gfb2)
+assert out[0] == fb_id and out[1] == 1280 and out[2] == 800 and out[3] == XR24 and out[5] == handle
+
+# DRM_IOCTL_MODE_ATOMIC: TEST_ONLY then live commit with PAGE_FLIP_EVENT on virtio-gpu
+a_objs = (ctypes.c_uint32 * 2)(1, 4)  # CRTC=1, Plane=4
+a_cnts = (ctypes.c_uint32 * 2)(2, 2)
+a_props = (ctypes.c_uint32 * 4)(20, 21, prop_names["FB_ID"], prop_names["CRTC_ID"])
+a_vals = (ctypes.c_uint64 * 4)(1, blob_id, fb_id, 1)
+# TEST_ONLY (0x100)
+at_test = bytearray(struct.pack("<IIQQQQQQ",
+    0x100, 2, ctypes.addressof(a_objs), ctypes.addressof(a_cnts),
+    ctypes.addressof(a_props), ctypes.addressof(a_vals), 0, 0xdeadbeef))
+fcntl.ioctl(dri, 0xc03864bc, at_test, True)
+# Live commit with ALLOW_MODESET | PAGE_FLIP_EVENT (0x401)
+at_live = bytearray(struct.pack("<IIQQQQQQ",
+    0x401, 2, ctypes.addressof(a_objs), ctypes.addressof(a_cnts),
+    ctypes.addressof(a_props), ctypes.addressof(a_vals), 0, 0x123456789abcdef0))
+fcntl.ioctl(dri, 0xc03864bc, at_live, True)
+rlist, _, _ = select.select([dri], [], [], 2.0)
+assert dri in rlist
+ev_bytes = os.read(dri, 32)
+ev_type, ev_len, ev_udata = struct.unpack_from("<IIQ", ev_bytes, 0)
+assert ev_type == 2 and ev_len == 32 and ev_udata == 0x123456789abcdef0
+
+fcntl.ioctl(dri, 0xc00464be, struct.pack("<I", blob_id))  # DESTROYPROPBLOB
+fcntl.ioctl(dri, 0xc00464af, fb_id)  # RMFB
+fcntl.ioctl(dri, 0xc00464b4, struct.pack("<I", handle))  # DESTROY_DUMB
+os.close(dri)
 print("GATE4_ALL_PASS")
 """
     with tempfile.TemporaryDirectory(prefix="preboard_desk_") as td_s:
@@ -457,34 +478,33 @@ print("GATE4_ALL_PASS")
             ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(DEBIAN_ROOTFS), str(overlay)],
             check=True,
         )
-        fb_dtb = _build_virt_fb_dtb(td, overlay, kernel)
         cmd = [
             "qemu-system-riscv64", "-machine", "virt", "-cpu", QEMU_CPU,
-            "-smp", "4", "-m", "1024M", "-nographic", "-no-reboot", "-monitor", "none",
+            "-smp", "4", "-m", "1024M", "-display", "none", "-serial", "stdio",
+            "-no-reboot", "-monitor", "none",
             "-kernel", str(kernel),
             "-append", "console=ttyS0 loglevel=warn root=/dev/vda rootfstype=ext2 rw init=/bin/bash",
             "-drive", f"if=none,id=p2,file={overlay},format=qcow2,cache=writethrough",
             "-device", "virtio-blk-device,drive=p2",
             "-audiodev", "none,id=snd0",
             "-device", "virtio-sound-device,audiodev=snd0",
+            "-device", "virtio-gpu-device",
             "-device", "virtio-keyboard-device",
             "-device", "virtio-tablet-device",
         ]
-        if fb_dtb is not None:
-            cmd.extend(["-dtb", str(fb_dtb)])
         buf = bytearray()
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             wait_for(proc, buf, rb"root@[^#]*# |bash-[0-9.]+# ", 45)
             proc.stdin.write(b"mount -t proc proc /proc 2>/dev/null || true\n")
+            proc.stdin.write(b"mount -t sysfs sysfs /sys 2>/dev/null || true\n")
             proc.stdin.write(b"cat > /tmp/g4.py <<'EOF'\n" + guest_py.encode() + b"\nEOF\n")
             proc.stdin.write(b'python3 /tmp/g4.py; echo G4_RC""=$?\n')
             proc.stdin.flush()
             wait_for(proc, buf, rb"G4_RC=[0-9]+", 45)
             text = buf.decode(errors="replace")
-            assert "GATE4_ALL_PASS" in text and "G4_RC=0" in text, text[-2000:]
-            assert "GATE4_DRM_TESTED=1" in text, text[-2000:]
-            print("  PASS: ALSA mixer/PCM + evdev EVIOCGPROP/GRAB + DRM ADDFB2/GETFB2", flush=True)
+            assert "GATE4_ALL_PASS" in text and "G4_RC=0" in text, text[-2500:]
+            print("  PASS: ALSA + Evdev + /sys/class uevent + VirtIO-GPU 2D + Atomic KMS", flush=True)
         finally:
             if proc.poll() is None:
                 proc.kill()

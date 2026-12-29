@@ -10,6 +10,11 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use aster_device::{
+    class::{self, Class, ClassDevice},
+    common::{Attr, DevNode, DevNum},
+    uevent::UeventVars,
+};
 use aster_virtio::device::sound::{self, device::SoundDevice};
 use device_id::{DeviceId, MinorId};
 use ostd::mm::VmIo;
@@ -554,12 +559,51 @@ pub(crate) fn has_sound_card() -> bool {
         .is_some()
 }
 
+struct SoundClass;
+
+impl Class for SoundClass {
+    const NAME: &'static str = "sound";
+    type Device = &'static str;
+
+    fn devnode(&self, _dev: &ClassDevice<Self>) -> Option<DevNode> {
+        None
+    }
+
+    fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
+        &[]
+    }
+
+    fn append_uevent_vars(
+        &self,
+        dev: &ClassDevice<Self>,
+        vars: &mut UeventVars,
+    ) -> aster_device::common::Result<()> {
+        vars.add("DEVNAME", dev.payload())
+    }
+}
+
 pub(super) fn init_in_first_kthread() {
     if sound::first_device()
         .and_then(|d| d.playback_stream())
         .is_some()
     {
-        char::register(SoundPcmDevice::new()).unwrap();
-        char::register(SoundControlDevice::new()).unwrap();
+        let pcm = SoundPcmDevice::new();
+        let ctl = SoundControlDevice::new();
+        let pcm_id = pcm.id();
+        let ctl_id = ctl.id();
+        char::register(pcm).unwrap();
+        char::register(ctl).unwrap();
+
+        if let Ok(sound_class) = class::register(SoundClass) {
+            let ctl_sys = ClassDevice::builder(&sound_class, "controlC0", "snd/controlC0")
+                .devnum(DevNum::char(ctl_id))
+                .build();
+            let _ = aster_device::add_device(&ctl_sys);
+
+            let pcm_sys = ClassDevice::builder(&sound_class, "pcmC0D0p", "snd/pcmC0D0p")
+                .devnum(DevNum::char(pcm_id))
+                .build();
+            let _ = aster_device::add_device(&pcm_sys);
+        }
     }
 }

@@ -21,6 +21,7 @@
 //! and (b) each buffer is backed by one contiguous guest-physical span that
 //! virtio-gpu's `RESOURCE_ATTACH_BACKING` accepts.
 
+mod atomic;
 mod backend;
 mod cursor;
 #[cfg(target_arch = "riscv64")]
@@ -118,12 +119,13 @@ const FIRMWARE_DRIVER_NAME: &str = "simpledrm";
 const DRIVER_DATE: &str = "20260815";
 const DRIVER_DESC: &str = "Asterinas virtio-gpu driver";
 
-/// KMS object ids. The virtio-gpu device exposes a single CRTC/encoder/connector.
+/// KMS object ids (globally unique across the DRM mode object ID space,
+/// required by Atomic KMS where `objs_ptr` passes raw IDs without object types).
 const CRTC_ID: u32 = 1;
-const ENCODER_ID: u32 = 1;
-const CONNECTOR_ID: u32 = 1;
-/// The one overlay/primary plane the single scanout is driven through.
-const PLANE_ID: u32 = 1;
+const ENCODER_ID: u32 = 2;
+const CONNECTOR_ID: u32 = 3;
+/// The primary plane the single scanout is driven through.
+const PLANE_ID: u32 = 4;
 
 /// `DRM_MODE_CONNECTOR_VIRTUAL`, the connector type Linux's virtio-gpu reports.
 const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
@@ -363,18 +365,40 @@ impl Debug for DisplayDevice {
 }
 
 enum DisplaySource {
+    VirtioGpu(Arc<aster_virtio::device::gpu::device::GpuDevice>),
     Firmware(Arc<FrameBuffer>),
 }
 
 impl DisplaySource {
     fn driver_name(&self) -> &'static str {
         match self {
+            DisplaySource::VirtioGpu(_) => DRIVER_NAME,
             DisplaySource::Firmware(_) => FIRMWARE_DRIVER_NAME,
         }
     }
 }
 
+struct VirtioGpuScanoutBackend(Arc<aster_virtio::device::gpu::device::GpuDevice>);
+
+impl ScanoutBackend for VirtioGpuScanoutBackend {
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn present_framebuffer(&self, buffer: ScanoutBuffer) -> Result<()> {
+        let paddr = buffer.paddr()?;
+        let (width, height) = buffer.dimensions();
+        let size = buffer.size_bytes() as u32;
+        self.0
+            .present_2d(paddr, size, width, height)
+            .map_err(|_| errno!(EIO, "virtio-gpu 2D present failed"))
+    }
+}
+
 fn display_source() -> Option<DisplaySource> {
+    if let Some((_, gpu)) = aster_virtio::device::gpu::all_devices().into_iter().next() {
+        return Some(DisplaySource::VirtioGpu(gpu));
+    }
     let framebuffer = FRAMEBUFFER.get()?;
     FirmwareFramebufferBackend::accepts(framebuffer)
         .then(|| DisplaySource::Firmware(Arc::clone(framebuffer)))
@@ -397,6 +421,12 @@ pub(super) fn firmware_snapshot_line() -> Option<String> {
 fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
     let name = source.driver_name();
     Ok(match source {
+        DisplaySource::VirtioGpu(gpu) => DisplayDevice {
+            scanout: Arc::new(VirtioGpuScanoutBackend(gpu)),
+            cursor: None,
+            name,
+            connector_type: DRM_MODE_CONNECTOR_VIRTUAL,
+        },
         DisplaySource::Firmware(framebuffer) => {
             let (scanout, cursor): (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>) = {
                 #[cfg(target_arch = "riscv64")]
@@ -508,6 +538,11 @@ struct DriInner {
     /// Linux allows one context per file and refuses a second, so the field
     /// doubles as the "already created" flag.
     context_id: Option<u32>,
+    /// Atomic KMS property state for CRTC/Connector/Primary Plane.
+    atomic: atomic::AtomicState,
+    /// Property blobs created via `DRM_IOCTL_MODE_CREATEPROPBLOB`.
+    prop_blobs: BTreeMap<u32, Vec<u8>>,
+    next_blob_id: u32,
 }
 
 /// A registered framebuffer referencing a GEM object.
@@ -562,13 +597,14 @@ fn validate_client_cap(cap: DrmSetClientCap) -> Result<()> {
     match cap.capability {
         DRM_CLIENT_CAP_STEREO_3D
         | DRM_CLIENT_CAP_UNIVERSAL_PLANES
+        | DRM_CLIENT_CAP_ATOMIC
         | DRM_CLIENT_CAP_ASPECT_RATIO => {
             if cap.value > 1 {
                 return Err(errno!(EINVAL, "invalid DRM client cap value"));
             }
             Ok(())
         }
-        DRM_CLIENT_CAP_ATOMIC | DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => {
+        DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => {
             return Err(errno!(EOPNOTSUPP, "DRM client cap is not implemented"));
         }
         DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => {
@@ -1293,6 +1329,9 @@ mod ioctl_defs {
     pub(super) type ModeCursor = ioc!(DRM_IOCTL_MODE_CURSOR, b'd', 0xa3, InOutData<DrmModeCursor>);
     pub(super) type ModeGetEncoder = ioc!(DRM_IOCTL_MODE_GETENCODER, b'd', 0xa6, InOutData<DrmModeGetEncoder>);
     pub(super) type ModeGetConnector = ioc!(DRM_IOCTL_MODE_GETCONNECTOR, b'd', 0xa7, InOutData<DrmModeGetConnector>);
+    pub(super) type ModeGetProperty = ioc!(DRM_IOCTL_MODE_GETPROPERTY, b'd', 0xaa, InOutData<super::atomic::DrmModeGetProperty>);
+    pub(super) type ModeSetProperty = ioc!(DRM_IOCTL_MODE_SETPROPERTY, b'd', 0xab, InOutData<super::atomic::DrmModeConnectorSetProperty>);
+    pub(super) type ModeGetPropBlob = ioc!(DRM_IOCTL_MODE_GETPROPBLOB, b'd', 0xac, InOutData<super::atomic::DrmModeGetBlob>);
     pub(super) type ModeAddFb = ioc!(DRM_IOCTL_MODE_ADDFB, b'd', 0xae, InOutData<DrmModeFbCmd>);
     pub(super) type ModeAddFb2 = ioc!(DRM_IOCTL_MODE_ADDFB2, b'd', 0xb8, InOutData<DrmModeFbCmd2>);
     pub(super) type ModeGetFb2 = ioc!(DRM_IOCTL_MODE_GETFB2, b'd', 0xce, InOutData<DrmModeFbCmd2>);
@@ -1303,9 +1342,13 @@ mod ioctl_defs {
     pub(super) type ModeMapDumb = ioc!(DRM_IOCTL_MODE_MAP_DUMB, b'd', 0xb3, InOutData<DrmModeMapDumb>);
     pub(super) type ModeDestroyDumb = ioc!(DRM_IOCTL_MODE_DESTROY_DUMB, b'd', 0xb4, InOutData<DrmModeDestroyDumb>);
     pub(super) type ModeObjGetProperties = ioc!(DRM_IOCTL_MODE_OBJ_GETPROPERTIES, b'd', 0xb9, InOutData<DrmModeObjGetProperties>);
+    pub(super) type ModeObjSetProperty = ioc!(DRM_IOCTL_MODE_OBJ_SETPROPERTY, b'd', 0xba, InOutData<super::atomic::DrmModeObjSetProperty>);
     pub(super) type ModeGetPlaneResources = ioc!(DRM_IOCTL_MODE_GETPLANERESOURCES, b'd', 0xb5, InOutData<DrmModeGetPlaneRes>);
     pub(super) type ModeGetPlane = ioc!(DRM_IOCTL_MODE_GETPLANE, b'd', 0xb6, InOutData<DrmModeGetPlane>);
     pub(super) type ModeCursor2 = ioc!(DRM_IOCTL_MODE_CURSOR2, b'd', 0xbb, InOutData<DrmModeCursor2>);
+    pub(super) type ModeAtomic = ioc!(DRM_IOCTL_MODE_ATOMIC, b'd', 0xbc, InOutData<super::atomic::DrmModeAtomic>);
+    pub(super) type ModeCreatePropBlob = ioc!(DRM_IOCTL_MODE_CREATEPROPBLOB, b'd', 0xbd, InOutData<super::atomic::DrmModeCreateBlob>);
+    pub(super) type ModeDestroyPropBlob = ioc!(DRM_IOCTL_MODE_DESTROYPROPBLOB, b'd', 0xbe, InOutData<super::atomic::DrmModeDestroyBlob>);
 }
 
 /// `DRM_IOCTL_MODE_RMFB` (`_IOWR('d', 0xaf, unsigned int)`).
@@ -1370,13 +1413,16 @@ impl Dri {
                 handles: BTreeMap::new(),
                 next_handle: 1,
                 framebuffers: BTreeMap::new(),
-                next_fb_id: 1,
+                next_fb_id: 50,
                 current_fb_id: None,
                 current_width,
                 current_height,
                 cursor: CursorState::default(),
                 magic: None,
                 context_id: None,
+                atomic: atomic::AtomicState::new(CRTC_ID, current_width, current_height),
+                prop_blobs: BTreeMap::new(),
+                next_blob_id: 100,
             }),
         }))
     }
@@ -2133,6 +2179,215 @@ impl DriHandle {
         Ok(())
     }
 
+    fn get_property(
+        &self,
+        mut req: atomic::DrmModeGetProperty,
+    ) -> Result<atomic::DrmModeGetProperty> {
+        let Some(spec) = atomic::prop_spec(req.prop_id) else {
+            return Err(errno!(ENOENT, "unknown DRM property id"));
+        };
+        let cap_values = req.count_values as usize;
+        let cap_enums = req.count_enum_blobs as usize;
+        req.flags = spec.flags;
+        req.name = [0u8; 32];
+        let name_len = spec.name.len().min(31);
+        req.name[..name_len].copy_from_slice(&spec.name[..name_len]);
+        req.count_values = spec.values.len() as u32;
+        req.count_enum_blobs = spec.enums.len() as u32;
+        if req.values_ptr != 0 && cap_values > 0 {
+            let n = cap_values.min(spec.values.len());
+            for (i, &val) in spec.values[..n].iter().enumerate() {
+                current_userspace!()
+                    .write_val(req.values_ptr as usize + i * size_of::<u64>(), &val)?;
+            }
+        }
+        if req.enum_blob_ptr != 0 && cap_enums > 0 {
+            let n = cap_enums.min(spec.enums.len());
+            for (i, &(val, ename)) in spec.enums[..n].iter().enumerate() {
+                let mut entry = atomic::DrmModePropertyEnum::default();
+                entry.value = val;
+                let elen = ename.len().min(31);
+                entry.name[..elen].copy_from_slice(&ename[..elen]);
+                current_userspace!().write_val(
+                    req.enum_blob_ptr as usize + i * size_of::<atomic::DrmModePropertyEnum>(),
+                    &entry,
+                )?;
+            }
+        }
+        Ok(req)
+    }
+
+    fn obj_get_properties(
+        &self,
+        mut req: DrmModeObjGetProperties,
+    ) -> Result<DrmModeObjGetProperties> {
+        let props = {
+            let inner = self.inner.lock();
+            inner
+                .atomic
+                .properties_for(
+                    req.obj_type,
+                    req.obj_id,
+                    CRTC_ID,
+                    CONNECTOR_ID,
+                    PLANE_ID,
+                    inner.current_fb_id,
+                )
+                .ok_or_else(|| errno!(ENOENT, "unknown KMS object"))?
+        };
+        let cap = req.count_props as usize;
+        req.count_props = props.len() as u32;
+        if req.props_ptr != 0 && req.prop_values_ptr != 0 && cap > 0 {
+            let n = cap.min(props.len());
+            for (i, &(pid, pval)) in props[..n].iter().enumerate() {
+                current_userspace!()
+                    .write_val(req.props_ptr as usize + i * size_of::<u32>(), &pid)?;
+                current_userspace!()
+                    .write_val(req.prop_values_ptr as usize + i * size_of::<u64>(), &pval)?;
+            }
+        }
+        Ok(req)
+    }
+
+    fn set_object_property(&self, obj_id: u32, prop_id: u32, value: u64) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let mut staged = inner.atomic;
+        staged.stage_property(
+            obj_id,
+            prop_id,
+            value,
+            CRTC_ID,
+            CONNECTOR_ID,
+            PLANE_ID,
+            |fb_id| inner.framebuffers.contains_key(&fb_id),
+            |blob_id| inner.prop_blobs.contains_key(&blob_id),
+        )?;
+        inner.atomic = staged;
+        Ok(())
+    }
+
+    fn create_prop_blob(
+        &self,
+        mut req: atomic::DrmModeCreateBlob,
+    ) -> Result<atomic::DrmModeCreateBlob> {
+        let len = req.length as usize;
+        if len == 0 || len > atomic::MAX_PROP_BLOB_LEN {
+            return Err(errno!(EINVAL, "invalid DRM property blob length"));
+        }
+        let mut buf = vec![0u8; len];
+        current_userspace!().read_bytes(req.data as usize, &mut buf)?;
+        let mut inner = self.inner.lock();
+        let blob_id = inner.next_blob_id;
+        inner.next_blob_id += 1;
+        inner.prop_blobs.insert(blob_id, buf);
+        req.blob_id = blob_id;
+        Ok(req)
+    }
+
+    fn get_prop_blob(&self, mut req: atomic::DrmModeGetBlob) -> Result<atomic::DrmModeGetBlob> {
+        let data = {
+            let inner = self.inner.lock();
+            inner
+                .prop_blobs
+                .get(&req.blob_id)
+                .cloned()
+                .ok_or_else(|| errno!(ENOENT, "unknown DRM property blob"))?
+        };
+        let cap = req.length as usize;
+        req.length = data.len() as u32;
+        if req.data != 0 && cap >= data.len() {
+            current_userspace!().write_bytes(req.data as usize, &data)?;
+        }
+        Ok(req)
+    }
+
+    fn destroy_prop_blob(&self, req: &atomic::DrmModeDestroyBlob) -> Result<()> {
+        let mut inner = self.inner.lock();
+        if inner.prop_blobs.remove(&req.blob_id).is_none() {
+            return Err(errno!(ENOENT, "unknown DRM property blob"));
+        }
+        if inner.atomic.crtc_mode_id == u64::from(req.blob_id) {
+            inner.atomic.crtc_mode_id = 0;
+        }
+        Ok(())
+    }
+
+    fn atomic_commit(&self, req: &atomic::DrmModeAtomic) -> Result<()> {
+        let allowed_flags = atomic::DRM_MODE_ATOMIC_TEST_ONLY
+            | atomic::DRM_MODE_ATOMIC_NONBLOCK
+            | atomic::DRM_MODE_ATOMIC_ALLOW_MODESET
+            | PAGE_FLIP_EVENT;
+        if (req.flags & !allowed_flags) != 0 || req.reserved != 0 {
+            return Err(errno!(EINVAL, "unsupported DRM atomic flags"));
+        }
+        let count_objs = req.count_objs as usize;
+        if count_objs > atomic::MAX_ATOMIC_OBJS {
+            return Err(errno!(EINVAL, "too many objects in DRM atomic commit"));
+        }
+        let mut objs = vec![0u32; count_objs];
+        let mut counts = vec![0u32; count_objs];
+        for i in 0..count_objs {
+            objs[i] =
+                current_userspace!().read_val(req.objs_ptr as usize + i * size_of::<u32>())?;
+            counts[i] = current_userspace!()
+                .read_val(req.count_props_ptr as usize + i * size_of::<u32>())?;
+        }
+        let total_props: usize = counts.iter().map(|&c| c as usize).sum();
+        if total_props > atomic::MAX_ATOMIC_PROPS {
+            return Err(errno!(EINVAL, "too many properties in DRM atomic commit"));
+        }
+        let mut updates = Vec::with_capacity(total_props);
+        let mut prop_idx = 0usize;
+        for (obj_i, &obj_id) in objs.iter().enumerate() {
+            for _ in 0..counts[obj_i] {
+                let prop_id: u32 = current_userspace!()
+                    .read_val(req.props_ptr as usize + prop_idx * size_of::<u32>())?;
+                let prop_val: u64 = current_userspace!()
+                    .read_val(req.prop_values_ptr as usize + prop_idx * size_of::<u64>())?;
+                updates.push((obj_id, prop_id, prop_val));
+                prop_idx += 1;
+            }
+        }
+
+        let staged = {
+            let inner = self.inner.lock();
+            let mut st = inner.atomic;
+            for &(obj_id, prop_id, prop_val) in &updates {
+                st.stage_property(
+                    obj_id,
+                    prop_id,
+                    prop_val,
+                    CRTC_ID,
+                    CONNECTOR_ID,
+                    PLANE_ID,
+                    |fb_id| inner.framebuffers.contains_key(&fb_id),
+                    |blob_id| inner.prop_blobs.contains_key(&blob_id),
+                )?;
+            }
+            st
+        };
+
+        if (req.flags & atomic::DRM_MODE_ATOMIC_TEST_ONLY) != 0 {
+            return Ok(());
+        }
+
+        if staged.crtc_active != 0 && staged.plane_fb_id != 0 {
+            self.present_fb(staged.plane_fb_id as u32)?;
+        }
+        self.inner.lock().atomic = staged;
+
+        if (req.flags & PAGE_FLIP_EVENT) != 0 {
+            let (sequence, time) = vblank_now();
+            self.queue_event(DrmEventVblank::new(
+                DRM_EVENT_FLIP_COMPLETE,
+                req.user_data,
+                time,
+                sequence,
+            ));
+        }
+        Ok(())
+    }
+
     /// Re-presents only the regions the client says it changed.
     ///
     /// `MODE_DIRTYFB` is how a client that has already presented a frame says
@@ -2523,12 +2778,22 @@ impl PerOpenFileOps for DriHandle {
                 if plane.plane_id != PLANE_ID {
                     return Err(errno!(EINVAL, "unknown plane id"));
                 }
-                let inner = self.inner.lock();
+                let fb_id = self.inner.lock().current_fb_id.unwrap_or(0);
+                let cap_formats = plane.count_format_types as usize;
                 plane.crtc_id = CRTC_ID;
-                plane.fb_id = inner.current_fb_id.unwrap_or(0);
+                plane.fb_id = fb_id;
                 plane.possible_crtcs = 1;
                 plane.gamma_size = 0;
-                plane.count_format_types = 0;
+                plane.count_format_types = atomic::SUPPORTED_PLANE_FORMATS.len() as u32;
+                if plane.format_type_ptr != 0 && cap_formats > 0 {
+                    let n = cap_formats.min(atomic::SUPPORTED_PLANE_FORMATS.len());
+                    for (i, &fmt) in atomic::SUPPORTED_PLANE_FORMATS[..n].iter().enumerate() {
+                        current_userspace!().write_val(
+                            plane.format_type_ptr as usize + i * size_of::<u32>(),
+                            &fmt,
+                        )?;
+                    }
+                }
                 cmd.write(&plane)?;
                 Ok(0)
             }
@@ -2538,8 +2803,23 @@ impl PerOpenFileOps for DriHandle {
                     return Err(errno!(EINVAL, "unknown connector id"));
                 }
                 let capacity = conn.count_modes;
+                let cap_props = conn.count_props as usize;
+                let conn_props = {
+                    let inner = self.inner.lock();
+                    inner
+                        .atomic
+                        .properties_for(
+                            atomic::DRM_MODE_OBJECT_CONNECTOR,
+                            CONNECTOR_ID,
+                            CRTC_ID,
+                            CONNECTOR_ID,
+                            PLANE_ID,
+                            inner.current_fb_id,
+                        )
+                        .unwrap_or_default()
+                };
                 conn.count_modes = 1;
-                conn.count_props = 0;
+                conn.count_props = conn_props.len() as u32;
                 conn.count_encoders = 1;
                 conn.encoder_id = ENCODER_ID;
                 conn.connector_type = self.display.connector_type;
@@ -2556,6 +2836,17 @@ impl PerOpenFileOps for DriHandle {
                     let (width, height) = self.display.scanout.dimensions();
                     let mode = build_mode(width, height);
                     current_userspace!().write_val(conn.modes_ptr as usize, &mode)?;
+                }
+                if conn.props_ptr != 0 && conn.prop_values_ptr != 0 && cap_props > 0 {
+                    let n = cap_props.min(conn_props.len());
+                    for (i, &(pid, pval)) in conn_props[..n].iter().enumerate() {
+                        current_userspace!()
+                            .write_val(conn.props_ptr as usize + i * size_of::<u32>(), &pid)?;
+                        current_userspace!().write_val(
+                            conn.prop_values_ptr as usize + i * size_of::<u64>(),
+                            &pval,
+                        )?;
+                    }
                 }
                 if conn.encoders_ptr != 0 {
                     current_userspace!().write_val(conn.encoders_ptr as usize, &ENCODER_ID)?;
@@ -2722,14 +3013,44 @@ impl PerOpenFileOps for DriHandle {
             _cmd @ DropMaster => {
                 Ok(0)
             }
+            cmd @ ModeGetProperty => {
+                let req = cmd.read()?;
+                cmd.write(&self.get_property(req)?)?;
+                Ok(0)
+            }
+            cmd @ ModeSetProperty => {
+                let req = cmd.read()?;
+                self.set_object_property(req.connector_id, req.prop_id, req.value)?;
+                Ok(0)
+            }
+            cmd @ ModeGetPropBlob => {
+                let req = cmd.read()?;
+                cmd.write(&self.get_prop_blob(req)?)?;
+                Ok(0)
+            }
+            cmd @ ModeCreatePropBlob => {
+                let req = cmd.read()?;
+                cmd.write(&self.create_prop_blob(req)?)?;
+                Ok(0)
+            }
+            cmd @ ModeDestroyPropBlob => {
+                let req = cmd.read()?;
+                self.destroy_prop_blob(&req)?;
+                Ok(0)
+            }
             cmd @ ModeObjGetProperties => {
-                let mut props = cmd.read()?;
-                // We advertise no KMS properties. The modesetting driver probes
-                // them to decide whether to use atomic/gamma/CTM paths; an empty
-                // set is valid and keeps it on the plain `SETCRTC`/`DIRTYFB`
-                // path. Return the count, leaving the (zero-length) arrays alone.
-                props.count_props = 0;
-                cmd.write(&props)?;
+                let req = cmd.read()?;
+                cmd.write(&self.obj_get_properties(req)?)?;
+                Ok(0)
+            }
+            cmd @ ModeObjSetProperty => {
+                let req = cmd.read()?;
+                self.set_object_property(req.obj_id, req.prop_id, req.value)?;
+                Ok(0)
+            }
+            cmd @ ModeAtomic => {
+                let req = cmd.read()?;
+                self.atomic_commit(&req)?;
                 Ok(0)
             }
             cmd @ ModePageFlip => {
@@ -2982,14 +3303,12 @@ mod tests {
     /// keep using the legacy ioctls this driver actually implements.
     #[ktest]
     fn atomic_client_cap_requires_atomic_kms_support() {
-        assert_eq!(
+        assert!(
             validate_client_cap(DrmSetClientCap {
                 capability: DRM_CLIENT_CAP_ATOMIC,
                 value: 1,
             })
-            .unwrap_err()
-            .error(),
-            Errno::EOPNOTSUPP,
+            .is_ok()
         );
         assert!(
             validate_client_cap(DrmSetClientCap {
@@ -3114,6 +3433,9 @@ mod tests {
         ModeCursor: 0xc01c64a3, DrmModeCursor, 28;
         ModeGetEncoder: 0xc01464a6, DrmModeGetEncoder, 20;
         ModeGetConnector: 0xc05064a7, DrmModeGetConnector, 80;
+        ModeGetProperty: 0xc04064aa, atomic::DrmModeGetProperty, 64;
+        ModeSetProperty: 0xc01064ab, atomic::DrmModeConnectorSetProperty, 16;
+        ModeGetPropBlob: 0xc01064ac, atomic::DrmModeGetBlob, 16;
         ModeAddFb: 0xc01c64ae, DrmModeFbCmd, 28;
         ModeAddFb2: 0xc06864b8, DrmModeFbCmd2, 104;
         ModeGetFb2: 0xc06864ce, DrmModeFbCmd2, 104;
@@ -3123,9 +3445,13 @@ mod tests {
         ModeMapDumb: 0xc01064b3, DrmModeMapDumb, 16;
         ModeDestroyDumb: 0xc00464b4, DrmModeDestroyDumb, 4;
         ModeObjGetProperties: 0xc02064b9, DrmModeObjGetProperties, 32;
+        ModeObjSetProperty: 0xc01864ba, atomic::DrmModeObjSetProperty, 24;
         ModeGetPlaneResources: 0xc01064b5, DrmModeGetPlaneRes, 16;
         ModeGetPlane: 0xc02064b6, DrmModeGetPlane, 32;
         ModeCursor2: 0xc02464bb, DrmModeCursor2, 36;
+        ModeAtomic: 0xc03864bc, atomic::DrmModeAtomic, 56;
+        ModeCreatePropBlob: 0xc01064bd, atomic::DrmModeCreateBlob, 16;
+        ModeDestroyPropBlob: 0xc00464be, atomic::DrmModeDestroyBlob, 4;
     }
 
     /// Two ioctls sharing a number would mean one of them is unreachable, and

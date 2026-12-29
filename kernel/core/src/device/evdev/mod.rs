@@ -15,6 +15,11 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use aster_device::{
+    class::{self, Class, ClassDevice},
+    common::{Attr, DevNode, DevNum},
+    uevent::UeventVars,
+};
 use aster_input::{
     event_type_codes::SynEvent,
     input_dev::{InputDevice, InputEvent},
@@ -45,6 +50,32 @@ static EVDEV_MINOR_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Global registry of evdev devices.
 static EVDEV_DEVICES: Mutex<BTreeMap<MinorId, Arc<EvdevDevice>>> = Mutex::new(BTreeMap::new());
+
+struct InputClass;
+
+impl Class for InputClass {
+    const NAME: &'static str = "input";
+    type Device = u32;
+
+    fn devnode(&self, _dev: &ClassDevice<Self>) -> Option<DevNode> {
+        None
+    }
+
+    fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
+        &[]
+    }
+
+    fn append_uevent_vars(
+        &self,
+        dev: &ClassDevice<Self>,
+        vars: &mut UeventVars,
+    ) -> aster_device::common::Result<()> {
+        vars.add("DEVNAME", &format!("input/event{}", dev.payload()))?;
+        vars.add("ID_INPUT", "1")
+    }
+}
+
+static INPUT_CLASS: Once<Arc<class::ClassHandle<InputClass>>> = Once::new();
 
 struct EvdevClients {
     opened_files: Vec<(Arc<EvdevFileInner>, RbProducer<EvdevEvent>)>,
@@ -283,6 +314,14 @@ impl InputHandlerClass for EvdevHandlerClass {
         // Register the device with the char device subsystem.
         register(evdev.clone()).map_err(|_| ConnectError::InternalError)?;
 
+        // Register under `/sys/class/input/eventX` and emit a `NETLINK_KOBJECT_UEVENT`.
+        if let Some(input_class) = INPUT_CLASS.get() {
+            let sys_dev = ClassDevice::builder(input_class, format!("event{}", minor), minor)
+                .devnum(DevNum::char(evdev.id()))
+                .build();
+            let _ = aster_device::add_device(&sys_dev);
+        }
+
         // Add to our registry for looking up during disconnection.
         EVDEV_DEVICES.lock().insert(minor_id, evdev.clone());
 
@@ -339,6 +378,10 @@ pub(super) fn init_in_first_kthread() {
 
     static EVDEV_MAJOR: Once<MajorIdOwner> = Once::new();
     EVDEV_MAJOR.call_once(|| acquire_major(MajorId::new(EVDEV_MAJOR_ID), "input").unwrap());
+
+    if let Ok(input_class) = class::register(InputClass) {
+        INPUT_CLASS.call_once(|| input_class);
+    }
 
     static REGISTERED_EVDDEV_CLASS: Once<RegisteredInputHandlerClass> = Once::new();
     let handler_class = Arc::new(EvdevHandlerClass);
