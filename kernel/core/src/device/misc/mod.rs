@@ -13,7 +13,7 @@ mod hwrng;
 mod sound;
 #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
 pub(crate) mod tdxguest;
-mod tun;
+pub(crate) mod tun;
 
 static MISC_MAJOR: Once<MajorIdOwner> = Once::new();
 

@@ -21,7 +21,7 @@ use crate::{
         posix_thread::AsPosixThread,
         signal::{PollHandle, Pollable, Pollee},
     },
-    util::ioctl::RawIoctl,
+    util::{MultiRead, MultiWrite, VmReaderArray, VmWriterArray, ioctl::RawIoctl},
 };
 
 const TUN_MINOR: u32 = 200;
@@ -105,7 +105,7 @@ struct TunFileState {
     vnet_le: i32,
 }
 
-struct TunFile {
+pub(crate) struct TunFile {
     pollee: Arc<Pollee>,
     state: Mutex<TunFileState>,
 }
@@ -178,6 +178,91 @@ impl TunFile {
         let to_copy = out.len().min(writer.avail());
         writer.write_fallible(&mut VmReader::from(&out[..to_copy]))?;
         Ok(to_copy)
+    }
+
+    fn try_read_multi(&self, writers: &mut VmWriterArray<'_>) -> Result<usize> {
+        let (dev, flags, vnet_hdr_sz) = {
+            let state = self.state.lock();
+            let dev = state
+                .dev
+                .clone()
+                .ok_or_else(|| errno!(EBADFD, "TUN/TAP file is not attached"))?;
+            (dev, state.flags, state.vnet_hdr_sz)
+        };
+
+        let Some(pkt) = dev.try_read_packet() else {
+            return Err(errno!(EAGAIN, "no TUN/TAP packet available"));
+        };
+
+        let mut out = Vec::with_capacity(PI_HDR_LEN + vnet_hdr_sz + pkt.len());
+        if (flags & IFF_NO_PI) == 0 {
+            let proto: u16 = match dev.mode() {
+                TunMode::Tap if pkt.len() >= 14 => u16::from_be_bytes([pkt[12], pkt[13]]),
+                TunMode::Tun if !pkt.is_empty() && (pkt[0] >> 4) == 6 => 0x86dd,
+                _ => 0x0800,
+            };
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&proto.to_be_bytes());
+        }
+        if (flags & IFF_VNET_HDR) != 0 {
+            out.resize(out.len() + vnet_hdr_sz, 0);
+        }
+        out.extend_from_slice(&pkt);
+
+        let copied = writers.write(&mut VmReader::from(out.as_slice()))?;
+        Ok(copied)
+    }
+
+    /// Reads one indivisible packet across scatter-gather iovecs (`readv`).
+    pub(crate) fn read_multi(
+        &self,
+        writers: &mut VmWriterArray<'_>,
+        status_flags: StatusFlags,
+    ) -> Result<usize> {
+        if status_flags.contains(StatusFlags::O_NONBLOCK) {
+            return self.try_read_multi(writers);
+        }
+        self.wait_events(IoEvents::IN, None, || self.try_read_multi(writers))
+    }
+
+    /// Writes one indivisible packet gathered from scatter-gather iovecs (`writev`).
+    pub(crate) fn write_multi(&self, readers: &mut VmReaderArray<'_>) -> Result<usize> {
+        let (dev, flags, vnet_hdr_sz) = {
+            let state = self.state.lock();
+            let dev = state
+                .dev
+                .clone()
+                .ok_or_else(|| errno!(EBADFD, "TUN/TAP file is not attached"))?;
+            (dev, state.flags, state.vnet_hdr_sz)
+        };
+
+        let total_len = readers.sum_lens();
+        if total_len == 0 {
+            return Ok(0);
+        }
+        let mut raw = vec![0u8; total_len];
+        readers.read(&mut VmWriter::from(raw.as_mut_slice()))?;
+
+        let mut offset = 0usize;
+        if (flags & IFF_NO_PI) == 0 {
+            if raw.len() < PI_HDR_LEN {
+                return Err(errno!(EINVAL, "TUN/TAP packet shorter than PI header"));
+            }
+            offset += PI_HDR_LEN;
+        }
+        if (flags & IFF_VNET_HDR) != 0 {
+            if raw.len() < offset + vnet_hdr_sz {
+                return Err(errno!(EINVAL, "TUN/TAP packet shorter than vnet header"));
+            }
+            offset += vnet_hdr_sz;
+        }
+
+        let payload = &raw[offset..];
+        if payload.is_empty() {
+            return Err(errno!(EINVAL, "empty TUN/TAP packet payload"));
+        }
+        dev.inject_packet(payload)?;
+        Ok(total_len)
     }
 }
 

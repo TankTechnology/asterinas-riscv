@@ -179,6 +179,15 @@ fn do_sys_readv(
         }
         return Ok(len);
     }
+    if !writer_array.writers_mut().is_empty()
+        && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(tun) = inode.downcast_open_file::<crate::device::misc::tun::TunFile>()?
+    {
+        if !inode.access_mode().is_readable() {
+            return Err(errno!(EBADF));
+        }
+        return tun.read_multi(&mut writer_array, inode.status_flags());
+    }
     // A vector denotes a single socket operation. Iterating over its elements
     // would split a datagram on write or consume multiple packets on read.
     if !writer_array.writers_mut().is_empty()

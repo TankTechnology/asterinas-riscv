@@ -186,6 +186,17 @@ fn do_sys_writev(
         }
         return channel.reply(&mut reader_array);
     }
+    // A TUN/TAP user (e.g. QEMU virtio-net) passes vnet_hdr + Ethernet frame in
+    // separate iovecs that represent a single indivisible packet.
+    if !reader_array.readers_mut().is_empty()
+        && let Some(inode) = file.downcast_ref::<fs::file::InodeHandle>()
+        && let Some(tun) = inode.downcast_open_file::<crate::device::misc::tun::TunFile>()?
+    {
+        if !inode.access_mode().is_writable() {
+            return Err(errno!(EBADF));
+        }
+        return tun.write_multi(&mut reader_array);
+    }
     // A vector denotes a single socket operation. Iterating over its elements
     // would split a datagram on write or consume multiple packets on read.
     if !reader_array.readers_mut().is_empty()
