@@ -3,6 +3,20 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use ostd::mm::{Infallible, VmReader};
+use spin::Once;
+
+/// Kernel callback invoked for incoming IPv4 packets before local delivery or unreachable drop.
+///
+/// Arguments: `(in_iface_index, is_local_dst, raw_ipv4_packet)`.
+/// Returns `true` if the packet was forwarded/consumed by NAT and must not be delivered locally.
+pub type Ipv4ForwardHook = fn(u32, bool, &[u8]) -> bool;
+
+static IPV4_FORWARD_HOOK: Once<Ipv4ForwardHook> = Once::new();
+
+/// Registers the kernel IPv4 forwarding / NAT hook.
+pub fn register_ipv4_forward_hook(hook: Ipv4ForwardHook) {
+    IPV4_FORWARD_HOOK.call_once(|| hook);
+}
 use smoltcp::{
     phy::ChecksumCapabilities,
     storage::SliceLike,
@@ -143,6 +157,20 @@ impl<E: Ext> PollContext<'_, E> {
             let dst_addr = ip_repr.inner.dst_addr();
             cx.is_broadcast(&dst_addr) || cx.is_unicast_local(dst_addr)
         };
+
+        if let (Some(hook), IpRepr::Ipv4(repr)) = (IPV4_FORWARD_HOOK.get(), &ip_repr.inner) {
+            let total_len = ip_repr.header_len + repr.payload_len;
+            if total_len <= 1600 {
+                let mut raw = alloc::vec![0u8; total_len];
+                let mut reader = packet.reader_with_header(ip_repr.header_len);
+                if ostd::mm::VmWriter::from(raw.as_mut_slice()).write(&mut reader) == total_len
+                    && hook(self.common.index(), can_process, &raw)
+                {
+                    return None;
+                }
+            }
+        }
+
         if !can_process {
             return self.generate_icmp_unreachable(
                 phy,
@@ -564,6 +592,8 @@ impl<E: Ext> PollContext<'_, E> {
 
 impl<E: Ext> PollContext<'_, E> {
     pub(super) fn poll_egress(&mut self, device: &mut dyn AnyNetworkDevice, phy: &dyn PollPhy) {
+        self.dispatch_raw_ipv4(device, phy);
+
         self.dispatch_echo(device, phy);
 
         self.dispatch_tcp(device, phy);
@@ -571,6 +601,32 @@ impl<E: Ext> PollContext<'_, E> {
         self.dispatch_udp_local(phy);
 
         self.dispatch_udp_out(device, phy);
+    }
+
+    fn dispatch_raw_ipv4(&mut self, device: &mut dyn AnyNetworkDevice, phy: &dyn PollPhy) {
+        while device.can_send() {
+            let Some((next_hop, raw)) = self.common.raw_ipv4_tx.lock().pop_front() else {
+                break;
+            };
+            let Ok(fresh) = phy.alloc_tx_buffer(raw.len()) else {
+                continue;
+            };
+            let mut builder = fresh.to_builder_at_layer::<NetworkLayer>();
+            let written = builder
+                .append_writer()
+                .write(&mut VmReader::from(raw.as_slice()));
+            if written != raw.len() {
+                continue;
+            }
+            builder.commit(raw.len());
+            let tx_with_dst = TxPacketWithDst {
+                packet: builder.build(),
+                dst_addr: IpAddress::Ipv4(next_hop),
+            };
+            if let Some(tx_packet) = phy.dispatch(tx_with_dst, self.iface.context_mut()) {
+                self.send_packet(device, tx_packet);
+            }
+        }
     }
 
     fn dispatch_echo(&mut self, device: &mut dyn AnyNetworkDevice, phy: &dyn PollPhy) {

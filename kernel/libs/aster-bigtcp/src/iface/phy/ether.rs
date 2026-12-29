@@ -44,6 +44,33 @@ impl<D: WithDevice + 'static, E: Ext + 'static> EtherIface<D, E> {
         sched_poll: E::ScheduleNextPoll,
         flags: InterfaceFlags,
     ) -> Arc<Self> {
+        Self::new_with_index(
+            None,
+            driver,
+            bindings,
+            ether_addr,
+            ip_cidr,
+            gateway,
+            static_neighbors,
+            name,
+            sched_poll,
+            flags,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_index(
+        index: Option<u32>,
+        driver: D,
+        bindings: Arc<crate::iface::SocketBindings<E>>,
+        ether_addr: EthernetAddress,
+        ip_cidr: Option<Ipv4Cidr>,
+        gateway: Option<Ipv4Address>,
+        static_neighbors: &[(Ipv4Address, EthernetAddress)],
+        name: InterfaceName,
+        sched_poll: E::ScheduleNextPoll,
+        flags: InterfaceFlags,
+    ) -> Arc<Self> {
         let interface = driver.with(|device| {
             let config = Config::new(wire::HardwareAddress::Ethernet(ether_addr));
             let now = get_network_timestamp();
@@ -65,7 +92,8 @@ impl<D: WithDevice + 'static, E: Ext + 'static> EtherIface<D, E> {
         });
 
         Arc::new_cyclic(|owner: &alloc::sync::Weak<Self>| {
-            let common = IfaceCommon::new(
+            let common = IfaceCommon::new_with_index(
+                index,
                 name,
                 InterfaceType::ETHER,
                 flags,
@@ -113,6 +141,10 @@ impl<D: WithDevice + 'static, E: Ext> Iface<E> for EtherIface<D, E> {
     fn mtu(&self) -> usize {
         self.driver
             .with(|device| device.capabilities().max_transmission_unit)
+    }
+
+    fn remove_arp_by_mac(&self, mac: EthernetAddress) {
+        self.arp_table.lock().retain(|_, &mut v| v != mac);
     }
 }
 
@@ -209,6 +241,14 @@ impl<D, E: Ext> EtherIface<D, E> {
                     .is_none_or(|addr| addr != *target_protocol_addr)
                 {
                     return None;
+                }
+
+                // Learn the sender's MAC address for hosts on the same subnet so
+                // forwarded replies back to containers avoid an extra ARP round-trip.
+                if iface_cx.in_same_network(&IpAddress::Ipv4(*source_protocol_addr)) {
+                    self.arp_table
+                        .lock()
+                        .insert(*source_protocol_addr, *source_hardware_addr);
                 }
 
                 Some(ArpRepr::EthernetIpv4 {

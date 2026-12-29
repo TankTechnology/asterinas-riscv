@@ -20,7 +20,7 @@ use ostd::sync::{SpinLock, SpinLockGuard};
 use smoltcp::{
     iface::{Context, Route},
     phy::ChecksumCapabilities,
-    wire::{IpAddress, IpEndpoint, IpRepr, Ipv4Cidr, Ipv6Address, Ipv6Cidr, UdpRepr},
+    wire::{IpAddress, IpEndpoint, IpRepr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr, UdpRepr},
 };
 
 use super::{
@@ -72,7 +72,7 @@ impl<E: Ext> SocketBindings<E> {
 
     pub(super) fn wildcard(&self, addr: IpAddress, port: u16) -> Option<Arc<TcpListenerBg<E>>> {
         let any = match addr {
-            IpAddress::Ipv4(_) => IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED),
+            IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
             IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
         };
         let listeners = self.wildcards.lock();
@@ -108,6 +108,8 @@ pub struct IfaceCommon<E: Ext> {
     pub(crate) bindings: Arc<SocketBindings<E>>,
     pub(crate) echo_tx:
         SpinLock<alloc::collections::VecDeque<crate::socket::icmp::Echo>, BottomHalfDisabled>,
+    pub(crate) raw_ipv4_tx:
+        SpinLock<alloc::collections::VecDeque<(Ipv4Address, Vec<u8>)>, BottomHalfDisabled>,
     pub(super) owner: Weak<dyn Iface<E>>,
     sockets: SpinLock<SocketTable<E>, BottomHalfDisabled>,
     sched_poll: E::ScheduleNextPoll,
@@ -181,7 +183,8 @@ impl From<IpAddress> for NormalizedAddress {
 }
 
 impl<E: Ext> IfaceCommon<E> {
-    pub(super) fn new(
+    pub(super) fn new_with_index(
+        index: Option<u32>,
         name: InterfaceName,
         type_: InterfaceType,
         flags: InterfaceFlags,
@@ -190,7 +193,7 @@ impl<E: Ext> IfaceCommon<E> {
         bindings: Arc<SocketBindings<E>>,
         owner: Weak<dyn Iface<E>>,
     ) -> Self {
-        let index = bindings.next_index.fetch_add(1, Ordering::Relaxed);
+        let index = index.unwrap_or_else(|| bindings.next_index.fetch_add(1, Ordering::Relaxed));
 
         Self {
             index,
@@ -203,11 +206,26 @@ impl<E: Ext> IfaceCommon<E> {
             stats: IfaceStats::default(),
             interface: SpinLock::new(PollableIface::new(interface)),
             echo_tx: SpinLock::new(alloc::collections::VecDeque::new()),
+            raw_ipv4_tx: SpinLock::new(alloc::collections::VecDeque::new()),
             bindings,
             owner,
             sockets: SpinLock::new(SocketTable::new()),
             sched_poll,
         }
+    }
+
+    pub(super) fn new(
+        name: InterfaceName,
+        type_: InterfaceType,
+        flags: InterfaceFlags,
+        interface: smoltcp::iface::Interface,
+        sched_poll: E::ScheduleNextPoll,
+        bindings: Arc<SocketBindings<E>>,
+        owner: Weak<dyn Iface<E>>,
+    ) -> Self {
+        Self::new_with_index(
+            None, name, type_, flags, interface, sched_poll, bindings, owner,
+        )
     }
 
     pub(super) fn index(&self) -> u32 {
@@ -267,6 +285,10 @@ impl<E: Ext> IfaceCommon<E> {
         self.ipv4_activated.store(true, Ordering::Relaxed);
     }
 
+    pub(super) fn add_ipv4_route(&self, cidr: Ipv4Cidr, gateway: Option<Ipv4Address>) {
+        self.interface.lock().add_ipv4_route(cidr, gateway);
+    }
+
     pub(super) fn ipv6_cidr(&self) -> Option<Ipv6Cidr> {
         self.interface.lock().ipv6_cidr()
     }
@@ -290,6 +312,18 @@ impl<E: Ext> IfaceCommon<E> {
 
     pub(super) fn sched_poll(&self) -> &E::ScheduleNextPoll {
         &self.sched_poll
+    }
+
+    pub(super) fn enqueue_raw_ipv4(&self, next_hop: Ipv4Address, packet: Vec<u8>) {
+        const MAX_RAW_TX_QUEUE: usize = 256;
+        {
+            let mut queue = self.raw_ipv4_tx.lock();
+            if queue.len() >= MAX_RAW_TX_QUEUE {
+                return;
+            }
+            queue.push_back((next_hop, packet));
+        }
+        self.sched_poll.schedule_next_poll(Some(0));
     }
 }
 

@@ -203,6 +203,7 @@ fn prune_dead_records(records: &mut Vec<VethRecord>) {
 }
 
 fn build_veth_iface(
+    index: Option<u32>,
     endpoint: Arc<SpinLock<VethEndpoint, BottomHalfDisabled>>,
     mac: EthernetAddress,
     name: InterfaceName,
@@ -210,7 +211,8 @@ fn build_veth_iface(
     flags: InterfaceFlags,
 ) -> Arc<Iface> {
     let rx_queue = endpoint.lock().rx_queue.clone();
-    let iface = EtherIface::new(
+    let iface = EtherIface::new_with_index(
+        index,
         VethWrapper(endpoint),
         bindings,
         mac,
@@ -289,6 +291,7 @@ pub(crate) fn create_veth_pair(
 
     let base_flags = InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST;
     let iface_a = build_veth_iface(
+        None,
         ep_a.clone(),
         mac_a,
         name_a,
@@ -296,6 +299,7 @@ pub(crate) fn create_veth_pair(
         base_flags,
     );
     let iface_b = build_veth_iface(
+        None,
         ep_b.clone(),
         mac_b,
         name_b,
@@ -330,18 +334,18 @@ pub(crate) fn create_veth_pair(
     Ok((iface_a, iface_b))
 }
 
-/// Moves a `veth` interface from `src_ns` to `dst_ns`.
+/// Moves a `veth` interface from `src_ns` to `dst_ns` (or renames it within the same namespace).
 pub(crate) fn move_veth_to_ns(
     src_ns: &Arc<NetNamespace>,
     iface: &Arc<Iface>,
     dst_ns: &Arc<NetNamespace>,
     new_name: Option<InterfaceName>,
 ) -> Result<Arc<Iface>> {
-    if Arc::ptr_eq(src_ns, dst_ns) {
+    let target_name = new_name.unwrap_or_else(|| *iface.name());
+    let same_ns = Arc::ptr_eq(src_ns, dst_ns);
+    if same_ns && target_name == *iface.name() {
         return Ok(iface.clone());
     }
-
-    let target_name = new_name.unwrap_or_else(|| *iface.name());
     if dst_ns.find_iface_by_name(target_name.as_cstr()).is_some() {
         return Err(errno!(
             EEXIST,
@@ -373,15 +377,20 @@ pub(crate) fn move_veth_to_ns(
     src_ns.remove_iface(iface.index());
     iface.sched_poll().stop();
 
-    // Moving a device across network namespaces resets its administrative state to DOWN
-    // and clears its IP addresses, matching Linux behavior.
-    let base_flags = InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST;
+    // Moving across network namespaces resets admin state to DOWN and allocates a fresh ifindex;
+    // renaming within the same namespace preserves the existing ifindex and flags.
+    let (preserved_index, new_flags) = if same_ns {
+        (Some(iface.index()), iface.flags())
+    } else {
+        (None, InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST)
+    };
     let new_iface = build_veth_iface(
+        preserved_index,
         endpoint.clone(),
         mac,
         target_name,
         dst_ns.bindings().clone(),
-        base_flags,
+        new_flags,
     );
 
     {
@@ -467,15 +476,21 @@ pub(crate) fn delete_veth(net_ns: &NetNamespace, iface: &Arc<Iface>) -> Result<(
         (rec.endpoint, peer_info)
     };
 
-    let _ = bridge::detach_port(iface);
-    self_ep.lock().rx_queue.clear_receiver();
+    {
+        let rx_queue = self_ep.lock().rx_queue.clone();
+        bridge::detach_port_rx_queue(&rx_queue);
+        rx_queue.clear_receiver();
+    }
     crate::net::route::remove_iface_routes(net_ns, iface);
     net_ns.remove_iface(iface.index());
     iface.sched_poll().stop();
 
     if let Some((peer_ep, Some(peer_iface), Some(peer_ns))) = peer_info {
-        let _ = bridge::detach_port(&peer_iface);
-        peer_ep.lock().rx_queue.clear_receiver();
+        {
+            let rx_queue = peer_ep.lock().rx_queue.clone();
+            bridge::detach_port_rx_queue(&rx_queue);
+            rx_queue.clear_receiver();
+        }
         crate::net::route::remove_iface_routes(&peer_ns, &peer_iface);
         peer_ns.remove_iface(peer_iface.index());
         peer_iface.sched_poll().stop();

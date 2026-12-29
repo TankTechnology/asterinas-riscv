@@ -232,6 +232,11 @@ fn modify_existing_link(
     if let Some(target_ns) = resolve_target_net_ns(net_ns_pid, net_ns_fd)? {
         iface = veth::move_veth_to_ns(net_ns, &iface, &target_ns, new_name)?;
         notify_link_change(&target_ns, &iface);
+    } else if let Some(name) = new_name
+        && name != *iface.name()
+    {
+        iface = veth::move_veth_to_ns(net_ns, &iface, net_ns, Some(name))?;
+        notify_link_change(net_ns, &iface);
     } else if let Some(master_index) = request_segment.attrs().iter().find_map(|attr| match attr {
         LinkAttr::Master(master) => Some(*master),
         _ => None,

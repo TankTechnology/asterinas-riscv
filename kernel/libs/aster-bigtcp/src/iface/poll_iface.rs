@@ -64,6 +64,29 @@ impl<E: Ext> PollableIface<E> {
         });
     }
 
+    pub(super) fn add_ipv4_route(
+        &mut self,
+        cidr: smoltcp::wire::Ipv4Cidr,
+        gateway: Option<smoltcp::wire::Ipv4Address>,
+    ) {
+        if cidr.prefix_len() == 0 {
+            if let Some(gw) = gateway {
+                let _ = self.interface.routes_mut().add_default_ipv4_route(gw);
+            }
+        } else if let Some(gw) = gateway {
+            let route = Route {
+                cidr: smoltcp::wire::IpCidr::Ipv4(cidr),
+                via_router: smoltcp::wire::IpAddress::Ipv4(gw),
+                preferred_until: None,
+                expires_at: None,
+            };
+            self.interface.routes_mut().update(|routes| {
+                routes.retain(|r| r.cidr != route.cidr);
+                let _ = routes.push(route);
+            });
+        }
+    }
+
     pub(super) fn ipv6_cidr(&self) -> Option<smoltcp::wire::Ipv6Cidr> {
         self.interface.ip_addrs().iter().find_map(|cidr| {
             if let smoltcp::wire::IpCidr::Ipv6(ipv6_cidr) = cidr {

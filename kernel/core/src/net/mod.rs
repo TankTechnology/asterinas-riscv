@@ -8,6 +8,7 @@ use alloc::{
 use aster_bigtcp::iface::IfaceStatsSnapshot;
 
 mod iface;
+mod nat;
 mod route;
 
 pub(crate) use iface::Iface;
@@ -19,6 +20,7 @@ pub(crate) mod socket;
 pub(crate) mod uts_ns;
 
 pub(crate) fn init() {
+    aster_bigtcp::iface::register_ipv4_forward_hook(nat::handle_ipv4_packet);
     iface::init();
     net_ns::NetNamespace::get_init_singleton();
 

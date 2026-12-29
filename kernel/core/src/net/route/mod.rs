@@ -146,12 +146,14 @@ pub(crate) fn add_ipv4_route(
     let entry = RouteEntry::new(
         dst.network(),
         gateway,
-        iface,
+        iface.clone(),
         table_id,
         RouteMetric::new(metric),
         route_type,
     )?;
-    net_ns.routes().ipv4.write().insert(entry)
+    net_ns.routes().ipv4.write().insert(entry)?;
+    iface.add_ipv4_route(dst.network(), gateway);
+    Ok(())
 }
 
 fn route_snapshot(entry: RouteEntry<Ipv4Address>) -> Ipv4RouteSnapshot {

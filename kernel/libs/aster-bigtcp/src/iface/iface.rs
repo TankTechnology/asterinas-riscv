@@ -32,6 +32,9 @@ pub trait Iface<E>: internal::IfaceInternal<E> + Send + Sync {
 
     /// Returns the maximum transmission unit.
     fn mtu(&self) -> usize;
+
+    /// Removes any cached ARP entries mapped to the given Ethernet address.
+    fn remove_arp_by_mac(&self, _mac: EthernetAddress) {}
 }
 
 impl<E: Ext> dyn Iface<E> {
@@ -119,6 +122,11 @@ impl<E: Ext> dyn Iface<E> {
         self.common().set_ipv4_cidr(cidr);
     }
 
+    /// Installs an IPv4 route on the underlying interface for next-hop resolution.
+    pub fn add_ipv4_route(&self, cidr: Ipv4Cidr, gateway: Option<Ipv4Address>) {
+        self.common().add_ipv4_route(cidr, gateway);
+    }
+
     /// Gets the configured IPv4 CIDR, including a pending loopback address.
     ///
     /// Static routing tables use it even before the first link activation.
@@ -156,6 +164,11 @@ impl<E: Ext> dyn Iface<E> {
     /// Returns a snapshot of all UDP sockets owned by this interface.
     pub fn udp_socket_snapshots(&self) -> Vec<UdpSocketSnapshot> {
         self.common().udp_socket_snapshots()
+    }
+
+    /// Enqueues a pre-built IPv4 packet for transmission to `next_hop` (used by IPv4 forwarding / NAT).
+    pub fn enqueue_raw_ipv4(&self, next_hop: Ipv4Address, packet: Vec<u8>) {
+        self.common().enqueue_raw_ipv4(next_hop, packet);
     }
 
     /// Returns a reference to the associated [`ScheduleNextPoll`].

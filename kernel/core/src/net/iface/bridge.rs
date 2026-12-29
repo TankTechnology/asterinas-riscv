@@ -244,7 +244,20 @@ impl BridgeState {
 
     fn detach_port_by_id(&self, port_id: u64) {
         self.ports.lock().retain(|p| p.port_id != port_id);
-        self.fdb.lock().retain(|_, &mut pid| pid != port_id);
+        let removed_macs: Vec<EthernetAddress> = {
+            let mut fdb = self.fdb.lock();
+            let macs: Vec<_> = fdb
+                .iter()
+                .filter_map(|(&mac, &pid)| (pid == port_id).then_some(mac))
+                .collect();
+            fdb.retain(|_, &mut pid| pid != port_id);
+            macs
+        };
+        if let Some(host) = self.host_iface() {
+            for mac in removed_macs {
+                host.remove_arp_by_mac(mac);
+            }
+        }
     }
 }
 
@@ -443,13 +456,18 @@ pub(crate) fn detach_port(port_iface: &Arc<Iface>) -> Result<()> {
     let Some((rx_queue, _)) = veth::veth_queues_for_iface(port_iface) else {
         return Ok(());
     };
+    detach_port_rx_queue(&rx_queue);
+    Ok(())
+}
+
+/// Detaches a port's RX queue from its master bridge (if any).
+pub(super) fn detach_port_rx_queue(rx_queue: &VethQueue) {
     if let Some(binding) = rx_queue.clear_bridge_master() {
         binding.bridge.detach_port_by_id(binding.port_id);
         if let Some(bridge_iface) = binding.bridge.host_iface() {
             sync_bridge_carrier(&bridge_iface);
         }
     }
-    Ok(())
 }
 
 /// Returns the interface index of the bridge that `iface` is enslaved to, if any.
