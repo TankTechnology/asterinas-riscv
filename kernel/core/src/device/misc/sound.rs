@@ -408,7 +408,16 @@ impl PerOpenFileOps for SoundPcmFile {
         false
     }
 
-    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+    fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        // Only the PCM ring buffer at offset 0..DEV_BUFFER_BYTES is mappable.
+        // Reject ALSA status/control mmap offsets (0x8000_0000 / 0x8100_0000)
+        // with ENXIO so libasound falls back cleanly to SNDRV_PCM_IOCTL_SYNC_PTR
+        // instead of faulting with SIGBUS past the VMO end.
+        if request.offset() >= DEV_BUFFER_BYTES as usize
+            || request.offset().saturating_add(request.size()) > DEV_BUFFER_BYTES as usize
+        {
+            return Err(errno!(ENXIO, "ALSA status/control mmap not supported"));
+        }
         Ok(MappableObject::Vmo(self.mmap_buf.clone_handle()))
     }
 
