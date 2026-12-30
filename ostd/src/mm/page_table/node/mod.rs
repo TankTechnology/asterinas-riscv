@@ -112,6 +112,34 @@ impl<C: PageTableConfig> PageTableNode<C> {
         drop(unsafe { Self::from_raw(last_activated_paddr) });
     }
 
+    #[cfg(target_arch = "riscv64")]
+    pub(super) unsafe fn activate_with_asid(
+        &self,
+        _irq_guard: &DisabledLocalIrqGuard,
+        vm_id: u64,
+        tlb_gen: u64,
+        icache_gen: u64,
+    ) {
+        use crate::arch::mm::{activate_page_table_with_asid, current_page_table_paddr};
+
+        assert_eq!(self.level(), C::NR_LEVELS);
+
+        let last_activated_paddr = current_page_table_paddr();
+        if last_activated_paddr == self.paddr() {
+            return;
+        }
+
+        // SAFETY: The safety is upheld by the caller.
+        unsafe {
+            activate_page_table_with_asid(self.clone().into_raw(), vm_id, tlb_gen, icache_gen);
+        }
+
+        // Restore and drop the last activated page table.
+        // SAFETY: Local IRQs are disabled, so no other activation on this CPU
+        // can restore the same node between reading and replacing `satp`.
+        drop(unsafe { Self::from_raw(last_activated_paddr) });
+    }
+
     /// Activates the (root) page table assuming it is the first activation.
     ///
     /// It will not try dropping the last activate page table. It is the same

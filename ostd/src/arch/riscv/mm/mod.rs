@@ -181,10 +181,8 @@ pub(crate) fn tlb_flush_addr_range(range: &Range<Vaddr>) {
 }
 
 pub(crate) fn tlb_flush_all_excluding_global() {
-    // We use `SHARED_ASID` all the time, so all non-global pages are associated with it.
-    //
     // SAFETY: This invalidates the TLB, which doesn't affect the memory safety.
-    unsafe { core::arch::riscv64::sfence_vma_asid(SHARED_ASID) };
+    unsafe { core::arch::riscv64::sfence_vma_all() };
 }
 
 pub(crate) fn tlb_flush_all_including_global() {
@@ -240,6 +238,118 @@ pub(crate) unsafe fn sync_dma_range<D: DmaDirection>(mut range: Range<Vaddr>) {
 
     // SAFETY: Performing a memory fence is always safe.
     unsafe { asm!("fence rw, rw", options(nostack)) };
+}
+
+const PER_CPU_ASID_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct AsidSlot {
+    vm_id: u64,
+    tlb_gen: u64,
+    icache_gen: u64,
+}
+
+impl AsidSlot {
+    const EMPTY: Self = Self {
+        vm_id: 0,
+        tlb_gen: 0,
+        icache_gen: 0,
+    };
+}
+
+struct PerCpuAsidCache {
+    slots: [AsidSlot; PER_CPU_ASID_SLOTS],
+    next_evict: usize,
+    probed: bool,
+    hw_asid_ok: bool,
+}
+
+impl PerCpuAsidCache {
+    const fn new() -> Self {
+        Self {
+            slots: [AsidSlot::EMPTY; PER_CPU_ASID_SLOTS],
+            next_evict: 0,
+            probed: false,
+            hw_asid_ok: false,
+        }
+    }
+}
+
+crate::cpu_local! {
+    static ASID_CACHE: core::cell::UnsafeCell<PerCpuAsidCache> =
+        core::cell::UnsafeCell::new(PerCpuAsidCache::new());
+}
+
+/// Activates a user root page table using per-CPU hardware ASIDs and deferred
+/// `fence.i` when supported by the hart.
+///
+/// # Safety
+///
+/// - Local IRQs must be disabled for the duration of this call.
+/// - `root_paddr` must be a valid root page table for `vm_id`.
+pub(crate) unsafe fn activate_page_table_with_asid(
+    root_paddr: Paddr,
+    vm_id: u64,
+    tlb_gen: u64,
+    icache_gen: u64,
+) {
+    assert!(root_paddr.is_multiple_of(PagingConsts::BASE_PAGE_SIZE));
+    let ppn = root_paddr >> 12;
+
+    #[cfg(not(feature = "riscv_sv39_mode"))]
+    let mode = riscv::register::satp::Mode::Sv48;
+    #[cfg(feature = "riscv_sv39_mode")]
+    let mode = riscv::register::satp::Mode::Sv39;
+
+    // SAFETY: Local IRQs are disabled, so this CPU has exclusive access to its
+    // per-CPU `ASID_CACHE`.
+    let cache = unsafe { &mut *(*ASID_CACHE.as_ptr()).get() };
+    if !cache.probed {
+        cache.probed = true;
+        let cur = riscv::register::satp::read();
+        // Probe WARL ASID field with `PER_CPU_ASID_SLOTS` (64).
+        unsafe { riscv::register::satp::set(mode, PER_CPU_ASID_SLOTS, cur.ppn()) };
+        cache.hw_asid_ok = riscv::register::satp::read().asid() == PER_CPU_ASID_SLOTS;
+        unsafe { riscv::register::satp::set(mode, cur.asid(), cur.ppn()) };
+    }
+
+    if !cache.hw_asid_ok || vm_id == 0 {
+        // Fallback when hardware ASIDLEN < 7 bits.
+        unsafe { riscv::register::satp::set(mode, SHARED_ASID, ppn) };
+        unsafe { core::arch::riscv64::sfence_vma_asid(SHARED_ASID) };
+        unsafe { core::arch::asm!("fence.i", options(nostack)) };
+        return;
+    }
+
+    // Fast path: check if this CPU already holds an ASID for `vm_id`.
+    for (idx, slot) in cache.slots.iter_mut().enumerate() {
+        if slot.vm_id == vm_id {
+            let asid = idx + 1;
+            unsafe { riscv::register::satp::set(mode, asid, ppn) };
+            if slot.tlb_gen != tlb_gen {
+                unsafe { core::arch::riscv64::sfence_vma_asid(asid) };
+                slot.tlb_gen = tlb_gen;
+            }
+            if slot.icache_gen != icache_gen {
+                unsafe { core::arch::asm!("fence.i", options(nostack)) };
+                slot.icache_gen = icache_gen;
+            }
+            return;
+        }
+    }
+
+    // Miss: allocate next victim ASID slot, flush only that single ASID.
+    let idx = cache.next_evict;
+    cache.next_evict = (idx + 1) % PER_CPU_ASID_SLOTS;
+    let asid = idx + 1;
+    unsafe { riscv::register::satp::set(mode, asid, ppn) };
+    unsafe { core::arch::riscv64::sfence_vma_asid(asid) };
+    unsafe { core::arch::asm!("fence.i", options(nostack)) };
+    cache.slots[idx] = AsidSlot {
+        vm_id,
+        tlb_gen,
+        icache_gen,
+    };
 }
 
 /// Activates the given root-level page table.

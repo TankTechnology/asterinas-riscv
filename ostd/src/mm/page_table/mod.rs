@@ -338,6 +338,22 @@ impl PageTable<UserPtConfig> {
             self.root.activate(irq_guard);
         }
     }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(in crate::mm) fn activate_with_asid(
+        &self,
+        irq_guard: &DisabledLocalIrqGuard,
+        vm_id: u64,
+        tlb_gen: u64,
+        icache_gen: u64,
+    ) {
+        // SAFETY: The user mode page table is safe to activate since the kernel
+        // mappings are shared.
+        unsafe {
+            self.root
+                .activate_with_asid(irq_guard, vm_id, tlb_gen, icache_gen);
+        }
+    }
 }
 
 impl PageTable<KernelPtConfig> {

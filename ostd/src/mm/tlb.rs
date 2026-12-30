@@ -3,7 +3,11 @@
 //! TLB flush operations.
 
 use alloc::vec::Vec;
-use core::{mem::MaybeUninit, ops::Range, sync::atomic::Ordering};
+use core::{
+    mem::MaybeUninit,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::{
     PAGE_SIZE, Vaddr,
@@ -22,6 +26,7 @@ use crate::{
 /// The flusher needs to stick to the current CPU.
 pub struct TlbFlusher<'a, G: PinCurrentCpu> {
     target_cpus: &'a AtomicCpuSet,
+    tlb_gen: Option<&'a AtomicU64>,
     pending_ipis: PendingIpis,
     ops_stack: OpsStack,
     ipi_sender: Option<&'static IpiSender>,
@@ -39,11 +44,19 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
     pub fn new(target_cpus: &'a AtomicCpuSet, pin_current_guard: G) -> Self {
         Self {
             target_cpus,
+            tlb_gen: None,
             pending_ipis: PendingIpis::new_empty(),
             ops_stack: OpsStack::new(),
             ipi_sender: crate::smp::IPI_SENDER.get(),
             _pin_current: pin_current_guard,
         }
+    }
+
+    /// Associates a per-`VmSpace` TLB generation counter that is bumped with
+    /// `SeqCst` ordering before loading `target_cpus` on dispatch.
+    pub(crate) fn with_tlb_gen(mut self, tlb_gen: &'a AtomicU64) -> Self {
+        self.tlb_gen = Some(tlb_gen);
+        self
     }
 
     /// Issues a pending TLB flush request.
@@ -86,9 +99,17 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
             return;
         }
 
+        // Bump the VM space TLB generation with `SeqCst` before loading
+        // `target_cpus` so any CPU activating this VM space concurrently either
+        // appears in `target_cpus` (receiving our IPI) or observes the bumped
+        // generation and flushes its cached ASID locally.
+        if let Some(tlb_gen) = self.tlb_gen {
+            tlb_gen.fetch_add(1, Ordering::SeqCst);
+        }
+
         // `Release` to make sure our modification on the PT is visible to CPUs
         // that are going to activate the PT.
-        let mut target_cpus = self.target_cpus.load(Ordering::Release);
+        let mut target_cpus = self.target_cpus.load(Ordering::SeqCst);
 
         let cur_cpu = irq_guard.current_cpu();
         let mut need_flush_on_self = false;

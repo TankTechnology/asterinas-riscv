@@ -148,23 +148,38 @@ impl Vmo {
         writer: &mut VmWriter,
     ) -> Result<()> {
         static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        const BATCH: usize = 16;
 
         let mut offset = offset;
         let end = offset + len;
         while offset < end {
-            let in_page = offset % PAGE_SIZE;
-            let len = (PAGE_SIZE - in_page).min(end - offset);
-            if let Some(page) = self.cached_tmpfs_page(offset / PAGE_SIZE) {
-                page.reader()
-                    .skip(in_page)
-                    .limit(len)
-                    .read_fallible(writer)?;
-            } else {
-                VmReader::from(&ZERO_PAGE[..len])
-                    .to_fallible()
-                    .read_fallible(writer)?;
+            let start_idx = offset / PAGE_SIZE;
+            let end_idx = (end - 1) / PAGE_SIZE + 1;
+            let batch_len = (end_idx - start_idx).min(BATCH);
+            let mut batch: [Option<CachePage>; BATCH] = Default::default();
+            {
+                let guard = disable_preempt();
+                let mut cursor = self.pages.cursor(&guard, start_idx as u64);
+                for slot in batch.iter_mut().take(batch_len) {
+                    *slot = cursor.load().map(|page| page.clone());
+                    cursor.next();
+                }
             }
-            offset += len;
+            for page_opt in batch.iter().take(batch_len) {
+                let in_page = offset % PAGE_SIZE;
+                let step = (PAGE_SIZE - in_page).min(end - offset);
+                if let Some(page) = page_opt {
+                    page.reader()
+                        .skip(in_page)
+                        .limit(step)
+                        .read_fallible(writer)?;
+                } else {
+                    VmReader::from(&ZERO_PAGE[..step])
+                        .to_fallible()
+                        .read_fallible(writer)?;
+                }
+                offset += step;
+            }
         }
         Ok(())
     }

@@ -366,11 +366,24 @@ impl ClassScheduler {
         }
     }
 
-    // TODO: Implement a better algorithm and replace the current naive implementation.
     fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
         let affinity = thread.atomic_cpu_affinity().load(Ordering::Relaxed);
         let guard = disable_local();
         let current_cpu = guard.current_cpu();
+
+        // Fast path for synchronous IPC wakeups (`lat_pipe`, `lat_unix`, `lat_ctx`,
+        // Wayland client<->compositor): if `current_cpu` is allowed by the wakee's
+        // affinity and has no other queued tasks (`queue_len == 0`), pull the wakee
+        // onto `current_cpu` to avoid remote runqueue locks, cross-CPU SBI IPIs,
+        // and cache/ASID ping-pong. If the waker stays CPU-bound instead of
+        // blocking, idle CPUs steal the queued task via `pull_fair_if_needed`.
+        if flags == EnqueueFlags::Wake && affinity.contains(current_cpu) {
+            let cur_stats = self.rqs[current_cpu.as_usize()].lock().load_stats();
+            if cur_stats.queue_len == 0 {
+                self.last_chosen_cpu.set_anyway(current_cpu);
+                return current_cpu;
+            }
+        }
 
         // Only consider CPUs in the thread's affinity mask. On spawn, ties favor
         // the parent's current CPU since the parent is about to block or yield;
@@ -388,9 +401,16 @@ impl ClassScheduler {
         };
 
         let mut selected = first_cpu;
-        let mut minimum_load = u32::MAX;
-        for candidate in core::iter::once(first_cpu).chain(Self::cycle_after(first_cpu, &affinity))
-        {
+        let mut minimum_load = self.rqs[first_cpu.as_usize()]
+            .lock()
+            .load_stats()
+            .runnable_load();
+        if minimum_load == 0 {
+            self.last_chosen_cpu.set_anyway(selected);
+            return selected;
+        }
+
+        for candidate in Self::cycle_after(first_cpu, &affinity) {
             let load = self.rqs[candidate.as_usize()]
                 .lock()
                 .load_stats()
@@ -398,6 +418,9 @@ impl ClassScheduler {
             if load < minimum_load {
                 minimum_load = load;
                 selected = candidate;
+                if minimum_load == 0 {
+                    break;
+                }
             }
         }
 

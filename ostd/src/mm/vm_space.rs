@@ -8,7 +8,10 @@
 //! the page table cursor, providing efficient, powerful concurrent accesses
 //! to the page table.
 
-use core::{ops::Range, sync::atomic::Ordering};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::{AnyUFrameMeta, PagingLevel, page_table::PageTableConfig};
 use crate::{
@@ -32,6 +35,8 @@ use crate::{
     sync::{RcuDrop, SpinLock},
     task::{DisabledPreemptGuard, atomic_mode::AsAtomicModeGuard, disable_preempt},
 };
+
+static NEXT_VM_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A virtual address space for user-mode tasks, enabling safe manipulation of user-space memory.
 ///
@@ -73,6 +78,9 @@ pub struct VmSpace {
     pt: PageTable<UserPtConfig>,
     cpus: AtomicCpuSet,
     iomems: SpinLock<Vec<IoMem>>,
+    vm_id: u64,
+    tlb_gen: AtomicU64,
+    icache_gen: AtomicU64,
 }
 
 impl VmSpace {
@@ -82,6 +90,9 @@ impl VmSpace {
             pt: KERNEL_PAGE_TABLE.get().unwrap().create_user_page_table(),
             cpus: AtomicCpuSet::new(CpuSet::new_empty()),
             iomems: SpinLock::new(Vec::new()),
+            vm_id: NEXT_VM_SPACE_ID.fetch_add(1, Ordering::Relaxed),
+            tlb_gen: AtomicU64::new(0),
+            icache_gen: AtomicU64::new(0),
         }
     }
 
@@ -118,7 +129,7 @@ impl VmSpace {
     ) -> Result<CursorMut<'a>> {
         Ok(CursorMut {
             pt_cursor: self.pt.cursor_mut(guard, va)?,
-            flusher: TlbFlusher::new(&self.cpus, disable_preempt()),
+            flusher: TlbFlusher::new(&self.cpus, disable_preempt()).with_tlb_gen(&self.tlb_gen),
             vmspace: self,
         })
     }
@@ -152,25 +163,33 @@ impl VmSpace {
             last.cpus.remove(cpu, Ordering::Relaxed);
         }
 
-        self.pt.activate(irq_guard);
         #[cfg(target_arch = "riscv64")]
-        // SAFETY: `fence.i` only synchronizes the local instruction stream with
-        // prior data stores when switching into this address space.
-        unsafe {
-            core::arch::asm!("fence.i", options(nostack));
+        {
+            let tlb_gen = self.tlb_gen.load(Ordering::SeqCst);
+            let icache_gen = self.icache_gen.load(Ordering::SeqCst);
+            self.pt
+                .activate_with_asid(irq_guard, self.vm_id, tlb_gen, icache_gen);
         }
+        #[cfg(not(target_arch = "riscv64"))]
+        self.pt.activate(irq_guard);
     }
 
     /// Synchronizes instruction caches on harts actively executing this `VmSpace`.
     ///
-    /// Because [`Self::activate`] executes a local `fence.i` after recording a
-    /// CPU in `self.cpus` with `SeqCst` ordering, harts not currently in
-    /// `self.cpus` will automatically synchronize their instruction caches
-    /// before executing user instructions from this address space.
+    /// Because [`Self::activate`] checks `icache_gen` after recording a CPU in
+    /// `self.cpus` with `SeqCst` ordering, harts not currently in `self.cpus`
+    /// will automatically execute `fence.i` when next activating this address
+    /// space.
     #[cfg(target_arch = "riscv64")]
     pub fn flush_icache(&self, local_only: bool) -> Result<()> {
         let preempt_guard = disable_preempt();
         let current_cpu = preempt_guard.current_cpu();
+
+        // Bump `icache_gen` with `SeqCst` before loading `self.cpus` so any
+        // hart activating this `VmSpace` concurrently either appears in
+        // `self.cpus` (receiving SBI RFENCE) or observes the bumped generation
+        // and executes a local `fence.i`.
+        self.icache_gen.fetch_add(1, Ordering::SeqCst);
 
         // SAFETY: Executing `fence.i` is always safe.
         unsafe { core::arch::asm!("fence.i", options(nostack)) };

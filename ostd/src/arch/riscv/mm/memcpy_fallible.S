@@ -67,27 +67,43 @@ memcpy_unalign_sd:
     j memcpy_unaligned_loop
 
 memcpy_blocks:
-    li t3, 32
+    li t3, 64
     bltu a2, t3, memcpy_words
 memcpy_block_ld0:
     ld t0, 0(a1)
+memcpy_block_ld8:
+    ld t2, 8(a1)
+memcpy_block_ld16:
+    ld t4, 16(a1)
+memcpy_block_ld24:
+    ld t5, 24(a1)
+memcpy_block_ld32:
+    ld t6, 32(a1)
+memcpy_block_ld40:
+    ld a3, 40(a1)
+memcpy_block_ld48:
+    ld a4, 48(a1)
+memcpy_block_ld56:
+    ld a5, 56(a1)
 memcpy_block_sd0:
     sd t0, 0(a0)
-memcpy_block_ld8:
-    ld t0, 8(a1)
 memcpy_block_sd8:
-    sd t0, 8(a0)
-memcpy_block_ld16:
-    ld t0, 16(a1)
+    sd t2, 8(a0)
 memcpy_block_sd16:
-    sd t0, 16(a0)
-memcpy_block_ld24:
-    ld t0, 24(a1)
+    sd t4, 16(a0)
 memcpy_block_sd24:
-    sd t0, 24(a0)
-    addi a0, a0, 32
-    addi a1, a1, 32
-    addi a2, a2, -32
+    sd t5, 24(a0)
+memcpy_block_sd32:
+    sd t6, 32(a0)
+memcpy_block_sd40:
+    sd a3, 40(a0)
+memcpy_block_sd48:
+    sd a4, 48(a0)
+memcpy_block_sd56:
+    sd a5, 56(a0)
+    addi a0, a0, 64
+    addi a1, a1, 64
+    addi a2, a2, -64
     bgeu a2, t3, memcpy_block_ld0
 
 memcpy_words:
@@ -120,7 +136,15 @@ memcpy_exit:
     csrc sstatus, t1
     ret
 
-# Only the fault path subtracts the bytes stored before the faulting pair.
+# Only the fault path subtracts the bytes stored before the faulting store.
+memcpy_fixup_56:
+    addi a2, a2, -8
+memcpy_fixup_48:
+    addi a2, a2, -8
+memcpy_fixup_40:
+    addi a2, a2, -8
+memcpy_fixup_32:
+    addi a2, a2, -8
 memcpy_fixup_24:
     addi a2, a2, -8
 memcpy_fixup_16:
@@ -145,21 +169,37 @@ memcpy_fixup_8:
     .quad memcpy_sd
     .quad memcpy_exit
     .quad memcpy_block_ld0
-    .quad memcpy_exit
+    .quad memcpy_tail
+    .quad memcpy_block_ld8
+    .quad memcpy_tail
+    .quad memcpy_block_ld16
+    .quad memcpy_tail
+    .quad memcpy_block_ld24
+    .quad memcpy_tail
+    .quad memcpy_block_ld32
+    .quad memcpy_tail
+    .quad memcpy_block_ld40
+    .quad memcpy_tail
+    .quad memcpy_block_ld48
+    .quad memcpy_tail
+    .quad memcpy_block_ld56
+    .quad memcpy_tail
     .quad memcpy_block_sd0
     .quad memcpy_exit
-    .quad memcpy_block_ld8
-    .quad memcpy_fixup_8
     .quad memcpy_block_sd8
     .quad memcpy_fixup_8
-    .quad memcpy_block_ld16
-    .quad memcpy_fixup_16
     .quad memcpy_block_sd16
     .quad memcpy_fixup_16
-    .quad memcpy_block_ld24
-    .quad memcpy_fixup_24
     .quad memcpy_block_sd24
     .quad memcpy_fixup_24
+    .quad memcpy_block_sd32
+    .quad memcpy_fixup_32
+    .quad memcpy_block_sd40
+    .quad memcpy_fixup_40
+    .quad memcpy_block_sd48
+    .quad memcpy_fixup_48
+    .quad memcpy_block_sd56
+    .quad memcpy_fixup_56
     .quad memcpy_unalign_ld0
     .quad memcpy_tail
     .quad memcpy_unalign_ld8
