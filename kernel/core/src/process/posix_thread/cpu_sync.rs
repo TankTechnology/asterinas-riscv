@@ -131,6 +131,29 @@ impl<R: UserReg> CpuSync<R> {
         self.reg.borrow().clone()
     }
 
+    /// Borrows the current canonical value in place without cloning.
+    #[inline(always)]
+    pub(crate) fn with_ref<T>(&self, f: impl FnOnce(&R) -> T) -> T {
+        if self.location.get() == CanonicalValueLocation::OnCpu {
+            self.reg.borrow_mut().save_from_cpu();
+            self.location.set(CanonicalValueLocation::Both);
+        }
+        f(&self.reg.borrow())
+    }
+
+    /// Mutates the canonical value in place without cloning or reallocating.
+    /// Marks the location as `InMemory` so the next `before_user_exec` reloads it
+    /// (which is a fast no-op if `is_zero` matches the CPU's zero state).
+    #[inline(always)]
+    pub(crate) fn with_mut<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
+        if self.location.get() == CanonicalValueLocation::OnCpu {
+            self.reg.borrow_mut().save_from_cpu();
+        }
+        let res = f(&mut self.reg.borrow_mut());
+        self.location.set(CanonicalValueLocation::InMemory);
+        res
+    }
+
     /// Sets the canonical value.
     ///
     /// The new value reaches the CPU on the next [`before_user_exec`].
@@ -178,6 +201,7 @@ impl<R: UserReg> CpuSync<R> {
     /// This hook method ensures that
     /// the canonical value of the register `R` is loaded to the CPU hardware
     /// and the canonical value location is marked `OnCpu`.
+    #[inline(always)]
     pub(super) fn before_user_exec(&self, guard: &DisabledLocalIrqGuard) {
         if self.location.get() == CanonicalValueLocation::InMemory {
             self.reg.borrow().restore_to_cpu_with_irq_disabled(guard);
@@ -242,8 +266,20 @@ impl UserReg for ostd::arch::cpu::context::FpuContext {
         self.save();
     }
 
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn save_from_cpu_with_irq_disabled(&mut self, guard: &DisabledLocalIrqGuard) {
+        self.save_with_irq_disabled(guard);
+    }
+
     fn restore_to_cpu(&self) {
         self.load();
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn restore_to_cpu_with_irq_disabled(&self, guard: &DisabledLocalIrqGuard) {
+        self.load_with_irq_disabled(guard);
     }
 }
 

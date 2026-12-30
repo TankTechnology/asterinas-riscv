@@ -221,10 +221,12 @@ pub(crate) fn create_new_user_task(
 }
 
 impl UserModeHooks for Context<'_> {
+    #[inline(always)]
     fn has_kernel_event(&self) -> bool {
         self.process.has_group_stop_work(self.posix_thread) || self.has_pending()
     }
 
+    #[inline(always)]
     fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) {
         self.thread_local
             .supp_user_context()
@@ -232,6 +234,7 @@ impl UserModeHooks for Context<'_> {
         self.posix_thread.cpu_time.enter_user(guard);
     }
 
+    #[inline(always)]
     fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
         self.posix_thread.cpu_time.leave_user(guard);
     }

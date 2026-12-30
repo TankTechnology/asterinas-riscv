@@ -415,8 +415,13 @@ impl FpuContext {
 
     /// Saves CPU's current FPU context to this instance.
     pub fn save(&mut self) {
-        let _irq_guard = crate::irq::disable_local();
+        let irq_guard = crate::irq::disable_local();
+        self.save_with_irq_disabled(&irq_guard);
+    }
 
+    /// Saves CPU's current FPU context to this instance with local IRQs already disabled.
+    #[inline(always)]
+    pub fn save_with_irq_disabled(&mut self, _irq_guard: &DisabledLocalIrqGuard) {
         // Fast path: if hardware `sstatus.FS` was not dirtied during this
         // timeslice, `self.inner` already matches the hardware registers.
         if !FPU_DIRTY.load() {
@@ -441,8 +446,13 @@ impl FpuContext {
 
     /// Loads CPU's FPU context from this instance.
     pub fn load(&self) {
-        let _irq_guard = crate::irq::disable_local();
+        let irq_guard = crate::irq::disable_local();
+        self.load_with_irq_disabled(&irq_guard);
+    }
 
+    /// Loads CPU's FPU context from this instance with local IRQs already disabled.
+    #[inline(always)]
+    pub fn load_with_irq_disabled(&self, _irq_guard: &DisabledLocalIrqGuard) {
         let owner = LAST_FPU_OWNER.load();
         if owner == self.id || (self.is_zero && owner == 0) {
             FPU_DIRTY.store(false);
@@ -462,6 +472,42 @@ impl FpuContext {
         }
         FPU_DIRTY.store(false);
         LAST_FPU_OWNER.store(if self.is_zero { 0 } else { self.id });
+    }
+
+    /// Resets the FPU context to all-zeros in place without heap allocation.
+    /// Returns `true` if the context was already zeroed (no state change).
+    pub fn reset_in_place(&mut self) -> bool {
+        if self.is_zero {
+            return true;
+        }
+        match &mut self.inner {
+            FpuContextInner::F(ctx) => {
+                ctx.f.fill(0);
+                ctx.fcsr = 0;
+            }
+            FpuContextInner::D(ctx) => {
+                ctx.f.fill(0);
+                ctx.fcsr = 0;
+            }
+            FpuContextInner::Q(ctx) => {
+                ctx.f.fill(0);
+                ctx.fcsr = 0;
+            }
+            FpuContextInner::None => {}
+        }
+        self.is_zero = true;
+        self.id = NEXT_FPU_CTX_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        false
+    }
+
+    /// Recomputes `is_zero` after mutating raw FPU bytes via `as_bytes_mut`.
+    pub fn refresh_is_zero(&mut self) {
+        self.is_zero = match &self.inner {
+            FpuContextInner::F(ctx) => ctx.f.iter().all(|&v| v == 0) && ctx.fcsr == 0,
+            FpuContextInner::D(ctx) => ctx.f.iter().all(|&v| v == 0) && ctx.fcsr == 0,
+            FpuContextInner::Q(ctx) => ctx.f.iter().all(|&v| v == 0) && ctx.fcsr == 0,
+            FpuContextInner::None => true,
+        };
     }
 
     /// Returns the FPU context as a byte slice.

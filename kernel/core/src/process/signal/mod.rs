@@ -437,63 +437,58 @@ pub(crate) fn handle_user_signal(
     // Save general-purpose registers.
     ucontext.uc_mcontext.copy_user_regs_from(user_ctx);
 
-    // Clone and reset the FPU context.
+    // Save FPU context directly to userspace and reset in place (zero heap allocations).
     let supp = ctx.thread_local.supp_user_context();
-    let fpu_context = supp.fpu().get();
-    let fpu_context_bytes = fpu_context.as_bytes();
+    let ucontext_addr = supp.fpu().with_ref(|fpu_context| -> Result<u64> {
+        let fpu_context_bytes = fpu_context.as_bytes();
+        cfg_select! {
+            target_arch = "x86_64" => {
+                let fpu_context_addr =
+                    alloc_aligned_in_user_stack(stack_pointer, fpu_context_bytes.len(), 64);
+                let ucontext_addr = alloc_aligned_in_user_stack(
+                    fpu_context_addr,
+                    size_of::<ucontext_t>(),
+                    align_of::<ucontext_t>(),
+                );
+                ucontext
+                    .uc_mcontext
+                    .set_fpu_context_addr(fpu_context_addr as _);
+
+                const UC_FP_XSTATE: u64 = 1 << 0;
+                ucontext.uc_flags = UC_FP_XSTATE;
+            }
+            target_arch = "riscv64" => {
+                const FP_STATE_SIZE: usize = FpuContext::MAX_SIZE + 3 * size_of::<u32>();
+
+                let ucontext_addr = alloc_aligned_in_user_stack(
+                    stack_pointer,
+                    size_of::<ucontext_t>() + FP_STATE_SIZE,
+                    align_of::<ucontext_t>(),
+                );
+                let fpu_context_addr = (ucontext_addr as usize) + size_of::<ucontext_t>();
+            }
+            any(target_arch = "loongarch64", target_arch = "aarch64") => {
+                let ucontext_addr = alloc_aligned_in_user_stack(
+                    stack_pointer,
+                    size_of::<ucontext_t>() + fpu_context_bytes.len(),
+                    align_of::<ucontext_t>(),
+                );
+                let fpu_context_addr = (ucontext_addr as usize) + size_of::<ucontext_t>();
+            }
+            _ => {
+                compile_error!("unsupported target");
+            }
+        }
+        user_space.write_bytes(fpu_context_addr as _, fpu_context_bytes)?;
+        user_space.write_val(ucontext_addr as _, &ucontext)?;
+        Ok(ucontext_addr)
+    })?;
+    #[cfg(target_arch = "riscv64")]
+    supp.fpu().with_mut(|fpu| {
+        fpu.reset_in_place();
+    });
+    #[cfg(not(target_arch = "riscv64"))]
     supp.fpu().set(FpuContext::new());
-
-    cfg_select! {
-        target_arch = "x86_64" => {
-            // Align the FPU context address to the 64-byte boundary so that the
-            // user program can use the XSAVE/XRSTOR instructions at that address,
-            // if necessary.
-            let fpu_context_addr =
-                alloc_aligned_in_user_stack(stack_pointer, fpu_context_bytes.len(), 64);
-            let ucontext_addr = alloc_aligned_in_user_stack(
-                fpu_context_addr,
-                size_of::<ucontext_t>(),
-                align_of::<ucontext_t>(),
-            );
-            ucontext
-                .uc_mcontext
-                .set_fpu_context_addr(fpu_context_addr as _);
-
-            const UC_FP_XSTATE: u64 = 1 << 0;
-            ucontext.uc_flags = UC_FP_XSTATE;
-        }
-        target_arch = "riscv64" => {
-            // Reference:
-            // <https://elixir.bootlin.com/linux/v6.17.5/source/arch/riscv/include/uapi/asm/ptrace.h#L94-L98>,
-            // <https://elixir.bootlin.com/linux/v6.17.5/source/arch/riscv/include/uapi/asm/ptrace.h#L69-L77>.
-            const FP_STATE_SIZE: usize = FpuContext::MAX_SIZE + 3 * size_of::<u32>();
-
-            let ucontext_addr = alloc_aligned_in_user_stack(
-                stack_pointer,
-                size_of::<ucontext_t>() + FP_STATE_SIZE,
-                align_of::<ucontext_t>(),
-            );
-            let fpu_context_addr = (ucontext_addr as usize) + size_of::<ucontext_t>();
-        }
-        any(target_arch = "loongarch64", target_arch = "aarch64") => {
-            // FIXME: Allocate the FPU context.
-            // Example: <https://elixir.bootlin.com/linux/v6.15.7/source/arch/loongarch/kernel/signal.c#L848>
-            let ucontext_addr = alloc_aligned_in_user_stack(
-                stack_pointer,
-                size_of::<ucontext_t>() + fpu_context_bytes.len(),
-                align_of::<ucontext_t>(),
-            );
-            // FIXME: Set the FPU flags
-            // Example: <https://elixir.bootlin.com/linux/v6.15.7/source/arch/loongarch/kernel/signal.c#L805>
-            let fpu_context_addr = (ucontext_addr as usize) + size_of::<ucontext_t>();
-        }
-        _ => {
-            compile_error!("unsupported target");
-        }
-    }
-
-    user_space.write_bytes(fpu_context_addr as _, fpu_context_bytes)?;
-    user_space.write_val(ucontext_addr as _, &ucontext)?;
 
     // Align the SP to the 16-byte boundary. This is required by the x86-64 ABI before calling any
     // function.

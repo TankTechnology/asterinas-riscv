@@ -74,6 +74,8 @@ pub(crate) struct ClassScheduler {
     /// preventing potential deadlocks due to the fact that
     /// the runqueues may be accessed in both the task and interrupt context (L1 and L2).
     rqs: Box<[SpinLock<PerCpuClassRqSet, LocalIrqDisabled>]>,
+    /// Lock-free mirror of each CPU runqueue's `queue_len` for fast `select_cpu`.
+    rq_queue_lens: Box<[core::sync::atomic::AtomicU32]>,
     last_chosen_cpu: AtomicCpuId,
 }
 
@@ -315,7 +317,9 @@ impl Scheduler for ClassScheduler {
             .then(|| crate::thread::task_ids(&task));
         let waiting = rq.load_stats().queue_len != 0;
         let wake_preempt = rq.enqueue_entity((task, thread), Some(flags), sched_clock());
-        let now_waiting = rq.load_stats().queue_len != 0;
+        let new_qlen = rq.load_stats().queue_len;
+        self.rq_queue_lens[cpu.as_usize()].store(new_qlen, Ordering::Relaxed);
+        let now_waiting = new_qlen != 0;
         if waiting != now_waiting {
             crate::pressure::cpu_queue_changed(cpu.as_usize(), now_waiting);
         }
@@ -336,7 +340,9 @@ impl Scheduler for ClassScheduler {
         self.pull_fair_if_needed(guard.current_cpu(), &mut lock);
         let waiting = lock.load_stats().queue_len != 0;
         f(&mut *lock);
-        let now_waiting = lock.load_stats().queue_len != 0;
+        let new_qlen = lock.load_stats().queue_len;
+        self.rq_queue_lens[cpu].store(new_qlen, Ordering::Relaxed);
+        let now_waiting = new_qlen != 0;
         if waiting != now_waiting {
             crate::pressure::cpu_queue_changed(cpu, now_waiting);
         }
@@ -362,6 +368,9 @@ impl ClassScheduler {
         };
         ClassScheduler {
             rqs: all_cpus().map(class_rq).collect(),
+            rq_queue_lens: all_cpus()
+                .map(|_| core::sync::atomic::AtomicU32::new(0))
+                .collect(),
             last_chosen_cpu: AtomicCpuId::default(),
         }
     }
@@ -377,12 +386,12 @@ impl ClassScheduler {
         // onto `current_cpu` to avoid remote runqueue locks, cross-CPU SBI IPIs,
         // and cache/ASID ping-pong. If the waker stays CPU-bound instead of
         // blocking, idle CPUs steal the queued task via `pull_fair_if_needed`.
-        if flags == EnqueueFlags::Wake && affinity.contains(current_cpu) {
-            let cur_stats = self.rqs[current_cpu.as_usize()].lock().load_stats();
-            if cur_stats.queue_len == 0 {
-                self.last_chosen_cpu.set_anyway(current_cpu);
-                return current_cpu;
-            }
+        if flags == EnqueueFlags::Wake
+            && affinity.contains(current_cpu)
+            && self.rq_queue_lens[current_cpu.as_usize()].load(Ordering::Relaxed) == 0
+        {
+            self.last_chosen_cpu.set_anyway(current_cpu);
+            return current_cpu;
         }
 
         // Only consider CPUs in the thread's affinity mask. On spawn, ties favor

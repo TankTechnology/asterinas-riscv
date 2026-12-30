@@ -46,10 +46,23 @@ pub(super) fn sys_rt_sigreturn(ctx: &Context, user_ctx: &mut UserContext) -> Res
         }
         _ => compile_error!("unsupported target"),
     };
-    let mut fpu_context = FpuContext::new();
-    ctx.user_space()
-        .read_bytes(fpu_context_addr, fpu_context.as_bytes_mut())?;
-    ctx.thread_local.supp_user_context().fpu().set(fpu_context);
+    #[cfg(target_arch = "riscv64")]
+    ctx.thread_local
+        .supp_user_context()
+        .fpu()
+        .with_mut(|fpu_context| -> Result<()> {
+            ctx.user_space()
+                .read_bytes(fpu_context_addr, fpu_context.as_bytes_mut())?;
+            fpu_context.refresh_is_zero();
+            Ok(())
+        })?;
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let mut fpu_context = FpuContext::new();
+        ctx.user_space()
+            .read_bytes(fpu_context_addr, fpu_context.as_bytes_mut())?;
+        ctx.thread_local.supp_user_context().fpu().set(fpu_context);
+    }
 
     // Restore the signal mask.
     let sig_mask = ucontext.uc_sigmask;
