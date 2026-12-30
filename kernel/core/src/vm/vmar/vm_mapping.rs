@@ -1005,7 +1005,7 @@ impl VmMapping {
         required_perms: VmPerms,
         rss_delta: &mut RssDelta,
     ) -> Result<()> {
-        const SURROUNDING_PAGE_NUM: usize = 32;
+        const SURROUNDING_PAGE_NUM: usize = 128;
         const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
 
         let vmo = self.vmo().unwrap();

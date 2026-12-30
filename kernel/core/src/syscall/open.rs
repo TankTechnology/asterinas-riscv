@@ -77,11 +77,13 @@ pub(super) fn openat_with_policy(
         do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
     };
 
-    let notify_open = file_handle
-        .path()
-        .fs()
-        .fs_event_subscriber_stats()
-        .has_any_subscribers();
+    let notify_open =
+        crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers()
+            && file_handle
+                .path()
+                .fs()
+                .fs_event_subscriber_stats()
+                .has_any_subscribers();
     let notify_handle = if notify_open {
         Some(file_handle.clone())
     } else {
@@ -208,11 +210,13 @@ pub(super) fn openat2_with_resolve(
         open_lookup_result(lookup_res, open_args, mode, umask, ctx)?
     };
 
-    let notify_open = file_handle
-        .path()
-        .fs()
-        .fs_event_subscriber_stats()
-        .has_any_subscribers();
+    let notify_open =
+        crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers()
+            && file_handle
+                .path()
+                .fs()
+                .fs_event_subscriber_stats()
+                .has_any_subscribers();
     let notify_handle = if notify_open {
         Some(file_handle.clone())
     } else {
