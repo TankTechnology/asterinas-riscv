@@ -13,7 +13,13 @@ use crate::{
         page_prop::{CachePolicy, PageFlags, PageProperty, PrivilegedPageFlags},
     },
     prelude::*,
+    sync::SpinLock,
 };
+
+/// Maximum number of pre-mapped kernel stacks cached for fast task creation (`fork`/`clone`).
+const KERNEL_STACK_POOL_CAP: usize = 16;
+
+static KERNEL_STACK_POOL: SpinLock<Vec<KernelStackInner>> = SpinLock::new(Vec::new());
 
 /// The kernel stack size of a task, specified in pages.
 ///
@@ -40,27 +46,46 @@ const DEFAULT_STACK_SIZE_IN_PAGES: u32 = 128;
 const KERNEL_STACK_SIZE: usize = STACK_SIZE_IN_PAGES as usize * PAGE_SIZE;
 
 #[derive(Debug)]
-pub(super) struct KernelStack {
+struct KernelStackInner {
     kvirt_area: KVirtArea,
     tlb_coherent: AtomicCpuSet,
     end_vaddr: Vaddr,
 }
+
+#[derive(Debug)]
+pub(super) struct KernelStack(Option<KernelStackInner>);
 
 #[derive(Debug, Default)]
 struct KernelStackMeta;
 
 impl_frame_meta_for!(KernelStackMeta);
 
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            let mut pool = KERNEL_STACK_POOL.lock();
+            if pool.len() < KERNEL_STACK_POOL_CAP {
+                pool.push(inner);
+            }
+            // Otherwise `inner` drops outside the lock? Drop after unlock to avoid
+            // holding the pool lock while unmapping frames.
+            else {
+                drop(pool);
+                drop(inner);
+            }
+        }
+    }
+}
+
 impl KernelStack {
-    /// Generates a kernel stack with guard pages.
-    ///
-    /// 4 additional pages are allocated and regarded as guard pages, which
-    /// should not be accessed.
-    //
-    // TODO: We map kernel stacks in the kernel virtual areas, which incurs
-    // non-negligible TLB and mapping overhead on task creation. This could
-    // be improved by caching/reusing kernel stacks with a pool.
+    /// Generates a kernel stack with guard pages, reusing a cached stack from
+    /// the pool when available to avoid 128-page frame allocation, kernel PTE
+    /// mapping, and TLB invalidation on every `fork`/`clone`.
     pub(super) fn new_with_guard_page() -> Result<Self> {
+        if let Some(inner) = KERNEL_STACK_POOL.lock().pop() {
+            return Ok(Self(Some(inner)));
+        }
+
         // Stack pages are mapped individually into the kernel virtual area, so
         // requiring a single physically contiguous segment of 128 pages causes
         // spurious NoMemory failures under fragmentation. Allocate order-0
@@ -84,23 +109,24 @@ impl KernelStack {
         );
         let mapped_start = new_kvirt_area.range().start + 2 * PAGE_SIZE;
         let mapped_end = mapped_start + KERNEL_STACK_SIZE;
-        Ok(Self {
+        Ok(Self(Some(KernelStackInner {
             kvirt_area: new_kvirt_area,
             tlb_coherent: AtomicCpuSet::new(CpuSet::new_empty()),
             end_vaddr: mapped_end,
-        })
+        })))
     }
 
     /// Flushes the TLB for the current CPU if necessary.
     pub(super) fn flush_tlb(&self, irq_guard: &DisabledLocalIrqGuard) {
+        let inner = self.0.as_ref().unwrap();
         let cur_cpu = irq_guard.current_cpu();
-        if !self.tlb_coherent.contains(cur_cpu, Ordering::Relaxed) {
-            tlb_flush_addr_range(&self.kvirt_area.range());
-            self.tlb_coherent.add(cur_cpu, Ordering::Relaxed);
+        if !inner.tlb_coherent.contains(cur_cpu, Ordering::Relaxed) {
+            tlb_flush_addr_range(&inner.kvirt_area.range());
+            inner.tlb_coherent.add(cur_cpu, Ordering::Relaxed);
         }
     }
 
     pub(super) fn end_vaddr(&self) -> Vaddr {
-        self.end_vaddr
+        self.0.as_ref().unwrap().end_vaddr
     }
 }

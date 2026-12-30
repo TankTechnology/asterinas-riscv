@@ -438,6 +438,7 @@ impl SyscallArgument {
     }
 }
 
+#[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
     crate::trace::function_entry("handle_syscall");
     let syscall_frame = SyscallArgument::new_from_context(user_ctx);

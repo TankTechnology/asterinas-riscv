@@ -45,6 +45,7 @@ pub mod ring;
 
 /// Record an explicit function entry without instrumenting the tracing machinery itself.
 #[inline]
+#[inline(always)]
 pub(crate) fn function_entry(name: &'static str) {
     let event = &events::ftrace::FUNCTION;
     if event.enabled() {
