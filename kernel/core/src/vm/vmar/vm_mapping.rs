@@ -1005,7 +1005,7 @@ impl VmMapping {
         required_perms: VmPerms,
         rss_delta: &mut RssDelta,
     ) -> Result<()> {
-        const SURROUNDING_PAGE_NUM: usize = 128;
+        const SURROUNDING_PAGE_NUM: usize = 512;
         const SURROUNDING_PAGE_ADDR_MASK: usize = !(SURROUNDING_PAGE_NUM * PAGE_SIZE - 1);
 
         let vmo = self.vmo().unwrap();
@@ -1255,7 +1255,6 @@ impl VmMapping {
         let mut cursor = vm_space.cursor_mut(&preempt_guard, &range).unwrap();
 
         let num_unmapped = cursor.unmap(range.len());
-        cursor.flusher().dispatch_tlb_flush();
         Site::Unmap.record();
         cursor.flusher().sync_tlb_flush();
 

@@ -43,6 +43,8 @@ pub(crate) struct InodeHandle {
     fs_wb_error_observer: Option<SpinLock<ErrorObserver>>,
     readahead: Readahead,
     open_permit: Option<OpenPermit>,
+    is_regular_file: bool,
+    is_offset_aware: bool,
     /// Path and common states of the handle.
     //
     // This field is placed last so that its `Path` keeps the corresponding filesystem alive
@@ -182,6 +184,13 @@ impl InodeHandle {
                 (None, None)
             };
 
+        let is_regular_file = inode.type_() == InodeType::File;
+        let is_offset_aware = if let Some(ref file) = open_file {
+            file.is_offset_aware()
+        } else {
+            inode.type_().is_seekable()
+        };
+
         Ok(Self {
             open_file,
             offset: Mutex::new(0),
@@ -189,6 +198,8 @@ impl InodeHandle {
             fs_wb_error_observer,
             readahead: Readahead::default(),
             open_permit,
+            is_regular_file,
+            is_offset_aware,
             common: FileCommon::new(path, access_mode, status_flags),
         })
     }
@@ -244,15 +255,13 @@ impl InodeHandle {
         Ok(written)
     }
 
+    #[inline(always)]
     fn file_ops_and_is_offset_aware(&self) -> (&dyn FileOps, bool) {
         if let Some(ref open_file) = self.open_file {
-            let is_offset_aware = open_file.is_offset_aware();
-            return (open_file.as_ref(), is_offset_aware);
+            return (open_file.as_ref(), self.is_offset_aware);
         }
 
-        let inode = self.path().inode();
-        let is_offset_aware = inode.type_().is_seekable();
-        (inode.as_ref(), is_offset_aware)
+        (self.path().inode().as_ref(), self.is_offset_aware)
     }
 
     /// Returns the `FileOps` for positional I/O, rejecting files
@@ -461,7 +470,7 @@ impl InodeHandle {
         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
-        if reader.remain() > 0 && self.path().type_() == InodeType::File {
+        if reader.remain() > 0 && self.is_regular_file {
             self.path().check_mount_writable()?;
             clear_file_priv(self.path().dentry())?;
         }
@@ -511,7 +520,7 @@ impl FileLike for InodeHandle {
         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
-        if reader.remain() > 0 && self.path().type_() == InodeType::File {
+        if reader.remain() > 0 && self.is_regular_file {
             self.path().check_mount_writable()?;
             clear_file_priv(self.path().dentry())?;
         }

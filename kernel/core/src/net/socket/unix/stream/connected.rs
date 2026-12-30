@@ -484,4 +484,4 @@ struct RangedAuxiliaryData {
     end: Wrapping<usize>,   // exclusive
 }
 
-pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 131_072;
+pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 524_288;

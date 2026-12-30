@@ -52,10 +52,6 @@ impl Vmar {
                 let cur_vmspace = vmar.vm_space();
                 let mut cur_cursor = cur_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
 
-                // Protect the mapping and copy to the new page table for COW.
-                cur_cursor.jump(base).unwrap();
-                new_cursor.jump(base).unwrap();
-
                 // Leaving wipe-on-fork pages unmapped in the child lets the first
                 // page fault allocate fresh zero pages while the flag is inherited.
                 let num_copied = if vm_mapping.wipe_on_fork() {
