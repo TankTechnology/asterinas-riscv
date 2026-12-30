@@ -85,7 +85,7 @@ const RGXFWIF_CCB_CMD_TYPE_PADDING: u32 = 0x2abc_00dd;
 const RGXFWIF_KCCB_CMD_KICK: u32 = 0x2abc_0065;
 const RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK: u32 = 0x2abc_0071;
 
-const CLIENT_CCB_SIZE: usize = 32 * 1024;
+const CLIENT_CCB_SIZE: usize = 64 * 1024;
 const CLIENT_CCB_WRAP_MASK: u32 = (CLIENT_CCB_SIZE - 1) as u32;
 
 const PVRSRV_OK: u32 = 0;
@@ -214,12 +214,48 @@ const VOLCANIC_HEAPS: [HeapDef; 14] = [
     },
 ];
 
+/// Minimum PMR size (`1 MiB`) eligible for EIC7700 hardware uncached DRAM alias
+/// mapping (`0xc0_0000_0000`). Smaller control/sync/info PMRs remain mapped on
+/// cacheable DRAM so RISC-V `lr/sc` and `amo*` atomics always succeed.
+const UNCACHED_ALIAS_MIN_BYTES: usize = 1024 * 1024;
+
 pub(super) struct PvrPmr {
     pub(super) size: usize,
     pub(super) frames: Vec<UFrame>,
     pub(super) paddrs: Vec<usize>,
     pub(super) flags: u64,
     pub(super) cpu_mapped: AtomicBool,
+    pub(super) cpu_mapped_uncached_alias: AtomicBool,
+}
+
+impl fmt::Debug for PvrPmr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PvrPmr")
+            .field("size", &self.size)
+            .field("flags", &self.flags)
+            .field(
+                "uncached_alias",
+                &self.cpu_mapped_uncached_alias.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+/// Calls `f(run_start_page_idx, run_start_paddr, run_end_paddr)` for each
+/// maximally contiguous physical address run in `paddrs`.
+fn for_each_contiguous_run(paddrs: &[usize], mut f: impl FnMut(usize, usize, usize)) {
+    let mut i = 0;
+    while i < paddrs.len() {
+        let run_start_idx = i;
+        let run_start = paddrs[i];
+        let mut run_end = run_start + PAGE_SIZE;
+        i += 1;
+        while i < paddrs.len() && paddrs[i] == run_end {
+            run_end += PAGE_SIZE;
+            i += 1;
+        }
+        f(run_start_idx, run_start, run_end);
+    }
 }
 
 impl PvrPmr {
@@ -227,14 +263,41 @@ impl PvrPmr {
         let num_pages = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
         let mut frames = Vec::with_capacity(num_pages);
         let mut paddrs = Vec::with_capacity(num_pages);
-        for _ in 0..num_pages {
-            let frame = FrameAllocOptions::new()
-                .zeroed(true)
-                .alloc_frame()
-                .map_err(|_| Error::new(Errno::ENOMEM))?;
-            let paddr = frame.paddr();
-            paddrs.push(paddr);
-            frames.push(frame.into());
+        let mut remaining = num_pages;
+        // Allocate in contiguous power-of-2 segments first (up to 2 MiB) so
+        // both L3 cache cleans and EIC7700 uncached alias mappings coalesce
+        // into a small number of contiguous physical runs.
+        const CHUNK_SIZES: [usize; 4] = [512, 64, 16, 1];
+        while remaining > 0 {
+            let mut allocated = false;
+            for &chunk in &CHUNK_SIZES {
+                if remaining < chunk {
+                    continue;
+                }
+                if chunk == 1 {
+                    let frame = FrameAllocOptions::new()
+                        .zeroed(true)
+                        .alloc_frame()
+                        .map_err(|_| Error::new(Errno::ENOMEM))?;
+                    paddrs.push(frame.paddr());
+                    frames.push(frame.into());
+                    remaining -= 1;
+                    allocated = true;
+                    break;
+                }
+                if let Ok(seg) = FrameAllocOptions::new().zeroed(true).alloc_segment(chunk) {
+                    for frame in seg {
+                        paddrs.push(frame.paddr());
+                        frames.push(frame.into());
+                    }
+                    remaining -= chunk;
+                    allocated = true;
+                    break;
+                }
+            }
+            if !allocated {
+                return Err(Error::new(Errno::ENOMEM));
+            }
         }
         let pmr = Arc::new(Self {
             size: num_pages * PAGE_SIZE,
@@ -242,6 +305,7 @@ impl PvrPmr {
             paddrs,
             flags,
             cpu_mapped: AtomicBool::new(false),
+            cpu_mapped_uncached_alias: AtomicBool::new(false),
         });
         // Clean/invalidate the CPU-zeroed pages once so dirty zero cachelines
         // never evict over later non-coherent GPU writes.
@@ -253,18 +317,65 @@ impl PvrPmr {
         self.cpu_mapped.store(true, Ordering::Relaxed);
     }
 
+    pub(super) fn is_mapped_uncached_alias(&self) -> bool {
+        self.cpu_mapped_uncached_alias.load(Ordering::Relaxed)
+    }
+
     fn is_cpu_cached(&self) -> bool {
         (self.flags & PVRSRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK) == PVRSRV_MEMALLOCFLAG_CPU_CACHED
     }
 
+    /// Maps this PMR into a userspace VMA starting at `start_page`.
+    ///
+    /// Large (`>= 1 MiB`) non-cached PMRs are mapped through the EIC7700
+    /// hardware non-cacheable DRAM alias when available so CPU writes hit DRAM
+    /// directly and subsequent GPU kicks require zero L3 `FLUSH64` sweeps.
+    pub(super) fn map_into_userspace(&self, start_page: usize, handle: &mut MapHandle) {
+        self.mark_cpu_mapped();
+        let slice_paddrs = self.paddrs.get(start_page..).unwrap_or(&[]);
+        if !self.is_cpu_cached()
+            && self.size >= UNCACHED_ALIAS_MIN_BYTES
+            && !slice_paddrs.is_empty()
+        {
+            let mut alias_runs = Vec::new();
+            let mut all_ok = true;
+            for_each_contiguous_run(slice_paddrs, |rel_page, run_start, run_end| {
+                if !all_ok {
+                    return;
+                }
+                match ostd::mm::dma::map_eic7700_uncached_dram_alias(run_start..run_end) {
+                    Ok(Some(io_mem)) => alias_runs.push((rel_page * PAGE_SIZE, io_mem)),
+                    _ => all_ok = false,
+                }
+            });
+            if all_ok && !alias_runs.is_empty() {
+                for (offset_bytes, io_mem) in alias_runs {
+                    handle.map_iomem(offset_bytes, io_mem);
+                }
+                self.cpu_mapped_uncached_alias
+                    .store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+
+        for (i, frame) in self.frames.iter().skip(start_page).enumerate() {
+            handle.map_frame(i * PAGE_SIZE, frame.clone());
+        }
+    }
+
     fn flush_if_uncached_cpu_mapped(&self) {
-        if self.cpu_mapped.load(Ordering::Relaxed) && !self.is_cpu_cached() {
+        if self.cpu_mapped.load(Ordering::Relaxed)
+            && !self.is_cpu_cached()
+            && !self.cpu_mapped_uncached_alias.load(Ordering::Relaxed)
+        {
             self.flush_cache();
         }
     }
 
     fn flush_if_cpu_mapped(&self) {
-        if self.cpu_mapped.load(Ordering::Relaxed) {
+        if self.cpu_mapped.load(Ordering::Relaxed)
+            && !self.cpu_mapped_uncached_alias.load(Ordering::Relaxed)
+        {
             self.flush_cache();
         }
     }
@@ -278,9 +389,9 @@ impl PvrPmr {
             .saturating_add(size)
             .div_ceil(PAGE_SIZE)
             .min(self.paddrs.len());
-        for &paddr in &self.paddrs[start_page..end_page] {
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
-        }
+        for_each_contiguous_run(&self.paddrs[start_page..end_page], |_, start, end| {
+            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..end);
+        });
     }
 
     fn write_bytes_at(&self, mut offset: usize, data: &[u8]) {
@@ -304,9 +415,9 @@ impl PvrPmr {
     }
 
     pub(super) fn flush_cache(&self) {
-        for &paddr in &self.paddrs {
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
-        }
+        for_each_contiguous_run(&self.paddrs, |_, start, end| {
+            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..end);
+        });
     }
 }
 
@@ -368,7 +479,13 @@ impl ClientCcb {
         let aligned_payload = payload.len().next_multiple_of(8);
         let total = 16 + aligned_payload;
         let cur = self.write_offset as usize;
-        if cur + total > CLIENT_CCB_SIZE {
+        // Never leave fewer than 16 bytes at the tail of the CCB ring, because
+        // a PADDING wrap header itself requires 16 bytes. If this command would
+        // overflow the ring or leave an unusable 8-byte tail, wrap now while
+        // `CLIENT_CCB_SIZE - cur >= 16` is guaranteed by induction.
+        if cur + total > CLIENT_CCB_SIZE
+            || (cur + total < CLIENT_CCB_SIZE && CLIENT_CCB_SIZE - (cur + total) < 16)
+        {
             // Emit PADDING command to wrap cleanly to offset 0.
             let pad_payload = CLIENT_CCB_SIZE - cur - 16;
             let mut pad_hdr = [0u8; 16];
@@ -641,8 +758,12 @@ impl PvrBridgeState {
 
             // ===== Bridge 129: rgxcmp (Compute DM / Vulkan) =====
             (BRIDGE_RGXCMP, 0) => self.rgx_create_compute_context(&in_buf, &mut out_buf)?,
-            (BRIDGE_RGXCMP, 1) | (BRIDGE_RGXCMP, 2) | (BRIDGE_RGXCMP, 4) | (BRIDGE_RGXCMP, 5)
-            | (BRIDGE_RGXCMP, 6) | (BRIDGE_RGXCMP, 11) => write_u32(&mut out_buf, 0, PVRSRV_OK),
+            (BRIDGE_RGXCMP, 1)
+            | (BRIDGE_RGXCMP, 2)
+            | (BRIDGE_RGXCMP, 4)
+            | (BRIDGE_RGXCMP, 5)
+            | (BRIDGE_RGXCMP, 6)
+            | (BRIDGE_RGXCMP, 11) => write_u32(&mut out_buf, 0, PVRSRV_OK),
             (BRIDGE_RGXCMP, 9) => self.rgx_kick_cdm(&in_buf, &mut out_buf)?,
 
             // ===== Bridge 130: rgxta3d =====
@@ -729,26 +850,20 @@ impl PvrBridgeState {
     fn sync_alloc_primitive_block(&mut self, out_buf: &mut [u8]) -> Result<()> {
         let pmr = PvrPmr::alloc(PAGE_SIZE, 0)?;
         let paddr = pmr.paddrs[0];
-        let fw_obj = match with_runtime(|rt| {
-            rt.map_fw_external_pages(&[paddr], false, false, false)
-        }) {
-            Ok(obj) => obj,
-            Err(_) => {
-                write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
-                return Ok(());
-            }
-        };
+        let fw_obj =
+            match with_runtime(|rt| rt.map_fw_external_pages(&[paddr], false, false, false)) {
+                Ok(obj) => obj,
+                Err(_) => {
+                    write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
+                    return Ok(());
+                }
+            };
         let pmr_handle = self.alloc_handle();
         self.pmrs.insert(pmr_handle, pmr);
         let sync_handle = self.alloc_handle();
         let fw_addr = fw_obj.fw_addr;
-        self.sync_blocks.insert(
-            sync_handle,
-            SyncBlock {
-                pmr_handle,
-                fw_obj,
-            },
-        );
+        self.sync_blocks
+            .insert(sync_handle, SyncBlock { pmr_handle, fw_obj });
         // out: { hSyncHandle: u64 (0), hhSyncPMR: u64 (8), eError: u32 (16), ui32SyncPrimBlockSize: u32 (20), ui32SyncPrimVAddr: u32 (24) }
         write_u64(out_buf, 0, sync_handle);
         write_u64(out_buf, 8, pmr_handle);
@@ -1103,6 +1218,7 @@ impl PvrBridgeState {
                     paddrs,
                     flags: ui_flags,
                     cpu_mapped: AtomicBool::new(false),
+                    cpu_mapped_uncached_alias: AtomicBool::new(false),
                 });
                 // Flush any dirty CPU cachelines from the GEM pool before the non-coherent
                 // PowerVR GPU renders into the imported scanout DMA-BUF.
@@ -1249,8 +1365,7 @@ impl PvrBridgeState {
         let state_va = res.dev_vaddr;
         let base_va = state_va.saturating_add(FREELIST_OFFSET);
 
-        let mut ready_pages =
-            ((init_pages.saturating_mul(grow_threshold)) / 100) & !7u32;
+        let mut ready_pages = ((init_pages.saturating_mul(grow_threshold)) / 100) & !7u32;
         if ready_pages > grow_pages {
             ready_pages = grow_pages;
         }
@@ -1277,9 +1392,7 @@ impl PvrBridgeState {
         // Write RGX_PM_FREELISTSTATE_BUFFER at offset 0 of fl_pmr.
         // On 30.3.408.101, RGX_FEATURE_PM_BYTE_ALIGNED_BASE_ADDRESSES is set:
         // ALIGNSHIFT=5, SHIFT=5 => u32_0..u32_1 holds (sFLBaseAddr & !31) directly.
-        let fl_base_addr = (base_va
-            + ((max_pages - init_pages + ready_pages) as u64) * 4)
-            & !31u64;
+        let fl_base_addr = (base_va + ((max_pages - init_pages + ready_pages) as u64) * 4) & !31u64;
         let mut fl_state = [0u8; 32];
         fl_state[0..8].copy_from_slice(&fl_base_addr.to_le_bytes());
         fl_state[8..12].copy_from_slice(&current_pages.saturating_sub(1).to_le_bytes());
@@ -1652,13 +1765,31 @@ impl PvrBridgeState {
             let mut r3d_woff = 0u32;
             if kick_ta {
                 if !ta_fences.is_empty() {
-                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_FENCE, &ta_fences, ext_job_ref, int_ref)?;
+                    rc.ta_ccb.append_cmd(
+                        rt,
+                        RGXFWIF_CCB_CMD_TYPE_FENCE,
+                        &ta_fences,
+                        ext_job_ref,
+                        int_ref,
+                    )?;
                 }
                 if !ta_cmd.is_empty() {
-                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_GEOM, &ta_cmd, ext_job_ref, int_ref)?;
+                    rc.ta_ccb.append_cmd(
+                        rt,
+                        RGXFWIF_CCB_CMD_TYPE_GEOM,
+                        &ta_cmd,
+                        ext_job_ref,
+                        int_ref,
+                    )?;
                 }
                 if !ta_updates.is_empty() {
-                    rc.ta_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &ta_updates, ext_job_ref, int_ref)?;
+                    rc.ta_ccb.append_cmd(
+                        rt,
+                        RGXFWIF_CCB_CMD_TYPE_UPDATE,
+                        &ta_updates,
+                        ext_job_ref,
+                        int_ref,
+                    )?;
                 }
                 ta_woff = rc.ta_ccb.commit_woff(rt)?;
             }
@@ -1689,10 +1820,22 @@ impl PvrBridgeState {
                     }
                 }
                 if !r3d_cmd.is_empty() {
-                    rc.r3d_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_3D, &r3d_cmd, ext_job_ref, int_ref)?;
+                    rc.r3d_ccb.append_cmd(
+                        rt,
+                        RGXFWIF_CCB_CMD_TYPE_3D,
+                        &r3d_cmd,
+                        ext_job_ref,
+                        int_ref,
+                    )?;
                 }
                 if !r3d_updates.is_empty() {
-                    rc.r3d_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &r3d_updates, ext_job_ref, int_ref)?;
+                    rc.r3d_ccb.append_cmd(
+                        rt,
+                        RGXFWIF_CCB_CMD_TYPE_UPDATE,
+                        &r3d_updates,
+                        ext_job_ref,
+                        int_ref,
+                    )?;
                 }
                 r3d_woff = rc.r3d_ccb.commit_woff(rt)?;
             }
@@ -1718,7 +1861,17 @@ impl PvrBridgeState {
                     let (f1, fpm) = rt.read_mmu_faults();
                     ostd::warn!(
                         "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} irq={}",
-                        ta_woff, ta_roff, r3d_woff, r3d_roff, w, r, rtn, st, f1, fpm, irq_count()
+                        ta_woff,
+                        ta_roff,
+                        r3d_woff,
+                        r3d_roff,
+                        w,
+                        r,
+                        rtn,
+                        st,
+                        f1,
+                        fpm,
+                        irq_count()
                     );
                 }
             } else if kick_ta {
@@ -1726,17 +1879,17 @@ impl PvrBridgeState {
                 payload[0..4].copy_from_slice(&ta_fw_ctx.to_le_bytes());
                 payload[4..8].copy_from_slice(&ta_woff.to_le_bytes());
                 payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
-                let (w, r, rtn) = rt.submit_kccb_and_wait(
-                    RGXFWIF_KCCB_CMD_KICK,
-                    RGXFWIF_DM_GEOM,
-                    &payload,
-                    500,
-                )?;
+                let (w, r, rtn) =
+                    rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_GEOM, &payload, 500)?;
                 let ta_roff = rc.ta_ccb.wait_drained(rt, ta_woff, 250);
                 if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                     ostd::warn!(
                         "ASTERINAS_POWERVR_KICK type=TA ta_w={} ta_r={} kccb_w={} kccb_r={} rtn={:#x}",
-                        ta_woff, ta_roff, w, r, rtn
+                        ta_woff,
+                        ta_roff,
+                        w,
+                        r,
+                        rtn
                     );
                 }
             } else if kick_3d {
@@ -1744,17 +1897,17 @@ impl PvrBridgeState {
                 payload[0..4].copy_from_slice(&r3d_fw_ctx.to_le_bytes());
                 payload[4..8].copy_from_slice(&r3d_woff.to_le_bytes());
                 payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
-                let (w, r, rtn) = rt.submit_kccb_and_wait(
-                    RGXFWIF_KCCB_CMD_KICK,
-                    RGXFWIF_DM_3D,
-                    &payload,
-                    500,
-                )?;
+                let (w, r, rtn) =
+                    rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_3D, &payload, 500)?;
                 let r3d_roff = rc.r3d_ccb.wait_drained(rt, r3d_woff, 250);
                 if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                     ostd::warn!(
                         "ASTERINAS_POWERVR_KICK type=3D r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x}",
-                        r3d_woff, r3d_roff, w, r, rtn
+                        r3d_woff,
+                        r3d_roff,
+                        w,
+                        r,
+                        rtn
                     );
                 }
             }
@@ -1777,7 +1930,11 @@ impl PvrBridgeState {
         write_u32(
             out_buf,
             0,
-            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+            if res.is_ok() {
+                PVRSRV_OK
+            } else {
+                PVRSRV_ERROR_OUT_OF_MEMORY
+            },
         );
         write_u32(out_buf, 4, u32::MAX); // hUpdateFence = -1
         write_u32(out_buf, 8, u32::MAX); // hUpdateFence3D = -1
@@ -1907,29 +2064,40 @@ impl PvrBridgeState {
 
         let res = with_runtime(|rt| {
             if !cmd.is_empty() {
-                cc.cdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_CDM, &cmd, ext_job_ref, int_ref)?;
+                cc.cdm_ccb
+                    .append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_CDM, &cmd, ext_job_ref, int_ref)?;
             }
             if !updates.is_empty() {
-                cc.cdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &updates, ext_job_ref, int_ref)?;
+                cc.cdm_ccb.append_cmd(
+                    rt,
+                    RGXFWIF_CCB_CMD_TYPE_UPDATE,
+                    &updates,
+                    ext_job_ref,
+                    int_ref,
+                )?;
             }
             let woff = cc.cdm_ccb.commit_woff(rt)?;
             let mut payload = [0u8; 28];
             payload[0..4].copy_from_slice(&cdm_fw_ctx.to_le_bytes());
             payload[4..8].copy_from_slice(&woff.to_le_bytes());
             payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
-            let (w, r, rtn) = rt.submit_kccb_and_wait(
-                RGXFWIF_KCCB_CMD_KICK,
-                RGXFWIF_DM_CDM,
-                &payload,
-                500,
-            )?;
+            let (w, r, rtn) =
+                rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_CDM, &payload, 500)?;
             let cdm_roff = cc.cdm_ccb.wait_drained(rt, woff, 250);
             if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
                 let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                 let (f1, fpm) = rt.read_mmu_faults();
                 ostd::warn!(
                     "ASTERINAS_POWERVR_KICK type=CDM w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} irq={}",
-                    woff, cdm_roff, w, r, rtn, st, f1, fpm, irq_count()
+                    woff,
+                    cdm_roff,
+                    w,
+                    r,
+                    rtn,
+                    st,
+                    f1,
+                    fpm,
+                    irq_count()
                 );
             }
             Ok(())
@@ -1946,7 +2114,11 @@ impl PvrBridgeState {
         write_u32(
             out_buf,
             0,
-            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+            if res.is_ok() {
+                PVRSRV_OK
+            } else {
+                PVRSRV_ERROR_OUT_OF_MEMORY
+            },
         );
         write_u32(out_buf, 4, u32::MAX);
         write_u32(out_buf, 8, int_ref);
@@ -2092,29 +2264,44 @@ impl PvrBridgeState {
 
         let res = with_runtime(|rt| {
             if !cmd.is_empty() {
-                tc.tdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_TQ_TDM, &cmd, ext_job_ref, int_ref)?;
+                tc.tdm_ccb.append_cmd(
+                    rt,
+                    RGXFWIF_CCB_CMD_TYPE_TQ_TDM,
+                    &cmd,
+                    ext_job_ref,
+                    int_ref,
+                )?;
             }
             if !updates.is_empty() {
-                tc.tdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &updates, ext_job_ref, int_ref)?;
+                tc.tdm_ccb.append_cmd(
+                    rt,
+                    RGXFWIF_CCB_CMD_TYPE_UPDATE,
+                    &updates,
+                    ext_job_ref,
+                    int_ref,
+                )?;
             }
             let woff = tc.tdm_ccb.commit_woff(rt)?;
             let mut payload = [0u8; 28];
             payload[0..4].copy_from_slice(&tdm_fw_ctx.to_le_bytes());
             payload[4..8].copy_from_slice(&woff.to_le_bytes());
             payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
-            let (w, r, rtn) = rt.submit_kccb_and_wait(
-                RGXFWIF_KCCB_CMD_KICK,
-                RGXFWIF_DM_TDM,
-                &payload,
-                500,
-            )?;
+            let (w, r, rtn) =
+                rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_TDM, &payload, 500)?;
             let tdm_roff = tc.tdm_ccb.wait_drained(rt, woff, 250);
             if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                 let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                 let (f1, fpm) = rt.read_mmu_faults();
                 aster_logger::println!(
                     "ASTERINAS_POWERVR_KICK type=TDM w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
-                    woff, tdm_roff, w, r, rtn, st, f1, fpm
+                    woff,
+                    tdm_roff,
+                    w,
+                    r,
+                    rtn,
+                    st,
+                    f1,
+                    fpm
                 );
             }
             Ok(())
@@ -2133,7 +2320,11 @@ impl PvrBridgeState {
         write_u32(
             out_buf,
             0,
-            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+            if res.is_ok() {
+                PVRSRV_OK
+            } else {
+                PVRSRV_ERROR_OUT_OF_MEMORY
+            },
         );
         write_u32(out_buf, 4, u32::MAX);
         Ok(())
@@ -2224,11 +2415,11 @@ fn write_u64(buf: &mut [u8], off: usize, val: u64) {
 }
 
 #[derive(Debug)]
-struct PvrPmrMapHandle;
+struct PvrPmrMapHandle(Arc<PvrPmr>);
 
 impl MappedObject for PvrPmrMapHandle {
     fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
-        Box::new(Self)
+        Box::new(Self(Arc::clone(&self.0)))
     }
 }
 
@@ -2269,13 +2460,12 @@ impl fmt::Debug for PvrPmrDmaBufFile {
 
 impl Mappable for PvrPmrDmaBufFile {
     fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
-        self.pmr.mark_cpu_mapped();
-        self.pmr.flush_cache();
         let start_page = offset / PAGE_SIZE;
-        for (i, frame) in self.pmr.frames.iter().skip(start_page).enumerate() {
-            handle.map_frame(i * PAGE_SIZE, frame.clone());
+        self.pmr.map_into_userspace(start_page, &mut handle);
+        if !self.pmr.is_mapped_uncached_alias() {
+            self.pmr.flush_cache();
         }
-        Ok(Box::new(PvrPmrMapHandle))
+        Ok(Box::new(PvrPmrMapHandle(Arc::clone(&self.pmr))))
     }
 }
 

@@ -21,7 +21,7 @@
 use core::ops::Range;
 
 #[cfg(target_arch = "riscv64")]
-use crate::{Error, mm::Paddr};
+use crate::{Error, io::IoMem, mm::Paddr};
 
 #[cfg(ktest)]
 mod test;
@@ -58,4 +58,17 @@ pub fn sync_eic7700_dram_rect_to_device(
     rows: usize,
 ) -> Result<(), Error> {
     crate::arch::mm::sync_eic7700_dram_rect_to_device(first_row_start, pitch, row_bytes, rows)
+}
+
+/// Maps an already-cleaned EIC7700 Die 0 DRAM range through the hardware
+/// non-cacheable DRAM alias (`0xc0_0000_0000..0xc4_0000_0000`).
+///
+/// Returns `Ok(None)` when the running platform does not expose the EIC7700
+/// uncached DRAM alias. The caller must keep the backing DRAM frames pinned
+/// until all mappings derived from the returned [`IoMem`] are dropped.
+#[cfg(target_arch = "riscv64")]
+pub fn map_eic7700_uncached_dram_alias(
+    physical_range: Range<Paddr>,
+) -> Result<Option<IoMem>, Error> {
+    crate::arch::mm::map_eic7700_uncached_dram_alias(physical_range)
 }

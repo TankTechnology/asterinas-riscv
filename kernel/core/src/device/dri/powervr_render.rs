@@ -23,7 +23,7 @@ use ostd::{
 
 use super::powervr_bridge::{
     DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
-    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmrDmaBufFile,
+    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrDmaBufFile,
 };
 use crate::{
     context::current_userspace,
@@ -269,11 +269,11 @@ impl fmt::Debug for PvrDmaBufFile {
 }
 
 #[derive(Debug)]
-struct PvrMapHandle;
+struct PvrMapHandle(Option<Arc<PvrPmr>>);
 
 impl MappedObject for PvrMapHandle {
     fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
-        Box::new(Self)
+        Box::new(Self(self.0.clone()))
     }
 }
 
@@ -283,7 +283,7 @@ impl Mappable for PvrDmaBufFile {
         for (i, frame) in self.bo.frames.iter().skip(start_page).enumerate() {
             handle.map_frame(i * PAGE_SIZE, frame.clone());
         }
-        Ok(Box::new(PvrMapHandle))
+        Ok(Box::new(PvrMapHandle(None)))
     }
 }
 
@@ -609,9 +609,7 @@ impl PvrRenderFile {
                 let total_pixels = (job.width as usize)
                     .checked_mul(job.height as usize)
                     .ok_or_else(|| errno!(EINVAL))?;
-                let byte_len = total_pixels
-                    .checked_mul(4)
-                    .ok_or_else(|| errno!(EINVAL))?;
+                let byte_len = total_pixels.checked_mul(4).ok_or_else(|| errno!(EINVAL))?;
                 if byte_len == 0 || byte_len > bo.size {
                     return Err(errno!(EINVAL, "render target exceeds BO size"));
                 }
@@ -654,12 +652,8 @@ impl Mappable for PvrRenderFile {
         // ALLOCSYNCPRIMITIVEBLOCK.
         let pmr_handle = (offset / PAGE_SIZE) as u64;
         if let Some(pmr) = self.bridge.lock().lookup_pmr(pmr_handle) {
-            pmr.mark_cpu_mapped();
-            pmr.flush_cache();
-            for (i, frame) in pmr.frames.iter().enumerate() {
-                handle.map_frame(i * PAGE_SIZE, frame.clone());
-            }
-            return Ok(Box::new(PvrMapHandle));
+            pmr.map_into_userspace(0, &mut handle);
+            return Ok(Box::new(PvrMapHandle(Some(pmr))));
         }
 
         let inner = self.inner.lock();
@@ -673,7 +667,7 @@ impl Mappable for PvrRenderFile {
         for (i, frame) in bo.frames.iter().skip(start_page).enumerate() {
             handle.map_frame(i * PAGE_SIZE, frame.clone());
         }
-        Ok(Box::new(PvrMapHandle))
+        Ok(Box::new(PvrMapHandle(None)))
     }
 }
 
@@ -765,8 +759,7 @@ impl PerOpenFileOps for PvrRenderFile {
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
-            DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD
-            | DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD => {
+            DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD | DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD => {
                 let mut req: PvrSwSyncCreateFenceData =
                     current_userspace!().read_val(raw_ioctl.arg())?;
                 let current_task =
@@ -785,10 +778,10 @@ impl PerOpenFileOps for PvrRenderFile {
             DRM_IOCTL_GET_CAP => {
                 let mut cap: DrmGetCap = current_userspace!().read_val(raw_ioctl.arg())?;
                 cap.value = match cap.capability {
-                    1 => 1,      // DUMB_BUFFER
-                    5 => 0x3,    // PRIME (IMPORT | EXPORT)
-                    6 => 1,      // TIMESTAMP_MONOTONIC
-                    0x13 => 1,   // SYNCOBJ
+                    1 => 1,    // DUMB_BUFFER
+                    5 => 0x3,  // PRIME (IMPORT | EXPORT)
+                    6 => 1,    // TIMESTAMP_MONOTONIC
+                    0x13 => 1, // SYNCOBJ
                     _ => 0,
                 };
                 current_userspace!().write_val(raw_ioctl.arg(), &cap)?;

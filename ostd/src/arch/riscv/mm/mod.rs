@@ -81,6 +81,30 @@ pub(crate) fn has_uncached_dram_alias() -> bool {
     eic7700_cache::has_uncached_dram_alias()
 }
 
+/// Maps an already-cleaned EIC7700 Die 0 DRAM range through the hardware
+/// non-cacheable DRAM alias (`0xc0_0000_0000..0xc4_0000_0000`).
+///
+/// Returns `Ok(None)` on non-EIC7700 platforms. The caller must ensure that
+/// any prior cacheable CPU writes to `physical_range` have already been cleaned
+/// to DRAM and that the backing physical frames stay allocated for the entire
+/// lifetime of the returned [`IoMem`].
+pub(crate) fn map_eic7700_uncached_dram_alias(
+    physical_range: Range<Paddr>,
+) -> Result<Option<IoMem>> {
+    if !eic7700_cache::has_uncached_dram_alias() {
+        return Ok(None);
+    }
+    let alias_range =
+        eic7700_cache::uncached_alias_range(physical_range).ok_or(Error::InvalidArgs)?;
+
+    // SAFETY: `alias_range` is the checked EIC7700 non-cacheable system-port
+    // view of a validated Die 0 DRAM range whose backing frames remain pinned
+    // by the caller.
+    Ok(Some(unsafe {
+        IoMem::new(alias_range, PageFlags::RW, CachePolicy::Uncacheable)
+    }))
+}
+
 pub(crate) fn create_uncached_dma_alias(physical_range: Range<Paddr>) -> Result<Option<IoMem>> {
     use eic7700_cache::UncachedDmaPath;
 
