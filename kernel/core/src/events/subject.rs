@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::collections::btree_map::Entry;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use keyable_arc::KeyableWeak;
@@ -60,6 +59,20 @@ impl<E: Events> Default for Subject<E> {
     }
 }
 
+struct ObserverTable<E: Events, F: EventsFilter<E>> {
+    inline: [Option<(KeyableWeak<dyn Observer<E>>, F)>; 2],
+    overflow: BTreeMap<KeyableWeak<dyn Observer<E>>, F>,
+}
+
+impl<E: Events, F: EventsFilter<E>> ObserverTable<E, F> {
+    const fn new() -> Self {
+        Self {
+            inline: [None, None],
+            overflow: BTreeMap::new(),
+        }
+    }
+}
+
 /// A synchronized subject that notifies interesting events to registered observers.
 ///
 /// This type can be used via an immutable reference across threads. To enable this, the type
@@ -67,8 +80,9 @@ impl<E: Events> Default for Subject<E> {
 /// registered observers should not break atomic mode. See also [`Subject`] if the condition may be
 /// violated.
 pub(crate) struct SyncSubject<E: Events, F: EventsFilter<E> = ()> {
-    // A table that maintains all interesting observers.
-    observers: SpinLock<BTreeMap<KeyableWeak<dyn Observer<E>>, F>, LocalIrqDisabled>,
+    // A table that maintains all interesting observers (2 inline slots avoid heap
+    // allocation on the common pipe/socket single-waiter path).
+    observers: SpinLock<ObserverTable<E, F>, LocalIrqDisabled>,
     // To reduce lock contentions, we maintain a counter for the size of the table
     num_observers: AtomicUsize,
 }
@@ -77,7 +91,7 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
     /// Creates an empty subject.
     pub(crate) const fn new() -> Self {
         Self {
-            observers: SpinLock::new(BTreeMap::new()),
+            observers: SpinLock::new(ObserverTable::new()),
             num_observers: AtomicUsize::new(0),
         }
     }
@@ -90,15 +104,30 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
     /// If the observer is already registered, the two filters will be merged with
     /// [`EventsFilter::merge`].
     pub(crate) fn register_observer(&self, observer: Weak<dyn Observer<E>>, filter: F) {
-        let mut observers = self.observers.lock();
-        match observers.entry(observer.into()) {
-            Entry::Occupied(mut entry) => entry.get_mut().merge(filter),
-            Entry::Vacant(entry) => {
-                entry.insert(filter);
-                // This `Acquire` pairs with the `Release` in `notify_observers`.
-                self.num_observers.fetch_add(1, Ordering::Acquire);
+        let key: KeyableWeak<dyn Observer<E>> = observer.into();
+        let mut table = self.observers.lock();
+        let mut free_slot = None;
+        for (i, slot) in table.inline.iter_mut().enumerate() {
+            match slot {
+                Some((existing, existing_filter)) if *existing == key => {
+                    existing_filter.merge(filter);
+                    return;
+                }
+                None if free_slot.is_none() => free_slot = Some(i),
+                _ => {}
             }
         }
+        if let Some(existing_filter) = table.overflow.get_mut(&key) {
+            existing_filter.merge(filter);
+            return;
+        }
+        if let Some(i) = free_slot {
+            table.inline[i] = Some((key, filter));
+        } else {
+            table.overflow.insert(key, filter);
+        }
+        // This `Acquire` pairs with the `Release` in `notify_observers`.
+        self.num_observers.fetch_add(1, Ordering::Acquire);
     }
 
     /// Unregisters an observer.
@@ -110,15 +139,25 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
         &self,
         observer: &Weak<dyn Observer<E>>,
     ) -> Option<Weak<dyn Observer<E>>> {
-        let observer: KeyableWeak<dyn Observer<E>> = observer.clone().into();
-        let mut observers = self.observers.lock();
-        let observer = observers
-            .remove_entry(&observer)
+        let key: KeyableWeak<dyn Observer<E>> = observer.clone().into();
+        let mut table = self.observers.lock();
+        for slot in table.inline.iter_mut() {
+            if let Some((existing, _)) = slot
+                && *existing == key
+            {
+                let (removed, _) = slot.take().unwrap();
+                self.num_observers.fetch_sub(1, Ordering::Relaxed);
+                return Some(removed.into());
+            }
+        }
+        let removed = table
+            .overflow
+            .remove_entry(&key)
             .map(|(observer, _)| observer.into());
-        if observer.is_some() {
+        if removed.is_some() {
             self.num_observers.fetch_sub(1, Ordering::Relaxed);
         }
-        observer
+        removed
     }
 
     /// Notifies events to all registered observers.
@@ -136,18 +175,36 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
 
         // Slow path: broadcast the new events to all observers.
         let mut num_freed = 0;
-        let mut observers = self.observers.lock();
-        observers.retain(|observer, filter| {
-            if let Some(observer) = observer.upgrade() {
-                if filter.filter(events) {
-                    observer.on_events(events);
+        let mut table = self.observers.lock();
+        for slot in table.inline.iter_mut() {
+            let mut drop_slot = false;
+            if let Some((observer, filter)) = slot {
+                if let Some(observer) = observer.upgrade() {
+                    if filter.filter(events) {
+                        observer.on_events(events);
+                    }
+                } else {
+                    drop_slot = true;
+                    num_freed += 1;
                 }
-                true
-            } else {
-                num_freed += 1;
-                false
             }
-        });
+            if drop_slot {
+                *slot = None;
+            }
+        }
+        if !table.overflow.is_empty() {
+            table.overflow.retain(|observer, filter| {
+                if let Some(observer) = observer.upgrade() {
+                    if filter.filter(events) {
+                        observer.on_events(events);
+                    }
+                    true
+                } else {
+                    num_freed += 1;
+                    false
+                }
+            });
+        }
         if num_freed > 0 {
             self.num_observers.fetch_sub(num_freed, Ordering::Relaxed);
         }

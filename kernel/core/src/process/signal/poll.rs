@@ -208,8 +208,8 @@ impl Pollee {
 pub struct PollHandle {
     // The event observer.
     observer: Weak<dyn Observer<IoEvents>>,
-    // The associated pollees.
-    pollees: Vec<Weak<PolleeInner>>,
+    // The associated pollees (2 inline slots avoid heap allocation on pipe/socket waits).
+    pollees: smallvec::SmallVec<[Weak<PolleeInner>; 2]>,
 }
 
 impl PollHandle {
@@ -221,7 +221,7 @@ impl PollHandle {
     pub(crate) fn new(observer: Weak<dyn Observer<IoEvents>>) -> Self {
         Self {
             observer,
-            pollees: Vec::new(),
+            pollees: smallvec::SmallVec::new(),
         }
     }
 

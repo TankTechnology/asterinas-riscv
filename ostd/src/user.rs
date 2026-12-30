@@ -119,14 +119,6 @@ impl UserMode {
         crate::task::atomic_mode::might_sleep();
 
         loop {
-            // A timer interrupt can return to the same user task without
-            // switching tasks or entering idle. Report a quiescent state
-            // here so that such a hart cannot stall reclamation on others.
-            #[cfg(target_arch = "riscv64")]
-            // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
-            unsafe {
-                crate::sync::finish_grace_period()
-            };
             crate::task::scheduler::might_preempt();
 
             let irq_guard = crate::irq::disable_local();
@@ -135,10 +127,19 @@ impl UserMode {
             hooks.post_user_run(&irq_guard);
             let return_reason = self.context.handle_trap(hooks, irq_guard);
 
-            if let Some(return_reason) = return_reason
-                && on_return_fn(hooks, return_reason, &mut self.context)
-            {
-                return;
+            if let Some(return_reason) = return_reason {
+                if on_return_fn(hooks, return_reason, &mut self.context) {
+                    return;
+                }
+            } else {
+                // A timer interrupt can return to the same user task without
+                // switching tasks or entering idle. Report a quiescent state
+                // here so that such a hart cannot stall reclamation on others.
+                #[cfg(target_arch = "riscv64")]
+                // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
+                unsafe {
+                    crate::sync::finish_grace_period()
+                };
             }
 
             crate::task::atomic_mode::might_sleep();
