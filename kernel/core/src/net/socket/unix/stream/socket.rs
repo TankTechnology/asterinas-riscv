@@ -43,6 +43,8 @@ pub(crate) struct UnixStreamSocket {
     net_ns: Arc<crate::net::net_ns::NetNamespace>,
     // Lock order: `state` first, `options` second
     state: RwMutex<Takeable<State>>,
+    /// Lock-free mirror once the socket transitions permanently to `State::Connected`.
+    connected_fast: spin::Once<Arc<Connected>>,
     options: RwLock<OptionSet>,
     timeouts: SocketTimeouts,
 
@@ -54,7 +56,7 @@ pub(crate) struct UnixStreamSocket {
 enum State {
     Init(Init),
     Listen(Listener),
-    Connected(Connected),
+    Connected(Arc<Connected>),
 }
 
 impl State {
@@ -180,6 +182,7 @@ impl UnixStreamSocket {
             id: init.id,
             net_ns: crate::net::net_ns::current_net_ns(),
             state: RwMutex::new(Takeable::new(State::Init(init))),
+            connected_fast: spin::Once::new(),
             options: RwLock::new(OptionSet::new()),
             timeouts: SocketTimeouts::new(),
             socket_type,
@@ -229,10 +232,15 @@ impl UnixStreamSocket {
         socket_type: SockType,
     ) -> Arc<Self> {
         let cloned_pollee = connected.cloned_pollee();
+        let id = connected.accept_receiver();
+        let connected = Arc::new(connected);
+        let connected_fast = spin::Once::new();
+        connected_fast.call_once(|| connected.clone());
         Arc::new(Self {
-            id: connected.accept_receiver(),
+            id,
             net_ns,
             state: RwMutex::new(Takeable::new(State::Connected(connected))),
+            connected_fast,
             options: RwLock::new(options),
             timeouts: SocketTimeouts::new(),
             socket_type,
@@ -247,6 +255,9 @@ impl UnixStreamSocket {
         aux_data: &mut AuxiliaryData,
         _flags: SendFlags,
     ) -> Result<usize> {
+        if let Some(connected) = self.connected_fast.get() {
+            return connected.try_write(buf, aux_data, self.is_seqpacket());
+        }
         match self.state.read().as_ref() {
             State::Connected(connected) => connected.try_write(buf, aux_data, self.is_seqpacket()),
             State::Init(_) | State::Listen(_) => {
@@ -260,6 +271,9 @@ impl UnixStreamSocket {
         buf: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, Vec<ControlMessage>)> {
+        if let Some(connected) = self.connected_fast.get() {
+            return connected.try_read(buf, self.is_seqpacket(), flags);
+        }
         match self.state.read().as_ref() {
             State::Connected(connected) => connected.try_read(buf, self.is_seqpacket(), flags),
             State::Init(_) | State::Listen(_) => Err(errno!(EINVAL, "the socket is not connected")),
@@ -296,6 +310,8 @@ impl UnixStreamSocket {
                 Err((err, init)) => return (State::Init(init), Err(err)),
             };
 
+            let connected = Arc::new(connected);
+            self.connected_fast.call_once(|| connected.clone());
             (State::Connected(connected), Ok(()))
         })
     }
@@ -420,7 +436,7 @@ impl Socket for UnixStreamSocket {
         let addr = match self.state.read().as_ref() {
             State::Init(init) => init.addr().cloned(),
             State::Listen(listen) => Some(listen.addr().clone()),
-            State::Connected(connected) => connected.addr().cloned(),
+            State::Connected(connected) => connected.addr(),
         };
 
         Ok(addr.into())

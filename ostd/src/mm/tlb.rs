@@ -93,11 +93,11 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
     /// function. But it may not be synchronous. Upon the return of this
     /// function, the TLB entries may not be coherent.
     pub fn dispatch_tlb_flush(&mut self) {
-        let irq_guard = crate::irq::disable_local();
-
         if self.ops_stack.is_empty() {
             return;
         }
+
+        let irq_guard = crate::irq::disable_local();
 
         // Bump the VM space TLB generation with `SeqCst` before loading
         // `target_cpus` so any CPU activating this VM space concurrently either
@@ -119,7 +119,9 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
             need_flush_on_self = true;
         }
 
-        if let Some(ipi_sender) = self.ipi_sender {
+        if !target_cpus.is_empty()
+            && let Some(ipi_sender) = self.ipi_sender
+        {
             for cpu in target_cpus.iter() {
                 let mut flush_ops = FLUSH_OPS.get_on_cpu(cpu).lock();
                 flush_ops.push_from(&self.ops_stack);
@@ -323,7 +325,9 @@ impl OpsStack {
 
     fn push(&mut self, op: TlbFlushOp, drop_after_flush: Option<RcuDrop<Frame<dyn AnyFrameMeta>>>) {
         if let Some(frame) = drop_after_flush {
-            self.frame_keeper.reserve(1);
+            if self.frame_keeper.is_empty() {
+                self.frame_keeper.reserve(64);
+            }
             // SAFETY: By pushing into the `frame_keeper`, the frame will be
             // dropped after the RCU grace period.
             let (frame, panic_guard) = unsafe { RcuDrop::into_inner(frame) };

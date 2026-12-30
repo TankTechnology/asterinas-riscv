@@ -241,33 +241,26 @@ impl UserModeHooks for Context<'_> {
 
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
-    fn try_fast_syscall(
+    fn prepare_fast_syscall(
         &self,
         user_ctx: &mut UserContext,
         _guard: &DisabledLocalIrqGuard,
-    ) -> bool {
-        let nr = user_ctx.syscall_num();
-        if !matches!(nr, 172 | 173 | 178) {
-            return false;
+    ) {
+        let enabled = self.posix_thread.tracer().is_none()
+            && self.posix_thread.seccomp_mode() == 0
+            && !self.has_kernel_event()
+            && !self.thread.is_exited()
+            && !crate::trace::events::syscall::SYS_ENTER.enabled()
+            && !crate::trace::events::syscall::SYS_EXIT.enabled();
+        if enabled {
+            user_ctx.set_fast_syscall_ids(
+                true,
+                self.process.local_pid() as usize,
+                self.process.local_ppid() as usize,
+                self.posix_thread.local_tid(&self.process) as usize,
+            );
+        } else {
+            user_ctx.set_fast_syscall_ids(false, 0, 0, 0);
         }
-        // Only handle trivial, non-faulting, IRQ-safe read-only syscalls when
-        // no ptrace, seccomp, pending signals, or tracing is active.
-        if self.posix_thread.tracer().is_some()
-            || self.posix_thread.seccomp_mode() != 0
-            || self.has_kernel_event()
-            || self.thread.is_exited()
-            || crate::trace::events::syscall::SYS_ENTER.enabled()
-            || crate::trace::events::syscall::SYS_EXIT.enabled()
-        {
-            return false;
-        }
-        let ret = match nr {
-            172 => self.process.local_pid() as usize,                   // SYS_getpid
-            173 => self.process.local_ppid() as usize,                  // SYS_getppid
-            178 => self.posix_thread.local_tid(&self.process) as usize, // SYS_gettid
-            _ => unreachable!(),
-        };
-        user_ctx.set_syscall_ret(ret);
-        true
     }
 }

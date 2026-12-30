@@ -176,23 +176,16 @@ impl UserContext {
         self.set_tp(tls)
     }
 
+    /// Configures the assembly fast-syscall cache in `RawUserContext`.
+    /// When `enabled` is `false`, `trap.S` always takes the full kernel trap path.
     #[inline(always)]
-    pub(crate) fn try_handle_fast_syscall<H: UserModeHooks>(
-        &mut self,
-        hooks: &H,
-        irq_guard: &DisabledLocalIrqGuard,
-    ) -> bool {
-        // Check `a7` (syscall number) BEFORE reading the `scause` CSR so that
-        // non-fast syscalls, page faults, and interrupts pay zero extra CSR reads
-        // or atomic flag loads.
-        if matches!(self.a7(), 172 | 173 | 178)
-            && riscv::register::scause::read().bits() == 8
-            && hooks.try_fast_syscall(self, irq_guard)
-        {
-            self.user_context.sepc += 4;
-            return true;
+    pub fn set_fast_syscall_ids(&mut self, enabled: bool, pid: usize, ppid: usize, tid: usize) {
+        self.user_context.fast_enabled = enabled as usize;
+        if enabled {
+            self.user_context.fast_pid = pid;
+            self.user_context.fast_ppid = ppid;
+            self.user_context.fast_tid = tid;
         }
-        false
     }
 }
 

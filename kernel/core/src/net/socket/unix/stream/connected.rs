@@ -28,7 +28,7 @@ use crate::{
 pub(super) struct Connected {
     // `addr` should be dropped as soon as the socket file is closed,
     // so it must not belong to `Inner`.
-    addr: Option<UnixSocketAddrBound>,
+    addr: Mutex<Option<UnixSocketAddrBound>>,
     inner: Endpoint<Inner>,
     // Only the receiver owns the queued file references. The endpoint pair
     // outlives either half, so storing them in Inner would keep unread files
@@ -88,21 +88,21 @@ impl Connected {
         let this = Connected {
             incoming: this_queue.clone(),
             outgoing: Arc::downgrade(&peer_queue),
-            addr,
+            addr: Mutex::new(addr),
             inner: this_inner,
         };
         let peer = Connected {
             incoming: peer_queue,
             outgoing: Arc::downgrade(&this_queue),
-            addr: peer_addr,
+            addr: Mutex::new(peer_addr),
             inner: peer_inner,
         };
 
         (this, peer)
     }
 
-    pub(super) fn addr(&self) -> Option<&UnixSocketAddrBound> {
-        self.addr.as_ref()
+    pub(super) fn addr(&self) -> Option<UnixSocketAddrBound> {
+        self.addr.lock().clone()
     }
 
     pub(super) fn peer_addr(&self) -> UnixSocketAddr {
@@ -115,11 +115,12 @@ impl Connected {
     }
 
     pub(super) fn bind(
-        &mut self,
+        &self,
         net_ns: &crate::net::net_ns::NetNamespace,
         addr_to_bind: UnixSocketAddr,
     ) -> Result<()> {
-        if self.addr.is_some() {
+        let mut addr = self.addr.lock();
+        if addr.is_some() {
             return addr_to_bind.bind_unnamed();
         }
 
@@ -128,7 +129,7 @@ impl Connected {
             .this_end()
             .addr
             .call_once(|| bound_addr.clone().into());
-        self.addr = Some(bound_addr);
+        *addr = Some(bound_addr);
 
         Ok(())
     }
@@ -483,4 +484,4 @@ struct RangedAuxiliaryData {
     end: Wrapping<usize>,   // exclusive
 }
 
-pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 262_144;
+pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 131_072;

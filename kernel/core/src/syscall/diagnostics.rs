@@ -23,6 +23,11 @@ mod state;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_BUDGET: LifecycleBudget = LifecycleBudget::new();
 
+#[inline(always)]
+pub(super) fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 aster_cmdline::define_flag_param!("asterinas.syscall_diag", ENABLED);
 
 /// Lazily allocated, constant-size storage owned by one POSIX thread.

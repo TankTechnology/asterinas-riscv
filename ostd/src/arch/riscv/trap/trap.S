@@ -40,15 +40,53 @@ _trap_from_kernel:
     csrr sp, sscratch
     addi sp, sp, -34 * XLENB
     # sscratch = previous-sp, sp = kernel-sp
-    # fallthrough
+    STORE_SP x5, 5
+    STORE_SP x6, 6
+    j _trap_save_rest
 
 _trap_from_user:
-    # save general registers except sp(x2)
+    # Save 2 scratch regs (t0=x5, t1=x6) and check ultra-fast assembly syscall path.
+    STORE_SP x5, 5
+    STORE_SP x6, 6
+    # Filter a7 to [172..178] BEFORE reading scause CSR (3 ALU ops, 0 extra CSRs on miss).
+    addi t0, a7, -172
+    sltiu t1, t0, 7
+    beqz t1, _trap_save_rest
+    LOAD_SP t1, 34                           # fast_enabled
+    beqz t1, _trap_save_rest
+    csrr t0, scause
+    li t1, 8                                 # Exception::UserEnvCall
+    bne t0, t1, _trap_save_rest
+    li t1, 173                               # SYS_getppid
+    beq a7, t1, .Lfast_ppid
+    li t1, 172                               # SYS_getpid
+    beq a7, t1, .Lfast_pid
+    li t1, 178                               # SYS_gettid
+    beq a7, t1, .Lfast_tid
+    j _trap_save_rest
+
+.Lfast_ppid:
+    LOAD_SP a0, 36
+    j .Lfast_sret
+.Lfast_pid:
+    LOAD_SP a0, 35
+    j .Lfast_sret
+.Lfast_tid:
+    LOAD_SP a0, 37
+.Lfast_sret:
+    csrr t0, sepc
+    addi t0, t0, 4
+    csrw sepc, t0
+    LOAD_SP x5, 5
+    LOAD_SP x6, 6
+    csrrw sp, sscratch, sp
+    sret
+
+_trap_save_rest:
+    # save remaining general registers (x5, x6 already saved; sp(x2) saved below)
     STORE_SP x1, 1
     STORE_SP x3, 3
     STORE_SP x4, 4
-    STORE_SP x5, 5
-    STORE_SP x6, 6
     STORE_SP x7, 7
     STORE_SP x8, 8
     STORE_SP x9, 9
@@ -141,6 +179,14 @@ run_user: # (regs: &mut RawUserContext)
     mv sp, a0
     STORE_SP t0, 0          # save kernel-sp
     csrw sscratch, sp       # sscratch = bottom of trap frame
+
+    # Returning to U-mode: always restore user gp directly (skip SPP branch).
+    LOAD_SP t0, 32          # t0 = sstatus
+    LOAD_SP t1, 33          # t1 = sepc
+    csrw sstatus, t0        # load sstatus
+    csrw sepc, t1           # load sepc
+    LOAD_SP x3, 3           # restore user gp
+    j .Ltrap_keep_kernel_gp
 
 _trap_return:
     LOAD_SP t0, 32          # t0 = sstatus

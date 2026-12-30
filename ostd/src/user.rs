@@ -118,35 +118,47 @@ impl UserMode {
     {
         crate::task::atomic_mode::might_sleep();
 
+        #[cfg(target_arch = "riscv64")]
+        {
+            let irq_guard = crate::irq::disable_local();
+            hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
+        }
+
         loop {
             crate::task::scheduler::might_preempt();
 
             let irq_guard = crate::irq::disable_local();
             hooks.pre_user_run(&irq_guard);
-            loop {
-                self.context.run(&irq_guard);
-                #[cfg(target_arch = "riscv64")]
-                if self.context.try_handle_fast_syscall(hooks, &irq_guard) {
-                    continue;
-                }
-                break;
-            }
+            self.context.run(&irq_guard);
             hooks.post_user_run(&irq_guard);
             let return_reason = self.context.handle_trap(hooks, irq_guard);
 
             if let Some(return_reason) = return_reason {
+                #[cfg(target_arch = "riscv64")]
+                let need_refresh = !matches!(return_reason, ReturnReason::UserSyscall)
+                    || matches!(self.context.a7(), 167 | 220 | 221 | 277 | 435);
                 if on_return_fn(hooks, return_reason, &mut self.context) {
                     return;
+                }
+                #[cfg(target_arch = "riscv64")]
+                if need_refresh {
+                    let irq_guard = crate::irq::disable_local();
+                    hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
                 }
             } else {
                 // A timer interrupt can return to the same user task without
                 // switching tasks or entering idle. Report a quiescent state
                 // here so that such a hart cannot stall reclamation on others.
                 #[cfg(target_arch = "riscv64")]
-                // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
-                unsafe {
-                    crate::sync::finish_grace_period()
-                };
+                {
+                    let irq_guard = crate::irq::disable_local();
+                    hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
+                    drop(irq_guard);
+                    // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
+                    unsafe {
+                        crate::sync::finish_grace_period()
+                    };
+                }
             }
 
             if cfg!(debug_assertions) {
@@ -199,16 +211,14 @@ pub trait UserModeHooks {
     /// Local IRQs are still disabled.
     fn post_user_run(&self, _guard: &DisabledLocalIrqGuard) {}
 
-    /// Optional non-blocking fast path for trivial read-only syscalls invoked
-    /// with local IRQs still disabled immediately upon `ecall`.
-    /// Returning `true` re-enters user space directly without re-enabling IRQs.
+    /// Optional hook to populate the architecture fast-syscall cache before
+    /// entering user space with local IRQs disabled.
     #[inline(always)]
-    fn try_fast_syscall(
+    fn prepare_fast_syscall(
         &self,
         _user_ctx: &mut UserContext,
         _guard: &DisabledLocalIrqGuard,
-    ) -> bool {
-        false
+    ) {
     }
 }
 

@@ -440,16 +440,45 @@ impl SyscallArgument {
 
 #[inline(always)]
 pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
-    crate::trace::function_entry("handle_syscall");
-    let syscall_frame = SyscallArgument::new_from_context(user_ctx);
-    if syscall_frame.syscall_number != SYS_RESTART_SYSCALL {
-        ctx.thread_local.restart_block().take();
-    }
     use crate::trace::{
-        events::syscall::{SYS_ENTER, SYS_EXIT},
+        events::{
+            ftrace::FUNCTION,
+            syscall::{SYS_ENTER, SYS_EXIT},
+        },
         records_pid,
     };
-    let nr = syscall_frame.syscall_number;
+
+    let nr = user_ctx.syscall_num() as u64;
+    if nr != SYS_RESTART_SYSCALL {
+        ctx.thread_local.restart_block().take();
+    }
+
+    // Fast path: no seccomp, no diagnostics, no syscall/function tracepoints.
+    if ctx.posix_thread.seccomp_mode() == seccomp::SECCOMP_MODE_DISABLED
+        && !diagnostics::is_enabled()
+        && !SYS_ENTER.enabled()
+        && !SYS_EXIT.enabled()
+        && !FUNCTION.enabled()
+    {
+        let args = user_ctx.syscall_args().map(|x| x as u64);
+        match arch::syscall_dispatch(nr, args, ctx, user_ctx) {
+            Ok(SyscallReturn::Return(return_value)) => {
+                user_ctx.set_syscall_ret(return_value as usize);
+            }
+            Ok(SyscallReturn::NoReturn) => {
+                ctx.thread_local.set_orig_syscall_ret(None);
+            }
+            Err(err) => {
+                debug!("syscall return error: {:?}", err);
+                let errno = err.error() as i32;
+                user_ctx.set_syscall_ret((-errno) as usize);
+            }
+        }
+        return;
+    }
+
+    crate::trace::function_entry("handle_syscall");
+    let syscall_frame = SyscallArgument::new_from_context(user_ctx);
     diagnostics::enter(ctx, nr, syscall_frame.args, user_ctx);
     if ctx.posix_thread.seccomp_mode() != seccomp::SECCOMP_MODE_DISABLED {
         use ostd::user::UserContextApi;
