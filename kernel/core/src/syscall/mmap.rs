@@ -117,10 +117,12 @@ fn do_sys_mmap(
             && addr == 0
             && len >= 2 * 1024 * 1024
             && len.is_multiple_of(2 * 1024 * 1024)
+            && offset.is_multiple_of(2 * 1024 * 1024)
         {
-            // Align >= 2 MiB PMD-multiple unfixed mappings to Sv39 PMD (2 MiB)
-            // boundaries so `munmap` can reclaim whole leaf page-table nodes via
-            // `StrayPageTable` instead of walking thousands of 4 KiB PTEs.
+            // Align >= 2 MiB PMD-multiple unfixed mappings (with PMD-aligned
+            // file offset) to Sv39 PMD (2 MiB) boundaries so `munmap` can
+            // reclaim whole leaf page-table nodes via `StrayPageTable` instead
+            // of walking thousands of 4 KiB PTEs.
             options = options.align(2 * 1024 * 1024);
         }
 
