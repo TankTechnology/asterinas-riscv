@@ -382,42 +382,34 @@ impl PageTable<KernelPtConfig> {
     pub(in crate::mm) fn create_user_page_table(&'static self) -> PageTable<UserPtConfig> {
         let new_root = PageTableNode::alloc(PagingConsts::NR_LEVELS);
 
-        let preempt_guard = disable_preempt();
-        let mut root_node = self.root.borrow().lock(&preempt_guard);
-        let mut new_node = new_root.borrow().lock(&preempt_guard);
-
         const {
             assert!(!KernelPtConfig::TOP_LEVEL_CAN_UNMAP);
             assert!(
                 UserPtConfig::TOP_LEVEL_INDEX_RANGE.end
                     <= KernelPtConfig::TOP_LEVEL_INDEX_RANGE.start
             );
+            assert!(KernelPtConfig::NR_LEVELS == UserPtConfig::NR_LEVELS);
         }
 
-        for i in KernelPtConfig::TOP_LEVEL_INDEX_RANGE {
-            let root_entry = root_node.entry(i);
-            let child = root_entry.to_ref();
-            let PteStateRef::PageTable(pt) = child else {
-                panic!("The kernel page table doesn't contain shared nodes");
-            };
-
-            // We do not add additional reference count specifically for the
-            // shared kernel page tables. It requires user page tables to
-            // outlive the kernel page table, which is trivially true.
-            // See also `<PageTablePageMeta as AnyFrameMeta>::on_drop`.
-            let pt_addr = pt.paddr();
-            let pte = PageTableEntry::from_repr(
-                &PteScalar::PageTable(pt_addr, PageTableFlags::empty()),
-                UserPtConfig::NR_LEVELS,
-            );
-            // SAFETY: The index is within the bounds and the PTE is at the
-            // correct paging level. However, neither it's a `UserPtConfig`
-            // child nor the node has the ownership of the child. It is
-            // still safe because `UserPtConfig::TOP_LEVEL_INDEX_RANGE`
-            // guarantees that the cursor won't access it.
-            unsafe { new_node.write_pte(i, pte) };
+        // All top-level kernel PTEs are pre-populated once in `new_kernel_page_table`
+        // and never unmapped (`!TOP_LEVEL_CAN_UNMAP`). Both `KernelPtConfig` and
+        // `UserPtConfig` use the same `PageTableEntry` layout, and `new_root` is
+        // freshly allocated and exclusively owned here, so a direct non-overlapping
+        // copy of the upper-half PTEs avoids locking the global kernel root and
+        // performing 256 per-entry atomic parses/stores on every `fork`/`exec`.
+        let start = KernelPtConfig::TOP_LEVEL_INDEX_RANGE.start;
+        let count = KernelPtConfig::TOP_LEVEL_INDEX_RANGE.end - start;
+        let src = super::paddr_to_vaddr(self.root.paddr()) as *const PageTableEntry;
+        let dst = super::paddr_to_vaddr(new_root.paddr()) as *mut PageTableEntry;
+        // SAFETY:
+        // - `src` points to the static kernel root page table whose upper-half
+        //   PTEs in `TOP_LEVEL_INDEX_RANGE` are immutable after init.
+        // - `dst` points to the freshly allocated, uniquely owned `new_root` page.
+        // - Both ranges `[start..start + count)` are within one 4 KiB page and
+        //   do not overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(start), dst.add(start), count);
         }
-        drop(new_node);
 
         PageTable::<UserPtConfig> { root: new_root }
     }

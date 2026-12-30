@@ -408,7 +408,7 @@ impl InodeHandle {
             posix_thread::AsPosixThread,
             signal::{constants::SIGXFSZ, signals::kernel::KernelSignal},
         };
-        if self.path().type_() != InodeType::File || reader.remain() == 0 {
+        if !self.is_regular_file || reader.remain() == 0 {
             return ops.write_at(offset, reader, flags);
         }
         let Some(process) = crate::process::Process::current() else {

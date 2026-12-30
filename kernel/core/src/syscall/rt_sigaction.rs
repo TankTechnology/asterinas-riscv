@@ -37,10 +37,7 @@ pub(super) fn sys_rt_sigaction(
     // Validate the size of the signal set
     RequireFullSize::new(sigset_size)?;
 
-    let sig_dispositions = ctx.process.sig_dispositions().lock();
-    let mut sig_dispositions = sig_dispositions.lock();
-
-    let old_action = if sig_action_addr != 0 {
+    let new_sig_action = if sig_action_addr != 0 {
         if sig_num == SIGKILL || sig_num == SIGSTOP {
             return Err(errno!(
                 EINVAL,
@@ -51,13 +48,22 @@ pub(super) fn sys_rt_sigaction(
         let sig_action_c = ctx.user_space().read_val::<sigaction_t>(sig_action_addr)?;
         let sig_action = SigAction::from(sig_action_c);
         debug!("sig action = {:?}", sig_action);
-        if sig_action.will_ignore(sig_num) {
-            discard_signals_if_ignored(ctx, sig_num);
-        }
-
-        sig_dispositions.set(sig_num, sig_action)?
+        Some(sig_action)
     } else {
-        sig_dispositions.get(sig_num)
+        None
+    };
+
+    let old_action = {
+        let sig_dispositions = ctx.process.sig_dispositions().lock();
+        let mut sig_dispositions = sig_dispositions.lock();
+        if let Some(sig_action) = new_sig_action {
+            if sig_action.will_ignore(sig_num) {
+                discard_signals_if_ignored(ctx, sig_num);
+            }
+            sig_dispositions.set(sig_num, sig_action)?
+        } else {
+            sig_dispositions.get(sig_num)
+        }
     };
 
     if old_sig_action_addr != 0 {

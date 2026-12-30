@@ -280,6 +280,10 @@ crate::cpu_local! {
         core::cell::UnsafeCell::new(PerCpuAsidCache::new());
 }
 
+crate::cpu_local_cell! {
+    static ACTIVE_PT_PADDR: Paddr = 0;
+}
+
 /// Activates a user root page table using per-CPU hardware ASIDs and deferred
 /// `fence.i` when supported by the hart.
 ///
@@ -316,6 +320,7 @@ pub(crate) unsafe fn activate_page_table_with_asid(
     if !cache.hw_asid_ok || vm_id == 0 {
         // Fallback when hardware ASIDLEN < 7 bits.
         unsafe { riscv::register::satp::set(mode, SHARED_ASID, ppn) };
+        ACTIVE_PT_PADDR.store(root_paddr);
         unsafe { core::arch::riscv64::sfence_vma_asid(SHARED_ASID) };
         unsafe { core::arch::asm!("fence.i", options(nostack)) };
         return;
@@ -326,6 +331,7 @@ pub(crate) unsafe fn activate_page_table_with_asid(
         if slot.vm_id == vm_id {
             let asid = idx + 1;
             unsafe { riscv::register::satp::set(mode, asid, ppn) };
+            ACTIVE_PT_PADDR.store(root_paddr);
             if slot.tlb_gen != tlb_gen {
                 unsafe { core::arch::riscv64::sfence_vma_asid(asid) };
                 slot.tlb_gen = tlb_gen;
@@ -343,6 +349,7 @@ pub(crate) unsafe fn activate_page_table_with_asid(
     cache.next_evict = (idx + 1) % PER_CPU_ASID_SLOTS;
     let asid = idx + 1;
     unsafe { riscv::register::satp::set(mode, asid, ppn) };
+    ACTIVE_PT_PADDR.store(root_paddr);
     unsafe { core::arch::riscv64::sfence_vma_asid(asid) };
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
     cache.slots[idx] = AsidSlot {
@@ -369,6 +376,7 @@ pub(crate) unsafe fn activate_page_table(root_paddr: Paddr) {
 
     // SAFETY: The safety is upheld by the caller.
     unsafe { riscv::register::satp::set(mode, SHARED_ASID, ppn) };
+    ACTIVE_PT_PADDR.store(root_paddr);
 
     // We reuse `SHARED_ASID`, so we need to flush the TLB entries.
     // "[..] if an ASID is reused, it may be necessary to execute an SFENCE.VMA instruction."
@@ -376,7 +384,12 @@ pub(crate) unsafe fn activate_page_table(root_paddr: Paddr) {
     tlb_flush_all_excluding_global();
 }
 
+#[inline(always)]
 pub(crate) fn current_page_table_paddr() -> Paddr {
+    let cached = ACTIVE_PT_PADDR.load();
+    if cached != 0 {
+        return cached;
+    }
     riscv::register::satp::read().ppn() << 12
 }
 
