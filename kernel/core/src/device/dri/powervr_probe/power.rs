@@ -4,12 +4,21 @@
 
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
 
 use device_id::{DeviceId, MinorId};
-use ostd::{io::IoMem, mm::VmIoOnce, sync::Mutex};
+use ostd::{
+    arch::{
+        boot::DEVICE_TREE,
+        irq::{IRQ_CHIP, InterruptSourceInFdt, MappedIrqLine},
+    },
+    io::IoMem,
+    irq::IrqLine,
+    mm::VmIoOnce,
+    sync::{Mutex, WaitQueue},
+};
 use spin::Once;
 
 use super::{
@@ -75,6 +84,87 @@ pub(in crate::device::dri) fn get_tq_shaders() -> Option<(Vec<u8>, Vec<u8>)> {
 /// Persistent kernel-owned PowerVR AXM-8-256 live firmware runtime.
 /// Holds the active CRG power lease and META firmware stage across
 /// `/dev/dri/renderD129` client sessions.
+const RGX_CR_IRQ_OS0_EVENT_STATUS: usize = 0x0BD0;
+const RGX_CR_IRQ_OS0_EVENT_CLEAR: usize = 0x0BE0;
+const RGX_CR_META_SP_MSLVIRQSTATUS_TRIGVECT2_EN: u32 = 1 << 2;
+
+static POWERVR_IRQ_WAIT_QUEUE: WaitQueue = WaitQueue::new();
+static POWERVR_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static POWERVR_IRQ_LINE: Once<Option<MappedIrqLine>> = Once::new();
+
+pub(in crate::device::dri) fn irq_count() -> u64 {
+    POWERVR_IRQ_COUNT.load(Ordering::Relaxed)
+}
+
+pub(in crate::device::dri) fn wait_for_gpu_event_since(since_seq: u64, timeout: Duration) {
+    let _ = POWERVR_IRQ_WAIT_QUEUE.wait_until_or_timeout(
+        || {
+            if POWERVR_IRQ_COUNT.load(Ordering::Acquire) != since_seq {
+                Some(())
+            } else {
+                None
+            }
+        },
+        &timeout,
+    );
+}
+
+fn gpu_interrupt_source_from_fdt() -> Option<InterruptSourceInFdt> {
+    let tree = DEVICE_TREE.get()?;
+    let gpu = tree.find_compatible(&["img,gpu"])?;
+    let intr = gpu.property("interrupts")?;
+    if intr.value.len() < 4 {
+        return None;
+    }
+    let pin = u32::from_be_bytes(intr.value[0..4].try_into().ok()?);
+    let parent = gpu
+        .property("interrupt-parent")
+        .or_else(|| tree.find_node("/soc").and_then(|n| n.property("interrupt-parent")))
+        .or_else(|| tree.find_node("/").and_then(|n| n.property("interrupt-parent")))?;
+    if parent.value.len() < 4 {
+        return None;
+    }
+    let parent_phandle = u32::from_be_bytes(parent.value[0..4].try_into().ok()?);
+    Some(InterruptSourceInFdt {
+        interrupt_parent: parent_phandle,
+        arguments: [pin],
+    })
+}
+
+fn ensure_powervr_irq_registered() {
+    POWERVR_IRQ_LINE.call_once(|| {
+        let source = gpu_interrupt_source_from_fdt()?;
+        let irq_chip = IRQ_CHIP.get()?;
+        let irq_line = IrqLine::alloc().ok()?;
+        let owner = hardware_power_io().ok()?;
+        let gpu_regs = owner.lock().gpu.clone();
+        let mut mapped = irq_chip.map_fdt_pin_to(source, irq_line).ok()?;
+        mapped.on_active(move |_| {
+            let os0 = gpu_regs.read_once::<u32>(RGX_CR_IRQ_OS0_EVENT_STATUS).unwrap_or(0);
+            if os0 != 0 {
+                let _ = gpu_regs.write_once(RGX_CR_IRQ_OS0_EVENT_CLEAR, &os0);
+                let _ = gpu_regs.read_once::<u32>(RGX_CR_IRQ_OS0_EVENT_STATUS);
+            }
+            let mslv = gpu_regs
+                .read_once::<u32>(RGX_CR_META_SP_MSLVIRQSTATUS)
+                .unwrap_or(0);
+            if (mslv & RGX_CR_META_SP_MSLVIRQSTATUS_TRIGVECT2_EN) != 0 {
+                let cleared = mslv & !RGX_CR_META_SP_MSLVIRQSTATUS_TRIGVECT2_EN;
+                let _ = gpu_regs.write_once(RGX_CR_META_SP_MSLVIRQSTATUS, &cleared);
+                let _ = gpu_regs.read_once::<u32>(RGX_CR_META_SP_MSLVIRQSTATUS);
+            }
+            POWERVR_IRQ_COUNT.fetch_add(1, Ordering::Release);
+            POWERVR_IRQ_WAIT_QUEUE.wake_all();
+        });
+        ostd::info!(
+            "ASTERINAS_POWERVR_IRQ status=registered parent={:#x} pin={}",
+            source.interrupt_parent,
+            source.arguments[0]
+        );
+        Some(mapped)
+    });
+}
+
 pub(in crate::device::dri) struct PowerVrRuntime {
     initial: CrgSnapshot,
     stage: GpuFirmwareStage,
@@ -152,16 +242,27 @@ impl PowerVrRuntime {
     ) -> Result<(u32, u32, u32), &'static str> {
         let (slot, new_write_off) = self.stage.submit_kccb_cmd(cmd_type, 0, payload)?;
         self.ring_mts_doorbell()?;
-        let deadline = aster_time::read_monotonic_time()
+        let start = aster_time::read_monotonic_time();
+        let deadline = start
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or("gpu_kccb_deadline_overflow")?;
+        let spin_until = start.checked_add(Duration::from_micros(250)).unwrap_or(deadline);
         let mut last = (new_write_off, 0u32, 0u32);
-        while aster_time::read_monotonic_time() < deadline {
+        loop {
+            let irq_seq = POWERVR_IRQ_COUNT.load(Ordering::Acquire);
             last = self.stage.read_kccb_progress(slot)?;
             if last.1 == new_write_off || (last.2 & 1) != 0 {
                 return Ok(last);
             }
-            spin_loop();
+            let now = aster_time::read_monotonic_time();
+            if now >= deadline {
+                break;
+            }
+            if now < spin_until {
+                spin_loop();
+            } else {
+                wait_for_gpu_event_since(irq_seq, Duration::from_millis(1));
+            }
         }
         Ok(last)
     }
@@ -751,6 +852,8 @@ impl PowerControlFile {
             stage: live_stage,
             next_freelist_id: 0,
         });
+        drop(rt_guard);
+        ensure_powervr_irq_registered();
         self.promoted.store(true, Ordering::Release);
         aster_logger::println!(
             "ASTERINAS_POWERVR_RUNTIME status=active bvnc=30.3.408.101 render_node=/dev/dri/renderD129"

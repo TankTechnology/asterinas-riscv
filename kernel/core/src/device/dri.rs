@@ -288,6 +288,8 @@ struct GemObject {
     /// Open handles naming this object, counted across every file. The object
     /// is dropped when the last one goes away.
     refs: u32,
+    /// True once imported into PowerVR for direct GPU rendering to DRAM.
+    gpu_rendered: bool,
 }
 
 /// The device-wide GEM object space, shared by every open file.
@@ -468,8 +470,9 @@ pub(super) fn prime_object_backing(
         let mut objects = GEM_OBJECTS.lock();
         let object = objects
             .objects
-            .get(&object_id)
+            .get_mut(&object_id)
             .ok_or_else(|| errno!(EINVAL, "unknown GEM object for PowerVR DMA-BUF import"))?;
+        object.gpu_rendered = true;
         let offset = object.offset;
         let size = object.size;
         let pool = ensure_pool(&mut objects)?;
@@ -1833,6 +1836,7 @@ fn alloc_object(
             bpp,
             resource_id: None,
             refs: 1,
+            gpu_rendered: false,
         },
     );
     Ok(object_id)
@@ -2281,7 +2285,8 @@ impl DriHandle {
             object.size as u32,
             fb.width,
             fb.height,
-        );
+        )
+        .with_gpu_rendered(object.gpu_rendered);
         Ok((buffer, fb.width, fb.height))
     }
 

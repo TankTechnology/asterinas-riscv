@@ -23,7 +23,7 @@ static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 use super::powervr_probe::{
     dma::FwObject,
     mmu::GpuMmu4,
-    power::{PowerVrRuntime, get_tq_shaders, with_runtime},
+    power::{PowerVrRuntime, get_tq_shaders, irq_count, wait_for_gpu_event_since, with_runtime},
 };
 use crate::{
     context::current_userspace,
@@ -60,6 +60,7 @@ const BRIDGE_SYNC: u32 = 2;
 const BRIDGE_MM: u32 = 6;
 const BRIDGE_DMABUF: u32 = 11;
 const BRIDGE_CACHE: u32 = 13;
+const BRIDGE_RGXCMP: u32 = 129;
 const BRIDGE_RGXTA3D: u32 = 130;
 const BRIDGE_RGXTQ2: u32 = 137;
 
@@ -67,11 +68,13 @@ const BRIDGE_RGXTQ2: u32 = 137;
 const RGXFWIF_DM_TDM: u32 = 1;
 const RGXFWIF_DM_GEOM: u32 = 2;
 const RGXFWIF_DM_3D: u32 = 3;
+const RGXFWIF_DM_CDM: u32 = 4;
 
 // Volcanic FWIF Client CCB command types
 const RGXFWIF_CCB_CMD_TYPE_GEOM: u32 = 0x2abc_80c9;
 const RGXFWIF_CCB_CMD_TYPE_3D: u32 = 0x2abc_80cb;
 const RGXFWIF_CCB_CMD_TYPE_3D_PR: u32 = 0x2abc_80cc;
+const RGXFWIF_CCB_CMD_TYPE_CDM: u32 = 0x2abc_80cd;
 const RGXFWIF_CCB_CMD_TYPE_TQ_TDM: u32 = 0x2abc_80ce;
 const RGXFWIF_CCB_CMD_TYPE_FENCE: u32 = 0x2abc_00d4;
 const RGXFWIF_CCB_CMD_TYPE_UPDATE: u32 = 0x2abc_00d5;
@@ -396,17 +399,19 @@ impl ClientCcb {
     }
 
     fn commit_woff(&self, rt: &mut PowerVrRuntime) -> core::result::Result<u32, &'static str> {
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
         rt.write_fw_bytes(self.ctl.gpu_vaddr, &self.write_offset.to_le_bytes())?;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
         Ok(self.write_offset)
     }
 
     fn wait_drained(&self, rt: &PowerVrRuntime, target: u32, timeout_ms: u64) -> u32 {
-        let deadline = aster_time::read_monotonic_time()
-            + core::time::Duration::from_millis(timeout_ms);
+        let start = aster_time::read_monotonic_time();
+        let deadline = start + core::time::Duration::from_millis(timeout_ms);
+        let spin_until = start + core::time::Duration::from_micros(150);
         let mut roff = 0u32;
-        while aster_time::read_monotonic_time() < deadline {
+        loop {
+            let irq_seq = irq_count();
             let mut ctl = [0u8; 8];
             if rt.read_fw_bytes(self.ctl.gpu_vaddr, &mut ctl).is_ok() {
                 roff = u32::from_le_bytes(ctl[4..8].try_into().unwrap());
@@ -414,7 +419,15 @@ impl ClientCcb {
                     return roff;
                 }
             }
-            core::hint::spin_loop();
+            let now = aster_time::read_monotonic_time();
+            if now >= deadline {
+                break;
+            }
+            if now < spin_until {
+                core::hint::spin_loop();
+            } else {
+                wait_for_gpu_event_since(irq_seq, core::time::Duration::from_millis(2));
+            }
         }
         roff
     }
@@ -436,6 +449,15 @@ struct TransferContext {
     fw_tdm_ctx: FwObject,
     tdm_ccb: ClientCcb,
     _tdm_state: FwObject,
+    _rf_cmd: Option<FwObject>,
+    int_job_ref: u32,
+}
+
+struct ComputeContext {
+    ctx_handle: u64,
+    fw_cdm_ctx: FwObject,
+    cdm_ccb: ClientCcb,
+    _cdm_state: FwObject,
     _rf_cmd: Option<FwObject>,
     int_job_ref: u32,
 }
@@ -464,6 +486,7 @@ pub(super) struct PvrBridgeState {
     hw_rt_datas: BTreeMap<u64, HwRtDataObj>,
     render_ctxs: BTreeMap<u64, RenderContext>,
     transfer_ctxs: BTreeMap<u64, TransferContext>,
+    compute_ctxs: BTreeMap<u64, ComputeContext>,
 }
 
 impl PvrBridgeState {
@@ -483,6 +506,7 @@ impl PvrBridgeState {
             hw_rt_datas: BTreeMap::new(),
             render_ctxs: BTreeMap::new(),
             transfer_ctxs: BTreeMap::new(),
+            compute_ctxs: BTreeMap::new(),
         }
     }
 
@@ -560,7 +584,7 @@ impl PvrBridgeState {
             (BRIDGE_SYNC, 0) => self.sync_alloc_primitive_block(&mut out_buf)?,
             (BRIDGE_SYNC, 1) => write_u32(&mut out_buf, 0, PVRSRV_OK), // FREESYNCPRIMITIVEBLOCK
             (BRIDGE_SYNC, 2) => self.sync_prim_set(&in_buf, &mut out_buf),
-            (BRIDGE_SYNC, 7) => write_u32(&mut out_buf, 0, PVRSRV_OK), // SYNCALLOCEVENT
+            (BRIDGE_SYNC, 7) | (BRIDGE_SYNC, 8) => write_u32(&mut out_buf, 0, PVRSRV_OK), // SYNCALLOCEVENT / SYNCFREEEVENT
 
             // ===== Bridge 6: mm =====
             (BRIDGE_MM, 1) | (BRIDGE_MM, 7) | (BRIDGE_MM, 20) => {
@@ -601,6 +625,10 @@ impl PvrBridgeState {
                 write_u32(&mut out_buf, 0, PVRSRV_OK);
                 write_u32(&mut out_buf, 4, 0);
             }
+            (BRIDGE_MM, 30) => self.mm_devmemx_reserve_range(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 31) | (BRIDGE_MM, 33) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMXINTUNRESERVERANGE / UNMAPPAGES
+            (BRIDGE_MM, 32) => self.mm_devmemx_map_pages(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 35) => self.mm_phys_heap_get_mem_info2(&in_buf, &mut out_buf)?,
 
             // ===== Bridge 11: dmabuf =====
             (BRIDGE_DMABUF, 0) => self.dmabuf_import(&in_buf, &mut out_buf)?,
@@ -611,7 +639,16 @@ impl PvrBridgeState {
             (BRIDGE_CACHE, 0) => self.cache_op_queue(&in_buf, &mut out_buf)?,
             (BRIDGE_CACHE, 1) => self.cache_op_exec(&in_buf, &mut out_buf),
 
+            // ===== Bridge 129: rgxcmp (Compute DM / Vulkan) =====
+            (BRIDGE_RGXCMP, 0) => self.rgx_create_compute_context(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXCMP, 1) | (BRIDGE_RGXCMP, 2) | (BRIDGE_RGXCMP, 4) | (BRIDGE_RGXCMP, 5)
+            | (BRIDGE_RGXCMP, 6) | (BRIDGE_RGXCMP, 11) => write_u32(&mut out_buf, 0, PVRSRV_OK),
+            (BRIDGE_RGXCMP, 9) => self.rgx_kick_cdm(&in_buf, &mut out_buf)?,
+
             // ===== Bridge 130: rgxta3d =====
+            (BRIDGE_RGXTA3D, 0) | (BRIDGE_RGXTA3D, 5) | (BRIDGE_RGXTA3D, 6) => {
+                write_u32(&mut out_buf, 0, PVRSRV_OK);
+            }
             (BRIDGE_RGXTA3D, 10) => self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXTA3D, 13) => self.rgx_create_freelist(&in_buf, &mut out_buf),
             (BRIDGE_RGXTA3D, 14) => self.rgx_create_render_context(&in_buf, &mut out_buf)?,
@@ -619,6 +656,7 @@ impl PvrBridgeState {
 
             // ===== Bridge 137: rgxtq2 =====
             (BRIDGE_RGXTQ2, 0) => self.rgx_tdm_create_transfer_context(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTQ2, 1) | (BRIDGE_RGXTQ2, 6) => write_u32(&mut out_buf, 0, PVRSRV_OK),
             (BRIDGE_RGXTQ2, 4) => self.rgx_tdm_submit_transfer2(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXTQ2, 5) => self.rgx_tdm_get_shared_memory(&mut out_buf)?,
 
@@ -886,6 +924,105 @@ impl PvrBridgeState {
         // out (12 B): hReservation (0, u64), eError (8, u32)
         write_u64(out_buf, 0, res_handle);
         write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_devmemx_reserve_range(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_DEVMEMXINTRESERVERANGE (24 B):
+        // sAddress (0, u64), uiLength (8, u64), hDevmemServerHeap (16, u64)
+        // OUT (12 B): hReservation (0, u64), eError (8, u32)
+        let dev_vaddr = read_u64(in_buf, 0);
+        let size = read_u64(in_buf, 8);
+        let heap_h = read_u64(in_buf, 16);
+        let Some(heap) = self.heaps.get(&heap_h) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let ctx_handle = heap.ctx_handle;
+        let res_handle = self.alloc_handle();
+        self.reservations.insert(
+            res_handle,
+            Reservation {
+                ctx_handle,
+                dev_vaddr,
+                size,
+                pmr_handle: 0,
+            },
+        );
+        write_u64(out_buf, 0, res_handle);
+        write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_devmemx_map_pages(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_DEVMEMXINTMAPPAGES (36 B):
+        // hPMR (0, u64), hReservation (8, u64), ui32PageCount (16, u32),
+        // ui32PhysPageOffset (20, u32), ui32VirtPageOffset (24, u32), uiFlags (28, u64)
+        let h_pmr = read_u64(in_buf, 0);
+        let h_res = read_u64(in_buf, 8);
+        let page_count = read_u32(in_buf, 16) as usize;
+        let phys_off = read_u32(in_buf, 20) as usize;
+        let virt_off = read_u32(in_buf, 24) as usize;
+        let Some((res_ctx_handle, res_dev_vaddr)) = self
+            .reservations
+            .get(&h_res)
+            .map(|r| (r.ctx_handle, r.dev_vaddr))
+        else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let end_phys = phys_off.saturating_add(page_count).min(pmr.paddrs.len());
+        if phys_off >= end_phys {
+            write_u32(out_buf, 0, PVRSRV_OK);
+            return;
+        }
+        let target_va = res_dev_vaddr
+            .saturating_add((virt_off as u64).saturating_mul(PAGE_SIZE as u64))
+            as usize;
+        let Some(ctx) = self.mem_ctxs.get_mut(&res_ctx_handle) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        if ctx
+            .mmu
+            .map_external_pages(target_va, &pmr.paddrs[phys_off..end_phys], false, false)
+            .is_err()
+        {
+            write_u32(out_buf, 0, PVRSRV_ERROR_OUT_OF_MEMORY);
+            return;
+        }
+        if !ctx.mapped_pmrs.contains(&h_pmr) {
+            ctx.mapped_pmrs.push(h_pmr);
+        }
+        let fw_mem_ctx_addr = ctx.fw_mem_ctx.fw_addr;
+        let _ = with_runtime(|rt| rt.invalidate_mmu_cache(fw_mem_ctx_addr));
+        write_u32(out_buf, 0, PVRSRV_OK);
+    }
+
+    fn mm_phys_heap_get_mem_info2(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // PVRSRV_BRIDGE_IN_PHYSHEAPGETMEMINFO2 (20 B):
+        // pasapPhysHeapMemStats (0, u64 ptr), peaPhysHeapID (8, u64 ptr), ui32PhysHeapCount (16, u32)
+        // OUT (12 B): pasapPhysHeapMemStats (0, u64 ptr), eError (8, u32)
+        let stats_ptr = read_u64(in_buf, 0) as usize;
+        let count = (read_u32(in_buf, 16) as usize).min(16);
+        if stats_ptr != 0 && count > 0 {
+            // PHYS_HEAP_MEM_STATS_V2 (32 B):
+            // +0 ui64TotalSize, +8 ui64FreeSize, +16 ui32PhysHeapFlags,
+            // +20 ePhysHeapType (1 = UMA), +24 ui64DevicesInSPAS (1)
+            let mut stat = [0u8; 32];
+            stat[0..8].copy_from_slice(&(2u64 * 1024 * 1024 * 1024).to_le_bytes());
+            stat[8..16].copy_from_slice(&(1536u64 * 1024 * 1024).to_le_bytes());
+            stat[20..24].copy_from_slice(&1u32.to_le_bytes());
+            stat[24..32].copy_from_slice(&1u64.to_le_bytes());
+            for i in 0..count {
+                current_userspace!().write_bytes(stats_ptr + i * 32, &stat)?;
+            }
+        }
+        write_u64(out_buf, 0, stats_ptr as u64);
+        write_u32(out_buf, 8, PVRSRV_OK);
+        Ok(())
     }
 
     fn mm_heap_cfg_details(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
@@ -1580,8 +1717,8 @@ impl PvrBridgeState {
                     let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                     let (f1, fpm) = rt.read_mmu_faults();
                     ostd::warn!(
-                        "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
-                        ta_woff, ta_roff, r3d_woff, r3d_roff, w, r, rtn, st, f1, fpm
+                        "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} irq={}",
+                        ta_woff, ta_roff, r3d_woff, r3d_roff, w, r, rtn, st, f1, fpm, irq_count()
                     );
                 }
             } else if kick_ta {
@@ -1644,6 +1781,175 @@ impl PvrBridgeState {
         );
         write_u32(out_buf, 4, u32::MAX); // hUpdateFence = -1
         write_u32(out_buf, 8, u32::MAX); // hUpdateFence3D = -1
+        Ok(())
+    }
+
+    fn rgx_create_compute_context(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // PVRSRV_BRIDGE_IN_RGXCREATECOMPUTECONTEXT (56 B):
+        // hPrivData (8, u64), pui8FrameworkCmd (16, u64), pui8StaticComputeContextState (24, u64),
+        // i32Priority (32, i32), ui32FrameworkCmdSize (40, u32), ui32MaxDeadlineMS (44, u32),
+        // ui32StaticComputeContextStateSize (52, u32)
+        // OUT (12 B): hComputeContext (0, u64), eError (8, u32)
+        let ctx_handle = read_u64(in_buf, 8);
+        let fw_cmd_ptr = read_u64(in_buf, 16) as usize;
+        let static_ptr = read_u64(in_buf, 24) as usize;
+        let priority = read_u32(in_buf, 32);
+        let fw_cmd_sz = (read_u32(in_buf, 40) as usize).min(4096);
+        let max_deadline_ms = read_u32(in_buf, 44);
+        let static_sz = (read_u32(in_buf, 52) as usize).min(24);
+
+        let mut fw_cmd_bytes = vec![0u8; fw_cmd_sz];
+        if fw_cmd_ptr != 0 && fw_cmd_sz > 0 {
+            current_userspace!().read_bytes(fw_cmd_ptr, &mut fw_cmd_bytes)?;
+        }
+        let mut static_state = vec![0u8; static_sz];
+        if static_ptr != 0 && static_sz > 0 {
+            current_userspace!().read_bytes(static_ptr, &mut static_state)?;
+        }
+        let fw_mem_ctx_addr = self
+            .mem_ctxs
+            .get(&ctx_handle)
+            .map_or(0, |c| c.fw_mem_ctx.fw_addr);
+
+        let created = with_runtime(|rt| {
+            let cdm_ccb = ClientCcb::alloc(rt)?;
+            let cdm_state = rt.alloc_fw_object(128, false, false, false)?;
+            let rf_cmd = if !fw_cmd_bytes.is_empty() {
+                let obj = rt.alloc_fw_object(fw_cmd_bytes.len().max(64), false, false, false)?;
+                rt.write_fw_bytes(obj.gpu_vaddr, &fw_cmd_bytes)?;
+                Some(obj)
+            } else {
+                None
+            };
+            let rf_fw = rf_cmd.as_ref().map_or(0, |o| o.fw_addr);
+            let fw_cdm_ctx = rt.alloc_fw_object(256, false, false, false)?;
+            let mut buf = [0u8; 256];
+            populate_common_ctx(
+                &mut buf[0..232],
+                &cdm_ccb,
+                cdm_state.fw_addr,
+                priority,
+                rf_fw,
+                RGXFWIF_DM_CDM,
+                fw_mem_ctx_addr,
+                max_deadline_ms,
+            );
+            if !static_state.is_empty() {
+                buf[232..232 + static_state.len()].copy_from_slice(&static_state);
+            }
+            rt.write_fw_bytes(fw_cdm_ctx.gpu_vaddr, &buf)?;
+            Ok(ComputeContext {
+                ctx_handle,
+                fw_cdm_ctx,
+                cdm_ccb,
+                _cdm_state: cdm_state,
+                _rf_cmd: rf_cmd,
+                int_job_ref: 1,
+            })
+        });
+
+        match created {
+            Ok(cc) => {
+                let h = self.alloc_handle();
+                self.compute_ctxs.insert(h, cc);
+                write_u64(out_buf, 0, h);
+                write_u32(out_buf, 8, PVRSRV_OK);
+            }
+            Err(_) => {
+                write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
+            }
+        }
+        Ok(())
+    }
+
+    fn rgx_kick_cdm(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // PVRSRV_BRIDGE_IN_RGXKICKCDM:
+        // hComputeContext (8), pui32ClientUpdateOffset (16), pui32ClientUpdateValue (24),
+        // pui8DMCmd (40), phClientUpdateUFOSyncPrimBlock (56),
+        // ui32ClientUpdateCount (84), ui32CmdSize (88), ui32ExtJobRef (92)
+        // OUT (12 B): eError (0, u32), hUpdateFence (4, u32), ui32IntJobRef (8, u32)
+        let h_cc = read_u64(in_buf, 8);
+        let p_cmd = read_u64(in_buf, 40) as usize;
+        let cnt_upd = (read_u32(in_buf, 84) as usize).min(32);
+        let sz_cmd = (read_u32(in_buf, 88) as usize).min(16384);
+        let ext_job_ref = read_u32(in_buf, 92);
+
+        let mut cmd = vec![0u8; sz_cmd];
+        if p_cmd != 0 && sz_cmd > 0 {
+            current_userspace!().read_bytes(p_cmd, &mut cmd)?;
+        }
+        let updates = self.read_ufo_list(
+            read_u64(in_buf, 56) as usize,
+            read_u64(in_buf, 16) as usize,
+            read_u64(in_buf, 24) as usize,
+            cnt_upd,
+        )?;
+
+        let mapped_ids: Vec<u64> = self
+            .compute_ctxs
+            .get(&h_cc)
+            .and_then(|cc| self.mem_ctxs.get(&cc.ctx_handle))
+            .map(|ctx| ctx.mapped_pmrs.clone())
+            .unwrap_or_default();
+        for &pmr_h in &mapped_ids {
+            if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                pmr.flush_if_uncached_cpu_mapped();
+            }
+        }
+
+        let Some(cc) = self.compute_ctxs.get_mut(&h_cc) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return Ok(());
+        };
+        let int_ref = cc.int_job_ref;
+        cc.int_job_ref = cc.int_job_ref.wrapping_add(1);
+        let cdm_fw_ctx = cc.fw_cdm_ctx.fw_addr;
+
+        let res = with_runtime(|rt| {
+            if !cmd.is_empty() {
+                cc.cdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_CDM, &cmd, ext_job_ref, int_ref)?;
+            }
+            if !updates.is_empty() {
+                cc.cdm_ccb.append_cmd(rt, RGXFWIF_CCB_CMD_TYPE_UPDATE, &updates, ext_job_ref, int_ref)?;
+            }
+            let woff = cc.cdm_ccb.commit_woff(rt)?;
+            let mut payload = [0u8; 28];
+            payload[0..4].copy_from_slice(&cdm_fw_ctx.to_le_bytes());
+            payload[4..8].copy_from_slice(&woff.to_le_bytes());
+            payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
+            let (w, r, rtn) = rt.submit_kccb_and_wait(
+                RGXFWIF_KCCB_CMD_KICK,
+                RGXFWIF_DM_CDM,
+                &payload,
+                500,
+            )?;
+            let cdm_roff = cc.cdm_ccb.wait_drained(rt, woff, 250);
+            if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
+                let (f1, fpm) = rt.read_mmu_faults();
+                ostd::warn!(
+                    "ASTERINAS_POWERVR_KICK type=CDM w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} irq={}",
+                    woff, cdm_roff, w, r, rtn, st, f1, fpm, irq_count()
+                );
+            }
+            Ok(())
+        });
+
+        for &pmr_h in &mapped_ids {
+            if let Some(pmr) = self.pmrs.get(&pmr_h)
+                && pmr.size <= 256 * 1024
+            {
+                pmr.flush_if_cpu_mapped();
+            }
+        }
+
+        write_u32(
+            out_buf,
+            0,
+            if res.is_ok() { PVRSRV_OK } else { PVRSRV_ERROR_OUT_OF_MEMORY },
+        );
+        write_u32(out_buf, 4, u32::MAX);
+        write_u32(out_buf, 8, int_ref);
         Ok(())
     }
 

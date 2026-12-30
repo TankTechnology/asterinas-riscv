@@ -73,6 +73,7 @@ pub(super) struct ScanoutBuffer {
     size_bytes: u32,
     width: u32,
     height: u32,
+    gpu_rendered: bool,
 }
 
 impl ScanoutBuffer {
@@ -91,7 +92,17 @@ impl ScanoutBuffer {
             size_bytes,
             width,
             height,
+            gpu_rendered: false,
         }
+    }
+
+    pub(super) fn with_gpu_rendered(mut self, gpu_rendered: bool) -> Self {
+        self.gpu_rendered = gpu_rendered;
+        self
+    }
+
+    pub(super) fn is_gpu_rendered(&self) -> bool {
+        self.gpu_rendered
     }
 
     pub(super) fn dimensions(&self) -> (u32, u32) {

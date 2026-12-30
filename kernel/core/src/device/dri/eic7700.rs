@@ -398,7 +398,11 @@ impl Eic7700Scanout {
             .displayed
             .as_ref()
             .is_some_and(|previous| previous.paddr().ok() == Some(address as u64));
-        let (is_dirty, cleaned_bytes) = if was_displayed {
+        let (is_dirty, cleaned_bytes) = if buffer.is_gpu_rendered() {
+            // PowerVR renders directly into Die-0 DRAM; initial CPU-zeroed lines
+            // were already flushed on DMA-BUF import, so DC scanout needs no CPU clean.
+            (false, 0)
+        } else if was_displayed {
             match damage {
                 Some(rects) => (true, self.clean_damage(range, rects)?),
                 None => (false, Self::clean_range(range)?),
