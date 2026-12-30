@@ -99,20 +99,39 @@ impl PendingOp {
     /// The caller should provide `sems` whose size matches the number used to construct this
     /// `PendingOp`. Otherwise, this method may panic.
     pub(super) fn blocker(&self, sems: &[Semaphore]) -> Result<PendingBlocker, Status> {
-        // A vector observes its own preceding operations. Keep provisional values
-        // only for multi-operation vectors, leaving the live set untouched on failure.
+        // Fast path: when all ops target distinct semaphores (e.g. 1-op or 2-op
+        // ping-pong on sem 0 & sem 1), no provisional BTreeMap is needed.
+        let distinct = self.sops.len() <= 1
+            || (self.sops.len() == 2 && self.sops[0].sem_num != self.sops[1].sem_num);
         let mut provisional = BTreeMap::new();
         for op in self.sops.iter() {
             let sem_num = op.sem_num as usize;
             let sem = sems.get(sem_num).unwrap();
-            let (val, mut adjustment) = provisional.get(&sem_num).copied().unwrap_or_else(|| {
+            let (val, mut adjustment) = if distinct {
                 (
                     sem.val(),
-                    self.undo_owner
-                        .and_then(|id| sem.undo.get(&id).copied())
-                        .unwrap_or(0),
+                    if op.undo() {
+                        self.undo_owner
+                            .and_then(|id| sem.undo.get(&id).copied())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    },
                 )
-            });
+            } else {
+                provisional.get(&sem_num).copied().unwrap_or_else(|| {
+                    (
+                        sem.val(),
+                        if op.undo() {
+                            self.undo_owner
+                                .and_then(|id| sem.undo.get(&id).copied())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        },
+                    )
+                })
+            };
 
             let flags = IpcFlags::from_bits_truncate(op.sem_flags as u32);
 
@@ -140,7 +159,7 @@ impl PendingOp {
                     return Err(Status::ErrValRange);
                 }
             }
-            if self.sops.len() > 1 {
+            if !distinct {
                 provisional.insert(sem_num, (val + delta, adjustment));
             }
         }
@@ -256,62 +275,76 @@ pub(crate) fn sem_op(
         |sem_set| {
             let mut inner = sem_set.inner();
 
-            // Zero-allocation fast path for single operations (with or without
-            // `SEM_UNDO`) when no waiters are queued.
-            if sops.len() == 1
+            // Zero-allocation fast path for 1-op or 2-op distinct-semaphore
+            // operations when no waiters are queued (covers `lat_sem`).
+            let distinct_pair = sops.len() == 2 && sops[0].sem_num != sops[1].sem_num;
+            if (sops.len() == 1 || distinct_pair)
                 && inner.pending_alter.is_empty()
                 && inner.pending_const.is_empty()
             {
-                let op = sops[0];
-                let sem = &mut inner.sems[op.sem_num as usize];
-                let val = sem.val();
-                let delta = i32::from(op.sem_op);
-                if delta == 0 {
-                    if val == 0 {
-                        sem_set.update_otime();
-                        return Ok(SemOpResult::Completed {
-                            status: Status::Normal,
-                        });
-                    } else if IpcFlags::from_bits_truncate(op.sem_flags as u32)
-                        .contains(IpcFlags::IPC_NOWAIT)
-                    {
-                        return Ok(SemOpResult::Completed {
-                            status: Status::ErrWouldBlock,
-                        });
-                    }
-                } else if delta >= -val {
-                    if delta > SEMVMX - val {
-                        return Ok(SemOpResult::Completed {
-                            status: Status::ErrValRange,
-                        });
-                    }
-                    if op.undo() {
-                        let id = undo.as_ref().unwrap().id();
-                        let entry = sem.undo.entry(id).or_default();
-                        let next_adj = *entry - delta;
-                        if !(-super::sem_set::SEMAEM - 1..=super::sem_set::SEMAEM)
-                            .contains(&next_adj)
-                        {
-                            return Ok(SemOpResult::Completed {
-                                status: Status::ErrValRange,
-                            });
+                let mut can_apply = true;
+                let mut immediate_err = None;
+                for &op in sops {
+                    let sem = &inner.sems[op.sem_num as usize];
+                    let val = sem.val();
+                    let delta = i32::from(op.sem_op);
+                    if delta == 0 {
+                        if val != 0 {
+                            if IpcFlags::from_bits_truncate(op.sem_flags as u32)
+                                .contains(IpcFlags::IPC_NOWAIT)
+                            {
+                                immediate_err = Some(Status::ErrWouldBlock);
+                            }
+                            can_apply = false;
+                            break;
                         }
-                        // Keep the entry in place even when `next_adj == 0` so
-                        // repeated lock/unlock pairs avoid BTreeMap node alloc/free;
-                        // `apply_undo` removes it on exit and ignores zero deltas.
-                        *entry = next_adj;
+                    } else if delta < -val {
+                        if IpcFlags::from_bits_truncate(op.sem_flags as u32)
+                            .contains(IpcFlags::IPC_NOWAIT)
+                        {
+                            immediate_err = Some(Status::ErrWouldBlock);
+                        }
+                        can_apply = false;
+                        break;
+                    } else {
+                        if delta > SEMVMX - val {
+                            immediate_err = Some(Status::ErrValRange);
+                            can_apply = false;
+                            break;
+                        }
+                        if op.undo() {
+                            let id = undo.as_ref().unwrap().id();
+                            let cur_adj = sem.undo.get(&id).copied().unwrap_or(0);
+                            let next_adj = cur_adj - delta;
+                            if !(-super::sem_set::SEMAEM - 1..=super::sem_set::SEMAEM)
+                                .contains(&next_adj)
+                            {
+                                immediate_err = Some(Status::ErrValRange);
+                                can_apply = false;
+                                break;
+                            }
+                        }
                     }
-                    sem.val = val + delta;
-                    sem.set_latest_modified_pid(ctx.process.saved_pid());
+                }
+                if let Some(status) = immediate_err {
+                    return Ok(SemOpResult::Completed { status });
+                }
+                if can_apply {
+                    let pid = ctx.process.saved_pid();
+                    for &op in sops {
+                        let sem = &mut inner.sems[op.sem_num as usize];
+                        let delta = i32::from(op.sem_op);
+                        if op.undo() && delta != 0 {
+                            let id = undo.as_ref().unwrap().id();
+                            let entry = sem.undo.entry(id).or_default();
+                            *entry -= delta;
+                        }
+                        sem.val += delta;
+                        sem.set_latest_modified_pid(pid.clone());
+                    }
                     sem_set.update_otime();
                     return Ok(SemOpResult::Completed {
                         status: Status::Normal,
-                    });
-                } else if IpcFlags::from_bits_truncate(op.sem_flags as u32)
-                    .contains(IpcFlags::IPC_NOWAIT)
-                {
-                    return Ok(SemOpResult::Completed {
-                        status: Status::ErrWouldBlock,
                     });
                 }
             }
@@ -328,16 +361,20 @@ pub(crate) fn sem_op(
                     return Ok(SemOpResult::Completed { status });
                 }
 
-                if is_alter {
-                    let wake_queue = do_smart_update(&mut inner, &pending_op);
-                    for wake_op in wake_queue {
-                        if let Some(waker) = wake_op.waker {
-                            waker.wake_up();
-                        }
-                    }
-                }
+                let wake_queue = if is_alter {
+                    do_smart_update(&mut inner, &pending_op)
+                } else {
+                    LinkedList::new()
+                };
 
                 sem_set.update_otime();
+                drop(inner);
+
+                for wake_op in wake_queue {
+                    if let Some(waker) = wake_op.waker {
+                        waker.wake_up();
+                    }
+                }
 
                 return Ok(SemOpResult::Completed { status });
             }
