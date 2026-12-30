@@ -148,8 +148,19 @@ impl RawUserContext {
     ///
     /// On return, the context will be reset to the status before the trap.
     /// Trap reason and error code will be placed at `scause` and `stval`.
+    #[inline(always)]
     pub(in crate::arch) fn run(&mut self, _guard: &DisabledLocalIrqGuard) {
-        if clear_previous_virtualization_mode() {
+        static HAS_H_EXT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
+        let h_ext = match HAS_H_EXT.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => false,
+            1 => true,
+            _ => {
+                let present = has_extensions(IsaExtensions::H);
+                HAS_H_EXT.store(u8::from(present), core::sync::atomic::Ordering::Relaxed);
+                present
+            }
+        };
+        if h_ext && clear_previous_virtualization_mode() {
             crate::warn!("Cleared stale hstatus.SPV before returning to user mode");
         }
 

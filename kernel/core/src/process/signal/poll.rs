@@ -287,7 +287,7 @@ impl<O> PollAdaptor<O> {
 /// A poller that can be used to wait for some events.
 pub(crate) struct Poller {
     poller: PollHandle,
-    waiter: Waiter,
+    waiter: Option<Waiter>,
     timeout: TimeoutExt<'static>,
 }
 
@@ -314,12 +314,21 @@ impl Poller {
     }
 
     fn new_with_timeout(mut timeout_ext: TimeoutExt<'static>) -> Self {
-        let (waiter, waker) = Waiter::new_pair();
+        let (waiter, waker) = ostd::task::Task::current()
+            .and_then(|t| {
+                use crate::process::posix_thread::AsThreadLocal;
+                t.as_thread_local()?.take_cached_waker()
+            })
+            .map(|wk| {
+                let w = Waiter::from_cached_waker(wk.clone());
+                (w, wk)
+            })
+            .unwrap_or_else(Waiter::new_pair);
         timeout_ext.freeze();
 
         Self {
             poller: PollHandle::new(Arc::downgrade(&waker) as Weak<_>),
-            waiter,
+            waiter: Some(waiter),
             timeout: timeout_ext,
         }
     }
@@ -336,7 +345,23 @@ impl Poller {
     /// [`ERESTARTSYS`]: crate::error::Errno::ERESTARTSYS
     /// [`ETIME`]: crate::error::Errno::ETIME
     pub(crate) fn wait(&self) -> Result<()> {
-        self.waiter.pause_timeout(&self.timeout)
+        self.waiter.as_ref().unwrap().pause_timeout(&self.timeout)
+    }
+}
+
+impl Drop for Poller {
+    fn drop(&mut self) {
+        // Unregister from all pollees before returning the waker to
+        // thread-local cache so no stale pollee can wake a future wait.
+        self.poller.reset();
+        if let Some(waiter) = self.waiter.take()
+            && let Some(task) = ostd::task::Task::current()
+        {
+            use crate::process::posix_thread::AsThreadLocal;
+            if let Some(tl) = task.as_thread_local() {
+                tl.put_cached_waker(waiter.into_waker());
+            }
+        }
     }
 }
 

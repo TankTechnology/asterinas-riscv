@@ -53,6 +53,9 @@ pub(crate) struct ThreadLocal {
     // Namespaces.
     user_ns: RefCell<Arc<UserNamespace>>,
     ns_proxy: RefCell<Option<Arc<NsProxy>>>,
+
+    /// Reusable waker for zero-allocation `Poller` waits on pipe/socket IPC.
+    cached_waker: RefCell<Option<Arc<ostd::sync::Waker>>>,
 }
 
 impl ThreadLocal {
@@ -81,7 +84,16 @@ impl ThreadLocal {
             restart_block: Cell::default(),
             user_ns: RefCell::new(user_ns),
             ns_proxy: RefCell::new(Some(ns_proxy)),
+            cached_waker: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn take_cached_waker(&self) -> Option<Arc<ostd::sync::Waker>> {
+        self.cached_waker.borrow_mut().take()
+    }
+
+    pub(crate) fn put_cached_waker(&self, waker: Arc<ostd::sync::Waker>) {
+        *self.cached_waker.borrow_mut() = Some(waker);
     }
 
     pub(crate) fn set_child_tid(&self) -> &Cell<Vaddr> {

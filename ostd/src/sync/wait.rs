@@ -176,6 +176,18 @@ impl Waiter {
         (waiter, waker)
     }
 
+    /// Reconstructs a `Waiter` from a cached [`Waker`] belonging to the current task,
+    /// clearing any pending wakeup flag.
+    pub fn from_cached_waker(waker: Arc<Waker>) -> Self {
+        waker.has_woken.store(false, Ordering::Relaxed);
+        Self { waker }
+    }
+
+    /// Returns a cloned handle to the underlying [`Waker`] for thread-local reuse.
+    pub fn into_waker(self) -> Arc<Waker> {
+        self.waker.clone()
+    }
+
     /// Waits until the waiter is woken up by calling [`Waker::wake_up`] on the associated
     /// [`Waker`].
     ///

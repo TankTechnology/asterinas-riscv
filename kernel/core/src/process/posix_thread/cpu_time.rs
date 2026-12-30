@@ -18,7 +18,6 @@ use super::PosixThread;
 #[derive(Default)]
 pub(crate) struct CpuTime {
     start: AtomicU64,
-    user_start: AtomicU64,
     user_ticks: AtomicU64,
 }
 
@@ -27,17 +26,11 @@ impl CpuTime {
         self.start.store(ostd::arch::read_cycle(), Relaxed);
     }
 
-    pub(crate) fn enter_user(&self, _guard: &DisabledLocalIrqGuard) {
-        self.user_start.store(ostd::arch::read_cycle(), Relaxed);
-    }
+    #[inline(always)]
+    pub(crate) fn enter_user(&self, _guard: &DisabledLocalIrqGuard) {}
 
-    pub(crate) fn leave_user(&self, _guard: &DisabledLocalIrqGuard) {
-        let elapsed = ostd::arch::read_cycle().saturating_sub(self.user_start.load(Relaxed));
-        self.user_ticks.store(
-            self.user_ticks.load(Relaxed).saturating_add(elapsed),
-            Relaxed,
-        );
-    }
+    #[inline(always)]
+    pub(crate) fn leave_user(&self, _guard: &DisabledLocalIrqGuard) {}
 
     fn split(&self, now: u64) -> (u64, u64) {
         let start = self.start.load(Relaxed);

@@ -193,12 +193,19 @@ impl UserContextApiInternal for UserContext {
         }
     }
 
+    #[inline(always)]
     fn handle_trap<H: UserModeHooks>(
         &mut self,
         hooks: &H,
         irq_guard: DisabledLocalIrqGuard,
     ) -> Option<ReturnReason> {
         let scause = riscv::register::scause::read();
+        // Fast path for `Exception::UserEnvCall` (scause == 8).
+        if scause.bits() == 8 {
+            drop(irq_guard);
+            self.user_context.sepc += 4;
+            return Some(ReturnReason::UserSyscall);
+        }
         let Ok(cause) = Trap::<Interrupt, Exception>::try_from(scause.cause()) else {
             match scause.cause() {
                 Trap::Interrupt(i) => {
