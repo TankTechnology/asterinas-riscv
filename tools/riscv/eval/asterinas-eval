@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""
+asterinas-eval: Full-stack system evaluation suite for Asterinas on Megrez
+(EIC7700X RISC-V 64 + PowerVR AXM-8-256).
+
+Usage:
+  asterinas-eval --quick   # ~15-30s smoke + hardware verification
+  asterinas-eval --full    # ~60-90s full evaluation + GPU/Vulkan/syscall benchmarks
+"""
+
+import argparse
+import ctypes
+import datetime
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+REPORT_PATH = pathlib.Path("/root/asterinas-eval-report.md")
+
+
+def run(cmd, timeout=20, env=None):
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    try:
+        p = subprocess.run(
+            cmd,
+            shell=isinstance(cmd, str),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=merged_env,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+class Suite:
+    def __init__(self, full: bool):
+        self.full = full
+        self.results = []  # (category, name, status, detail)
+
+    def record(self, cat, name, ok, detail):
+        status = "PASS" if ok else "FAIL"
+        self.results.append((cat, name, status, detail))
+        mark = "\033[32mPASS\033[0m" if ok else "\033[31mFAIL\033[0m"
+        print(f"[{mark}] {cat:<12} | {name:<32} | {detail}", flush=True)
+
+    def skip(self, cat, name, detail):
+        self.results.append((cat, name, "SKIP", detail))
+        print(f"[\033[33mSKIP\033[0m] {cat:<12} | {name:<32} | {detail}", flush=True)
+
+    def check_kernel_and_syscalls(self):
+        rc, out, _ = run("uname -a")
+        self.record("Kernel", "uname & boot", rc == 0, out.strip()[:90])
+
+        rc, out, _ = run("free -m | awk '/Mem:/ {print $2\"MB total, \"$7\"MB avail\"}'")
+        self.record("Kernel", "Memory health", rc == 0 and bool(out.strip()), out.strip())
+
+        rc, out, _ = run("df -h / | awk 'NR==2 {print $2\" size, \"$4\" avail (\"$5\" used)\"}'")
+        self.record("Kernel", "RootFS storage", rc == 0 and bool(out.strip()), out.strip())
+
+        # Syscall latency microbenchmark (getpid, stat, pipe 1B)
+        iters = 5000 if self.full else 1000
+        t0 = time.monotonic()
+        for _ in range(iters):
+            os.getpid()
+        getpid_us = (time.monotonic() - t0) * 1e6 / iters
+
+        t0 = time.monotonic()
+        for _ in range(iters):
+            os.stat("/etc/hostname")
+        stat_us = (time.monotonic() - t0) * 1e6 / iters
+
+        rfd, wfd = os.pipe()
+        t0 = time.monotonic()
+        for _ in range(iters):
+            os.write(wfd, b"x")
+            os.read(rfd, 1)
+        pipe_us = (time.monotonic() - t0) * 1e6 / iters
+        os.close(rfd)
+        os.close(wfd)
+
+        self.record(
+            "Kernel",
+            "Syscall latency (Python)",
+            getpid_us < 100.0,
+            f"getpid={getpid_us:.2f}us stat={stat_us:.2f}us pipe1B={pipe_us:.2f}us",
+        )
+
+    def check_gpu_and_display(self):
+        # PLIC IRQ & DC_NATIVE
+        rc, out, _ = run("dmesg")
+        has_irq = "ASTERINAS_POWERVR_IRQ status=registered" in out
+        irq_line = next((l for l in out.splitlines() if "ASTERINAS_POWERVR_IRQ" in l), "not found")
+        self.record("GPU/Display", "PowerVR PLIC hardware IRQ", has_irq, irq_line.split("]")[-1].strip())
+
+        dc_lines = [l for l in out.splitlines() if "ASTERINAS_DC_NATIVE" in l]
+        underflow_ok = any("underflow=false" in l for l in dc_lines)
+        dc_tail = dc_lines[-1].split("]")[-1].strip() if dc_lines else "not found"
+        self.record("GPU/Display", "Zero-clean 1080p scanout", underflow_ok, dc_tail[:90])
+
+        # Weston compositor (wait up to 15s if desktop is still starting right after boot)
+        sock = pathlib.Path("/run/user/1000/wayland-1")
+        rc, out, _ = run("pgrep -x weston")
+        for _ in range(15):
+            if rc == 0 and sock.exists():
+                break
+            time.sleep(1)
+            rc, out, _ = run("pgrep -x weston")
+        self.record(
+            "GPU/Display",
+            "Weston PowerVR GL desktop",
+            rc == 0 and sock.exists(),
+            f"pid={out.strip()} socket={sock}" if rc == 0 and sock.exists() else "weston not running",
+        )
+
+        # OpenGL ES 3.2 benchmark (--full)
+        if self.full and sock.exists() and shutil.which("weston-simple-egl"):
+            env = {
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "WAYLAND_DISPLAY": "wayland-1",
+                "LD_LIBRARY_PATH": "/opt/powervr-userspace",
+                "LIBGL_DRIVERS_PATH": "/opt/powervr-userspace/dri",
+                "__EGL_VENDOR_LIBRARY_FILENAMES": "/opt/powervr-userspace/pvr_egl.json",
+            }
+            rc, out, err = run(
+                "timeout -s INT 7 stdbuf -oL weston-simple-egl -f -b",
+                timeout=12,
+                env=env,
+            )
+            m = re.search(r"(\d+)\s+frames\s+in\s+5\s+seconds:\s+([0-9.]+)\s+fps", out + err)
+            if m:
+                fps = float(m.group(2))
+                self.record(
+                    "GPU/Display",
+                    "GLES 3.2 1080p fullscreen",
+                    fps >= 30.0,
+                    f"{m.group(1)} frames / 5s = {fps:.1f} fps (PowerVR AXM-8-256)",
+                )
+            else:
+                self.record("GPU/Display", "GLES 3.2 1080p fullscreen", False, "no FPS output")
+        else:
+            self.skip("GPU/Display", "GLES 3.2 1080p fullscreen", "run with --full to measure FPS")
+
+        # Vulkan 1.3 zero-env hardware execution (+ A/B bandwidth in --full)
+        self._check_vulkan()
+
+    def _check_vulkan(self):
+        try:
+            lib = ctypes.CDLL("libvulkan.so.1")
+            c_void_p, c_uint32, c_uint64, c_int32, c_float = (
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_int32,
+                ctypes.c_float,
+            )
+            lib.vkGetInstanceProcAddr.argtypes = [c_void_p, ctypes.c_char_p]
+            lib.vkGetInstanceProcAddr.restype = c_void_p
+
+            def fn(inst, name, rt, at):
+                addr = lib.vkGetInstanceProcAddr(inst, name.encode())
+                assert addr, f"missing {name}"
+                return ctypes.CFUNCTYPE(rt, *at)(addr)
+
+            class AI(ctypes.Structure):
+                _fields_ = [
+                    ("s", c_uint32), ("p", c_void_p), ("a", ctypes.c_char_p),
+                    ("av", c_uint32), ("e", ctypes.c_char_p), ("ev", c_uint32), ("v", c_uint32),
+                ]
+
+            class ICI(ctypes.Structure):
+                _fields_ = [
+                    ("s", c_uint32), ("p", c_void_p), ("f", c_uint32),
+                    ("ai", ctypes.POINTER(AI)), ("lc", c_uint32), ("ln", c_void_p),
+                    ("ec", c_uint32), ("en", c_void_p),
+                ]
+
+            ai = AI(0, None, b"asterinas-eval", 1, b"eval", 1, (1 << 22) | (3 << 12))
+            ici = ICI(1, None, 0, ctypes.pointer(ai), 0, None, 0, None)
+            inst = c_void_p()
+            assert fn(None, "vkCreateInstance", c_int32, [ctypes.POINTER(ICI), c_void_p, ctypes.POINTER(c_void_p)])(
+                ctypes.byref(ici), None, ctypes.byref(inst)
+            ) == 0
+
+            enum_devs = fn(inst, "vkEnumeratePhysicalDevices", c_int32, [c_void_p, ctypes.POINTER(c_uint32), ctypes.POINTER(c_void_p)])
+            cnt = c_uint32(0)
+            assert enum_devs(inst, ctypes.byref(cnt), None) == 0
+            devs = (c_void_p * cnt.value)()
+            assert enum_devs(inst, ctypes.byref(cnt), devs) == 0
+
+            pvr_phys = None
+            pvr_info = ""
+            for i in range(cnt.value):
+                props = (ctypes.c_ubyte * 1024)()
+                fn(inst, "vkGetPhysicalDeviceProperties", None, [c_void_p, c_void_p])(devs[i], props)
+                api_ver = struct.unpack_from("<I", bytes(props), 0)[0]
+                name = bytes(props[20:276]).split(b"\x00", 1)[0].decode()
+                if "PowerVR" in name:
+                    pvr_phys = devs[i]
+                    pvr_info = f"{name} api={api_ver>>22}.{(api_ver>>12)&0x3ff}.{api_ver&0xfff}"
+                    break
+
+            assert pvr_phys is not None, "PowerVR Vulkan ICD not found"
+
+            def run_fill_test(phys, size_bytes, iters):
+                class QCI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("f", c_uint32), ("qi", c_uint32), ("qc", c_uint32), ("pr", ctypes.POINTER(c_float))]
+
+                class DCI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("f", c_uint32), ("qc", c_uint32), ("qi", ctypes.POINTER(QCI)), ("lc", c_uint32), ("ln", c_void_p), ("ec", c_uint32), ("en", c_void_p), ("ef", c_void_p)]
+
+                pr = c_float(1.0)
+                qci = QCI(2, None, 0, 0, 1, ctypes.pointer(pr))
+                dci = DCI(3, None, 0, 1, ctypes.pointer(qci), 0, None, 0, None, None)
+                dev = c_void_p()
+                assert fn(inst, "vkCreateDevice", c_int32, [c_void_p, ctypes.POINTER(DCI), c_void_p, ctypes.POINTER(c_void_p)])(phys, ctypes.byref(dci), None, ctypes.byref(dev)) == 0
+                gdpa = fn(inst, "vkGetDeviceProcAddr", c_void_p, [c_void_p, ctypes.c_char_p])
+
+                def dfn(n, rt, at):
+                    return ctypes.CFUNCTYPE(rt, *at)(gdpa(dev, n.encode()))
+
+                q = c_void_p()
+                dfn("vkGetDeviceQueue", None, [c_void_p, c_uint32, c_uint32, ctypes.POINTER(c_void_p)])(dev, 0, 0, ctypes.byref(q))
+
+                class BCI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("f", c_uint32), ("sz", c_uint64), ("u", c_uint32), ("sm", c_uint32), ("qc", c_uint32), ("qi", c_void_p)]
+
+                buf = c_uint64(0)
+                assert dfn("vkCreateBuffer", c_int32, [c_void_p, ctypes.POINTER(BCI), c_void_p, ctypes.POINTER(c_uint64)])(dev, ctypes.byref(BCI(12, None, 0, size_bytes, 0x22, 0, 0, None)), None, ctypes.byref(buf)) == 0
+
+                class MR(ctypes.Structure):
+                    _fields_ = [("sz", c_uint64), ("al", c_uint64), ("tb", c_uint32)]
+
+                mr = MR()
+                dfn("vkGetBufferMemoryRequirements", None, [c_void_p, c_uint64, ctypes.POINTER(MR)])(dev, buf, ctypes.byref(mr))
+                mp_buf = (ctypes.c_ubyte * 1024)()
+                fn(inst, "vkGetPhysicalDeviceMemoryProperties", None, [c_void_p, c_void_p])(phys, mp_buf)
+                mt_cnt = struct.unpack_from("<I", bytes(mp_buf), 0)[0]
+                mt = 0
+                for j in range(mt_cnt):
+                    fl, _ = struct.unpack_from("<II", bytes(mp_buf), 4 + j * 8)
+                    if (mr.tb & (1 << j)) and (fl & 0x6) == 0x6:
+                        mt = j
+                        break
+
+                class MAI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("sz", c_uint64), ("mt", c_uint32)]
+
+                mem = c_uint64(0)
+                assert dfn("vkAllocateMemory", c_int32, [c_void_p, ctypes.POINTER(MAI), c_void_p, ctypes.POINTER(c_uint64)])(dev, ctypes.byref(MAI(5, None, mr.sz, mt)), None, ctypes.byref(mem)) == 0
+                assert dfn("vkBindBufferMemory", c_int32, [c_void_p, c_uint64, c_uint64, c_uint64])(dev, buf, mem, 0) == 0
+                mp = c_void_p()
+                assert dfn("vkMapMemory", c_int32, [c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, ctypes.POINTER(c_void_p)])(dev, mem, 0, size_bytes, 0, ctypes.byref(mp)) == 0
+                arr = (c_uint32 * (size_bytes // 4)).from_address(mp.value)
+                arr[0] = 0x11223344
+                arr[-1] = 0x11223344
+
+                class CPCI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("f", c_uint32), ("qi", c_uint32)]
+
+                pool = c_uint64(0)
+                assert dfn("vkCreateCommandPool", c_int32, [c_void_p, ctypes.POINTER(CPCI), c_void_p, ctypes.POINTER(c_uint64)])(dev, ctypes.byref(CPCI(39, None, 0, 0)), None, ctypes.byref(pool)) == 0
+
+                class CBAI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("cp", c_uint64), ("lv", c_uint32), ("cnt", c_uint32)]
+
+                cmd = c_void_p()
+                assert dfn("vkAllocateCommandBuffers", c_int32, [c_void_p, ctypes.POINTER(CBAI), ctypes.POINTER(c_void_p)])(dev, ctypes.byref(CBAI(40, None, pool, 0, 1)), ctypes.byref(cmd)) == 0
+
+                class CBBI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("f", c_uint32), ("inh", c_void_p)]
+
+                assert dfn("vkBeginCommandBuffer", c_int32, [c_void_p, ctypes.POINTER(CBBI)])(cmd, ctypes.byref(CBBI(42, None, 0, None))) == 0
+                dfn("vkCmdFillBuffer", None, [c_void_p, c_uint64, c_uint64, c_uint64, c_uint32])(cmd, buf, 0, size_bytes, 0xDEADBEEF)
+                assert dfn("vkEndCommandBuffer", c_int32, [c_void_p])(cmd) == 0
+
+                class SI(ctypes.Structure):
+                    _fields_ = [("s", c_uint32), ("p", c_void_p), ("wc", c_uint32), ("ws", c_void_p), ("wd", c_void_p), ("cc", c_uint32), ("cb", ctypes.POINTER(c_void_p)), ("sc", c_uint32), ("ss", c_void_p)]
+
+                si = SI(4, None, 0, None, None, 1, ctypes.pointer(cmd), 0, None)
+                submit = dfn("vkQueueSubmit", c_int32, [c_void_p, c_uint32, ctypes.POINTER(SI), c_uint64])
+                wait = dfn("vkQueueWaitIdle", c_int32, [c_void_p])
+                assert submit(q, 1, ctypes.byref(si), 0) == 0
+                assert wait(q) == 0
+                ok = (arr[0] == 0xDEADBEEF) and (arr[-1] == 0xDEADBEEF)
+                t0 = time.monotonic()
+                for _ in range(iters):
+                    assert submit(q, 1, ctypes.byref(si), 0) == 0
+                    assert wait(q) == 0
+                dt = time.monotonic() - t0
+                bw = (size_bytes * iters) / dt / (1024 * 1024) if dt > 0 else 0.0
+                return ok, bw
+
+            ok, bw = run_fill_test(pvr_phys, 4 * 1024 * 1024 if self.full else 4096, 15 if self.full else 1)
+            detail = f"{pvr_info}, fill=0xDEADBEEF verified" + (f", {bw:.0f} MB/s" if self.full else "")
+            self.record("GPU/Display", "Vulkan 1.3 hardware execution", ok, detail)
+        except Exception as e:
+            self.record("GPU/Display", "Vulkan 1.3 hardware execution", False, str(e))
+
+    def check_docker(self):
+        rc, out, _ = run("systemctl is-active docker")
+        if rc != 0:
+            self.record("Containers", "Docker daemon", False, f"dockerd state: {out.strip()}")
+            return
+        # Pick an offline cached image
+        rc, imgs, _ = run("docker images --format '{{.Repository}}:{{.Tag}}'")
+        image = next((l.strip() for l in imgs.splitlines() if l.strip() and "<none>" not in l), None)
+        if not image:
+            self.skip("Containers", "Docker offline container run", "no cached image")
+            return
+        rc, out, err = run(f"docker run --rm {image} uname -s -m", timeout=25)
+        self.record(
+            "Containers",
+            "Docker offline container run",
+            rc == 0,
+            f"image={image} -> {out.strip()}" if rc == 0 else err.strip()[:80],
+        )
+
+    def check_kvm_and_qemu(self):
+        kvm_ok = False
+        detail = "/dev/kvm missing"
+        if os.path.exists("/dev/kvm"):
+            try:
+                fd = os.open("/dev/kvm", os.O_RDWR)
+                try:
+                    KVM_GET_API_VERSION = 0xAE00
+                    KVM_CREATE_VM = 0xAE01
+                    ver = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+                    vm_fd = fcntl.ioctl(fd, KVM_CREATE_VM, 0)
+                    if vm_fd >= 0:
+                        os.close(vm_fd)
+                    kvm_ok = ver == 12 and vm_fd >= 0
+                    detail = f"KVM_GET_API_VERSION={ver}, KVM_CREATE_VM ok"
+                finally:
+                    os.close(fd)
+            except Exception as e:
+                detail = str(e)
+        self.record("Virtualization", "/dev/kvm API & VM creation", kvm_ok, detail)
+
+        tun_ok = os.path.exists("/dev/net/tun")
+        rc, out, _ = run("qemu-system-riscv64 --version | head -n 1")
+        self.record(
+            "Virtualization",
+            "QEMU + /dev/net/tun",
+            tun_ok and rc == 0,
+            f"/dev/net/tun=ok, {out.strip()[:60]}" if tun_ok and rc == 0 else "missing tun or qemu",
+        )
+
+    def check_peripherals_and_toolchain(self):
+        # Audio
+        rc, out, _ = run("aplay -l 2>&1 | grep -m1 '^card '")
+        snd_ok = os.path.exists("/dev/snd/pcmC0D0p")
+        self.record("Peripherals", "ALSA audio device", snd_ok, out.strip() if out.strip() else "/dev/snd/pcmC0D0p")
+
+        # Input devices
+        ev = sorted(pathlib.Path("/dev/input").glob("event*"))
+        self.record("Peripherals", "Evdev input devices", len(ev) > 0, ", ".join(p.name for p in ev))
+
+        # Network
+        rc, out, _ = run("ip -4 -br addr show eth0")
+        self.record("Peripherals", "Ethernet (eth0)", rc == 0 and "127." not in out and bool(out.strip()), out.strip())
+
+        # GCC compile & run smoke test
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "hello.c"
+            exe = pathlib.Path(td) / "hello"
+            src.write_text('#include <stdio.h>\nint main(void){puts("GCC_OK");return 0;}\n')
+            rc1, _, err1 = run(f"gcc -O2 {src} -o {exe}", timeout=20)
+            rc2, out2, _ = run(str(exe), timeout=5) if rc1 == 0 else (1, "", "")
+            self.record(
+                "Ecosystem",
+                "GCC native compile & run",
+                rc1 == 0 and rc2 == 0 and "GCC_OK" in out2,
+                "native riscv64 gcc build+exec ok" if rc1 == 0 and rc2 == 0 else err1.strip()[:80],
+            )
+
+    def write_report(self):
+        passed = sum(1 for r in self.results if r[2] == "PASS")
+        failed = sum(1 for r in self.results if r[2] == "FAIL")
+        skipped = sum(1 for r in self.results if r[2] == "SKIP")
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lines = [
+            f"# Asterinas on Megrez Evaluation Report",
+            f"",
+            f"- Generated: `{now}`",
+            f"- Mode: `{'full' if self.full else 'quick'}`",
+            f"- Summary: **{passed} PASS / {failed} FAIL / {skipped} SKIP**",
+            f"",
+            f"| Category | Test | Status | Details |",
+            f"|---|---|---|---|",
+        ]
+        for cat, name, status, detail in self.results:
+            safe_detail = detail.replace("|", "\\|")
+            lines.append(f"| {cat} | {name} | **{status}** | {safe_detail} |")
+        REPORT_PATH.write_text("\n".join(lines) + "\n")
+        print("\n================================================================")
+        print(f"SUMMARY: {passed} PASS, {failed} FAIL, {skipped} SKIP")
+        print(f"Report saved to: {REPORT_PATH}")
+        print("================================================================")
+        return failed == 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Asterinas Megrez full-stack evaluation suite")
+    ap.add_argument("--quick", action="store_true", help="Run fast hardware & subsystem smoke checks (~20s)")
+    ap.add_argument("--full", action="store_true", help="Run full benchmarks including 1080p GLES & Vulkan 4MB")
+    args = ap.parse_args()
+    full = args.full or not args.quick
+
+    print(f"=== Asterinas on Megrez Evaluation Suite ({'FULL' if full else 'QUICK'}) ===", flush=True)
+    suite = Suite(full=full)
+    suite.check_kernel_and_syscalls()
+    suite.check_gpu_and_display()
+    suite.check_docker()
+    suite.check_kvm_and_qemu()
+    suite.check_peripherals_and_toolchain()
+    ok = suite.write_report()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
