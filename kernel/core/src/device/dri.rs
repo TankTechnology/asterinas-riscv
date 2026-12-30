@@ -54,7 +54,7 @@ use aster_framebuffer::framebuffer::{FRAMEBUFFER, FrameBuffer};
 use aster_systree::SysObj;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
-    mm::{Paddr, VmIo},
+    mm::{HasPaddr, Paddr, VmIo},
     sync::{Waiter, Waker},
     task::Task,
 };
@@ -460,6 +460,33 @@ fn display_source() -> Option<DisplaySource> {
 }
 
 #[expect(dead_code)]
+#[cfg(target_arch = "riscv64")]
+pub(super) fn prime_object_backing(
+    object_id: u32,
+) -> Result<(usize, Vec<ostd::mm::UFrame>, Vec<usize>)> {
+    let (offset, size, pool) = {
+        let mut objects = GEM_OBJECTS.lock();
+        let object = objects
+            .objects
+            .get(&object_id)
+            .ok_or_else(|| errno!(EINVAL, "unknown GEM object for PowerVR DMA-BUF import"))?;
+        let offset = object.offset;
+        let size = object.size;
+        let pool = ensure_pool(&mut objects)?;
+        (offset, size, pool)
+    };
+    let start_page = offset / PAGE_SIZE;
+    let num_pages = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
+    let mut frames = Vec::with_capacity(num_pages);
+    let mut paddrs = Vec::with_capacity(num_pages);
+    for page_idx in start_page..start_page + num_pages {
+        let page = pool.commit_page(page_idx)?;
+        paddrs.push(page.paddr());
+        frames.push(page.into());
+    }
+    Ok((num_pages * PAGE_SIZE, frames, paddrs))
+}
+
 pub(super) fn driver_name() -> &'static str {
     display_source().map_or(FIRMWARE_DRIVER_NAME, |source| source.driver_name())
 }
@@ -483,6 +510,7 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
             connector_type: DRM_MODE_CONNECTOR_VIRTUAL,
         },
         DisplaySource::Firmware(framebuffer) => {
+            let mut name = name;
             let (scanout, cursor): (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>) = {
                 #[cfg(target_arch = "riscv64")]
                 if eic7700::native_scanout_requested() {
@@ -491,10 +519,22 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
                         Ok(native)
                     });
                     match native {
-                        Ok(native) => (
-                            Arc::clone(&native) as Arc<dyn ScanoutBackend>,
-                            Some(native as Arc<dyn CursorBackend>),
-                        ),
+                        Ok(native) => {
+                            if ostd::boot::boot_info()
+                                .kernel_cmdline
+                                .split_whitespace()
+                                .any(|word| word == "asterinas.powervr=1")
+                            {
+                                // RockOS `libpvr_dri_support.so` (`dbm_es_drm.c`) pairs
+                                // `/dev/dri/card0` with `/dev/dri/renderD129` (`pvr`)
+                                // when the display DRM driver reports `"es_drm"`.
+                                name = "es_drm";
+                            }
+                            (
+                                Arc::clone(&native) as Arc<dyn ScanoutBackend>,
+                                Some(native as Arc<dyn CursorBackend>),
+                            )
+                        }
                         Err(error) => {
                             ostd::warn!("ASTERINAS_DC_NATIVE fallback=firmware error={error:?}");
                             (firmware_backend(framebuffer)?, None)
@@ -2233,10 +2273,11 @@ impl DriHandle {
             .pool
             .as_ref()
             .ok_or_else(|| errno!(ENOMEM, "no dumb buffer pool"))?;
+        let pitch = if fb.pitch != 0 { fb.pitch } else { object.pitch };
         let buffer = ScanoutBuffer::new(
             pool.clone_handle(),
             object.offset,
-            object.pitch as usize,
+            pitch as usize,
             object.size as u32,
             fb.width,
             fb.height,

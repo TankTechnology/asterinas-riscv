@@ -330,6 +330,9 @@ impl PvrRenderFile {
         if user_ptr != 0 && cap > 0 {
             let n = cap.min(value.len());
             current_userspace!().write_bytes(user_ptr, &value[..n])?;
+            if cap > n {
+                current_userspace!().write_bytes(user_ptr + n, &[0u8])?;
+            }
         }
         Ok(value.len())
     }
@@ -479,6 +482,8 @@ impl Mappable for PvrRenderFile {
         // ALLOCSYNCPRIMITIVEBLOCK.
         let pmr_handle = (offset / PAGE_SIZE) as u64;
         if let Some(pmr) = self.bridge.lock().lookup_pmr(pmr_handle) {
+            pmr.mark_cpu_mapped();
+            pmr.flush_cache();
             for (i, frame) in pmr.frames.iter().enumerate() {
                 handle.map_frame(i * PAGE_SIZE, frame.clone());
             }

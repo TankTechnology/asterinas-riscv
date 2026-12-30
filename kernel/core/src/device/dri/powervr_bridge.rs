@@ -8,9 +8,12 @@
 //! allocations, EIC7700 L3 cache flushes, and live META KCCB / Client-CCB
 //! hardware submissions (`RGXKickTA3D2` / `RGXTDMSubmitTransfer2`).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use ostd::mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo};
+use ostd::{
+    mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo},
+    task::Task,
+};
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -19,7 +22,7 @@ use super::powervr_probe::{
     mmu::GpuMmu4,
     power::{PowerVrRuntime, get_tq_shaders, with_runtime},
 };
-use crate::{context::current_userspace, prelude::*};
+use crate::{context::current_userspace, prelude::*, process::posix_thread::AsThreadLocal};
 
 pub(super) const DRM_IOCTL_PVR_SRVKM_CMD: u32 = 0xc020_6440;
 pub(super) const DRM_IOCTL_PVR_SYNC_RENAME_CMD: u32 = 0x4020_6441;
@@ -33,6 +36,7 @@ const POWERVR_BVNC: u64 = 0x001e_0003_0198_0065;
 const BRIDGE_SRVCORE: u32 = 1;
 const BRIDGE_SYNC: u32 = 2;
 const BRIDGE_MM: u32 = 6;
+const BRIDGE_DMABUF: u32 = 11;
 const BRIDGE_CACHE: u32 = 13;
 const BRIDGE_RGXTA3D: u32 = 130;
 const BRIDGE_RGXTQ2: u32 = 137;
@@ -190,6 +194,7 @@ pub(super) struct PvrPmr {
     pub(super) frames: Vec<UFrame>,
     pub(super) paddrs: Vec<usize>,
     pub(super) flags: u64,
+    pub(super) cpu_mapped: AtomicBool,
 }
 
 impl PvrPmr {
@@ -206,12 +211,27 @@ impl PvrPmr {
             paddrs.push(paddr);
             frames.push(frame.into());
         }
-        Ok(Arc::new(Self {
+        let pmr = Arc::new(Self {
             size: num_pages * PAGE_SIZE,
             frames,
             paddrs,
             flags,
-        }))
+            cpu_mapped: AtomicBool::new(false),
+        });
+        // Clean/invalidate the CPU-zeroed pages once so dirty zero cachelines
+        // never evict over later non-coherent GPU writes.
+        pmr.flush_cache();
+        Ok(pmr)
+    }
+
+    pub(super) fn mark_cpu_mapped(&self) {
+        self.cpu_mapped.store(true, Ordering::Relaxed);
+    }
+
+    fn flush_if_cpu_mapped(&self) {
+        if self.cpu_mapped.load(Ordering::Relaxed) {
+            self.flush_cache();
+        }
     }
 
     fn write_bytes_at(&self, mut offset: usize, data: &[u8]) {
@@ -234,7 +254,7 @@ impl PvrPmr {
         self.flush_cache();
     }
 
-    fn flush_cache(&self) {
+    pub(super) fn flush_cache(&self) {
         for &paddr in &self.paddrs {
             let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
         }
@@ -457,15 +477,10 @@ impl PvrBridgeState {
             }
             (BRIDGE_SRVCORE, 5) | (BRIDGE_SRVCORE, 13) => {
                 // EVENTOBJECTWAIT / EVENTOBJECTWAITTIMEOUT
-                let deadline = aster_time::read_monotonic_time()
-                    + core::time::Duration::from_millis(1);
-                while aster_time::read_monotonic_time() < deadline {
-                    core::hint::spin_loop();
-                }
-                // Invalidate CPU caches on sync blocks and mapped PMRs so CPU reads
-                // fresh GPU-written SyncPrim values and rendered/blitted pixels.
-                for pmr in self.pmrs.values() {
-                    if pmr.size <= 4 * 1024 * 1024 {
+                // Flush only SyncPrim blocks (4 KiB each) so userspace sees fresh
+                // GPU-written SyncPrim values without flushing multi-MB textures.
+                for sb in self.sync_blocks.values() {
+                    if let Some(pmr) = self.pmrs.get(&sb.pmr_handle) {
                         pmr.flush_cache();
                     }
                 }
@@ -483,7 +498,9 @@ impl PvrBridgeState {
             (BRIDGE_SYNC, 7) => write_u32(&mut out_buf, 0, PVRSRV_OK), // SYNCALLOCEVENT
 
             // ===== Bridge 6: mm =====
-            (BRIDGE_MM, 1) | (BRIDGE_MM, 7) => write_u32(&mut out_buf, 0, PVRSRV_OK), // PMRUNEXPORTPMR / PMRUNREFPMR
+            (BRIDGE_MM, 1) | (BRIDGE_MM, 7) | (BRIDGE_MM, 20) => {
+                write_u32(&mut out_buf, 0, PVRSRV_OK);
+            } // PMRUNEXPORTPMR / PMRUNREFPMR / DEVMEMINVALIDATEFBSCTABLE
             (BRIDGE_MM, 3) => {
                 // PMRMAKELOCALIMPORTHANDLE: in { hBuffer: u64 }, out { hExtMem: u64, eError: u32 }
                 let h_buf = read_u64(&in_buf, 0);
@@ -519,6 +536,9 @@ impl PvrBridgeState {
                 write_u32(&mut out_buf, 0, PVRSRV_OK);
                 write_u32(&mut out_buf, 4, 0);
             }
+
+            // ===== Bridge 11: dmabuf =====
+            (BRIDGE_DMABUF, 0) => self.dmabuf_import(&in_buf, &mut out_buf)?,
 
             // ===== Bridge 13: cache =====
             (BRIDGE_CACHE, 0) => self.cache_op_queue(&in_buf, &mut out_buf)?,
@@ -827,6 +847,60 @@ impl PvrBridgeState {
         Ok(())
     }
 
+    fn dmabuf_import(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // PVRSRV_BRIDGE_IN_PHYSMEMIMPORTDMABUF:
+        // puiName (0, u64), ifd (8, i32), ui32NameSize (12, u32), uiFlags (16, u64)
+        // OUT: uiAlign (0, u64), uiSize (8, u64), hPMRPtr (16, u64), eError (24, u32)
+        let ifd = read_u32(in_buf, 8) as i32;
+        let ui_flags = read_u64(in_buf, 16);
+        let object_id = {
+            let Some(current_task) = Task::current() else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
+                return Ok(());
+            };
+            let Some(thread_local) = current_task.as_thread_local() else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
+                return Ok(());
+            };
+            let file_table = thread_local.borrow_file_table();
+            let file_table_locked = file_table.read();
+            let Ok(fd_num) = ifd.try_into() else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
+                return Ok(());
+            };
+            let Ok(file) = file_table_locked.get_file(fd_num) else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+                return Ok(());
+            };
+            let Some(dma_buf) = (**file).downcast_ref::<super::prime::DmaBufFile>() else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
+                return Ok(());
+            };
+            dma_buf.object_id()
+        };
+        let Ok((size, frames, paddrs)) = super::prime_object_backing(object_id) else {
+            write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
+            return Ok(());
+        };
+        let pmr = Arc::new(PvrPmr {
+            size,
+            frames,
+            paddrs,
+            flags: ui_flags,
+            cpu_mapped: AtomicBool::new(false),
+        });
+        // Flush any dirty CPU cachelines from the GEM pool before the non-coherent
+        // PowerVR GPU renders into the imported scanout DMA-BUF.
+        pmr.flush_cache();
+        let handle = self.alloc_handle();
+        self.pmrs.insert(handle, pmr);
+        write_u64(out_buf, 0, PAGE_SIZE as u64);
+        write_u64(out_buf, 8, size as u64);
+        write_u64(out_buf, 16, handle);
+        write_u32(out_buf, 24, PVRSRV_OK);
+        Ok(())
+    }
+
     fn cache_op_queue(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
         // in (48 B): phPMR ptr at offset 32 (u64), ui32NumCacheOps at offset 40 (u32)
         let pmr_arr_ptr = read_u64(in_buf, 32) as usize;
@@ -979,10 +1053,13 @@ impl PvrBridgeState {
         let pm_sec_stride = (pm_sec_size / 2).max(256);
         let mlists_stride = mlists_size / 2;
 
-        let mut tail_raw = [0u8; 16];
+        // On single-GEOM Volcanic (30.3.408.101), RGXMKIF_NUM_GEOMDATAS == 1,
+        // so both HWRTData slots share asTailPtrsDevVAddr[0].
+        let mut tail_raw = [0u8; 8];
         if tail_ptrs_ptr != 0 {
             let _ = current_userspace!().read_bytes(tail_ptrs_ptr, &mut tail_raw);
         }
+        let tail_va = u64::from_le_bytes(tail_raw);
         let mut fl_raw = [0u8; 16];
         if fl_ptrs_ptr != 0 {
             let _ = current_userspace!().read_bytes(fl_ptrs_ptr, &mut fl_raw);
@@ -1006,9 +1083,9 @@ impl PvrBridgeState {
                 rstate[8..16].copy_from_slice(&(slot_mlist_va & !0xfu64).to_le_bytes());
                 rstate[24..32].copy_from_slice(&(vheap_va & !0xfu64).to_le_bytes());
                 pmr.write_bytes_at((pm_state_stride as usize) * i, &rstate);
+                pmr.flush_cache();
             }
 
-            let tail_va = u64::from_le_bytes(tail_raw[i * 8..i * 8 + 8].try_into().unwrap());
             let fw_obj = match with_runtime(|rt| {
                 let obj = rt.alloc_fw_object(256, false, false, false)?;
                 let mut buf = [0u8; 256];
@@ -1244,13 +1321,14 @@ impl PvrBridgeState {
             cnt_3d_upd,
         )?;
 
-        // Flush all mapped PMR pages for this context so GPU sees latest CPU writes.
+        // Flush only CPU-mapped PMRs for this context so GPU sees latest CPU writes
+        // without re-flushing GPU-only buffers or imported 8 MiB scanout DMA-BUFs.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
         {
             for &pmr_h in &ctx.mapped_pmrs {
                 if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                    pmr.flush_cache();
+                    pmr.flush_if_cpu_mapped();
                 }
             }
         }
@@ -1333,7 +1411,7 @@ impl PvrBridgeState {
                 if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                     let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                     let (f1, fpm) = rt.read_mmu_faults();
-                    aster_logger::println!(
+                    ostd::warn!(
                         "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
                         ta_woff, ta_roff, r3d_woff, r3d_roff, w, r, rtn, st, f1, fpm
                     );
@@ -1349,10 +1427,13 @@ impl PvrBridgeState {
                     &payload,
                     500,
                 )?;
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_KICK type=TA ta_woff={} kccb_w={} kccb_r={} rtn={:#x}",
-                    ta_woff, w, r, rtn
-                );
+                let ta_roff = rc.ta_ccb.wait_drained(rt, ta_woff, 250);
+                if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                    ostd::warn!(
+                        "ASTERINAS_POWERVR_KICK type=TA ta_w={} ta_r={} kccb_w={} kccb_r={} rtn={:#x}",
+                        ta_woff, ta_roff, w, r, rtn
+                    );
+                }
             } else if kick_3d {
                 let mut payload = [0u8; 28];
                 payload[0..4].copy_from_slice(&r3d_fw_ctx.to_le_bytes());
@@ -1364,21 +1445,24 @@ impl PvrBridgeState {
                     &payload,
                     500,
                 )?;
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_KICK type=3D r3d_woff={} kccb_w={} kccb_r={} rtn={:#x}",
-                    r3d_woff, w, r, rtn
-                );
+                let r3d_roff = rc.r3d_ccb.wait_drained(rt, r3d_woff, 250);
+                if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                    ostd::warn!(
+                        "ASTERINAS_POWERVR_KICK type=3D r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x}",
+                        r3d_woff, r3d_roff, w, r, rtn
+                    );
+                }
             }
             Ok(())
         });
 
-        // Invalidate CPU caches after TA/3D completes so CPU sees rendered pixels.
+        // Invalidate CPU caches on CPU-mapped PMRs after TA/3D completes.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
         {
             for &pmr_h in &ctx.mapped_pmrs {
                 if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                    pmr.flush_cache();
+                    pmr.flush_if_cpu_mapped();
                 }
             }
         }
@@ -1518,7 +1602,7 @@ impl PvrBridgeState {
             .unwrap_or_default();
         for &pmr_h in &mapped_ids {
             if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                pmr.flush_cache();
+                pmr.flush_if_cpu_mapped();
             }
         }
 
@@ -1563,7 +1647,7 @@ impl PvrBridgeState {
         // Invalidate CPU caches after TDM completes so CPU reads fresh GPU-blitted pixels.
         for &pmr_h in &mapped_ids {
             if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                pmr.flush_cache();
+                pmr.flush_if_cpu_mapped();
             }
         }
 
