@@ -130,10 +130,20 @@ impl<T: ?Sized> RwMutex<T> {
     ///
     /// This method will panic if it is executed in [atomic mode][`crate::task::atomic_mode`].
     #[track_caller]
+    #[inline(always)]
     pub fn read(&self) -> RwMutexReadGuard<'_, T> {
         // TODO: Call `atomic_mode::might_sleep_or_in_bootstrap()` at the start
         // after fixing problematic usages.
 
+        if let Some(guard) = self.try_read() {
+            return guard;
+        }
+        self.read_slow()
+    }
+
+    #[cold]
+    #[track_caller]
+    fn read_slow(&self) -> RwMutexReadGuard<'_, T> {
         self.queue.wait_until(|| self.try_read())
     }
 
@@ -148,10 +158,20 @@ impl<T: ?Sized> RwMutex<T> {
     ///
     /// This method will panic if it is executed in [atomic mode][`crate::task::atomic_mode`].
     #[track_caller]
+    #[inline(always)]
     pub fn write(&self) -> RwMutexWriteGuard<'_, T> {
         // TODO: Call `atomic_mode::might_sleep_or_in_bootstrap()` at the start
         // after fixing problematic usages.
 
+        if let Some(guard) = self.try_write() {
+            return guard;
+        }
+        self.write_slow()
+    }
+
+    #[cold]
+    #[track_caller]
+    fn write_slow(&self) -> RwMutexWriteGuard<'_, T> {
         self.queue.wait_until(|| self.try_write())
     }
 

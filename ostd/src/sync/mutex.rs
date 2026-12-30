@@ -37,12 +37,22 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// This method will panic if it is executed in [atomic mode][`crate::task::atomic_mode`].
     #[track_caller]
+    #[inline(always)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         // Skip this check in non-debug builds to avoid overhead on the critical fast path.
         if cfg!(debug_assertions) {
             atomic_mode::might_sleep_or_in_bootstrap();
         }
 
+        if let Some(guard) = self.try_lock() {
+            return guard;
+        }
+        self.lock_slow()
+    }
+
+    #[cold]
+    #[track_caller]
+    fn lock_slow(&self) -> MutexGuard<'_, T> {
         self.queue.wait_until(|| self.try_lock())
     }
 

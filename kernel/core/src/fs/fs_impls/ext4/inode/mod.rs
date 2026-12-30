@@ -42,6 +42,8 @@ mod io_range;
 mod symlink;
 mod sync;
 
+use core::sync::atomic::{AtomicU16, AtomicU32};
+
 use ostd::const_assert;
 
 use self::{
@@ -89,6 +91,8 @@ impl FilePerm {
 pub(in ext4) struct Inode {
     ino: Ext4Ino,
     type_: InodeType,
+    cached_mode: AtomicU16,
+    cached_uid: AtomicU32,
     inner: RwMutex<InodeInner>,
     block_group_idx: usize,
     fs: Weak<Ext4>,
@@ -120,9 +124,13 @@ impl Inode {
                 InodeType::NamedPipe => Some(Pipe::new()),
                 _ => None,
             };
+            let cached_mode = AtomicU16::new(inode_desc.perm.bits());
+            let cached_uid = AtomicU32::new(inode_desc.uid);
             Self {
                 ino,
                 type_,
+                cached_mode,
+                cached_uid,
                 inner: RwMutex::new(InodeInner::new(inode_desc, inode_size, fs.clone())),
                 block_group_idx,
                 fs,

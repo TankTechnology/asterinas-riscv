@@ -87,27 +87,32 @@ impl Inode {
 
     /// Returns the file permission mode.
     pub(in ext4) fn mode(&self) -> InodeMode {
-        let inner = self.inner.read();
-        inner.mode()
+        InodeMode::from_bits_truncate(
+            self.cached_mode.load(core::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Sets the file permission mode.
     pub(in ext4) fn set_mode(&self, mode: InodeMode) -> Result<()> {
         let mut inner = self.inner.write();
         inner.set_mode(mode);
+        self.cached_mode
+            .store(mode.bits(), core::sync::atomic::Ordering::Relaxed);
         inner.set_ctime(utils::now());
         Ok(())
     }
 
     /// Returns the owner user ID.
     pub(in ext4) fn uid(&self) -> u32 {
-        self.inner.read().uid()
+        self.cached_uid.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets the owner user ID.
     pub(in ext4) fn set_uid(&self, uid: u32) -> Result<()> {
         let mut inner = self.inner.write();
         inner.set_uid(uid);
+        self.cached_uid
+            .store(uid, core::sync::atomic::Ordering::Relaxed);
         inner.set_ctime(utils::now());
         Ok(())
     }
