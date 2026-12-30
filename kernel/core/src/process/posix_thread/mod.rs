@@ -227,6 +227,9 @@ impl PosixThread {
         self.memory_throttle_pending.store(true, Ordering::Relaxed);
     }
     pub(crate) fn take_memory_throttle(&self) -> bool {
+        if !self.memory_throttle_pending.load(Ordering::Relaxed) {
+            return false;
+        }
         self.memory_throttle_pending.swap(false, Ordering::Relaxed)
     }
 
@@ -237,7 +240,7 @@ impl PosixThread {
     }
 
     pub(crate) fn seccomp_mode(&self) -> u32 {
-        self.seccomp_mode.load(Ordering::Acquire)
+        self.seccomp_mode.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_seccomp_mode(&self, mode: u32) {

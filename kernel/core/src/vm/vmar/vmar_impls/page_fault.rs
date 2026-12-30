@@ -31,11 +31,13 @@ impl Vmar {
         page_fault_info: &PageFaultInfo,
     ) -> Result<bool, PageFaultError> {
         let address = page_fault_info.address;
-        if self.inner.read().vm_mappings.find_one(&address).is_none() {
+        let mut inner = self.inner.read();
+        if inner.vm_mappings.find_one(&address).is_none() {
+            drop(inner);
             self.try_grow_stack_down(address);
+            inner = self.inner.read();
         }
 
-        let inner = self.inner.read();
         if let Some(vm_mapping) = inner.vm_mappings.find_one(&address) {
             debug_assert!(vm_mapping.range().contains(&address));
 

@@ -590,8 +590,6 @@ impl VmMapping {
         if !is_write
             && matches!(&self.mapped_mem, MappedMemory::Vmo(_))
             && self.handle_page_faults_around
-            // Do not charge neighbouring holes for a single tmpfs fault.
-            && !self.vmo().is_some_and(|v| v.vmo().is_mounted_tmpfs())
         {
             self.handle_page_faults_around(
                 vm_space,
