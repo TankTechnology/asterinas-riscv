@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -83,6 +83,8 @@ impl RamFs {
             root: Arc::new_cyclic(|weak_root| RamInode {
                 inner: Inner::new_dir(weak_root.clone(), weak_root.clone()),
                 metadata: Mutex::new(InodeMeta::new_dir(root_mode, root_owner.0, root_owner.1)),
+                cached_mode: AtomicU16::new(root_mode.bits()),
+                cached_uid: AtomicU32::new(root_owner.0.into()),
                 ino: ROOT_INO,
                 typ: InodeType::Dir,
                 dir_revalidation_policy: revalidation_policy,
@@ -171,6 +173,10 @@ pub(in crate::fs::fs_impls) struct RamInode {
     inner: Inner,
     /// Inode metadata
     metadata: Mutex<InodeMeta>,
+    /// Lock-free mirror of `metadata.mode` for hot-path permission checks.
+    cached_mode: AtomicU16,
+    /// Lock-free mirror of `metadata.uid` for hot-path permission checks.
+    cached_uid: AtomicU32,
     /// Inode number
     ino: u64,
     /// Type of the inode
@@ -607,6 +613,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner: Inner::new_dir(weak_self.clone(), parent.clone()),
             metadata: Mutex::new(InodeMeta::new_dir(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::Dir,
             dir_revalidation_policy: fs.revalidation_policy,
@@ -629,6 +637,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::File,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -652,6 +662,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner: Inner::new_file(fs.tmpfs_pages.as_ref()),
             metadata: Mutex::new(InodeMeta::new_tmpfile(mode, uid, gid, hard_linkability)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::File,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -675,6 +687,8 @@ impl RamInode {
         Self {
             inner: Inner::new_file_in_memfd(),
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: weak_self.as_ptr() as u64,
             typ: InodeType::File,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -702,6 +716,8 @@ impl RamInode {
                 metadata.size = target.len();
                 metadata
             }),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::SymLink,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -731,6 +747,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner,
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: dev_type.into(),
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -753,6 +771,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner: Inner::new_socket(),
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::Socket,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -775,6 +795,8 @@ impl RamInode {
         Arc::new_cyclic(|weak_self| RamInode {
             inner: Inner::new_named_pipe(),
             metadata: Mutex::new(InodeMeta::new(mode, uid, gid)),
+            cached_mode: AtomicU16::new(mode.bits()),
+            cached_uid: AtomicU32::new(uid.into()),
             ino: fs.alloc_id(),
             typ: InodeType::NamedPipe,
             dir_revalidation_policy: RevalidationPolicy::empty(),
@@ -1287,23 +1309,27 @@ impl Inode for RamInode {
     }
 
     fn mode(&self) -> Result<InodeMode> {
-        Ok(self.metadata.lock().mode)
+        Ok(InodeMode::from_bits_truncate(
+            self.cached_mode.load(Ordering::Relaxed),
+        ))
     }
 
     fn set_mode(&self, _self_dentry: &Dentry, mode: InodeMode) -> Result<()> {
         let mut inode_meta = self.metadata.lock();
         inode_meta.mode = mode;
+        self.cached_mode.store(mode.bits(), Ordering::Relaxed);
         inode_meta.set_ctime(now());
         Ok(())
     }
 
     fn owner(&self) -> Result<Uid> {
-        Ok(self.metadata.lock().uid)
+        Ok(Uid::new(self.cached_uid.load(Ordering::Relaxed)))
     }
 
     fn set_owner(&self, _self_dentry: &Dentry, uid: Uid) -> Result<()> {
         let mut inode_meta = self.metadata.lock();
         inode_meta.uid = uid;
+        self.cached_uid.store(uid.into(), Ordering::Relaxed);
         inode_meta.set_ctime(now());
         Ok(())
     }
@@ -1626,8 +1652,10 @@ impl Inode for RamInode {
     }
 
     fn mode_and_uid(&self) -> Result<(InodeMode, Uid)> {
-        let meta = self.metadata.lock();
-        Ok((meta.mode, meta.uid))
+        Ok((
+            InodeMode::from_bits_truncate(self.cached_mode.load(Ordering::Relaxed)),
+            Uid::new(self.cached_uid.load(Ordering::Relaxed)),
+        ))
     }
 
     fn metadata(&self) -> Result<Metadata> {

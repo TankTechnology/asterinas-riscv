@@ -317,7 +317,11 @@ define_atomic_version_of_integer_like_type!(FsEvents, {
 });
 
 /// Notifies that a file was accessed.
+#[inline(always)]
 pub(crate) fn on_access(file: &Arc<dyn FileLike>) {
+    if !crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers() {
+        return;
+    }
     let path = file.path();
 
     if !path.fs().fs_event_subscriber_stats().has_any_subscribers() {
@@ -327,7 +331,11 @@ pub(crate) fn on_access(file: &Arc<dyn FileLike>) {
 }
 
 /// Notifies that a file was modified.
+#[inline(always)]
 pub(crate) fn on_modify(file: &Arc<dyn FileLike>) {
+    if !crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers() {
+        return;
+    }
     let path = file.path();
 
     if !path.fs().fs_event_subscriber_stats().has_any_subscribers() {
@@ -337,7 +345,11 @@ pub(crate) fn on_modify(file: &Arc<dyn FileLike>) {
 }
 
 /// Notifies that a path's content was changed.
+#[inline(always)]
 pub(crate) fn on_change(path: &Path) {
+    if !crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers() {
+        return;
+    }
     if !path.fs().fs_event_subscriber_stats().has_any_subscribers() {
         return;
     }
@@ -476,7 +488,11 @@ pub(crate) fn on_close(common: &FileCommon) {
 /// `O_PATH` file descriptors carry `FMODE_NONOTIFY` in Linux's `f_mode` and
 /// thus suppress all fsnotify events, so they yield `None`. `None` is also
 /// returned when the filesystem has no event subscribers.
+#[inline(always)]
 fn notifiable_path(common: &FileCommon) -> Option<&Path> {
+    if !crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers() {
+        return None;
+    }
     if common.status_flags().contains(StatusFlags::O_PATH) {
         return None;
     }

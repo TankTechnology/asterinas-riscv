@@ -33,6 +33,22 @@ pub(crate) fn disable_local() {
     riscv::interrupt::disable();
 }
 
+/// Atomically disables local IRQs and returns whether they were previously enabled,
+/// using a single `csrrci` instruction instead of separate `csrr` + `csrci`.
+#[inline(always)]
+pub(crate) fn disable_local_and_get_was_enabled() -> bool {
+    let prev: usize;
+    // SAFETY: Atomically clears `sstatus.SIE` (bit 1) and reads the previous value.
+    unsafe {
+        core::arch::asm!(
+            "csrrci {prev}, sstatus, 2",
+            prev = out(reg) prev,
+            options(nomem, nostack),
+        );
+    }
+    (prev & 2) != 0
+}
+
 /// Disables local IRQs and halts the CPU forever.
 pub(crate) fn disable_local_and_halt() -> ! {
     riscv::interrupt::disable();

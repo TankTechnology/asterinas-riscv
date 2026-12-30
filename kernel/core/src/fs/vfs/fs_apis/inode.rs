@@ -729,15 +729,14 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
             return Ok(());
         };
 
-        let creds = posix_thread.credentials();
         {
             // POSIX ACL_USER_OBJ is kept in sync with owner mode bits. When owner
-            // mode bits already grant the request, capability overrides and ACL
-            // lookups are unnecessary on the hot path.
+            // mode bits already grant the request, capability overrides, ACL
+            // lookups, and `Credentials` Arc clones are unnecessary on the hot path.
             let uid = if perm.contains(Permission::MAY_ACCESS) {
-                creds.ruid()
+                posix_thread.ruid()
             } else {
-                creds.fsuid()
+                posix_thread.fsuid()
             };
             let (mode, inode_uid) = self.mode_and_uid()?;
             if inode_uid == uid
@@ -748,6 +747,7 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
                 return Ok(());
             }
         }
+        let creds = posix_thread.credentials();
         let metadata = self.metadata()?;
         let mode = metadata.mode;
 

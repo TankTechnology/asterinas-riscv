@@ -87,30 +87,37 @@ pub(crate) fn create_new_user_task(
                                   #[cfg(target_arch = "riscv64")]
                                   diagnostics: &mut Option<FirstProcessDiagnostics>|
          -> bool {
-            // This checkpoint also precedes a cloned thread's first user entry.
-            handle_pending_signal(user_ctx, ctx);
-            while !ctx.thread.is_exited() && ctx.process.thread_must_stop(ctx.posix_thread) {
-                ctx.posix_thread.group_stop(ctx, user_ctx);
-                // CONT changes the predicate at generation time. Only KILL
-                // interrupts the wait; ordinary signals remain pending.
-                let _ = stop_waiter.pause_until_by(
-                    || {
-                        // A CONT followed immediately by STOP may leave the
-                        // group stopped again before this waiter runs. It must
-                        // return to acknowledge the new obligation, not sleep
-                        // indefinitely on the previous episode's confirmation.
-                        (!ctx.process.thread_must_stop(ctx.posix_thread)
-                            || ctx.process.has_group_stop_checkpoint(ctx.posix_thread))
-                        .then_some(())
-                    },
-                    PauseReason::StopBySignal,
-                );
+            // Fast path: skip signal/group-stop processing when nothing is pending.
+            if ctx.has_kernel_event() {
+                // This checkpoint also precedes a cloned thread's first user entry.
                 handle_pending_signal(user_ctx, ctx);
+                while !ctx.thread.is_exited() && ctx.process.thread_must_stop(ctx.posix_thread) {
+                    ctx.posix_thread.group_stop(ctx, user_ctx);
+                    // CONT changes the predicate at generation time. Only KILL
+                    // interrupts the wait; ordinary signals remain pending.
+                    let _ = stop_waiter.pause_until_by(
+                        || {
+                            // A CONT followed immediately by STOP may leave the
+                            // group stopped again before this waiter runs. It must
+                            // return to acknowledge the new obligation, not sleep
+                            // indefinitely on the previous episode's confirmation.
+                            (!ctx.process.thread_must_stop(ctx.posix_thread)
+                                || ctx.process.has_group_stop_checkpoint(ctx.posix_thread))
+                            .then_some(())
+                        },
+                        PauseReason::StopBySignal,
+                    );
+                    handle_pending_signal(user_ctx, ctx);
+                }
             }
             if ctx.thread.is_exited() {
                 return true;
             }
-            restart_syscall_if_needed(user_ctx, ctx);
+            if (user_ctx.syscall_ret() as isize) <= -(Errno::ERESTARTSYS as isize)
+                || ctx.thread_local.sig_mask_saved().get().is_some()
+            {
+                restart_syscall_if_needed(user_ctx, ctx);
+            }
             #[cfg(target_arch = "riscv64")]
             if let Some(diagnostics) = diagnostics.as_mut() {
                 diagnostics.on_user_enter(user_ctx);
@@ -151,8 +158,13 @@ pub(crate) fn create_new_user_task(
                     ctx.thread_local
                         .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
 
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
-                    if !matches!(res, PtraceStopResult::Interrupted) {
+                    let is_traced = ctx.posix_thread.tracer().is_some();
+                    let interrupted = is_traced
+                        && matches!(
+                            ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx),
+                            PtraceStopResult::Interrupted
+                        );
+                    if !interrupted {
                         #[cfg(target_arch = "riscv64")]
                         if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                             diagnostics.on_syscall_enter(user_ctx);
@@ -163,7 +175,9 @@ pub(crate) fn create_new_user_task(
                             diagnostics.on_syscall_return(user_ctx);
                         }
 
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                        if is_traced || ctx.posix_thread.tracer().is_some() {
+                            ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                        }
                     }
                 }
                 ReturnReason::KernelEvent => {
@@ -220,5 +234,37 @@ impl UserModeHooks for Context<'_> {
 
     fn post_user_run(&self, guard: &DisabledLocalIrqGuard) {
         self.posix_thread.cpu_time.leave_user(guard);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn try_fast_syscall(
+        &self,
+        user_ctx: &mut UserContext,
+        _guard: &DisabledLocalIrqGuard,
+    ) -> bool {
+        let nr = user_ctx.syscall_num();
+        if !matches!(nr, 172 | 173 | 178) {
+            return false;
+        }
+        // Only handle trivial, non-faulting, IRQ-safe read-only syscalls when
+        // no ptrace, seccomp, pending signals, or tracing is active.
+        if self.posix_thread.tracer().is_some()
+            || self.posix_thread.seccomp_mode() != 0
+            || self.has_kernel_event()
+            || self.thread.is_exited()
+            || crate::trace::events::syscall::SYS_ENTER.enabled()
+            || crate::trace::events::syscall::SYS_EXIT.enabled()
+        {
+            return false;
+        }
+        let ret = match nr {
+            172 => self.process.local_pid() as usize,                   // SYS_getpid
+            173 => self.process.local_ppid() as usize,                  // SYS_getppid
+            178 => self.posix_thread.local_tid(&self.process) as usize, // SYS_gettid
+            _ => unreachable!(),
+        };
+        user_ctx.set_syscall_ret(ret);
+        true
     }
 }

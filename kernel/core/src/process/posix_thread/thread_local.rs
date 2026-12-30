@@ -195,7 +195,7 @@ impl ThreadLocal {
         &self.sig_stack
     }
 
-    pub(in crate::process) fn sig_mask_saved(&self) -> &Cell<Option<SigMask>> {
+    pub(crate) fn sig_mask_saved(&self) -> &Cell<Option<SigMask>> {
         &self.sig_mask_saved
     }
 

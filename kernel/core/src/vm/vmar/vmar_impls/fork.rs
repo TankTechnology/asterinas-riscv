@@ -120,11 +120,12 @@ fn cow_copy_pt(
             VmQueriedItem::MappedRam { frame, mut prop } => {
                 let frame = (*frame).clone();
 
-                if preserve_write {
+                if preserve_write || !prop.flags.contains(PageFlags::W) {
                     // Device RAM mappings (e.g. GPU PMR buffers mapped via
                     // `MapHandle::map_frame`) are shared hardware backing memory
-                    // and never use COW; stripping `PageFlags::W` from the parent
-                    // would cause an unhandled write fault after `fork()`.
+                    // and never use COW; already read-only pages (`.text`,
+                    // `.rodata`, shared libraries) already lack `PageFlags::W`,
+                    // so we skip the redundant parent PTE write.
                     dst.jump(mapped_va).unwrap();
                     dst.map(frame, prop);
                     num_copied += 1;

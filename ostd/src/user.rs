@@ -123,7 +123,14 @@ impl UserMode {
 
             let irq_guard = crate::irq::disable_local();
             hooks.pre_user_run(&irq_guard);
-            self.context.run(&irq_guard);
+            loop {
+                self.context.run(&irq_guard);
+                #[cfg(target_arch = "riscv64")]
+                if self.context.try_handle_fast_syscall(hooks, &irq_guard) {
+                    continue;
+                }
+                break;
+            }
             hooks.post_user_run(&irq_guard);
             let return_reason = self.context.handle_trap(hooks, irq_guard);
 
@@ -142,7 +149,9 @@ impl UserMode {
                 };
             }
 
-            crate::task::atomic_mode::might_sleep();
+            if cfg!(debug_assertions) {
+                crate::task::atomic_mode::might_sleep();
+            }
         }
     }
 
@@ -189,6 +198,18 @@ pub trait UserModeHooks {
     /// Runs immediately after leaving user space, before handling the trap.
     /// Local IRQs are still disabled.
     fn post_user_run(&self, _guard: &DisabledLocalIrqGuard) {}
+
+    /// Optional non-blocking fast path for trivial read-only syscalls invoked
+    /// with local IRQs still disabled immediately upon `ecall`.
+    /// Returning `true` re-enters user space directly without re-enabling IRQs.
+    #[inline(always)]
+    fn try_fast_syscall(
+        &self,
+        _user_ctx: &mut UserContext,
+        _guard: &DisabledLocalIrqGuard,
+    ) -> bool {
+        false
+    }
 }
 
 /// A struct that provides dummy (no-op) user mode hooks.

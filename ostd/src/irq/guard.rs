@@ -65,11 +65,18 @@ impl DisabledLocalIrqGuard {
         Self { was_enabled: true }
     }
 
+    #[inline(always)]
     fn new() -> Self {
-        let was_enabled = arch_irq::is_local_enabled();
-        if was_enabled {
-            arch_irq::disable_local();
-        }
+        #[cfg(target_arch = "riscv64")]
+        let was_enabled = arch_irq::disable_local_and_get_was_enabled();
+        #[cfg(not(target_arch = "riscv64"))]
+        let was_enabled = {
+            let was_enabled = arch_irq::is_local_enabled();
+            if was_enabled {
+                arch_irq::disable_local();
+            }
+            was_enabled
+        };
         Self { was_enabled }
     }
 }

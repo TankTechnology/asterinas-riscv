@@ -42,7 +42,7 @@ pub(super) fn openat_with_policy(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let user_space = ctx.user_space();
-    let mut stack_buf = [0u8; 256];
+    let mut stack_buf = [0u8; 64];
     let heap_fallback;
     let path_str: &str = {
         let mut reader = user_space.reader(path_addr, stack_buf.len())?;
@@ -77,17 +77,34 @@ pub(super) fn openat_with_policy(
         do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
     };
 
+    let notify_open = file_handle
+        .path()
+        .fs()
+        .fs_event_subscriber_stats()
+        .has_any_subscribers();
+    let notify_handle = if notify_open {
+        Some(file_handle.clone())
+    } else {
+        None
+    };
+
     let fd = {
-        let file_table = ctx.thread_local.borrow_file_table();
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
         let fd_flags =
             if CreationFlags::from_bits_truncate(flags).contains(CreationFlags::O_CLOEXEC) {
                 FdFlags::CLOEXEC
             } else {
                 FdFlags::empty()
             };
-        file_table.lock_and_insert(file_handle.clone(), fd_flags)?
+        if let Some(table) = file_table.get_mut() {
+            table.insert(file_handle, fd_flags).map_err(|(err, _)| err)?
+        } else {
+            file_table.lock_and_insert(file_handle, fd_flags)?
+        }
     };
-    fs::vfs::notify::on_open(file_handle.common());
+    if let Some(handle) = notify_handle {
+        fs::vfs::notify::on_open(handle.common());
+    }
     Ok(SyscallReturn::Return(fd.into()))
 }
 
@@ -191,17 +208,34 @@ pub(super) fn openat2_with_resolve(
         open_lookup_result(lookup_res, open_args, mode, umask, ctx)?
     };
 
+    let notify_open = file_handle
+        .path()
+        .fs()
+        .fs_event_subscriber_stats()
+        .has_any_subscribers();
+    let notify_handle = if notify_open {
+        Some(file_handle.clone())
+    } else {
+        None
+    };
+
     let fd = {
-        let file_table = ctx.thread_local.borrow_file_table();
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
         let fd_flags =
             if CreationFlags::from_bits_truncate(flags).contains(CreationFlags::O_CLOEXEC) {
                 FdFlags::CLOEXEC
             } else {
                 FdFlags::empty()
             };
-        file_table.lock_and_insert(file_handle.clone(), fd_flags)?
+        if let Some(table) = file_table.get_mut() {
+            table.insert(file_handle, fd_flags).map_err(|(err, _)| err)?
+        } else {
+            file_table.lock_and_insert(file_handle, fd_flags)?
+        }
     };
-    fs::vfs::notify::on_open(file_handle.common());
+    if let Some(handle) = notify_handle {
+        fs::vfs::notify::on_open(handle.common());
+    }
     Ok(SyscallReturn::Return(fd.into()))
 }
 

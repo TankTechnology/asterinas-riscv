@@ -22,10 +22,13 @@ pub(super) fn sys_close(raw_fd: RawFileDesc, ctx: &Context) -> Result<SyscallRet
 
     let closed_file = {
         let fd = raw_fd.try_into()?;
-        let file_table = ctx.thread_local.borrow_file_table();
-        let mut file_table_locked = file_table.write();
-        let _ = file_table_locked.get_file(fd)?;
-        file_table_locked.close_file(fd).unwrap()
+        let mut file_table = ctx.thread_local.borrow_file_table_mut();
+        if let Some(table) = file_table.get_mut() {
+            table.close_file(fd)
+        } else {
+            file_table.write().close_file(fd)
+        }
+        .ok_or_else(|| errno!(EBADF, "the file descriptor is not valid"))?
     };
 
     // Cleanup work needs to be done in the `Drop` impl.

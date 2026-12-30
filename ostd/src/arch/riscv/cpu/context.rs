@@ -175,6 +175,25 @@ impl UserContext {
     pub fn set_tls_pointer(&mut self, tls: usize) {
         self.set_tp(tls)
     }
+
+    #[inline(always)]
+    pub(crate) fn try_handle_fast_syscall<H: UserModeHooks>(
+        &mut self,
+        hooks: &H,
+        irq_guard: &DisabledLocalIrqGuard,
+    ) -> bool {
+        // Check `a7` (syscall number) BEFORE reading the `scause` CSR so that
+        // non-fast syscalls, page faults, and interrupts pay zero extra CSR reads
+        // or atomic flag loads.
+        if matches!(self.a7(), 172 | 173 | 178)
+            && riscv::register::scause::read().bits() == 8
+            && hooks.try_fast_syscall(self, irq_guard)
+        {
+            self.user_context.sepc += 4;
+            return true;
+        }
+        false
+    }
 }
 
 impl UserContextApiInternal for UserContext {

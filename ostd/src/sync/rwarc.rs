@@ -79,6 +79,14 @@ impl<T> RwArc<T> {
         Some(unsafe { &*data_ptr })
     }
 
+    /// Returns a mutable reference if no other `RwArc` or `RoArc` points to the same allocation.
+    ///
+    /// This method is lockless when the `RwArc` is uniquely owned.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        Arc::get_mut(&mut self.0).map(|inner| inner.data.get_mut())
+    }
+
     /// Clones a [`RoArc`] that points to the same allocation.
     pub fn clone_ro(&self) -> RoArc<T> {
         RoArc(self.0.clone())

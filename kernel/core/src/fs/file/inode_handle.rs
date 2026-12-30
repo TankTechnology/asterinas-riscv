@@ -461,10 +461,8 @@ impl InodeHandle {
         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
-        if reader.remain() > 0 {
-            if self.path().type_() == InodeType::File {
-                self.path().check_mount_writable()?;
-            }
+        if reader.remain() > 0 && self.path().type_() == InodeType::File {
+            self.path().check_mount_writable()?;
             clear_file_priv(self.path().dentry())?;
         }
 
@@ -513,10 +511,8 @@ impl FileLike for InodeHandle {
         if self.status_flags().contains(StatusFlags::O_PATH) || !self.access_mode().is_writable() {
             return Err(errno!(EBADF, "the file is not opened writable"));
         }
-        if reader.remain() > 0 {
-            if self.path().type_() == InodeType::File {
-                self.path().check_mount_writable()?;
-            }
+        if reader.remain() > 0 && self.path().type_() == InodeType::File {
+            self.path().check_mount_writable()?;
             clear_file_priv(self.path().dentry())?;
         }
 

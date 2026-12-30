@@ -552,6 +552,18 @@ impl PosixThread {
         self.credentials.dup().restrict()
     }
 
+    /// Reads the thread's filesystem UID without cloning the `Credentials` handle.
+    #[inline(always)]
+    pub(crate) fn fsuid(&self) -> crate::process::Uid {
+        self.credentials.fsuid()
+    }
+
+    /// Reads the thread's real UID without cloning the `Credentials` handle.
+    #[inline(always)]
+    pub(crate) fn ruid(&self) -> crate::process::Uid {
+        self.credentials.ruid()
+    }
+
     /// Gets the duplicatable read-only credentials of the thread.
     pub(crate) fn credentials_dup(&self) -> Credentials<ReadDupOp> {
         self.credentials.dup().restrict()

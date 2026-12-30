@@ -64,8 +64,8 @@ pub(super) fn sys_fstatat(
     let user_space = ctx.user_space();
     let flags = StatFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL, "invalid flags"))?;
 
-    // Zero-allocation stack fast path for short UTF-8 paths (< 256 bytes).
-    let mut stack_buf = [0u8; 256];
+    // Zero-allocation stack fast path for short UTF-8 paths (< 64 bytes = 1 cache line).
+    let mut stack_buf = [0u8; 64];
     let heap_fallback;
     let filename_str: &str = {
         let mut reader = user_space.reader(filename_ptr, stack_buf.len())?;

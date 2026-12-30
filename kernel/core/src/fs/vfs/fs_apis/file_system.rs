@@ -199,6 +199,8 @@ define_atomic_version_of_integer_like_type!(FsFlags, {
     pub(crate) struct AtomicFsFlags(AtomicU32);
 });
 
+static GLOBAL_FS_EVENT_SUBSCRIBERS: AtomicI64 = AtomicI64::new(0);
+
 #[derive(Debug)]
 pub(crate) struct FsEventSubscriberStats {
     // The number of subscribers to this file system.
@@ -214,16 +216,24 @@ impl FsEventSubscriberStats {
         }
     }
 
+    /// Returns whether any filesystem in the kernel currently has an event subscriber.
+    #[inline(always)]
+    pub(crate) fn has_any_global_subscribers() -> bool {
+        GLOBAL_FS_EVENT_SUBSCRIBERS.load(Ordering::Relaxed) > 0
+    }
+
     pub(crate) fn inotify_watches(&self) -> &Arc<InotifyWatchRegistry> {
         self.inotify
             .call_once(|| Arc::new(InotifyWatchRegistry::new()))
     }
 
     pub(crate) fn add_subscriber(&self) {
+        GLOBAL_FS_EVENT_SUBSCRIBERS.fetch_add(1, Ordering::Release);
         self.num_subscribers.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn remove_subscriber(&self) {
+        GLOBAL_FS_EVENT_SUBSCRIBERS.fetch_sub(1, Ordering::Release);
         let subscribers = self.num_subscribers.fetch_sub(1, Ordering::Release);
         debug_assert!(
             subscribers >= 0,
@@ -233,6 +243,7 @@ impl FsEventSubscriberStats {
     }
 
     pub(crate) fn remove_subscribers(&self, num_subscribers: usize) {
+        GLOBAL_FS_EVENT_SUBSCRIBERS.fetch_sub(num_subscribers as i64, Ordering::Release);
         let subscribers = self
             .num_subscribers
             .fetch_sub(num_subscribers as i64, Ordering::Release);
