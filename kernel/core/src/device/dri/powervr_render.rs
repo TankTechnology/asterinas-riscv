@@ -20,7 +20,7 @@ use ostd::{
 
 use super::powervr_bridge::{
     DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
-    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState,
+    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmrDmaBufFile,
 };
 use crate::{
     context::current_userspace,
@@ -584,25 +584,11 @@ impl PerOpenFileOps for PvrRenderFile {
             DRM_IOCTL_GEM_CLOSE => {
                 let req: DrmGemClose = current_userspace!().read_val(raw_ioctl.arg())?;
                 self.inner.lock().bos.remove(&req.handle);
+                self.bridge.lock().remove_gem_pmr(req.handle);
                 Ok(0)
             }
             DRM_IOCTL_PRIME_HANDLE_TO_FD => {
                 let mut req: DrmPrimeHandle = current_userspace!().read_val(raw_ioctl.arg())?;
-                let bo = self
-                    .inner
-                    .lock()
-                    .bos
-                    .get(&req.handle)
-                    .cloned()
-                    .ok_or_else(|| errno!(ENOENT, "unknown PowerVR BO handle"))?;
-                let dmabuf = Arc::new(PvrDmaBufFile {
-                    common: FileCommon::new(
-                        AnonInodeFs::new_path(|_| "dmabuf:[powervr]".to_string()),
-                        AccessMode::O_RDWR,
-                        StatusFlags::empty(),
-                    ),
-                    bo,
-                });
                 let fd_flags = if (req.flags & 0o2000000) != 0 {
                     FdFlags::CLOEXEC
                 } else {
@@ -614,7 +600,26 @@ impl PerOpenFileOps for PvrRenderFile {
                     .as_thread_local()
                     .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
                 let file_table = thread_local.borrow_file_table();
-                let fd = file_table.lock_and_insert(dmabuf, fd_flags)?;
+                let fd = if let Some(pmr) = self.bridge.lock().lookup_gem_pmr(req.handle) {
+                    file_table.lock_and_insert(PvrPmrDmaBufFile::new(pmr), fd_flags)?
+                } else {
+                    let bo = self
+                        .inner
+                        .lock()
+                        .bos
+                        .get(&req.handle)
+                        .cloned()
+                        .ok_or_else(|| errno!(ENOENT, "unknown PowerVR BO handle"))?;
+                    let dmabuf = Arc::new(PvrDmaBufFile {
+                        common: FileCommon::new(
+                            AnonInodeFs::new_path(|_| "dmabuf:[powervr]".to_string()),
+                            AccessMode::O_RDWR,
+                            StatusFlags::empty(),
+                        ),
+                        bo,
+                    });
+                    file_table.lock_and_insert(dmabuf, fd_flags)?
+                };
                 req.fd = fd.into();
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
@@ -631,6 +636,11 @@ impl PerOpenFileOps for PvrRenderFile {
                     let ft_read = file_table.read();
                     ft_read.get_file(req.fd.try_into()?)?.clone()
                 };
+                if let Some(pvr_pmr_dmabuf) = file.downcast_ref::<PvrPmrDmaBufFile>() {
+                    req.handle = self.bridge.lock().insert_gem_pmr(pvr_pmr_dmabuf.pmr());
+                    current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                    return Ok(0);
+                }
                 let dmabuf = file
                     .downcast_ref::<PvrDmaBufFile>()
                     .ok_or_else(|| errno!(EINVAL, "fd is not a PowerVR dmabuf"))?;

@@ -8,7 +8,10 @@
 //! allocations, EIC7700 L3 cache flushes, and live META KCCB / Client-CCB
 //! hardware submissions (`RGXKickTA3D2` / `RGXTDMSubmitTransfer2`).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 use ostd::{
     mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo},
@@ -22,7 +25,26 @@ use super::powervr_probe::{
     mmu::GpuMmu4,
     power::{PowerVrRuntime, get_tq_shaders, with_runtime},
 };
-use crate::{context::current_userspace, prelude::*, process::posix_thread::AsThreadLocal};
+use crate::{
+    context::current_userspace,
+    events::IoEvents,
+    fs::{
+        file::{
+            AccessMode, FileCommon, FileLike, Mappable, MappableObject, MappedObject, SeekFrom,
+            StatusFlags,
+            file_table::{FdFlags, FileTableInsert},
+        },
+        pseudofs::AnonInodeFs,
+    },
+    prelude::*,
+    process::signal::{PollHandle, Pollable},
+    util::ioctl::RawIoctl,
+    vm::vmar::{FileMmapRequest, MapHandle},
+};
+
+const PVRSRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK: u64 = 7 << 11;
+const PVRSRV_MEMALLOCFLAG_CPU_CACHED: u64 = 7 << 11;
+const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
 
 pub(super) const DRM_IOCTL_PVR_SRVKM_CMD: u32 = 0xc020_6440;
 pub(super) const DRM_IOCTL_PVR_SYNC_RENAME_CMD: u32 = 0x4020_6441;
@@ -228,9 +250,33 @@ impl PvrPmr {
         self.cpu_mapped.store(true, Ordering::Relaxed);
     }
 
+    fn is_cpu_cached(&self) -> bool {
+        (self.flags & PVRSRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK) == PVRSRV_MEMALLOCFLAG_CPU_CACHED
+    }
+
+    fn flush_if_uncached_cpu_mapped(&self) {
+        if self.cpu_mapped.load(Ordering::Relaxed) && !self.is_cpu_cached() {
+            self.flush_cache();
+        }
+    }
+
     fn flush_if_cpu_mapped(&self) {
         if self.cpu_mapped.load(Ordering::Relaxed) {
             self.flush_cache();
+        }
+    }
+
+    fn flush_range(&self, offset: usize, size: usize) {
+        if size == 0 || self.paddrs.is_empty() {
+            return;
+        }
+        let start_page = (offset / PAGE_SIZE).min(self.paddrs.len());
+        let end_page = offset
+            .saturating_add(size)
+            .div_ceil(PAGE_SIZE)
+            .min(self.paddrs.len());
+        for &paddr in &self.paddrs[start_page..end_page] {
+            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
         }
     }
 
@@ -405,9 +451,11 @@ struct HwRtDataObj {
 
 pub(super) struct PvrBridgeState {
     next_handle: u64,
+    next_gem_handle: u32,
     info_page_pmr: Option<u64>,
     tdm_shared_pmr: Option<u64>,
     pmrs: BTreeMap<u64, Arc<PvrPmr>>,
+    gem_pmrs: BTreeMap<u32, Arc<PvrPmr>>,
     sync_blocks: BTreeMap<u64, SyncBlock>,
     mem_ctxs: BTreeMap<u64, DevMemCtx>,
     heaps: BTreeMap<u64, DevMemHeap>,
@@ -422,9 +470,11 @@ impl PvrBridgeState {
     pub(super) fn new() -> Self {
         Self {
             next_handle: 1,
+            next_gem_handle: 0x1000,
             info_page_pmr: None,
             tdm_shared_pmr: None,
             pmrs: BTreeMap::new(),
+            gem_pmrs: BTreeMap::new(),
             sync_blocks: BTreeMap::new(),
             mem_ctxs: BTreeMap::new(),
             heaps: BTreeMap::new(),
@@ -444,6 +494,21 @@ impl PvrBridgeState {
 
     pub(super) fn lookup_pmr(&self, handle: u64) -> Option<Arc<PvrPmr>> {
         self.pmrs.get(&handle).cloned()
+    }
+
+    pub(super) fn lookup_gem_pmr(&self, gem_handle: u32) -> Option<Arc<PvrPmr>> {
+        self.gem_pmrs.get(&gem_handle).cloned()
+    }
+
+    pub(super) fn insert_gem_pmr(&mut self, pmr: Arc<PvrPmr>) -> u32 {
+        let h = self.next_gem_handle;
+        self.next_gem_handle = self.next_gem_handle.wrapping_add(1).max(0x1000);
+        self.gem_pmrs.insert(h, pmr);
+        h
+    }
+
+    pub(super) fn remove_gem_pmr(&mut self, gem_handle: u32) {
+        self.gem_pmrs.remove(&gem_handle);
     }
 
     pub(super) fn dispatch(&mut self, pkg: &DrmPvrSrvkmCmd) -> Result<()> {
@@ -539,9 +604,12 @@ impl PvrBridgeState {
 
             // ===== Bridge 11: dmabuf =====
             (BRIDGE_DMABUF, 0) => self.dmabuf_import(&in_buf, &mut out_buf)?,
+            (BRIDGE_DMABUF, 1) => self.dmabuf_export(&in_buf, &mut out_buf)?,
+            (BRIDGE_DMABUF, 2) => self.dmabuf_export_gem_handle(&in_buf, &mut out_buf),
 
             // ===== Bridge 13: cache =====
             (BRIDGE_CACHE, 0) => self.cache_op_queue(&in_buf, &mut out_buf)?,
+            (BRIDGE_CACHE, 1) => self.cache_op_exec(&in_buf, &mut out_buf),
 
             // ===== Bridge 130: rgxta3d =====
             (BRIDGE_RGXTA3D, 10) => self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?,
@@ -853,7 +921,11 @@ impl PvrBridgeState {
         // OUT: uiAlign (0, u64), uiSize (8, u64), hPMRPtr (16, u64), eError (24, u32)
         let ifd = read_u32(in_buf, 8) as i32;
         let ui_flags = read_u64(in_buf, 16);
-        let object_id = {
+        enum ImportedBacking {
+            PvrPmr(Arc<PvrPmr>),
+            Card0Object(u32),
+        }
+        let backing = {
             let Some(current_task) = Task::current() else {
                 write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
                 return Ok(());
@@ -872,26 +944,36 @@ impl PvrBridgeState {
                 write_u32(out_buf, 24, PVRSRV_ERROR_HANDLE_NOT_FOUND);
                 return Ok(());
             };
-            let Some(dma_buf) = (**file).downcast_ref::<super::prime::DmaBufFile>() else {
+            if let Some(pvr_dmabuf) = (**file).downcast_ref::<PvrPmrDmaBufFile>() {
+                ImportedBacking::PvrPmr(Arc::clone(&pvr_dmabuf.pmr))
+            } else if let Some(dma_buf) = (**file).downcast_ref::<super::prime::DmaBufFile>() {
+                ImportedBacking::Card0Object(dma_buf.object_id())
+            } else {
                 write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
                 return Ok(());
-            };
-            dma_buf.object_id()
+            }
         };
-        let Ok((size, frames, paddrs)) = super::prime_object_backing(object_id) else {
-            write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
-            return Ok(());
+        let pmr = match backing {
+            ImportedBacking::PvrPmr(pmr) => pmr,
+            ImportedBacking::Card0Object(object_id) => {
+                let Ok((size, frames, paddrs)) = super::prime_object_backing(object_id) else {
+                    write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
+                    return Ok(());
+                };
+                let pmr = Arc::new(PvrPmr {
+                    size,
+                    frames,
+                    paddrs,
+                    flags: ui_flags,
+                    cpu_mapped: AtomicBool::new(false),
+                });
+                // Flush any dirty CPU cachelines from the GEM pool before the non-coherent
+                // PowerVR GPU renders into the imported scanout DMA-BUF.
+                pmr.flush_cache();
+                pmr
+            }
         };
-        let pmr = Arc::new(PvrPmr {
-            size,
-            frames,
-            paddrs,
-            flags: ui_flags,
-            cpu_mapped: AtomicBool::new(false),
-        });
-        // Flush any dirty CPU cachelines from the GEM pool before the non-coherent
-        // PowerVR GPU renders into the imported scanout DMA-BUF.
-        pmr.flush_cache();
+        let size = pmr.size;
         let handle = self.alloc_handle();
         self.pmrs.insert(handle, pmr);
         write_u64(out_buf, 0, PAGE_SIZE as u64);
@@ -901,22 +983,107 @@ impl PvrBridgeState {
         Ok(())
     }
 
+    fn dmabuf_export(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
+        // PVRSRV_BRIDGE_IN_PHYSMEMEXPORTDMABUF: hPMR (0, u64)
+        // OUT: eError (0, u32), iFd (4, i32)
+        let h_pmr = read_u64(in_buf, 0);
+        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            write_u32(out_buf, 4, u32::MAX);
+            return Ok(());
+        };
+        let Some(current_task) = Task::current() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
+            write_u32(out_buf, 4, u32::MAX);
+            return Ok(());
+        };
+        let Some(thread_local) = current_task.as_thread_local() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
+            write_u32(out_buf, 4, u32::MAX);
+            return Ok(());
+        };
+        let dmabuf = PvrPmrDmaBufFile::new(pmr);
+        let file_table = thread_local.borrow_file_table();
+        let fd = file_table.lock_and_insert(dmabuf, FdFlags::CLOEXEC)?;
+        let fd_num: i32 = fd.into();
+        write_u32(out_buf, 0, PVRSRV_OK);
+        write_u32(out_buf, 4, fd_num as u32);
+        Ok(())
+    }
+
+    fn dmabuf_export_gem_handle(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_PHYSMEMEXPORTGEMHANDLE: hPMR (0, u64)
+        // OUT: eError (0, u32), ui32Handle (4, u32)
+        let h_pmr = read_u64(in_buf, 0);
+        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            write_u32(out_buf, 4, 0);
+            return;
+        };
+        let gem_handle = self.insert_gem_pmr(pmr);
+        write_u32(out_buf, 0, PVRSRV_OK);
+        write_u32(out_buf, 4, gem_handle);
+    }
+
     fn cache_op_queue(&self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
-        // in (48 B): phPMR ptr at offset 32 (u64), ui32NumCacheOps at offset 40 (u32)
+        // PVRSRV_BRIDGE_IN_CACHEOPQUEUE (48 B):
+        // piuCacheOp (0), pui64Address (8), puiOffset (16), puiSize (24),
+        // phPMR (32), ui32NumCacheOps (40), ui32OpTimeline (44)
+        let off_arr_ptr = read_u64(in_buf, 16) as usize;
+        let sz_arr_ptr = read_u64(in_buf, 24) as usize;
         let pmr_arr_ptr = read_u64(in_buf, 32) as usize;
         let num_ops = (read_u32(in_buf, 40) as usize).min(256);
         if pmr_arr_ptr != 0 && num_ops > 0 {
             let mut handles_raw = vec![0u8; num_ops * 8];
             current_userspace!().read_bytes(pmr_arr_ptr, &mut handles_raw)?;
+            let mut offs_raw = vec![0u8; num_ops * 8];
+            let has_offs = off_arr_ptr != 0
+                && current_userspace!()
+                    .read_bytes(off_arr_ptr, &mut offs_raw)
+                    .is_ok();
+            let mut szs_raw = vec![0u8; num_ops * 8];
+            let has_szs = sz_arr_ptr != 0
+                && current_userspace!()
+                    .read_bytes(sz_arr_ptr, &mut szs_raw)
+                    .is_ok();
             for i in 0..num_ops {
                 let h = u64::from_le_bytes(handles_raw[i * 8..i * 8 + 8].try_into().unwrap());
                 if let Some(pmr) = self.pmrs.get(&h) {
-                    pmr.flush_cache();
+                    if has_offs && has_szs {
+                        let off = u64::from_le_bytes(offs_raw[i * 8..i * 8 + 8].try_into().unwrap())
+                            as usize;
+                        let sz = u64::from_le_bytes(szs_raw[i * 8..i * 8 + 8].try_into().unwrap())
+                            as usize;
+                        if sz > 0 {
+                            pmr.flush_range(off, sz);
+                        } else {
+                            pmr.flush_cache();
+                        }
+                    } else {
+                        pmr.flush_cache();
+                    }
                 }
             }
         }
         write_u32(out_buf, 0, PVRSRV_OK);
         Ok(())
+    }
+
+    fn cache_op_exec(&self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_CACHEOPEXEC (36 B):
+        // ui64Address (0, u64), uiOffset (8, u64), uiSize (16, u64),
+        // hPMR (24, u64), iuCacheOp (32, u32)
+        let off = read_u64(in_buf, 8) as usize;
+        let sz = read_u64(in_buf, 16) as usize;
+        let h = read_u64(in_buf, 24);
+        if let Some(pmr) = self.pmrs.get(&h) {
+            if sz > 0 {
+                pmr.flush_range(off, sz);
+            } else {
+                pmr.flush_cache();
+            }
+        }
+        write_u32(out_buf, 0, PVRSRV_OK);
     }
 
     fn rgx_create_freelist(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
@@ -1321,14 +1488,15 @@ impl PvrBridgeState {
             cnt_3d_upd,
         )?;
 
-        // Flush only CPU-mapped PMRs for this context so GPU sees latest CPU writes
-        // without re-flushing GPU-only buffers or imported 8 MiB scanout DMA-BUFs.
+        // Flush only non-CPU_CACHED CPU-mapped PMRs (WC/uncached command/VBO/shader
+        // buffers). CPU_CACHED PMRs (e.g. large wl_shm texture uploads) are already
+        // flushed for their exact dirty byte range via BRIDGE_CACHE CacheOpQueue/Exec.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
         {
             for &pmr_h in &ctx.mapped_pmrs {
                 if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                    pmr.flush_if_cpu_mapped();
+                    pmr.flush_if_uncached_cpu_mapped();
                 }
             }
         }
@@ -1456,13 +1624,15 @@ impl PvrBridgeState {
             Ok(())
         });
 
-        // Invalidate CPU caches on CPU-mapped PMRs after TA/3D completes.
+        // Invalidate small uncached CPU-mapped PMRs after TA/3D completes.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
         {
             for &pmr_h in &ctx.mapped_pmrs {
-                if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                    pmr.flush_if_cpu_mapped();
+                if let Some(pmr) = self.pmrs.get(&pmr_h)
+                    && pmr.size <= 256 * 1024
+                {
+                    pmr.flush_if_uncached_cpu_mapped();
                 }
             }
         }
@@ -1602,7 +1772,7 @@ impl PvrBridgeState {
             .unwrap_or_default();
         for &pmr_h in &mapped_ids {
             if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                pmr.flush_if_cpu_mapped();
+                pmr.flush_if_uncached_cpu_mapped();
             }
         }
 
@@ -1644,9 +1814,12 @@ impl PvrBridgeState {
             Ok(())
         });
 
-        // Invalidate CPU caches after TDM completes so CPU reads fresh GPU-blitted pixels.
+        // Invalidate small CPU-mapped PMRs (e.g. glReadPixels staging buffers)
+        // after TDM completes without re-flushing multi-MB display textures.
         for &pmr_h in &mapped_ids {
-            if let Some(pmr) = self.pmrs.get(&pmr_h) {
+            if let Some(pmr) = self.pmrs.get(&pmr_h)
+                && pmr.size <= 256 * 1024
+            {
                 pmr.flush_if_cpu_mapped();
             }
         }
@@ -1741,5 +1914,104 @@ fn write_u32(buf: &mut [u8], off: usize, val: u32) {
 fn write_u64(buf: &mut [u8], off: usize, val: u64) {
     if let Some(dst) = buf.get_mut(off..off + 8) {
         dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[derive(Debug)]
+struct PvrPmrMapHandle;
+
+impl MappedObject for PvrPmrMapHandle {
+    fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
+        Box::new(Self)
+    }
+}
+
+/// Zero-copy DMA-BUF file descriptor wrapping an exported PowerVR [`PvrPmr`].
+///
+/// Exported via `BRIDGE_DMABUF (11, 1) PhysmemExportDmaBuf`, passed across
+/// Wayland sockets via `SCM_RIGHTS`, and imported zero-copy by Weston via
+/// `BRIDGE_DMABUF (11, 0) PhysmemImportDmaBuf`.
+pub(super) struct PvrPmrDmaBufFile {
+    common: FileCommon,
+    pmr: Arc<PvrPmr>,
+}
+
+impl PvrPmrDmaBufFile {
+    pub(super) fn new(pmr: Arc<PvrPmr>) -> Arc<Self> {
+        Arc::new(Self {
+            common: FileCommon::new(
+                AnonInodeFs::new_path(|_| "dmabuf:[powervr-pmr]".to_string()),
+                AccessMode::O_RDWR,
+                StatusFlags::empty(),
+            ),
+            pmr,
+        })
+    }
+
+    pub(super) fn pmr(&self) -> Arc<PvrPmr> {
+        Arc::clone(&self.pmr)
+    }
+}
+
+impl fmt::Debug for PvrPmrDmaBufFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PvrPmrDmaBufFile")
+            .field("size", &self.pmr.size)
+            .finish()
+    }
+}
+
+impl Mappable for PvrPmrDmaBufFile {
+    fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
+        self.pmr.mark_cpu_mapped();
+        self.pmr.flush_cache();
+        let start_page = offset / PAGE_SIZE;
+        for (i, frame) in self.pmr.frames.iter().skip(start_page).enumerate() {
+            handle.map_frame(i * PAGE_SIZE, frame.clone());
+        }
+        Ok(Box::new(PvrPmrMapHandle))
+    }
+}
+
+impl Pollable for PvrPmrDmaBufFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileLike for PvrPmrDmaBufFile {
+    fn common(&self) -> &FileCommon {
+        &self.common
+    }
+
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        Ok(MappableObject::Device(self))
+    }
+
+    fn seek(&self, seek_from: SeekFrom) -> Result<usize> {
+        match seek_from {
+            SeekFrom::Start(0) | SeekFrom::Current(0) => Ok(0),
+            SeekFrom::End(0) => Ok(self.pmr.size),
+            _ => Err(errno!(EINVAL, "unsupported dma-buf seek")),
+        }
+    }
+
+    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        if raw_ioctl.cmd() == DMA_BUF_IOCTL_SYNC {
+            self.pmr.flush_cache();
+            return Ok(0);
+        }
+        Err(errno!(ENOTTY))
+    }
+
+    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn fmt::Display> {
+        struct Info(usize);
+        impl fmt::Display for Info {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writeln!(f, "size:\t{}", self.0)?;
+                writeln!(f, "exp_name:\tpowervr-pmr-dmabuf")
+            }
+        }
+        Box::new(Info(self.pmr.size))
     }
 }
