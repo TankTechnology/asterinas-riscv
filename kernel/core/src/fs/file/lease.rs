@@ -2,7 +2,10 @@
 
 //! File leases and admission of conflicting opens on the same inode.
 
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use ostd::sync::{LocalIrqDisabled, WaitQueue};
 
@@ -30,13 +33,15 @@ pub(crate) enum OpenKind {
     Execute,
 }
 
+const FAST_READ_ID: usize = usize::MAX;
+
 /// One admitted use of a regular inode. Duplicated descriptors share the
 /// permit and the lease because they share the open file description.
 #[derive(Debug)]
 pub(crate) struct OpenPermit {
     inode: Arc<dyn Inode>,
     kind: OpenKind,
-    id: usize,
+    id: AtomicUsize,
 }
 
 impl OpenPermit {
@@ -45,14 +50,23 @@ impl OpenPermit {
         kind: OpenKind,
         nonblocking: bool,
     ) -> Result<Self> {
-        let id = inode
-            .fs_lock_context_or_init()
-            .leases()
-            .admit(kind, nonblocking)?;
+        let leases = inode.fs_lock_context_or_init().leases();
+        if kind == OpenKind::Read && !leases.has_leases.load(Ordering::Acquire) {
+            leases.fast_readers.fetch_add(1, Ordering::AcqRel);
+            if !leases.has_leases.load(Ordering::Acquire) {
+                return Ok(Self {
+                    inode: inode.clone(),
+                    kind,
+                    id: AtomicUsize::new(FAST_READ_ID),
+                });
+            }
+            leases.fast_readers.fetch_sub(1, Ordering::Release);
+        }
+        let id = leases.admit(kind, nonblocking)?;
         Ok(Self {
             inode: inode.clone(),
             kind,
-            id,
+            id: AtomicUsize::new(id),
         })
     }
 
@@ -62,20 +76,24 @@ impl OpenPermit {
         file: Weak<dyn FileLike>,
         fd: RawFileDesc,
     ) -> Result<()> {
-        self.inode.fs_lock_context_or_init().leases().set(
-            self.id,
-            self.kind,
-            mode,
-            LeaseNotice { file, fd },
-        )
+        let leases = self.inode.fs_lock_context_or_init().leases();
+        let mut id = self.id.load(Ordering::Acquire);
+        if id == FAST_READ_ID {
+            id = leases.promote_fast_reader(&self.id)?;
+        }
+        leases.set(id, self.kind, mode, LeaseNotice { file, fd })
     }
 
     pub(crate) fn lease_type(&self) -> LeaseType {
+        let id = self.id.load(Ordering::Acquire);
+        if id == FAST_READ_ID {
+            return LeaseType::Unlock;
+        }
         let mut state = self.inode.fs_lock_context_or_init().leases().state.lock();
         state.expire(now());
         state
             .leases
-            .get(&self.id)
+            .get(&id)
             .map_or(LeaseType::Unlock, Lease::target_type)
     }
 }
@@ -83,6 +101,11 @@ impl OpenPermit {
 impl Drop for OpenPermit {
     fn drop(&mut self) {
         let context = self.inode.fs_lock_context_or_init().leases();
+        let id = *self.id.get_mut();
+        if id == FAST_READ_ID {
+            context.fast_readers.fetch_sub(1, Ordering::Release);
+            return;
+        }
         let removed = {
             let mut state = context.state.lock();
             match self.kind {
@@ -90,10 +113,18 @@ impl Drop for OpenPermit {
                 OpenKind::Write => state.writers -= 1,
                 OpenKind::Execute => state.executors -= 1,
             }
-            let removed = state.leases.remove(&self.id);
-            if removed.is_some() {
-                state.changed();
-            }
+            let removed = if state.leases.is_empty() {
+                None
+            } else {
+                let r = state.leases.remove(&id);
+                if r.is_some() {
+                    state.changed();
+                    if state.leases.is_empty() {
+                        context.has_leases.store(false, Ordering::Release);
+                    }
+                }
+                r
+            };
             removed
         };
         if removed.is_some() {
@@ -107,6 +138,8 @@ pub(crate) struct LeaseContext {
     // and signal delivery are taken only after releasing this lock.
     state: SpinLock<OpenState, LocalIrqDisabled>,
     waiting: WaitQueue,
+    has_leases: AtomicBool,
+    fast_readers: AtomicUsize,
 }
 
 impl LeaseContext {
@@ -114,7 +147,21 @@ impl LeaseContext {
         Self {
             state: SpinLock::new(OpenState::default()),
             waiting: WaitQueue::new(),
+            has_leases: AtomicBool::new(false),
+            fast_readers: AtomicUsize::new(0),
         }
+    }
+
+    fn promote_fast_reader(&self, slot: &AtomicUsize) -> Result<usize> {
+        let mut state = self.state.lock();
+        let cur = slot.load(Ordering::Relaxed);
+        if cur != FAST_READ_ID {
+            return Ok(cur);
+        }
+        let id = state.register(OpenKind::Read)?;
+        slot.store(id, Ordering::Release);
+        self.fast_readers.fetch_sub(1, Ordering::Release);
+        Ok(id)
     }
 
     fn admit(&self, kind: OpenKind, nonblocking: bool) -> Result<usize> {
@@ -199,16 +246,24 @@ impl LeaseContext {
                         .ok_or_else(|| Error::new(Errno::EAGAIN))?,
                 )
             } else {
+                // Publish `has_leases = true` before checking `fast_readers` so any
+                // concurrent `OpenPermit::acquire` either sees `has_leases == true`
+                // and falls back to `admit()`, or has already incremented `fast_readers`.
+                let prev_has_leases = self.has_leases.swap(true, Ordering::AcqRel);
+                let total_readers = state.readers + self.fast_readers.load(Ordering::Acquire);
                 if (mode == LeaseType::Read && state.writers != 0)
                     || (mode == LeaseType::Write
                         && (state.writers != usize::from(kind == OpenKind::Write)
-                            || state.readers != usize::from(kind == OpenKind::Read)
+                            || total_readers != usize::from(kind == OpenKind::Read)
                             || state.executors != 0))
                     || state.leases.iter().any(|(&holder, entry)| {
                         holder != id
                             && (mode == LeaseType::Write || entry.unlock_deadline.is_some())
                     })
                 {
+                    if !prev_has_leases && state.leases.is_empty() {
+                        self.has_leases.store(false, Ordering::Release);
+                    }
                     return Err(errno!(
                         EAGAIN,
                         "the requested lease conflicts with another use"
@@ -229,6 +284,8 @@ impl LeaseContext {
                 state.leases.insert(id, next)
             };
             state.changed();
+            self.has_leases
+                .store(!state.leases.is_empty(), Ordering::Release);
             old
         };
         drop(removed);

@@ -47,14 +47,29 @@ pub(crate) struct TaskIo {
 }
 
 impl TaskIo {
+    #[inline(always)]
     pub(crate) fn read(&self, bytes: usize) {
-        self.rchar.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.syscr.fetch_add(1, Ordering::Relaxed);
+        // Single-writer per-task counters: plain load+store avoids two atomic RMWs per syscall.
+        self.rchar.store(
+            self.rchar.load(Ordering::Relaxed).wrapping_add(bytes as u64),
+            Ordering::Relaxed,
+        );
+        self.syscr.store(
+            self.syscr.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
     }
 
+    #[inline(always)]
     pub(crate) fn write(&self, bytes: usize) {
-        self.wchar.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.syscw.fetch_add(1, Ordering::Relaxed);
+        self.wchar.store(
+            self.wchar.load(Ordering::Relaxed).wrapping_add(bytes as u64),
+            Ordering::Relaxed,
+        );
+        self.syscw.store(
+            self.syscw.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
     }
 
     // Each counter is independent. A running thread can progress during a read.

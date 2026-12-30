@@ -65,6 +65,7 @@ impl TaskUsageCounts {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn record_fault(&self, major: bool) {
         FAULTS.get().unwrap()[usize::from(major)].add_on_cpu(CpuId::current_racy(), 1);
         let counter = if major {
@@ -72,15 +73,22 @@ impl TaskUsageCounts {
         } else {
             &self.minor_faults
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.store(
+            counter.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
     }
 
+    #[inline(always)]
     fn record(&self, cause: SwitchCause) {
         let counter = match cause {
             SwitchCause::Blocked => &self.voluntary,
             SwitchCause::Runnable => &self.involuntary,
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.store(
+            counter.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
     }
 }
 

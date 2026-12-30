@@ -165,11 +165,15 @@ impl Connected {
                 let copy_range = head..head + Wrapping(no_aux_len);
                 reader.ring_buffer().pick_fallible(copy_range, writer)
             })?;
-            if behavior.will_consume_data() {
+            let should_notify = if behavior.will_consume_data() {
                 reader.commit_read(read_len);
-                if read_len > 0 {
-                    self.inner.notify_read();
-                }
+                read_len > 0
+            } else {
+                false
+            };
+            drop(reader);
+            if should_notify {
+                self.inner.notify_read();
             }
 
             let ctrl_msgs = if is_pass_cred {
@@ -327,10 +331,11 @@ impl Connected {
 
         // Fast path: There are no auxiliary data to transmit.
         if aux_data.is_empty() && !is_seqpacket && !need_pass_cred {
-            let mut writer = this_end.writer.lock();
-            let write_len = self
-                .inner
-                .write_with(move || writer.write_fallible(reader))?;
+            let write_len = {
+                let mut writer = this_end.writer.lock();
+                self.inner
+                    .write_with(move || writer.write_fallible(reader))?
+            };
             self.inner.notify_write();
             return Ok(write_len);
         }
