@@ -82,6 +82,9 @@ impl ThreadDiagnostics {
 
 /// Records entry before seccomp or dispatch, without touching user memory.
 pub(super) fn enter(ctx: &Context, number: u64, args: [u64; 6], user_ctx: &UserContext) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     ctx.posix_thread
         .syscall_diagnostics()
         .current
@@ -91,10 +94,7 @@ pub(super) fn enter(ctx: &Context, number: u64, args: [u64; 6], user_ctx: &UserC
             sp: user_ctx.stack_pointer(),
             pc: user_ctx.instruction_pointer(),
         });
-
-    if ENABLED.load(Ordering::Relaxed) {
-        record_history(ctx, number, args);
-    }
+    record_history(ctx, number, args);
 }
 
 // Keep the history allocation and its stack frame off the default path.
@@ -131,12 +131,11 @@ fn record_history(ctx: &Context, number: u64, args: [u64; 6]) {
 
 /// Completes a call, including seccomp rejection and changed user contexts.
 pub(super) fn complete(ctx: &Context, outcome: Outcome) {
-    let diagnostics = ctx.posix_thread.syscall_diagnostics();
-    diagnostics.clear_current();
-
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
+    let diagnostics = ctx.posix_thread.syscall_diagnostics();
+    diagnostics.clear_current();
     let Some(state) = diagnostics.full.get() else {
         return;
     };

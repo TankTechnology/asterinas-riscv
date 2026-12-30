@@ -179,7 +179,18 @@ impl UserContext {
 
 impl UserContextApiInternal for UserContext {
     fn run(&mut self, irq_guard: &DisabledLocalIrqGuard) {
+        const SSTATUS_FS_MASK: usize = 3 << 13;
+        const SSTATUS_FS_CLEAN: usize = 2 << 13;
+        const SSTATUS_FS_DIRTY: usize = 3 << 13;
+
+        // Clear FS to `Clean` before entering U-mode so hardware sets it to
+        // `Dirty` if and only if user code modifies any FP register or `fcsr`.
+        self.user_context.sstatus =
+            (self.user_context.sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
         self.user_context.run(irq_guard);
+        if (self.user_context.sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+            FPU_DIRTY.store(true);
+        }
     }
 
     fn handle_trap<H: UserModeHooks>(
@@ -309,10 +320,34 @@ cpu_context_impl_getter_setter!(
     [t6, set_t6]
 );
 
+static NEXT_FPU_CTX_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+crate::cpu_local_cell! {
+    /// Owner ID currently resident in this CPU's hardware FPU registers.
+    /// `0` means hardware FPU holds all zeros; `u64::MAX` means unknown (boot).
+    static LAST_FPU_OWNER: u64 = u64::MAX;
+    /// Whether user mode dirtied hardware FPU (`sstatus.FS == Dirty`) since the
+    /// last save/load on this CPU.
+    static FPU_DIRTY: bool = false;
+}
+
 /// The FPU context of a user task.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FpuContext {
+    id: u64,
+    is_zero: bool,
     inner: FpuContextInner,
+}
+
+impl Clone for FpuContext {
+    fn clone(&self) -> Self {
+        Self {
+            id: NEXT_FPU_CTX_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            is_zero: self.is_zero,
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -345,12 +380,22 @@ impl FpuContext {
         } else {
             FpuContextInner::None
         };
-        Self { inner }
+        Self {
+            id: NEXT_FPU_CTX_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            is_zero: true,
+            inner,
+        }
     }
 
     /// Saves CPU's current FPU context to this instance.
     pub fn save(&mut self) {
         let _irq_guard = crate::irq::disable_local();
+
+        // Fast path: if hardware `sstatus.FS` was not dirtied during this
+        // timeslice, `self.inner` already matches the hardware registers.
+        if !FPU_DIRTY.load() {
+            return;
+        }
 
         // SAFETY:
         // 1. Local IRQs are disabled while `_irq_guard` is alive.
@@ -363,11 +408,20 @@ impl FpuContext {
                 FpuContextInner::None => {}
             }
         }
+        self.is_zero = false;
+        FPU_DIRTY.store(false);
+        LAST_FPU_OWNER.store(self.id);
     }
 
     /// Loads CPU's FPU context from this instance.
     pub fn load(&self) {
         let _irq_guard = crate::irq::disable_local();
+
+        let owner = LAST_FPU_OWNER.load();
+        if owner == self.id || (self.is_zero && owner == 0) {
+            FPU_DIRTY.store(false);
+            return;
+        }
 
         // SAFETY:
         // 1. Local IRQs are disabled while `_irq_guard` is alive.
@@ -380,6 +434,8 @@ impl FpuContext {
                 FpuContextInner::None => {}
             }
         }
+        FPU_DIRTY.store(false);
+        LAST_FPU_OWNER.store(if self.is_zero { 0 } else { self.id });
     }
 
     /// Returns the FPU context as a byte slice.
@@ -394,6 +450,8 @@ impl FpuContext {
 
     /// Returns the FPU context as a mutable byte slice.
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.is_zero = false;
+        self.id = NEXT_FPU_CTX_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         match &mut self.inner {
             FpuContextInner::F(ctx) => ctx.as_mut_bytes(),
             FpuContextInner::D(ctx) => ctx.as_mut_bytes(),

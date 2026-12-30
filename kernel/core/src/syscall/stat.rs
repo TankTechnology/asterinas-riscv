@@ -62,17 +62,38 @@ pub(super) fn sys_fstatat(
     ctx: &Context,
 ) -> Result<SyscallReturn> {
     let user_space = ctx.user_space();
-    let filename = user_space.read_cstring(filename_ptr, MAX_FILENAME_LEN)?;
     let flags = StatFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL, "invalid flags"))?;
+
+    // Zero-allocation stack fast path for short UTF-8 paths (< 256 bytes).
+    let mut stack_buf = [0u8; 256];
+    let heap_fallback;
+    let filename_str: &str = {
+        let mut reader = user_space.reader(filename_ptr, stack_buf.len())?;
+        let mut writer = VmWriter::from(&mut stack_buf[..]);
+        let copied = match reader.read_fallible(&mut writer) {
+            Ok(n) => n,
+            Err((err, 0)) => return Err(err.into()),
+            Err((_, n)) => n,
+        };
+        if let Some(nul_pos) = stack_buf[..copied].iter().position(|&b| b == 0)
+            && let Ok(s) = core::str::from_utf8(&stack_buf[..nul_pos])
+        {
+            s
+        } else {
+            let cstr = user_space.read_cstring(filename_ptr, MAX_FILENAME_LEN)?;
+            heap_fallback = Some(cstr.to_string_lossy().into_owned());
+            heap_fallback.as_deref().unwrap()
+        }
+    };
+
     debug!(
         "dirfd = {}, filename = {:?}, stat_buf_ptr = 0x{:x}, flags = {:?}",
-        dirfd, filename, stat_buf_ptr, flags
+        dirfd, filename_str, stat_buf_ptr, flags
     );
 
     let path = {
-        let filename = filename.to_string_lossy();
         let fs_path =
-            FsPath::from_fd_at(dirfd, &filename, EmptyPathStr::AllowIfFlag(flags.bits()))?;
+            FsPath::from_fd_at(dirfd, filename_str, EmptyPathStr::AllowIfFlag(flags.bits()))?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let path_resolver = fs_ref.resolver().read();

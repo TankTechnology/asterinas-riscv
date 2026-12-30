@@ -41,15 +41,34 @@ pub(super) fn openat_with_policy(
     policy: SymlinkPolicy,
     ctx: &Context,
 ) -> Result<SyscallReturn> {
-    let path = ctx.user_space().read_cstring(path_addr, MAX_FILENAME_LEN)?;
+    let user_space = ctx.user_space();
+    let mut stack_buf = [0u8; 256];
+    let heap_fallback;
+    let path_str: &str = {
+        let mut reader = user_space.reader(path_addr, stack_buf.len())?;
+        let mut writer = VmWriter::from(&mut stack_buf[..]);
+        let copied = match reader.read_fallible(&mut writer) {
+            Ok(n) => n,
+            Err((err, 0)) => return Err(err.into()),
+            Err((_, n)) => n,
+        };
+        if let Some(nul_pos) = stack_buf[..copied].iter().position(|&b| b == 0)
+            && let Ok(s) = core::str::from_utf8(&stack_buf[..nul_pos])
+        {
+            s
+        } else {
+            let cstr = user_space.read_cstring(path_addr, MAX_FILENAME_LEN)?;
+            heap_fallback = Some(cstr.to_string_lossy().into_owned());
+            heap_fallback.as_deref().unwrap()
+        }
+    };
     debug!(
         "dirfd = {}, path = {:?}, flags = {}, mode = {}",
-        dirfd, path, flags, mode
+        dirfd, path_str, flags, mode
     );
 
     let file_handle = {
-        let path = path.to_string_lossy();
-        let fs_path = FsPath::from_fd_at(dirfd, path.as_ref(), EmptyPathStr::Reject)?;
+        let fs_path = FsPath::from_fd_at(dirfd, path_str, EmptyPathStr::Reject)?;
 
         let fs_ref = ctx.thread_local.borrow_fs();
         let umask = fs_ref.umask().get();
