@@ -321,6 +321,12 @@ impl RangeLockList {
         if is_nonblocking {
             self.try_set_lock(req_lock, None)
         } else {
+            // Fast path: avoid allocating `Waiter`/`Waker` and touching the global
+            // deadlock graph when the lock is immediately available.
+            match self.try_set_lock(req_lock, None) {
+                Err(err) if err.error() == Errno::EAGAIN => {}
+                res => return res,
+            }
             let _wait_guard = WaitGraphGuard {
                 list: self,
                 owner: req_lock.owner(),

@@ -179,7 +179,9 @@ impl Semaphore {
     }
 
     pub(super) fn apply_undo(&mut self, owner: u64, pid: SavedPid) {
-        if let Some(delta) = self.undo.remove(&owner) {
+        if let Some(delta) = self.undo.remove(&owner)
+            && delta != 0
+        {
             self.val = (self.val + delta).clamp(0, SEMVMX);
             self.latest_modified_pid = pid;
         }
@@ -208,7 +210,7 @@ impl Semaphore {
 
 pub(crate) fn sem_op(
     sem_id: i32,
-    sops: Vec<SemBuf>,
+    sops: &[SemBuf],
     timeout: Option<Duration>,
     ipc_ns: &Arc<IpcNamespace>,
     ctx: &Context,
@@ -252,13 +254,73 @@ pub(crate) fn sem_op(
         required_perm,
         ctx.posix_thread,
         |sem_set| {
+            let mut inner = sem_set.inner();
+
+            // Zero-allocation fast path for single operations (with or without
+            // `SEM_UNDO`) when no waiters are queued.
+            if sops.len() == 1
+                && inner.pending_alter.is_empty()
+                && inner.pending_const.is_empty()
+            {
+                let op = sops[0];
+                let sem = &mut inner.sems[op.sem_num as usize];
+                let val = sem.val();
+                let delta = i32::from(op.sem_op);
+                if delta == 0 {
+                    if val == 0 {
+                        sem_set.update_otime();
+                        return Ok(SemOpResult::Completed {
+                            status: Status::Normal,
+                        });
+                    } else if IpcFlags::from_bits_truncate(op.sem_flags as u32)
+                        .contains(IpcFlags::IPC_NOWAIT)
+                    {
+                        return Ok(SemOpResult::Completed {
+                            status: Status::ErrWouldBlock,
+                        });
+                    }
+                } else if delta >= -val {
+                    if delta > SEMVMX - val {
+                        return Ok(SemOpResult::Completed {
+                            status: Status::ErrValRange,
+                        });
+                    }
+                    if op.undo() {
+                        let id = undo.as_ref().unwrap().id();
+                        let entry = sem.undo.entry(id).or_default();
+                        let next_adj = *entry - delta;
+                        if !(-super::sem_set::SEMAEM - 1..=super::sem_set::SEMAEM)
+                            .contains(&next_adj)
+                        {
+                            return Ok(SemOpResult::Completed {
+                                status: Status::ErrValRange,
+                            });
+                        }
+                        // Keep the entry in place even when `next_adj == 0` so
+                        // repeated lock/unlock pairs avoid BTreeMap node alloc/free;
+                        // `apply_undo` removes it on exit and ignores zero deltas.
+                        *entry = next_adj;
+                    }
+                    sem.val = val + delta;
+                    sem.set_latest_modified_pid(ctx.process.saved_pid());
+                    sem_set.update_otime();
+                    return Ok(SemOpResult::Completed {
+                        status: Status::Normal,
+                    });
+                } else if IpcFlags::from_bits_truncate(op.sem_flags as u32)
+                    .contains(IpcFlags::IPC_NOWAIT)
+                {
+                    return Ok(SemOpResult::Completed {
+                        status: Status::ErrWouldBlock,
+                    });
+                }
+            }
+
             let mut pending_op = PendingOp::new(
-                sops,
+                sops.to_vec(),
                 ctx.process.saved_pid(),
                 undo.as_ref().map(|list| list.id()),
             );
-
-            let mut inner = sem_set.inner();
 
             // Try to perform the operation without blocking
             if let Some(status) = perform_atomic_semop(&mut inner.sems, &mut pending_op) {

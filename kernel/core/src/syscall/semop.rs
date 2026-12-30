@@ -61,15 +61,22 @@ fn do_sys_semtimedop(
     }
 
     let user_space = ctx.user_space();
-    let mut semops = Vec::with_capacity(nsops);
-    for i in 0..nsops {
-        semops.push(user_space.read_val::<SemBuf>(sops + size_of::<SemBuf>() * i)?);
-    }
-
     let ns_proxy = ctx.thread_local.borrow_ns_proxy();
     let ipc_ns = ns_proxy.ipc_ns();
 
-    sem_op(semid, semops, timeout, ipc_ns, ctx)?;
+    if nsops <= 8 {
+        let mut stack_ops = [SemBuf::new_zeroed(); 8];
+        for (i, slot) in stack_ops.iter_mut().take(nsops).enumerate() {
+            *slot = user_space.read_val::<SemBuf>(sops + size_of::<SemBuf>() * i)?;
+        }
+        sem_op(semid, &stack_ops[..nsops], timeout, ipc_ns, ctx)?;
+    } else {
+        let mut semops = Vec::with_capacity(nsops);
+        for i in 0..nsops {
+            semops.push(user_space.read_val::<SemBuf>(sops + size_of::<SemBuf>() * i)?);
+        }
+        sem_op(semid, &semops, timeout, ipc_ns, ctx)?;
+    }
 
     Ok(SyscallReturn::Return(0))
 }

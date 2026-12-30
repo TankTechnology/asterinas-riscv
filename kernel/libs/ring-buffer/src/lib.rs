@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     marker::PhantomData,
     num::Wrapping,
@@ -13,8 +13,16 @@ use core::{
 };
 
 use inherit_methods_macro::inherit_methods;
-use ostd::mm::{FrameAllocOptions, PAGE_SIZE, Segment, VmIo, io::util::HasVmReaderWriter};
+use ostd::{
+    mm::{FrameAllocOptions, HasSize, PAGE_SIZE, Segment, VmIo, io::util::HasVmReaderWriter},
+    sync::SpinLock,
+};
 use ostd_pod::Pod;
+
+const POOLED_SEGMENT_BYTES: usize = 1_048_576;
+const POOLED_SEGMENT_MAX: usize = 16;
+
+static SEGMENT_POOL: SpinLock<Vec<Segment<()>>> = SpinLock::new(Vec::new());
 
 /// A lock-free single-producer single-consumer (SPSC) FIFO ring buffer.
 ///
@@ -47,11 +55,24 @@ use ostd_pod::Pod;
 /// assert_eq!(consumer.pop(), Some(42));
 /// ```
 pub struct RingBuffer<T> {
-    segment: Segment<()>,
+    segment: Option<Segment<()>>,
     capacity: usize,
     tail: AtomicUsize,
     head: AtomicUsize,
     phantom: PhantomData<T>,
+}
+
+impl<T> Drop for RingBuffer<T> {
+    fn drop(&mut self) {
+        if let Some(segment) = self.segment.take()
+            && segment.size() == POOLED_SEGMENT_BYTES
+        {
+            let mut pool = SEGMENT_POOL.lock();
+            if pool.len() < POOLED_SEGMENT_MAX {
+                pool.push(segment);
+            }
+        }
+    }
 }
 
 /// The producer half of a [`RingBuffer`].
@@ -103,14 +124,23 @@ impl<T> RingBuffer<T> {
             return None;
         }
 
-        let nframes = capacity.checked_mul(Self::T_SIZE)?.div_ceil(PAGE_SIZE);
-        let segment = FrameAllocOptions::new()
-            .zeroed(false)
-            .alloc_segment(nframes)
-            .ok()?;
+        let nbytes = capacity.checked_mul(Self::T_SIZE)?;
+        let nframes = nbytes.div_ceil(PAGE_SIZE);
+        let segment = if nbytes == POOLED_SEGMENT_BYTES {
+            SEGMENT_POOL.lock().pop()
+        } else {
+            None
+        };
+        let segment = match segment {
+            Some(seg) => seg,
+            None => FrameAllocOptions::new()
+                .zeroed(false)
+                .alloc_segment(nframes)
+                .ok()?,
+        };
 
         Some(Self {
-            segment,
+            segment: Some(segment),
             capacity,
             tail: AtomicUsize::new(0),
             head: AtomicUsize::new(0),
@@ -143,7 +173,7 @@ impl<T> RingBuffer<T> {
     ///
     /// This is intended for advanced use cases that require direct memory access.
     pub fn segment(&self) -> &Segment<()> {
-        &self.segment
+        self.segment.as_ref().unwrap()
     }
 
     /// Returns `true` if the ring buffer contains no items.
@@ -308,7 +338,7 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
         let offset = tail.0 & (rb.capacity - 1);
         let byte_offset = offset * Self::T_SIZE;
 
-        let mut writer = rb.segment.writer();
+        let mut writer = rb.segment().writer();
         writer.skip(byte_offset);
         writer.write_val(&item).unwrap();
 
@@ -334,14 +364,14 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
 
         if offset + nitems > rb.capacity {
             // Write into two separate parts due to wraparound.
-            rb.segment
+            rb.segment()
                 .write_slice(byte_offset, &items[..rb.capacity - offset])
                 .unwrap();
-            rb.segment
+            rb.segment()
                 .write_slice(0, &items[rb.capacity - offset..])
                 .unwrap();
         } else {
-            rb.segment.write_slice(byte_offset, items).unwrap();
+            rb.segment().write_slice(byte_offset, items).unwrap();
         }
 
         rb.advance_tail(tail, nitems);
@@ -397,7 +427,7 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Consumer<T, R> {
         let offset = head.0 & (rb.capacity - 1);
         let byte_offset = offset * Self::T_SIZE;
 
-        let mut reader = rb.segment.reader();
+        let mut reader = rb.segment().reader();
         reader.skip(byte_offset);
         let item = reader.read_val::<T>().unwrap();
 
@@ -423,14 +453,14 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Consumer<T, R> {
 
         if offset + nitems > rb.capacity {
             // Read from two separate parts due to wraparound.
-            rb.segment
+            rb.segment()
                 .read_slice(byte_offset, &mut items[..rb.capacity - offset])
                 .unwrap();
-            rb.segment
+            rb.segment()
                 .read_slice(0, &mut items[rb.capacity - offset..])
                 .unwrap();
         } else {
-            rb.segment.read_slice(byte_offset, items).unwrap();
+            rb.segment().read_slice(byte_offset, items).unwrap();
         }
 
         rb.advance_head(head, nitems);

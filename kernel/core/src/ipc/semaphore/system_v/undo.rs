@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::sem_set::SemaphoreSet;
 use crate::{
@@ -18,6 +18,7 @@ pub(crate) struct SemUndo {
 
 pub(in crate::ipc) struct UndoList {
     id: u64,
+    last_key: AtomicUsize,
     targets: Mutex<BTreeMap<usize, UndoTarget>>,
 }
 
@@ -39,8 +40,11 @@ impl UndoList {
         semid: IpcId,
         set: &SemaphoreSet,
     ) {
-        let mut targets = self.targets.lock();
         let key = Arc::as_ptr(&set.identity) as usize;
+        if self.last_key.load(Ordering::Acquire) == key {
+            return;
+        }
+        let mut targets = self.targets.lock();
         if !targets.contains_key(&key) {
             targets.retain(|_, t| t.identity.strong_count() != 0);
             targets.insert(
@@ -52,12 +56,14 @@ impl UndoList {
                 },
             );
         }
+        self.last_key.store(key, Ordering::Release);
     }
 
     fn new() -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            last_key: AtomicUsize::new(0),
             targets: Mutex::new(BTreeMap::new()),
         })
     }

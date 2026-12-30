@@ -363,6 +363,13 @@ impl IpcNamespace {
         }
 
         let permission = sem_set.permission();
+        // Fast path: check cached euid without cloning `Credentials` Arc.
+        let fast_euid = posix_thread.fsuid();
+        if (fast_euid == permission.uid() || fast_euid == permission.cuid())
+            && ((permission.mode() >> 6) & required_perm.bits() == required_perm.bits())
+        {
+            return Ok(());
+        }
         let credentials = posix_thread.credentials();
         let euid = credentials.euid();
         let egid = credentials.egid();
