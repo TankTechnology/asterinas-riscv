@@ -99,7 +99,9 @@ pub(super) fn openat_with_policy(
                 FdFlags::empty()
             };
         if let Some(table) = file_table.get_mut() {
-            table.insert(file_handle, fd_flags).map_err(|(err, _)| err)?
+            table
+                .insert(file_handle, fd_flags)
+                .map_err(|(err, _)| err)?
         } else {
             file_table.lock_and_insert(file_handle, fd_flags)?
         }
@@ -232,7 +234,9 @@ pub(super) fn openat2_with_resolve(
                 FdFlags::empty()
             };
         if let Some(table) = file_table.get_mut() {
-            table.insert(file_handle, fd_flags).map_err(|(err, _)| err)?
+            table
+                .insert(file_handle, fd_flags)
+                .map_err(|(err, _)| err)?
         } else {
             file_table.lock_and_insert(file_handle, fd_flags)?
         }

@@ -155,9 +155,7 @@ impl UserMode {
                     hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
                     drop(irq_guard);
                     // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
-                    unsafe {
-                        crate::sync::finish_grace_period()
-                    };
+                    unsafe { crate::sync::finish_grace_period() };
                 }
             }
 
@@ -214,12 +212,7 @@ pub trait UserModeHooks {
     /// Optional hook to populate the architecture fast-syscall cache before
     /// entering user space with local IRQs disabled.
     #[inline(always)]
-    fn prepare_fast_syscall(
-        &self,
-        _user_ctx: &mut UserContext,
-        _guard: &DisabledLocalIrqGuard,
-    ) {
-    }
+    fn prepare_fast_syscall(&self, _user_ctx: &mut UserContext, _guard: &DisabledLocalIrqGuard) {}
 }
 
 /// A struct that provides dummy (no-op) user mode hooks.

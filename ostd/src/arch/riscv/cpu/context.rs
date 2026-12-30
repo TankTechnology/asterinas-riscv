@@ -339,8 +339,7 @@ cpu_context_impl_getter_setter!(
     [t6, set_t6]
 );
 
-static NEXT_FPU_CTX_ID: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(1);
+static NEXT_FPU_CTX_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 crate::cpu_local_cell! {
     /// Owner ID currently resident in this CPU's hardware FPU registers.

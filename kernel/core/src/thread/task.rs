@@ -84,8 +84,9 @@ pub(crate) fn create_new_user_task(
 
         let prepare_user_entry = |ctx: &Context,
                                   user_ctx: &mut UserContext,
-                                  #[cfg(target_arch = "riscv64")]
-                                  diagnostics: &mut Option<FirstProcessDiagnostics>|
+                                  #[cfg(target_arch = "riscv64")] diagnostics: &mut Option<
+            FirstProcessDiagnostics,
+        >|
          -> bool {
             // Fast path: skip signal/group-stop processing when nothing is pending.
             if ctx.has_kernel_event() {
@@ -241,11 +242,7 @@ impl UserModeHooks for Context<'_> {
 
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
-    fn prepare_fast_syscall(
-        &self,
-        user_ctx: &mut UserContext,
-        _guard: &DisabledLocalIrqGuard,
-    ) {
+    fn prepare_fast_syscall(&self, user_ctx: &mut UserContext, _guard: &DisabledLocalIrqGuard) {
         let enabled = self.posix_thread.tracer().is_none()
             && self.posix_thread.seccomp_mode() == 0
             && !self.has_kernel_event()

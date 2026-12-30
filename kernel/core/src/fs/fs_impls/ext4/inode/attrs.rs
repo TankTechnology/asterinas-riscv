@@ -87,9 +87,7 @@ impl Inode {
 
     /// Returns the file permission mode.
     pub(in ext4) fn mode(&self) -> InodeMode {
-        InodeMode::from_bits_truncate(
-            self.cached_mode.load(core::sync::atomic::Ordering::Relaxed),
-        )
+        InodeMode::from_bits_truncate(self.cached_mode.load(core::sync::atomic::Ordering::Relaxed))
     }
 
     /// Sets the file permission mode.

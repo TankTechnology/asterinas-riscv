@@ -51,7 +51,9 @@ impl TaskIo {
     pub(crate) fn read(&self, bytes: usize) {
         // Single-writer per-task counters: plain load+store avoids two atomic RMWs per syscall.
         self.rchar.store(
-            self.rchar.load(Ordering::Relaxed).wrapping_add(bytes as u64),
+            self.rchar
+                .load(Ordering::Relaxed)
+                .wrapping_add(bytes as u64),
             Ordering::Relaxed,
         );
         self.syscr.store(
@@ -63,7 +65,9 @@ impl TaskIo {
     #[inline(always)]
     pub(crate) fn write(&self, bytes: usize) {
         self.wchar.store(
-            self.wchar.load(Ordering::Relaxed).wrapping_add(bytes as u64),
+            self.wchar
+                .load(Ordering::Relaxed)
+                .wrapping_add(bytes as u64),
             Ordering::Relaxed,
         );
         self.syscw.store(
