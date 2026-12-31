@@ -5,7 +5,10 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ostd::{mm::io::util::HasVmReaderWriter, sync::WaitQueue};
+use ostd::{
+    mm::io::util::HasVmReaderWriter,
+    sync::{WaitQueue, Waiter, Waker},
+};
 
 use crate::{
     dispatch_ioctl,
@@ -19,15 +22,16 @@ use crate::{
     process::{
         UserNamespace,
         credentials::capabilities::CapSet,
-        posix_thread::{AsPosixThread, PosixThread},
+        posix_thread::{AsPosixThread, AsThreadLocal, PosixThread},
         signal::{
-            PollHandle, Pollable,
+            Pause, PollHandle, Pollable,
             constants::SIGPIPE,
             signals::user::{UserSignal, UserSignalKind},
         },
     },
     security::lsm::hooks as lsm_hooks,
     thread::Thread,
+    time::wait::TimeoutExt,
     util::{
         MultiRead, MultiWrite,
         ioctl::RawIoctl,
@@ -121,7 +125,11 @@ impl PipeHandle {
             return Ok(None);
         };
         buf.bytes.push_slice(&record).ok_or_else(|| errno!(EIO))?;
+        let direct_waker = buf.direct_reader.take();
         drop(buf);
+        if let Some(waker) = direct_waker {
+            waker.wake_up();
+        }
         self.inner.finish_write(Ok(record.len())).map(Some)
     }
 
@@ -201,7 +209,11 @@ impl PipeHandle {
         if buf.packets.is_empty() {
             buf.bytes.reset_if_empty();
         }
+        let direct_waker = buf.direct_reader.take();
         drop(buf);
+        if let Some(waker) = direct_waker {
+            waker.wake_up();
+        }
         if consume && result.is_ok_and(|n| n > 0) {
             self.inner.reader_state.notify_read();
         }
@@ -243,7 +255,7 @@ impl Drop for PipeHandle {
         if self.access_mode.is_writable() {
             let old_value = self.inner.num_writer.fetch_sub(1, Ordering::Relaxed);
             if old_value == 1 {
-                self.inner.writer_state.shutdown();
+                self.inner.shutdown_writer();
             }
         }
     }
@@ -265,7 +277,7 @@ impl FileOps for PipeHandle {
         if status_flags.contains(StatusFlags::O_NONBLOCK) {
             self.inner.try_read_vm(writer)
         } else {
-            self.wait_events(IoEvents::IN, None, || self.inner.try_read_vm(writer))
+            self.inner.read_vm_blocking(writer, self)
         }
     }
 
@@ -477,6 +489,91 @@ impl PipeObj {
         })
     }
 
+    fn shutdown_writer(&self) {
+        self.writer_state.shutdown();
+        let direct_waker = self.buf.lock().direct_reader.take();
+        if let Some(waker) = direct_waker {
+            waker.wake_up();
+        }
+    }
+
+    fn read_vm_blocking(&self, writer: &mut VmWriter, handle: &PipeHandle) -> Result<usize> {
+        let mut cached_waiter: Option<(Waiter, Arc<Waker>)> = None;
+        let result = loop {
+            let mut need_notify_writer = false;
+            let mut now_empty = false;
+            let wait_res = {
+                let mut buf = self.buf.lock();
+                if !buf.reserved && buf.bytes.len_mut() > 0 {
+                    let prev_free = buf.bytes.free_len_mut();
+                    need_notify_writer = prev_free < PIPE_BUF;
+                    let res = buf.read_vm(writer);
+                    now_empty = buf.bytes.len_mut() == 0;
+                    if now_empty && buf.packets.is_empty() {
+                        buf.bytes.reset_if_empty();
+                    }
+                    Ok(Some(res))
+                } else if self.reader_state.is_peer_shutdown() {
+                    Ok(Some(Ok(0)))
+                } else if buf.direct_reader.is_some() {
+                    // Rare multi-reader contention: fall back to the general poller path.
+                    Err(())
+                } else {
+                    let (_, waker) = cached_waiter.get_or_insert_with(|| {
+                        ostd::task::Task::current()
+                            .and_then(|t| t.as_thread_local()?.take_cached_waker())
+                            .map(|wk| (Waiter::from_cached_waker(wk.clone()), wk))
+                            .unwrap_or_else(Waiter::new_pair)
+                    });
+                    buf.direct_reader = Some(waker.clone());
+                    Ok(None)
+                }
+            };
+
+            match wait_res {
+                Ok(Some(res)) => {
+                    if let Ok(read_len) = res
+                        && read_len > 0
+                    {
+                        if need_notify_writer {
+                            self.reader_state.notify_read();
+                        } else if now_empty {
+                            self.reader_state.invalidate_self_if_cached();
+                        }
+                    }
+                    break res;
+                }
+                Ok(None) => {
+                    let (waiter, waker) = cached_waiter.as_ref().unwrap();
+                    let no_timeout: Option<&core::time::Duration> = None;
+                    if let Err(err) = waiter.pause_timeout(&TimeoutExt::from(no_timeout)) {
+                        let mut buf = self.buf.lock();
+                        if buf
+                            .direct_reader
+                            .as_ref()
+                            .is_some_and(|registered| Arc::ptr_eq(registered, waker))
+                        {
+                            buf.direct_reader = None;
+                        }
+                        break Err(err);
+                    }
+                }
+                Err(()) => {
+                    break handle.wait_events(IoEvents::IN, None, || self.try_read_vm(writer));
+                }
+            }
+        };
+
+        if let Some((waiter, _)) = cached_waiter
+            && let Some(task) = ostd::task::Task::current()
+            && let Some(tl) = task.as_thread_local()
+        {
+            tl.put_cached_waker(waiter.into_waker());
+        }
+
+        result
+    }
+
     fn try_read_vm(&self, writer: &mut VmWriter) -> Result<usize> {
         let mut need_notify_writer = false;
         let mut now_empty = false;
@@ -534,6 +631,7 @@ impl PipeObj {
     fn try_write_vm(&self, reader: &mut VmReader) -> Result<usize> {
         let mut need_notify_reader = false;
         let mut need_invalidate_writer = false;
+        let mut direct_waker = None;
         let write = || {
             let mut buf = self.buf.lock();
             let total_len = reader.remain();
@@ -543,11 +641,17 @@ impl PipeObj {
             }
             need_notify_reader = buf.bytes.len_mut() == 0;
             let write_len = buf.write_vm(reader, free_len)?;
+            if write_len > 0 {
+                direct_waker = buf.direct_reader.take();
+            }
             need_invalidate_writer = free_len - write_len < PIPE_BUF;
             Ok(write_len)
         };
 
         let res = self.writer_state.write_with(write);
+        if let Some(waker) = direct_waker {
+            waker.wake_up();
+        }
         if res.is_ok() {
             if need_notify_reader {
                 self.writer_state
@@ -572,10 +676,15 @@ impl PipeObj {
     fn try_write(&self, reader: &mut dyn MultiRead, packet: bool) -> Result<usize> {
         let mut need_notify_reader = true;
         let mut need_invalidate_writer = true;
+        let mut direct_waker = None;
         let write = || {
             let mut buf = self.buf.lock();
             if packet {
-                return buf.write_packet(reader);
+                let n = buf.write_packet(reader)?;
+                if n > 0 {
+                    direct_waker = buf.direct_reader.take();
+                }
+                return Ok(n);
             }
 
             let total_len = reader.sum_lens();
@@ -586,11 +695,17 @@ impl PipeObj {
             }
             need_notify_reader = buf.bytes.len_mut() == 0;
             let write_len = buf.write_multi(reader, free_len)?;
+            if write_len > 0 {
+                direct_waker = buf.direct_reader.take();
+            }
             need_invalidate_writer = free_len - write_len < PIPE_BUF;
             Ok(write_len)
         };
 
         let res = self.writer_state.write_with(write);
+        if let Some(waker) = direct_waker {
+            waker.wake_up();
+        }
         if res.is_ok() {
             if need_notify_reader {
                 self.writer_state
@@ -797,6 +912,7 @@ struct Packet {
 struct PipeBuffer {
     bytes: RingBuffer<u8>,
     packets: VecDeque<Packet>,
+    direct_reader: Option<Arc<Waker>>,
     reserved: bool,
     padding: usize,
 }
@@ -806,6 +922,7 @@ impl PipeBuffer {
         Self {
             bytes,
             packets: VecDeque::new(),
+            direct_reader: None,
             reserved: false,
             padding: 0,
         }

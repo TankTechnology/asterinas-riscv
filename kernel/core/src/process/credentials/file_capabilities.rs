@@ -60,6 +60,9 @@ impl FileCapabilities {
 
     /// Reads file capabilities from an inode's `security.capability` xattr.
     pub(in crate::process) fn read_from_inode(inode: &Arc<dyn Inode>) -> Result<Option<Self>> {
+        if !inode.may_have_xattr() {
+            return Ok(None);
+        }
         let xattr_name =
             XattrName::try_from_full_name(xattr::SECURITY_CAPABILITY_XATTR_NAME).unwrap();
         let mut raw_value = [0u8; Self::MAX_XATTR_SIZE];
