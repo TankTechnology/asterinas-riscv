@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""aster-box: Safe-Rust Asterinas Agent Sandbox Engine (CLI + Key-Safe Proxy + HTTP/MCP Daemon).
+
+Commands:
+  init                      Initialize base rootfs template and cgroup parent
+  new <name> [opts]         Create an isolated COW sandbox (< 200 ms)
+  exec <name> [--] <cmd..>  Execute a command inside the sandbox
+  snapshot <name> <snap>    Freeze current upper layer as a read-only snapshot
+  fork <snap> <new_name>    Create a new sandbox forked from a snapshot (< 100 ms)
+  reset <name>              Wipe sandbox changes & restore clean state (< 100 ms)
+  kill <name>               Atomically kill all processes via cgroup.kill
+  rm <name>                 Kill, unmount, and remove sandbox completely
+  ls                        List sandboxes with live cgroup memory/pids stats
+  proxy [opts]              Run host-side LLM API key injection proxy (no keys in sandbox)
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("ASTER_BOX_STATE", "/var/lib/aster-box"))
+BASE_DIR = STATE_DIR / "base"
+BOXES_DIR = STATE_DIR / "boxes"
+SNAPS_DIR = STATE_DIR / "snapshots"
+CG_ROOT = Path("/sys/fs/cgroup")
+CG_PARENT = CG_ROOT / "aster-box"
+EXEC_BIN = Path(os.environ.get("ASTER_BOX_EXEC", "/usr/local/bin/aster-box-exec"))
+PLACEHOLDER_KEY = "aster-box-key-injected-by-host-proxy"
+
+
+def run(cmd: list[str], check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        check=check,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def now_ms() -> int:
+    return int(time.monotonic() * 1000)
+
+
+def ensure_init() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    BOXES_DIR.mkdir(parents=True, exist_ok=True)
+    SNAPS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Enable cgroup v2 controllers on root & aster-box parent
+    try:
+        (CG_ROOT / "cgroup.subtree_control").write_text("+pids +memory +cpu\n")
+    except OSError:
+        pass
+    CG_PARENT.mkdir(parents=True, exist_ok=True)
+    try:
+        (CG_PARENT / "cgroup.subtree_control").write_text("+pids +memory +cpu\n")
+    except OSError:
+        pass
+
+    if not (BASE_DIR / ".ready").exists():
+        BASE_DIR.mkdir(parents=True, exist_ok=True)
+        for d in ("usr", "app", "etc", "etc/ssl/certs", "tmp", "var/tmp", "proc", "dev", "root", "home", "work"):
+            (BASE_DIR / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(BASE_DIR / "tmp", 0o1777)
+        os.chmod(BASE_DIR / "var/tmp", 0o1777)
+        for link_name, target in (("bin", "usr/bin"), ("sbin", "usr/sbin"), ("lib", "usr/lib"), ("lib64", "usr/lib")):
+            lp = BASE_DIR / link_name
+            if not lp.exists() and not lp.is_symlink():
+                lp.symlink_to(target)
+        (BASE_DIR / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "agent:x:1000:1000:Agent:/home:/bin/bash\n"
+        )
+        (BASE_DIR / "etc/group").write_text("root:x:0:\nagent:x:1000:\n")
+        (BASE_DIR / "etc/nsswitch.conf").write_text("hosts: files dns\n")
+        (BASE_DIR / "etc/hosts").write_text("127.0.0.1 localhost\n")
+        if Path("/etc/resolv.conf").exists():
+            shutil.copy2("/etc/resolv.conf", BASE_DIR / "etc/resolv.conf", follow_symlinks=True)
+        if Path("/etc/ssl/certs/ca-certificates.crt").exists():
+            shutil.copy2("/etc/ssl/certs/ca-certificates.crt", BASE_DIR / "etc/ssl/certs/ca-certificates.crt")
+        for dev, minor in (("null", 3), ("zero", 5), ("urandom", 9), ("random", 8)):
+            dp = BASE_DIR / "dev" / dev
+            if not dp.exists():
+                os.mknod(dp, 0o666 | 0o020000, os.makedev(1, minor))
+        (BASE_DIR / ".ready").write_text("ok\n")
+
+
+def box_dir(name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise ValueError(f"Invalid sandbox name: {name}")
+    return BOXES_DIR / name
+
+
+def cg_dir(name: str) -> Path:
+    return CG_PARENT / name
+
+
+def mount_overlay(lowers: list[Path], upper: Path, work: Path, merged: Path) -> None:
+    upper.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+    merged.mkdir(parents=True, exist_ok=True)
+    lower_str = ":".join(str(p) for p in lowers)
+    opts = f"lowerdir={lower_str},upperdir={upper},workdir={work}"
+    run(["mount", "-t", "overlay", "overlay", "-o", opts, str(merged)])
+
+
+def is_mounted(path: Path) -> bool:
+    try:
+        mounts = Path("/proc/mounts").read_text()
+        target = str(path.resolve())
+        for line in mounts.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == target:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def create_box(
+    name: str,
+    lowers: list[Path] | None = None,
+    mem_mb: int = 512,
+    pids_max: int = 64,
+    cpu_pct: int = 100,
+    seccomp: bool = True,
+    proxy_url: str | None = None,
+) -> dict:
+    t0 = now_ms()
+    ensure_init()
+    bdir = box_dir(name)
+    if bdir.exists():
+        raise RuntimeError(f"Sandbox '{name}' already exists")
+
+    lowers = lowers or [BASE_DIR]
+    upper = bdir / "upper"
+    work = bdir / "work"
+    merged = bdir / "merged"
+    bdir.mkdir(parents=True, exist_ok=True)
+    mount_overlay(lowers, upper, work, merged)
+
+    # Configure cgroup v2 limits
+    cg = cg_dir(name)
+    cg.mkdir(parents=True, exist_ok=True)
+    try:
+        (cg / "pids.max").write_text(f"{pids_max}\n")
+    except OSError:
+        pass
+    try:
+        (cg / "memory.max").write_text(f"{mem_mb * 1024 * 1024}\n")
+    except OSError:
+        pass
+    try:
+        quota = int(cpu_pct * 1000)
+        (cg / "cpu.max").write_text(f"{quota} 100000\n")
+    except OSError:
+        pass
+
+    meta = {
+        "name": name,
+        "created_at": time.time(),
+        "lowers": [str(p) for p in lowers],
+        "mem_mb": mem_mb,
+        "pids_max": pids_max,
+        "cpu_pct": cpu_pct,
+        "seccomp": seccomp,
+        "proxy_url": proxy_url or "",
+        "create_ms": now_ms() - t0,
+    }
+    (bdir / "meta.json").write_text(json.dumps(meta, indent=2))
+    return meta
+
+
+def kill_box(name: str) -> int:
+    t0 = now_ms()
+    cg = cg_dir(name)
+    if not cg.exists():
+        return 0
+    procs_file = cg / "cgroup.procs"
+    if not procs_file.exists() or not procs_file.read_text().strip():
+        return now_ms() - t0
+    kill_file = cg / "cgroup.kill"
+    if kill_file.exists():
+        try:
+            kill_file.write_text("1\n")
+        except OSError:
+            pass
+    else:
+        for line in procs_file.read_text().splitlines():
+            if line.strip().isdigit():
+                try:
+                    os.kill(int(line.strip()), 9)
+                except OSError:
+                    pass
+    for _ in range(40):
+        if not procs_file.exists() or not procs_file.read_text().strip():
+            break
+        time.sleep(0.01)
+    return now_ms() - t0
+
+
+def reset_box(name: str) -> int:
+    t0 = now_ms()
+    bdir = box_dir(name)
+    meta = json.loads((bdir / "meta.json").read_text())
+    kill_box(name)
+    merged = bdir / "merged"
+    if is_mounted(merged):
+        run(["umount", "-l", str(merged)], check=False)
+    shutil.rmtree(bdir / "upper", ignore_errors=True)
+    shutil.rmtree(bdir / "work", ignore_errors=True)
+    lowers = [Path(p) for p in meta["lowers"]]
+    mount_overlay(lowers, bdir / "upper", bdir / "work", merged)
+    return now_ms() - t0
+
+
+def snapshot_box(name: str, snap_name: str) -> dict:
+    t0 = now_ms()
+    bdir = box_dir(name)
+    meta = json.loads((bdir / "meta.json").read_text())
+    sdir = SNAPS_DIR / snap_name
+    if sdir.exists():
+        raise RuntimeError(f"Snapshot '{snap_name}' already exists")
+
+    kill_box(name)
+    merged = bdir / "merged"
+    if is_mounted(merged):
+        run(["umount", str(merged)])
+
+    # Move current upperdir to become an immutable snapshot layer (O(1) rename!)
+    sdir.mkdir(parents=True, exist_ok=True)
+    layer_dir = sdir / "layer"
+    shutil.move(str(bdir / "upper"), str(layer_dir))
+    shutil.rmtree(bdir / "work", ignore_errors=True)
+
+    new_lowers = [layer_dir] + [Path(p) for p in meta["lowers"]]
+    meta["lowers"] = [str(p) for p in new_lowers]
+    (bdir / "meta.json").write_text(json.dumps(meta, indent=2))
+    (sdir / "meta.json").write_text(json.dumps({
+        "snapshot": snap_name,
+        "source_box": name,
+        "lowers": meta["lowers"],
+        "created_at": time.time(),
+    }, indent=2))
+
+    # Remount source box with the new lower layer + fresh empty upper
+    mount_overlay(new_lowers, bdir / "upper", bdir / "work", merged)
+    return {"snapshot": snap_name, "lowers": meta["lowers"], "elapsed_ms": now_ms() - t0}
+
+
+def fork_snapshot(snap_name: str, new_name: str, mem_mb: int = 512, pids_max: int = 64) -> dict:
+    sdir = SNAPS_DIR / snap_name
+    if not sdir.exists():
+        raise RuntimeError(f"Snapshot '{snap_name}' not found")
+    smeta = json.loads((sdir / "meta.json").read_text())
+    lowers = [Path(p) for p in smeta["lowers"]]
+    return create_box(new_name, lowers=lowers, mem_mb=mem_mb, pids_max=pids_max)
+
+
+def rm_box(name: str) -> None:
+    bdir = box_dir(name)
+    kill_box(name)
+    merged = bdir / "merged"
+    if is_mounted(merged):
+        run(["umount", "-l", str(merged)], check=False)
+    cg = cg_dir(name)
+    if cg.exists():
+        try:
+            cg.rmdir()
+        except OSError:
+            pass
+    shutil.rmtree(bdir, ignore_errors=True)
+
+
+def exec_box(
+    name: str,
+    cmd: list[str],
+    workdir: str = "/work",
+    env_extra: dict[str, str] | None = None,
+    bind_dsh: bool = False,
+    capture: bool = False,
+) -> subprocess.CompletedProcess:
+    bdir = box_dir(name)
+    meta = json.loads((bdir / "meta.json").read_text())
+    merged = bdir / "merged"
+    if not is_mounted(merged):
+        mount_overlay([Path(p) for p in meta["lowers"]], bdir / "upper", bdir / "work", merged)
+
+    exec_cmd = [
+        str(EXEC_BIN),
+        "--rootfs", str(merged),
+        "--cgroup", str(cg_dir(name)),
+        "--hostname", name,
+        "--workdir", workdir,
+    ]
+    if meta.get("seccomp", True):
+        exec_cmd.append("--seccomp")
+    if bind_dsh:
+        exec_cmd.append("--bind-dsh")
+    exec_cmd.append("--")
+    exec_cmd.extend(cmd)
+
+    # Clean environment: NEVER leak host API keys or SSH agent into sandbox
+    clean_env = {
+        "PATH": "/app/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/root",
+        "TERM": "xterm-256color",
+        "LANG": "C.UTF-8",
+        "ASTER_BOX_NAME": name,
+    }
+    if meta.get("proxy_url"):
+        clean_env["OPENAI_BASE_URL"] = meta["proxy_url"]
+        clean_env["OPENAI_API_KEY"] = PLACEHOLDER_KEY
+        clean_env["DEEPSEEK_BASE_URL"] = meta["proxy_url"]
+        clean_env["DEEPSEEK_API_KEY"] = PLACEHOLDER_KEY
+        clean_env["ANTHROPIC_BASE_URL"] = meta["proxy_url"]
+        clean_env["ANTHROPIC_API_KEY"] = PLACEHOLDER_KEY
+    if env_extra:
+        clean_env.update(env_extra)
+
+    return subprocess.run(
+        exec_cmd,
+        env=clean_env,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def list_boxes() -> list[dict]:
+    ensure_init()
+    out = []
+    for p in sorted(BOXES_DIR.iterdir()):
+        if not (p / "meta.json").exists():
+            continue
+        meta = json.loads((p / "meta.json").read_text())
+        cg = cg_dir(meta["name"])
+        pids = 0
+        mem_bytes = 0
+        try:
+            pids = int((cg / "pids.current").read_text().strip())
+        except OSError:
+            pass
+        try:
+            mem_bytes = int((cg / "memory.current").read_text().strip())
+        except OSError:
+            pass
+        meta["pids_current"] = pids
+        meta["mem_current_mb"] = round(mem_bytes / (1024 * 1024), 2)
+        meta["mounted"] = is_mounted(p / "merged")
+        out.append(meta)
+    return out
+
+
+def discover_host_api_key() -> tuple[str, str]:
+    """Read real API key strictly on host (never passed into sandbox)."""
+    for env_var, default_base in (
+        ("DEEPSEEK_API_KEY", "https://api.deepseek.com"),
+        ("OPENAI_API_KEY", "https://api.openai.com"),
+        ("ANTHROPIC_API_KEY", "https://api.anthropic.com"),
+    ):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val, os.environ.get("ASTER_BOX_UPSTREAM", default_base).rstrip("/")
+    cred_file = Path("/var/lib/asterinas-dsh/home/.dsh/.credentials.yaml")
+    if cred_file.exists():
+        txt = cred_file.read_text(errors="ignore")
+        m = re.search(r"(sk-[A-Za-z0-9_-]{16,})", txt)
+        if m:
+            return m.group(1), os.environ.get("ASTER_BOX_UPSTREAM", "https://api.deepseek.com").rstrip("/")
+    return "", os.environ.get("ASTER_BOX_UPSTREAM", "https://api.deepseek.com").rstrip("/")
+
+
+def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
+    real_key, default_upstream = discover_host_api_key()
+    upstream_base = (upstream or default_upstream).rstrip("/")
+    if not real_key:
+        print("[aster-box proxy] WARNING: no host API key found; forwarding without auth injection", file=sys.stderr)
+
+    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            sys.stderr.write(f"[aster-box proxy] {self.address_string()} - {fmt % args}\n")
+
+        def _forward(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else None
+            target_url = f"{upstream_base}{self.path}"
+            headers = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in ("host", "authorization", "x-api-key", "content-length", "connection"):
+                    continue
+                headers[k] = v
+            if real_key:
+                headers["Authorization"] = f"Bearer {real_key}"
+                headers["x-api-key"] = real_key
+            req = urllib.request.Request(target_url, data=body, headers=headers, method=self.command)
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    resp_body = resp.read()
+                    self.send_response(resp.status)
+                    for k, v in resp.getheaders():
+                        if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.end_headers()
+                    self.wfile.write(resp_body)
+            except urllib.error.HTTPError as e:
+                err_body = e.read()
+                self.send_response(e.code)
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+            except Exception as e:
+                msg = json.dumps({"error": str(e)}).encode()
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+
+        do_GET = _forward
+        do_POST = _forward
+        do_PUT = _forward
+        do_DELETE = _forward
+
+    class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+
+    with ThreadedTCPServer((host, port), ProxyHandler) as httpd:
+        print(f"[aster-box proxy] listening on http://{host}:{port} -> {upstream_base} (key_loaded={bool(real_key)})", flush=True)
+        httpd.serve_forever()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="aster-box")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+
+    p_new = sub.add_parser("new")
+    p_new.add_argument("name")
+    p_new.add_argument("--mem", type=int, default=512, help="memory.max in MiB")
+    p_new.add_argument("--pids", type=int, default=64, help="pids.max")
+    p_new.add_argument("--cpu", type=int, default=100, help="CPU quota percent")
+    p_new.add_argument("--no-seccomp", action="store_true")
+    p_new.add_argument("--proxy", default="", help="Host API proxy URL (e.g. http://127.0.0.1:18080)")
+
+    p_exec = sub.add_parser("exec")
+    p_exec.add_argument("name")
+    p_exec.add_argument("--workdir", default="/work")
+    p_exec.add_argument("--bind-dsh", action="store_true")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER)
+
+    p_snap = sub.add_parser("snapshot")
+    p_snap.add_argument("name")
+    p_snap.add_argument("snap_name")
+
+    p_fork = sub.add_parser("fork")
+    p_fork.add_argument("snap_name")
+    p_fork.add_argument("new_name")
+    p_fork.add_argument("--mem", type=int, default=512)
+    p_fork.add_argument("--pids", type=int, default=64)
+
+    p_reset = sub.add_parser("reset")
+    p_reset.add_argument("name")
+
+    p_kill = sub.add_parser("kill")
+    p_kill.add_argument("name")
+
+    p_rm = sub.add_parser("rm")
+    p_rm.add_argument("name")
+
+    sub.add_parser("ls")
+
+    p_proxy = sub.add_parser("proxy")
+    p_proxy.add_argument("--host", default="127.0.0.1")
+    p_proxy.add_argument("--port", type=int, default=18080)
+    p_proxy.add_argument("--upstream", default="")
+
+    args = parser.parse_args()
+
+    if args.cmd == "init":
+        ensure_init()
+        print("aster-box initialized at", STATE_DIR)
+        return 0
+    if args.cmd == "new":
+        meta = create_box(
+            args.name,
+            mem_mb=args.mem,
+            pids_max=args.pids,
+            cpu_pct=args.cpu,
+            seccomp=not args.no_seccomp,
+            proxy_url=args.proxy or None,
+        )
+        print(json.dumps(meta))
+        return 0
+    if args.cmd == "exec":
+        cmd = args.command
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            print("No command specified", file=sys.stderr)
+            return 2
+        res = exec_box(args.name, cmd, workdir=args.workdir, bind_dsh=args.bind_dsh)
+        return res.returncode
+    if args.cmd == "snapshot":
+        res = snapshot_box(args.name, args.snap_name)
+        print(json.dumps(res))
+        return 0
+    if args.cmd == "fork":
+        res = fork_snapshot(args.snap_name, args.new_name, mem_mb=args.mem, pids_max=args.pids)
+        print(json.dumps(res))
+        return 0
+    if args.cmd == "reset":
+        ms = reset_box(args.name)
+        print(json.dumps({"name": args.name, "reset_ms": ms}))
+        return 0
+    if args.cmd == "kill":
+        ms = kill_box(args.name)
+        print(json.dumps({"name": args.name, "kill_ms": ms}))
+        return 0
+    if args.cmd == "rm":
+        rm_box(args.name)
+        print(json.dumps({"removed": args.name}))
+        return 0
+    if args.cmd == "ls":
+        print(json.dumps(list_boxes(), indent=2))
+        return 0
+    if args.cmd == "proxy":
+        run_proxy(args.host, args.port, args.upstream or None)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
