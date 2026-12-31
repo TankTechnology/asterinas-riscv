@@ -34,6 +34,22 @@ impl Inode {
         inner.write_back_inode_desc(&fs, self.ino)
     }
 
+    /// POSIX `fdatasync` fast path: flushes dirty file data pages and only
+    /// stages inode/mapping metadata when size or block mapping changed.
+    ///
+    /// Returns `true` if metadata was staged and requires group/journal commit.
+    pub(in ext4) fn sync_data_fast(&self) -> Result<bool> {
+        let fs = self.fs()?;
+        let mut inner = self.inner.write();
+        inner.sync_data_pages(&fs)?;
+        if inner.has_data_metadata_changes() {
+            inner.write_back_inode_desc(&fs, self.ino)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Attempts final reclaim for a deleted inode.
     pub(super) fn try_reclaim_deleted_inode(&self) -> Result<bool> {
         if self.link_count() != 0 {

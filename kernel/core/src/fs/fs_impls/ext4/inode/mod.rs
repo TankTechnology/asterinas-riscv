@@ -420,6 +420,8 @@ struct InodeInner {
     desc: Dirty<InodeDesc>,
     /// Legacy 128-byte inodes store timestamps in whole seconds.
     seconds_only: bool,
+    /// Whether `desc.size` changed since the last inode descriptor writeback.
+    size_dirty: bool,
     /// Type-specific payload stored in ext2's overloaded `i_block` area.
     payload: InodePayload,
 }
@@ -454,6 +456,7 @@ impl InodeInner {
         Self {
             desc: inode_desc,
             seconds_only,
+            size_dirty: false,
             payload,
         }
     }
@@ -495,6 +498,7 @@ impl InodeInner {
 
     fn clear_dirty(&mut self) {
         self.desc.clear_dirty();
+        self.size_dirty = false;
         if let Ok(block_manager) = self.block_manager() {
             block_manager.clear_inode_dirty();
         }
@@ -505,6 +509,23 @@ impl InodeInner {
             || self
                 .block_manager()
                 .is_ok_and(|block_manager| block_manager.has_dirty_metadata())
+    }
+
+    /// Returns whether metadata required to retrieve file data (`fdatasync`)
+    /// has changed since the last inode descriptor writeback.
+    pub(super) fn has_data_metadata_changes(&self) -> bool {
+        if self.size_dirty {
+            return true;
+        }
+        if self
+            .block_manager()
+            .is_ok_and(|block_manager| block_manager.has_dirty_metadata())
+        {
+            return true;
+        }
+        let raw_block_ptrs = self.raw_block_ptrs();
+        self.desc.block_ptrs != raw_block_ptrs.block_ptrs
+            || self.desc.sector_count != raw_block_ptrs.sector_count
     }
 
     fn inode_type(&self) -> InodeType {
@@ -544,7 +565,11 @@ impl InodeInner {
     }
 
     fn set_file_size(&mut self, new_size: usize) {
-        self.desc.size = new_size as u64;
+        let new_size = new_size as u64;
+        if self.desc.size != new_size {
+            self.desc.size = new_size;
+            self.size_dirty = true;
+        }
     }
 
     fn truncate_time(&self, time: Duration) -> Duration {

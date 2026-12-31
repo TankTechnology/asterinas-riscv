@@ -317,6 +317,10 @@ impl Ext4 {
         self.super_block.has_journal()
     }
 
+    pub(super) fn has_pending_metadata(&self) -> bool {
+        !self.pending_metadata.lock().is_empty()
+    }
+
     /// Replays committed transactions from the internal JBD2 journal.
     fn recover_journal(&self, noload: bool) -> Result<()> {
         let journal_ino = self.super_block.journal_inode();

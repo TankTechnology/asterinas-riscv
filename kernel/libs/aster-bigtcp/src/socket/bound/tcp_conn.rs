@@ -754,21 +754,33 @@ impl<E: Ext> TcpConnectionBg<E> {
 
         let old_state = socket.state();
         let old_recv_queue = socket.recv_queue();
+        let old_send_queue = socket.send_queue();
         let is_rst = tcp_repr.control == TcpControl::Rst;
-        // For TCP, receiving an ACK packet can free up space in the queue, allowing more packets
-        // to be queued.
-        let mut events = SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;
 
         let result = match socket.process(iface.context_mut(), ip_repr, tcp_repr, payload) {
             None => TcpProcessResult::Processed,
             Some((ip_repr, tcp_repr)) => TcpProcessResult::ProcessedWithReply(ip_repr, tcp_repr),
         };
 
+        let mut events = SocketEvents::empty();
+        if socket.state() != old_state {
+            events |= SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;
+        } else {
+            if socket.recv_queue() > old_recv_queue {
+                events |= SocketEvents::CAN_RECV;
+            }
+            if socket.send_queue() < old_send_queue {
+                events |= SocketEvents::CAN_SEND;
+            }
+        }
+
         let (state_events, became_dead) =
             socket.check_state(self, old_state, old_recv_queue, is_rst);
         events |= state_events;
 
-        self.notify_events(events);
+        if !events.is_empty() {
+            self.notify_events(events);
+        }
 
         let poll_at = socket.poll_at(iface.context_mut());
         iface.update_next_poll_at_ms(self, poll_at);
@@ -789,6 +801,7 @@ impl<E: Ext> TcpConnectionBg<E> {
 
         let old_state = socket.state();
         let old_recv_queue = socket.recv_queue();
+        let old_send_queue = socket.send_queue();
         let mut is_rst = false;
         let mut events = SocketEvents::empty();
 
@@ -808,7 +821,6 @@ impl<E: Ext> TcpConnectionBg<E> {
                 break;
             }
             is_rst |= tcp_repr.control == TcpControl::Rst;
-            events |= SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;
             reply = socket.process(
                 iface.context_mut(),
                 ip_repr,
@@ -817,11 +829,24 @@ impl<E: Ext> TcpConnectionBg<E> {
             );
         }
 
+        if socket.state() != old_state {
+            events |= SocketEvents::CAN_RECV | SocketEvents::CAN_SEND;
+        } else {
+            if socket.recv_queue() > old_recv_queue {
+                events |= SocketEvents::CAN_RECV;
+            }
+            if socket.send_queue() < old_send_queue {
+                events |= SocketEvents::CAN_SEND;
+            }
+        }
+
         let (state_events, became_dead) =
             socket.check_state(self, old_state, old_recv_queue, is_rst);
         events |= state_events;
 
-        self.notify_events(events);
+        if !events.is_empty() {
+            self.notify_events(events);
+        }
 
         let poll_at = socket.poll_at(iface.context_mut());
         iface.update_next_poll_at_ms(self, poll_at);
