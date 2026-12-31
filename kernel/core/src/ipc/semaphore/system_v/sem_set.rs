@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use aster_rights::ReadOp;
 
 use super::sem::{
-    PendingBlocker, PendingOp, Semaphore, Status, update_pending_alter, wake_const_ops,
+    PendingBlocker, PendingOp, Semaphore, Status, WakeQueue, update_pending_alter, wake_const_ops,
 };
 use crate::{
     ipc::{IpcKey, IpcPerm, IpcPermission},
@@ -35,7 +35,7 @@ pub(crate) struct SemaphoreSet {
     /// Number of semaphores in the set
     num_sems: usize,
     /// Inner
-    inner: Mutex<SemSetInner>,
+    inner: SpinLock<SemSetInner>,
     /// Semaphore permission
     permission: IpcPermission,
     /// Creation time or last modification via `semctl`
@@ -115,9 +115,9 @@ pub(super) struct SemSetInner {
     /// Semaphores
     pub(super) sems: Box<[Semaphore]>,
     /// Pending alter operations.
-    pub(super) pending_alter: LinkedList<PendingOp>,
+    pub(super) pending_alter: VecDeque<PendingOp>,
     /// Pending zeros operations.
-    pub(super) pending_const: LinkedList<PendingOp>,
+    pub(super) pending_const: VecDeque<PendingOp>,
 }
 
 impl SemSetInner {
@@ -125,8 +125,8 @@ impl SemSetInner {
         &mut self,
     ) -> (
         &mut Box<[Semaphore]>,
-        &mut LinkedList<PendingOp>,
-        &mut LinkedList<PendingOp>,
+        &mut VecDeque<PendingOp>,
+        &mut VecDeque<PendingOp>,
     ) {
         (
             &mut self.sems,
@@ -199,7 +199,9 @@ impl SemaphoreSet {
         sem.set_val(val);
         sem.set_latest_modified_pid(pid);
         self.update_ctime();
-        self.finish_set(&mut inner, val == 0);
+        let wake_queue = self.finish_set(&mut inner, val == 0);
+        drop(inner);
+        wake_queue.wake_all();
 
         Ok(())
     }
@@ -225,7 +227,9 @@ impl SemaphoreSet {
             sem.set_latest_modified_pid(pid.clone());
         }
         self.update_ctime();
-        self.finish_set(&mut inner, values.contains(&0));
+        let wake_queue = self.finish_set(&mut inner, values.contains(&0));
+        drop(inner);
+        wake_queue.wake_all();
         Ok(())
     }
 
@@ -234,13 +238,15 @@ impl SemaphoreSet {
         for sem in &mut inner.sems {
             sem.apply_undo(owner, pid.clone());
         }
-        self.finish_set(&mut inner, true);
+        let wake_queue = self.finish_set(&mut inner, true);
         self.update_otime();
+        drop(inner);
+        wake_queue.wake_all();
     }
 
-    fn finish_set(&self, inner: &mut SemSetInner, check_zero: bool) {
+    fn finish_set(&self, inner: &mut SemSetInner, check_zero: bool) -> WakeQueue {
         let (sems, pending_alter, pending_const) = inner.field_mut();
-        let mut wake_queue = LinkedList::new();
+        let mut wake_queue = WakeQueue::new();
         let mut has_completed_op = false;
         if check_zero {
             has_completed_op |= wake_const_ops(sems, pending_const, &mut wake_queue);
@@ -248,15 +254,10 @@ impl SemaphoreSet {
         has_completed_op |=
             update_pending_alter(sems, pending_alter, pending_const, &mut wake_queue);
 
-        for wake_op in wake_queue {
-            if let Some(waker) = wake_op.waker() {
-                waker.wake_up();
-            }
-        }
-
         if has_completed_op {
             self.update_otime();
         }
+        wake_queue
     }
 
     pub(crate) fn get<T>(&self, sem_num: usize, func: fn(&Semaphore) -> T) -> Result<T> {
@@ -300,7 +301,7 @@ impl SemaphoreSet {
         );
     }
 
-    pub(super) fn inner(&self) -> MutexGuard<'_, SemSetInner> {
+    pub(super) fn inner(&self) -> SpinLockGuard<'_, SemSetInner, ostd::sync::PreemptDisabled> {
         self.inner.lock()
     }
 
@@ -328,10 +329,10 @@ impl SemaphoreSet {
         Ok(Self {
             identity: Arc::new(()),
             num_sems,
-            inner: Mutex::new(SemSetInner {
+            inner: SpinLock::new(SemSetInner {
                 sems: sems.into_boxed_slice(),
-                pending_alter: LinkedList::new(),
-                pending_const: LinkedList::new(),
+                pending_alter: VecDeque::new(),
+                pending_const: VecDeque::new(),
             }),
             permission,
             sem_ctime: AtomicU64::new(RealTimeCoarseClock::get().read_time().as_secs()),

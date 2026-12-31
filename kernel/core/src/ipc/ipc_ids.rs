@@ -13,7 +13,7 @@ pub(crate) type IpcId = RangedU32<1, { i32::MAX as u32 }>;
 /// Lock ordering:
 /// `objects` -> `id_allocator`.
 pub(super) struct IpcIds<T> {
-    objects: RwMutex<BTreeMap<IpcId, T>>,
+    objects: RwLock<BTreeMap<IpcId, T>>,
     id_allocator: SpinLock<IdAlloc>,
 }
 
@@ -25,7 +25,7 @@ impl<T> IpcIds<T> {
         id_allocator.alloc_specific(0).unwrap();
 
         Self {
-            objects: RwMutex::new(BTreeMap::new()),
+            objects: RwLock::new(BTreeMap::new()),
             id_allocator: SpinLock::new(id_allocator),
         }
     }

@@ -18,6 +18,8 @@ use smoltcp::{
     wire::{IpEndpoint, IpRepr, TcpControl, TcpRepr},
 };
 
+use takeable::Takeable;
+
 use super::{
     ReceiveBehavior,
     common::{Inner, NeedIfacePoll, Socket, SocketBg},
@@ -34,7 +36,7 @@ use crate::{
     socket::{
         event::SocketEvents,
         option::{RawTcpOption, RawTcpSetOption},
-        unbound::{RawTcpSocket, new_tcp_socket},
+        unbound::{RawTcpSocket, new_tcp_socket, recycle_tcp_buffers},
     },
     socket_table::ConnectionKey,
 };
@@ -51,13 +53,21 @@ pub struct TcpConnectionInner<E: Ext> {
 }
 
 pub struct RawTcpSocketExt<E: Ext> {
-    socket: Box<RawTcpSocket>,
+    socket: Takeable<Box<RawTcpSocket>>,
     pub(super) listener: Option<Arc<TcpListenerBg<E>>>,
     has_connected: bool,
     /// Indicates if the receiving side of this socket is shut down by the user.
     is_recv_shut: bool,
     /// Indicates if the socket is closed by a RST packet.
     is_rst_closed: bool,
+}
+
+impl<E: Ext> Drop for RawTcpSocketExt<E> {
+    fn drop(&mut self) {
+        if self.socket.is_usable() {
+            recycle_tcp_buffers(self.socket.take_buffers());
+        }
+    }
 }
 
 impl<E: Ext> Deref for RawTcpSocketExt<E> {
@@ -153,6 +163,16 @@ impl<E: Ext> RawTcpSocketExt<E> {
             TcpConnBecameDead::FALSE
         };
 
+        // Once a socket reaches `TimeWait` (with no unread data) or `Closed`
+        // (and dead), it will never transmit or receive application payload
+        // again. Immediately recycle its 256 KiB rx/tx buffers so short-lived
+        // connections (e.g. `lat_connect`) don't pin buffers for 60s.
+        if (*became_dead)
+            || (self.state() == State::TimeWait && self.recv_queue() == 0 && self.send_queue() == 0)
+        {
+            recycle_tcp_buffers(self.socket.take_buffers());
+        }
+
         let events = if self.state() != old_state {
             if self.state() == State::Closed && is_rst {
                 self.is_rst_closed = true;
@@ -240,7 +260,7 @@ impl<E: Ext> TcpConnectionInner<E> {
         let poll_key = PollKey::new(Weak::as_ptr(weak_self).addr());
 
         let socket_ext = RawTcpSocketExt {
-            socket,
+            socket: Takeable::new(socket),
             listener,
             has_connected: false,
             is_recv_shut: false,

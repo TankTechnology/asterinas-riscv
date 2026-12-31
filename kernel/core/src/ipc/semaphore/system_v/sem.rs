@@ -55,9 +55,79 @@ define_atomic_version_of_integer_like_type!(Status, try_from = true, {
     struct AtomicStatus(AtomicU16);
 });
 
+/// Inline storage for up to 2 `SemBuf` operations (avoiding heap allocation
+/// in the common 1-op and 2-op ping-pong cases).
+#[derive(Debug)]
+enum InlineSops {
+    Inline { buf: [SemBuf; 2], len: u8 },
+    Heap(Vec<SemBuf>),
+}
+
+impl InlineSops {
+    fn from_slice(sops: &[SemBuf]) -> Self {
+        if sops.len() <= 2 {
+            let mut buf = [SemBuf::new_zeroed(); 2];
+            buf[..sops.len()].copy_from_slice(sops);
+            Self::Inline {
+                buf,
+                len: sops.len() as u8,
+            }
+        } else {
+            Self::Heap(sops.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[SemBuf] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Zero-allocation stack-backed queue of wakers to notify after dropping locks.
+pub(super) struct WakeQueue {
+    inline: [Option<Arc<Waker>>; 8],
+    inline_len: usize,
+    overflow: Vec<Arc<Waker>>,
+}
+
+impl WakeQueue {
+    pub(super) const fn new() -> Self {
+        Self {
+            inline: [const { None }; 8],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, waker: Option<Arc<Waker>>) {
+        let Some(waker) = waker else {
+            return;
+        };
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = Some(waker);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(waker);
+        }
+    }
+
+    pub(super) fn wake_all(mut self) {
+        for slot in self.inline[..self.inline_len].iter_mut() {
+            if let Some(waker) = slot.take() {
+                waker.wake_up();
+            }
+        }
+        for waker in self.overflow {
+            waker.wake_up();
+        }
+    }
+}
+
 /// A pending semaphore operation.
 pub(super) struct PendingOp {
-    sops: Vec<SemBuf>,
+    sops: InlineSops,
     status: Arc<AtomicStatus>,
     waker: Option<Arc<Waker>>,
     pid: SavedPid,
@@ -72,9 +142,9 @@ pub(super) enum PendingBlocker {
 }
 
 impl PendingOp {
-    fn new(sops: Vec<SemBuf>, pid: SavedPid, undo_owner: Option<u64>) -> Self {
+    fn new(sops: &[SemBuf], pid: SavedPid, undo_owner: Option<u64>) -> Self {
         Self {
-            sops,
+            sops: InlineSops::from_slice(sops),
             status: Arc::new(AtomicStatus::new(Status::Pending)),
             waker: None,
             pid,
@@ -82,8 +152,12 @@ impl PendingOp {
         }
     }
 
+    pub(super) fn sops_slice(&self) -> &[SemBuf] {
+        self.sops.as_slice()
+    }
+
     pub(super) fn sops_iter(&self) -> Iter<'_, SemBuf> {
-        self.sops.iter()
+        self.sops.as_slice().iter()
     }
 
     pub(super) fn set_status(&self, status: Status) {
@@ -99,21 +173,19 @@ impl PendingOp {
     /// The caller should provide `sems` whose size matches the number used to construct this
     /// `PendingOp`. Otherwise, this method may panic.
     pub(super) fn blocker(&self, sems: &[Semaphore]) -> Result<PendingBlocker, Status> {
+        let sops = self.sops.as_slice();
         // Fast path: when all ops target distinct semaphores (e.g. 1-op or 2-op
         // ping-pong on sem 0 & sem 1), no provisional BTreeMap is needed.
-        let distinct = self.sops.len() <= 1
-            || (self.sops.len() == 2 && self.sops[0].sem_num != self.sops[1].sem_num);
+        let distinct = sops.len() <= 1 || (sops.len() == 2 && sops[0].sem_num != sops[1].sem_num);
         let mut provisional = BTreeMap::new();
-        for op in self.sops.iter() {
+        for op in sops.iter() {
             let sem_num = op.sem_num as usize;
             let sem = sems.get(sem_num).unwrap();
             let (val, mut adjustment) = if distinct {
                 (
                     sem.val(),
                     if op.undo() {
-                        self.undo_owner
-                            .and_then(|id| sem.undo.get(&id).copied())
-                            .unwrap_or(0)
+                        self.undo_owner.map(|id| sem.undo_adj(id)).unwrap_or(0)
                     } else {
                         0
                     },
@@ -123,9 +195,7 @@ impl PendingOp {
                     (
                         sem.val(),
                         if op.undo() {
-                            self.undo_owner
-                                .and_then(|id| sem.undo.get(&id).copied())
-                                .unwrap_or(0)
+                            self.undo_owner.map(|id| sem.undo_adj(id)).unwrap_or(0)
                         } else {
                             0
                         },
@@ -181,6 +251,9 @@ impl Debug for PendingOp {
 #[derive(Debug)]
 pub(crate) struct Semaphore {
     val: i32,
+    /// Inline single-owner `SEM_UNDO` cache to avoid `BTreeMap` node
+    /// allocations/frees in single-process or ping-pong `semop(..., SEM_UNDO)`.
+    inline_undo: Option<(u64, i32)>,
     undo: BTreeMap<u64, i32>,
     /// The PID of the process that last modified the semaphore.
     ///
@@ -194,11 +267,55 @@ pub(crate) struct Semaphore {
 impl Semaphore {
     pub(super) fn set_val(&mut self, val: i32) {
         self.val = val;
+        self.inline_undo = None;
         self.undo.clear();
     }
 
+    pub(super) fn undo_adj(&self, owner: u64) -> i32 {
+        if let Some((id, adj)) = self.inline_undo
+            && id == owner
+        {
+            return adj;
+        }
+        self.undo.get(&owner).copied().unwrap_or(0)
+    }
+
+    pub(super) fn add_undo_adj(&mut self, owner: u64, delta: i32) {
+        match self.inline_undo {
+            Some((id, adj)) if id == owner => {
+                let next = adj - delta;
+                if next == 0 {
+                    self.inline_undo = None;
+                } else {
+                    self.inline_undo = Some((id, next));
+                }
+            }
+            None if self.undo.is_empty() => {
+                let next = -delta;
+                if next != 0 {
+                    self.inline_undo = Some((owner, next));
+                }
+            }
+            _ => {
+                let entry = self.undo.entry(owner).or_default();
+                *entry -= delta;
+                if *entry == 0 {
+                    self.undo.remove(&owner);
+                }
+            }
+        }
+    }
+
     pub(super) fn apply_undo(&mut self, owner: u64, pid: SavedPid) {
-        if let Some(delta) = self.undo.remove(&owner)
+        let delta = if let Some((id, adj)) = self.inline_undo
+            && id == owner
+        {
+            self.inline_undo = None;
+            Some(adj)
+        } else {
+            self.undo.remove(&owner)
+        };
+        if let Some(delta) = delta
             && delta != 0
         {
             self.val = (self.val + delta).clamp(0, SEMVMX);
@@ -221,6 +338,7 @@ impl Semaphore {
     pub(super) fn new(val: i32) -> Self {
         Self {
             val,
+            inline_undo: None,
             undo: BTreeMap::new(),
             latest_modified_pid: SavedPid::default(),
         }
@@ -259,6 +377,7 @@ pub(crate) fn sem_op(
     enum SemOpResult {
         Completed {
             status: Status,
+            wake_queue: WakeQueue,
         },
         Pending {
             status: Arc<AtomicStatus>,
@@ -276,12 +395,9 @@ pub(crate) fn sem_op(
             let mut inner = sem_set.inner();
 
             // Zero-allocation fast path for 1-op or 2-op distinct-semaphore
-            // operations when no waiters are queued (covers `lat_sem`).
+            // operations (covers both uncontended and contended `lat_sem`).
             let distinct_pair = sops.len() == 2 && sops[0].sem_num != sops[1].sem_num;
-            if (sops.len() == 1 || distinct_pair)
-                && inner.pending_alter.is_empty()
-                && inner.pending_const.is_empty()
-            {
+            if sops.len() == 1 || distinct_pair {
                 let mut can_apply = true;
                 let mut immediate_err = None;
                 for &op in sops {
@@ -314,7 +430,7 @@ pub(crate) fn sem_op(
                         }
                         if op.undo() {
                             let id = undo.as_ref().unwrap().id();
-                            let cur_adj = sem.undo.get(&id).copied().unwrap_or(0);
+                            let cur_adj = sem.undo_adj(id);
                             let next_adj = cur_adj - delta;
                             if !(-super::sem_set::SEMAEM - 1..=super::sem_set::SEMAEM)
                                 .contains(&next_adj)
@@ -327,7 +443,10 @@ pub(crate) fn sem_op(
                     }
                 }
                 if let Some(status) = immediate_err {
-                    return Ok(SemOpResult::Completed { status });
+                    return Ok(SemOpResult::Completed {
+                        status,
+                        wake_queue: WakeQueue::new(),
+                    });
                 }
                 if can_apply {
                     let pid = ctx.process.saved_pid();
@@ -336,21 +455,27 @@ pub(crate) fn sem_op(
                         let delta = i32::from(op.sem_op);
                         if op.undo() && delta != 0 {
                             let id = undo.as_ref().unwrap().id();
-                            let entry = sem.undo.entry(id).or_default();
-                            *entry -= delta;
+                            sem.add_undo_adj(id, delta);
                         }
                         sem.val += delta;
                         sem.set_latest_modified_pid(pid.clone());
                     }
+                    let mut wake_queue = WakeQueue::new();
+                    if is_alter
+                        && (!inner.pending_const.is_empty() || !inner.pending_alter.is_empty())
+                    {
+                        do_smart_update_slice(&mut inner, sops, &mut wake_queue);
+                    }
                     sem_set.update_otime();
                     return Ok(SemOpResult::Completed {
                         status: Status::Normal,
+                        wake_queue,
                     });
                 }
             }
 
             let mut pending_op = PendingOp::new(
-                sops.to_vec(),
+                sops,
                 ctx.process.saved_pid(),
                 undo.as_ref().map(|list| list.id()),
             );
@@ -358,25 +483,20 @@ pub(crate) fn sem_op(
             // Try to perform the operation without blocking
             if let Some(status) = perform_atomic_semop(&mut inner.sems, &mut pending_op) {
                 if status != Status::Normal {
-                    return Ok(SemOpResult::Completed { status });
+                    return Ok(SemOpResult::Completed {
+                        status,
+                        wake_queue: WakeQueue::new(),
+                    });
                 }
 
-                let wake_queue = if is_alter {
-                    do_smart_update(&mut inner, &pending_op)
-                } else {
-                    LinkedList::new()
-                };
+                let mut wake_queue = WakeQueue::new();
+                if is_alter {
+                    do_smart_update_slice(&mut inner, pending_op.sops_slice(), &mut wake_queue);
+                }
 
                 sem_set.update_otime();
-                drop(inner);
 
-                for wake_op in wake_queue {
-                    if let Some(waker) = wake_op.waker {
-                        waker.wake_up();
-                    }
-                }
-
-                return Ok(SemOpResult::Completed { status });
+                return Ok(SemOpResult::Completed { status, wake_queue });
             }
 
             // Prepare to wait
@@ -423,7 +543,10 @@ pub(crate) fn sem_op(
     }
 
     let (waiter_result, status) = match sem_op_result {
-        SemOpResult::Completed { status } => return map_status_to_result(status, None),
+        SemOpResult::Completed { status, wake_queue } => {
+            wake_queue.wake_all();
+            return map_status_to_result(status, None);
+        }
         SemOpResult::Pending { status, waiter } => {
             let result = waiter.pause_timeout(&timeout.as_ref().into());
             (result, status)
@@ -463,19 +586,15 @@ fn check_alter_sop(sops: &[SemBuf]) -> bool {
 /// them.
 ///
 /// Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/ipc/sem.c#L1029>
-fn do_smart_update(inner: &mut SemSetInner, pending_op: &PendingOp) -> LinkedList<PendingOp> {
-    let mut wake_queue = LinkedList::new();
-
+fn do_smart_update_slice(inner: &mut SemSetInner, sops: &[SemBuf], wake_queue: &mut WakeQueue) {
     let (sems, pending_alter, pending_const) = inner.field_mut();
 
     if !pending_const.is_empty() {
-        do_smart_wakeup_zero(sems, pending_const, pending_op, &mut wake_queue);
+        do_smart_wakeup_zero_slice(sems, pending_const, sops, wake_queue);
     }
     if !pending_alter.is_empty() {
-        let _ = update_pending_alter(sems, pending_alter, pending_const, &mut wake_queue);
+        let _ = update_pending_alter(sems, pending_alter, pending_const, wake_queue);
     }
-
-    wake_queue
 }
 
 /// Looks for alteration operations that can be completed and then completes them.
@@ -487,32 +606,35 @@ fn do_smart_update(inner: &mut SemSetInner, pending_op: &PendingOp) -> LinkedLis
 #[must_use]
 pub(super) fn update_pending_alter(
     sems: &mut [Semaphore],
-    pending_alter: &mut LinkedList<PendingOp>,
-    pending_const: &mut LinkedList<PendingOp>,
-    wake_queue: &mut LinkedList<PendingOp>,
+    pending_alter: &mut VecDeque<PendingOp>,
+    pending_const: &mut VecDeque<PendingOp>,
+    wake_queue: &mut WakeQueue,
 ) -> bool {
     let mut has_completed = false;
 
-    let mut cursor = pending_alter.cursor_front_mut();
-    while let Some(alter_op) = cursor.current() {
-        let Some(status) = perform_atomic_semop(sems, alter_op) else {
-            cursor.move_next();
+    let mut idx = 0;
+    while idx < pending_alter.len() {
+        let Some(status) = perform_atomic_semop(sems, &mut pending_alter[idx]) else {
+            idx += 1;
             continue;
         };
+        let mut alter_op = pending_alter.remove(idx).unwrap();
         alter_op.set_status(status);
+        let waker = alter_op.waker.take();
 
-        let mut alter_op = cursor.remove_current_as_list().unwrap();
         if status != Status::Normal {
-            wake_queue.append(&mut alter_op);
+            wake_queue.push(waker);
             continue;
         }
         has_completed = true;
 
-        do_smart_wakeup_zero(sems, pending_const, alter_op.front().unwrap(), wake_queue);
-        wake_queue.append(&mut alter_op);
+        if !pending_const.is_empty() {
+            do_smart_wakeup_zero_slice(sems, pending_const, alter_op.sops_slice(), wake_queue);
+        }
+        wake_queue.push(waker);
 
         // Retry from the beginning since we've performed some alteration.
-        cursor = pending_alter.cursor_front_mut();
+        idx = 0;
     }
 
     has_completed
@@ -522,13 +644,13 @@ pub(super) fn update_pending_alter(
 /// operations possible to complete.
 ///
 /// Reference: <https://elixir.bootlin.com/linux/v6.0.9/source/ipc/sem.c#L893>
-fn do_smart_wakeup_zero(
+fn do_smart_wakeup_zero_slice(
     sems: &mut [Semaphore],
-    pending_const: &mut LinkedList<PendingOp>,
-    pending_op: &PendingOp,
-    wake_queue: &mut LinkedList<PendingOp>,
+    pending_const: &mut VecDeque<PendingOp>,
+    sops: &[SemBuf],
+    wake_queue: &mut WakeQueue,
 ) {
-    for sop in pending_op.sops_iter() {
+    for sop in sops {
         if sems.get(sop.sem_num as usize).unwrap().val == 0 {
             let _ = wake_const_ops(sems, pending_const, wake_queue);
             return;
@@ -545,19 +667,20 @@ fn do_smart_wakeup_zero(
 #[must_use]
 pub(super) fn wake_const_ops(
     sems: &mut [Semaphore],
-    pending_const: &mut LinkedList<PendingOp>,
-    wake_queue: &mut LinkedList<PendingOp>,
+    pending_const: &mut VecDeque<PendingOp>,
+    wake_queue: &mut WakeQueue,
 ) -> bool {
     let mut has_completed = false;
 
-    let mut cursor = pending_const.cursor_front_mut();
-    while let Some(const_op) = cursor.current() {
-        if let Some(status) = perform_atomic_semop(sems, const_op) {
+    let mut idx = 0;
+    while idx < pending_const.len() {
+        if let Some(status) = perform_atomic_semop(sems, &mut pending_const[idx]) {
             has_completed |= status == Status::Normal;
+            let mut const_op = pending_const.remove(idx).unwrap();
             const_op.set_status(status);
-            wake_queue.append(&mut cursor.remove_current_as_list().unwrap());
+            wake_queue.push(const_op.waker.take());
         } else {
-            cursor.move_next();
+            idx += 1;
         }
     }
 
@@ -584,11 +707,7 @@ fn perform_atomic_semop(sems: &mut [Semaphore], pending_op: &mut PendingOp) -> O
         let delta = i32::from(op.sem_op);
         if op.undo() && delta != 0 {
             let id = pending_op.undo_owner.unwrap();
-            let value = sem.undo.entry(id).or_default();
-            *value -= delta;
-            if *value == 0 {
-                sem.undo.remove(&id);
-            }
+            sem.add_undo_adj(id, delta);
         }
         sem.val += delta;
         sem.latest_modified_pid = pending_op.pid.clone();

@@ -22,7 +22,7 @@ pub use common::{
 pub use iface::Iface;
 pub(crate) use packet_slice::PacketSlice;
 pub use phy::{EtherIface, IpIface};
-pub use poll::{Ipv4ForwardHook, register_ipv4_forward_hook};
+pub use poll::{Ipv4ForwardHook, register_ipv4_forward_hook, set_ipv4_forward_enabled};
 pub(crate) use poll_iface::{PollKey, PollableIfaceMut};
 pub use port::BindPortConfig;
 pub use sched::ScheduleNextPoll;

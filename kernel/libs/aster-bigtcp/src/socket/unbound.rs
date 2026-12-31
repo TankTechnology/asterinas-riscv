@@ -2,23 +2,52 @@
 
 use alloc::{boxed::Box, vec::Vec};
 
+use aster_softirq::BottomHalfDisabled;
+use ostd::sync::SpinLock;
+
 pub(super) type RawTcpSocket = smoltcp::socket::tcp::Socket<'static>;
+
+const MAX_POOLED_TCP_BUFFERS: usize = 64;
+
+static TCP_BUF_POOL: SpinLock<Vec<Vec<u8>>, BottomHalfDisabled> = SpinLock::new(Vec::new());
+
+fn alloc_tcp_buffer(len: usize) -> Option<smoltcp::socket::tcp::SocketBuffer<'static>> {
+    {
+        let mut pool = TCP_BUF_POOL.lock();
+        if let Some(pos) = pool.iter().rposition(|b| b.len() == len) {
+            let bytes = pool.swap_remove(pos);
+            return Some(smoltcp::socket::tcp::SocketBuffer::new(bytes));
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(smoltcp::socket::tcp::SocketBuffer::new(bytes))
+}
 
 pub(super) fn new_tcp_socket() -> Option<Box<RawTcpSocket>> {
     // These buffers require large allocations. A fragmented heap can run
     // out of contiguous frames even while it has free memory.
-    fn buffer(len: usize) -> Option<smoltcp::socket::tcp::SocketBuffer<'static>> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).ok()?;
-        bytes.resize(len, 0);
-        Some(smoltcp::socket::tcp::SocketBuffer::new(bytes))
-    }
-
     Box::try_new(RawTcpSocket::new(
-        buffer(TCP_RECV_BUF_LEN)?,
-        buffer(TCP_SEND_BUF_LEN)?,
+        alloc_tcp_buffer(TCP_RECV_BUF_LEN)?,
+        alloc_tcp_buffer(TCP_SEND_BUF_LEN)?,
     ))
     .ok()
+}
+
+pub(super) fn recycle_tcp_buffers(bufs: (Option<Vec<u8>>, Option<Vec<u8>>)) {
+    let (rx, tx) = bufs;
+    if rx.is_none() && tx.is_none() {
+        return;
+    }
+    let mut pool = TCP_BUF_POOL.lock();
+    for buf in [rx, tx].into_iter().flatten() {
+        if pool.len() < MAX_POOLED_TCP_BUFFERS
+            && (buf.len() == TCP_RECV_BUF_LEN || buf.len() == TCP_SEND_BUF_LEN)
+        {
+            pool.push(buf);
+        }
+    }
 }
 
 // TCP socket buffer sizes:

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ostd::mm::{Infallible, VmReader};
 use spin::Once;
@@ -12,10 +13,16 @@ use spin::Once;
 pub type Ipv4ForwardHook = fn(u32, bool, &[u8]) -> bool;
 
 static IPV4_FORWARD_HOOK: Once<Ipv4ForwardHook> = Once::new();
+static IPV4_FORWARD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Registers the kernel IPv4 forwarding / NAT hook.
 pub fn register_ipv4_forward_hook(hook: Ipv4ForwardHook) {
     IPV4_FORWARD_HOOK.call_once(|| hook);
+}
+
+/// Updates the fast-path flag indicating whether IPv4 forwarding is enabled.
+pub fn set_ipv4_forward_enabled(enabled: bool) {
+    IPV4_FORWARD_ENABLED.store(enabled, Ordering::Relaxed);
 }
 use smoltcp::{
     phy::ChecksumCapabilities,
@@ -158,7 +165,9 @@ impl<E: Ext> PollContext<'_, E> {
             cx.is_broadcast(&dst_addr) || cx.is_unicast_local(dst_addr)
         };
 
-        if let (Some(hook), IpRepr::Ipv4(repr)) = (IPV4_FORWARD_HOOK.get(), &ip_repr.inner) {
+        if IPV4_FORWARD_ENABLED.load(Ordering::Relaxed)
+            && let (Some(hook), IpRepr::Ipv4(repr)) = (IPV4_FORWARD_HOOK.get(), &ip_repr.inner)
+        {
             let total_len = ip_repr.header_len + repr.payload_len;
             if total_len <= 1600 {
                 let mut raw = alloc::vec![0u8; total_len];

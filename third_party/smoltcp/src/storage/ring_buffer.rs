@@ -51,6 +51,13 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.length = 0;
     }
 
+    /// Take the backing storage out of the ring buffer, leaving an empty slice.
+    pub fn take_storage(&mut self) -> ManagedSlice<'a, T> {
+        self.read_at = 0;
+        self.length = 0;
+        core::mem::replace(&mut self.storage, ManagedSlice::Borrowed(&mut []))
+    }
+
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
         self.storage.len()

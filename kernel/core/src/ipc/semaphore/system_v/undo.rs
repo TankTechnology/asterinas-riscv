@@ -13,13 +13,13 @@ use crate::{
 /// Observers compare the list ID,
 /// so an inspection cannot postpone the last task's adjustments.
 pub(crate) struct SemUndo {
-    list: Mutex<Option<Arc<UndoList>>>,
+    list: SpinLock<Option<Arc<UndoList>>>,
 }
 
 pub(in crate::ipc) struct UndoList {
     id: u64,
     last_key: AtomicUsize,
-    targets: Mutex<BTreeMap<usize, UndoTarget>>,
+    targets: SpinLock<BTreeMap<usize, UndoTarget>>,
 }
 
 struct UndoTarget {
@@ -64,7 +64,7 @@ impl UndoList {
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             last_key: AtomicUsize::new(0),
-            targets: Mutex::new(BTreeMap::new()),
+            targets: SpinLock::new(BTreeMap::new()),
         })
     }
 }
@@ -72,7 +72,7 @@ impl UndoList {
 impl Default for SemUndo {
     fn default() -> Self {
         Self {
-            list: Mutex::new(None),
+            list: SpinLock::new(None),
         }
     }
 }
@@ -81,7 +81,7 @@ impl SemUndo {
     pub(crate) fn fork(&self, shared: bool) -> Self {
         let list = shared.then(|| self.get_or_create());
         Self {
-            list: Mutex::new(list),
+            list: SpinLock::new(list),
         }
     }
 

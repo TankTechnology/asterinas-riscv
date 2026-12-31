@@ -858,6 +858,39 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Resets all socket state and user-configurable options to [`Socket::new`] defaults
+    /// while preserving the underlying `rx_buffer` and `tx_buffer` storage for reuse.
+    pub fn reset_for_reuse(&mut self) {
+        self.reset();
+        self.timeout = None;
+        self.keep_alive = None;
+        self.hop_limit = None;
+        self.remote_has_sack = false;
+        self.local_rx_last_ack = None;
+        self.local_rx_last_seq = None;
+        self.local_rx_dup_acks = 0;
+        self.ack_delay = Some(ACK_DELAY_DEFAULT);
+        self.nagle = true;
+        self.tsval_generator = None;
+        self.last_remote_tsval = 0;
+        self.congestion_controller = congestion::AnyController::new();
+    }
+
+    /// Takes the owned `rx_buffer` and `tx_buffer` backing vectors out of a
+    /// `TimeWait` or `Closed` socket so they can be immediately recycled.
+    #[cfg(feature = "alloc")]
+    pub fn take_buffers(&mut self) -> (Option<alloc::vec::Vec<u8>>, Option<alloc::vec::Vec<u8>>) {
+        let rx = match self.rx_buffer.take_storage() {
+            managed::ManagedSlice::Owned(v) if !v.is_empty() => Some(v),
+            _ => None,
+        };
+        let tx = match self.tx_buffer.take_storage() {
+            managed::ManagedSlice::Owned(v) if !v.is_empty() => Some(v),
+            _ => None,
+        };
+        (rx, tx)
+    }
+
     /// Start listening on the given endpoint.
     ///
     /// This function returns `Err(Error::InvalidState)` if the socket was already open

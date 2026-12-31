@@ -737,13 +737,15 @@ impl DirDentry<'_> {
 
         // Removal has committed. A remote server may already have retired
         // the inode, so a notification lookup cannot fail the syscall.
-        let last_link = child_inode
-            .metadata()
-            .is_ok_and(|meta| meta.nr_hard_links == 0);
-        fs::vfs::notify::on_link_count(child_inode);
-        fs::vfs::notify::on_delete(dir_inode, child_inode, || name.to_string());
-        if last_link {
-            fs::vfs::notify::on_last_unlink(child_inode);
+        if crate::fs::vfs::file_system::FsEventSubscriberStats::has_any_global_subscribers() {
+            let last_link = child_inode
+                .metadata()
+                .is_ok_and(|meta| meta.nr_hard_links == 0);
+            fs::vfs::notify::on_link_count(child_inode);
+            fs::vfs::notify::on_delete(dir_inode, child_inode, || name.to_string());
+            if last_link {
+                fs::vfs::notify::on_last_unlink(child_inode);
+            }
         }
         Ok(())
     }
