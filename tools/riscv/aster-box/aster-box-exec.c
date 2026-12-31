@@ -24,6 +24,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define PR_ASTER_AGENT_POLICY 0x53540010
+
 static void die(const char *msg) {
     perror(msg);
     _exit(125);
@@ -100,6 +102,7 @@ int main(int argc, char **argv) {
     const char *hostname = "aster-box";
     const char *netns_path = NULL;
     const char *workdir = "/work";
+    const char *policy_file = NULL;
     int enable_seccomp = 0;
     int bind_dsh = 0;
     int cmd_idx = -1;
@@ -115,6 +118,8 @@ int main(int argc, char **argv) {
             netns_path = argv[++i];
         } else if (strcmp(argv[i], "--workdir") == 0 && i + 1 < argc) {
             workdir = argv[++i];
+        } else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) {
+            policy_file = argv[++i];
         } else if (strcmp(argv[i], "--seccomp") == 0) {
             enable_seccomp = 1;
         } else if (strcmp(argv[i], "--bind-dsh") == 0) {
@@ -128,6 +133,17 @@ int main(int argc, char **argv) {
     if (!rootfs || cmd_idx < 0 || cmd_idx >= argc) {
         fprintf(stderr, "Usage: aster-box-exec --rootfs DIR [--cgroup DIR] [--hostname NAME] [--netns PATH] [--workdir DIR] [--seccomp] [--bind-dsh] -- CMD [ARGS...]\n");
         return 2;
+    }
+
+    char policy_buf[8192];
+    ssize_t policy_len = 0;
+    if (policy_file) {
+        int pfd = open(policy_file, O_RDONLY);
+        if (pfd < 0) die("open policy");
+        policy_len = read(pfd, policy_buf, sizeof(policy_buf) - 1);
+        close(pfd);
+        if (policy_len < 0) die("read policy");
+        policy_buf[policy_len] = '\0';
     }
 
     if (cgroup) {
@@ -181,6 +197,12 @@ int main(int argc, char **argv) {
 
         if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) != 0) {
             perror("mount /proc");
+        }
+
+        if (policy_len > 0) {
+            if (prctl(PR_ASTER_AGENT_POLICY, (unsigned long)policy_buf, (unsigned long)policy_len, 0, 0) != 0) {
+                perror("PR_ASTER_AGENT_POLICY");
+            }
         }
 
         if (enable_seccomp) {

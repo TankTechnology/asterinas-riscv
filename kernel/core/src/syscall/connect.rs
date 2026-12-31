@@ -15,6 +15,9 @@ pub(super) fn sys_connect(
 ) -> Result<SyscallReturn> {
     let socket_addr = read_socket_addr_from_user(sockaddr_ptr, addr_len as _)?;
     debug!("fd = {sockfd}, socket_addr = {socket_addr:?}");
+    if let Some(policy) = ctx.process.agent_policy() {
+        policy.check_connect(&socket_addr)?;
+    }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, sockfd.try_into()?);

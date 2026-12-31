@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use ostd::mm::VmIo;
+use ostd::{arch::cpu::context::UserContext, mm::VmIo};
 
 use super::{
     SyscallReturn,
@@ -12,7 +12,9 @@ use crate::{
         credentials::{SecureBits, capabilities::CapSet},
         posix_thread::{ContextPthreadAdminApi, ThreadName},
         signal::sig_num::SigNum,
+        vm_checkpoint,
     },
+    security::agent_lsm::AgentPolicy,
 };
 
 pub(super) fn sys_prctl(
@@ -22,12 +24,52 @@ pub(super) fn sys_prctl(
     arg4: u64,
     arg5: u64,
     ctx: &Context,
+    user_ctx: &mut UserContext,
 ) -> Result<SyscallReturn> {
     const PR_GET_SECCOMP: i32 = 21;
     const PR_SET_SECCOMP: i32 = 22;
     const PR_TASK_PERF_EVENTS_DISABLE: i32 = 31;
     const PR_TASK_PERF_EVENTS_ENABLE: i32 = 32;
+    // Asterinas Agentic OS extensions (M4 COW VM Time-Travel + M5 Native Agent-LSM)
+    const PR_ASTER_VM_CHECKPOINT: i32 = 0x5354_0001;
+    const PR_ASTER_VM_RESTORE: i32 = 0x5354_0002;
+    const PR_ASTER_VM_DROP: i32 = 0x5354_0003;
+    const PR_ASTER_AGENT_POLICY: i32 = 0x5354_0010;
+    const PR_ASTER_AGENT_STATS: i32 = 0x5354_0011;
     match option {
+        PR_ASTER_VM_CHECKPOINT => {
+            let snap_id = vm_checkpoint::checkpoint_current(ctx, user_ctx)?;
+            return Ok(SyscallReturn::Return(snap_id as isize));
+        }
+        PR_ASTER_VM_RESTORE => {
+            vm_checkpoint::restore_current(arg2, ctx, user_ctx)?;
+            return Ok(SyscallReturn::Return(0));
+        }
+        PR_ASTER_VM_DROP => {
+            vm_checkpoint::drop_checkpoint(arg2, ctx)?;
+            return Ok(SyscallReturn::Return(0));
+        }
+        PR_ASTER_AGENT_POLICY => {
+            let ptr = arg2 as Vaddr;
+            let len = (arg3 as usize).min(8192);
+            let mut buf = vec![0u8; len];
+            ctx.user_space().read_bytes(ptr, &mut buf)?;
+            let manifest = core::str::from_utf8(&buf)
+                .map_err(|_| errno!(EINVAL, "agent policy manifest must be UTF-8"))?;
+            let policy = AgentPolicy::parse(manifest)?;
+            ctx.process.install_agent_policy(policy)?;
+            return Ok(SyscallReturn::Return(0));
+        }
+        PR_ASTER_AGENT_STATS => {
+            let out_ptr = arg2 as Vaddr;
+            let stats = ctx
+                .process
+                .agent_policy()
+                .map(|p| p.stats())
+                .unwrap_or([0, 0]);
+            ctx.user_space().write_val(out_ptr, &stats)?;
+            return Ok(SyscallReturn::Return(0));
+        }
         PR_TASK_PERF_EVENTS_DISABLE | PR_TASK_PERF_EVENTS_ENABLE => {
             let enabled = option == PR_TASK_PERF_EVENTS_ENABLE;
             ctx.posix_thread.perf_counters().set_task_enabled(enabled);

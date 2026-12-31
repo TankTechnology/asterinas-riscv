@@ -313,7 +313,7 @@ impl<'a> ProcessVmarGuard<'a> {
 /// Activates the [`Vmar`] in the current process's context.
 ///
 /// Returns a [`ProcessVmarGuard`] that keeps the process VMAR lock held and the old [`Vmar`].
-pub(super) fn activate_vmar<'a>(
+pub(crate) fn activate_vmar<'a>(
     ctx: &'a Context<'a>,
     new_vmar: VmarHandle,
 ) -> (ProcessVmarGuard<'a>, VmarHandle) {

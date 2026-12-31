@@ -353,7 +353,7 @@ impl_syscall_nums_and_dispatch_fn! {
     SYS_MUNLOCK = 150          => sys_munlock(args[..2]);
     SYS_MLOCKALL = 151         => sys_mlockall(args[..1]);
     SYS_MUNLOCKALL = 152       => sys_munlockall(args[..0]);
-    SYS_PRCTL = 157            => sys_prctl(args[..5]);
+    SYS_PRCTL = 157            => sys_prctl(args[..5], &mut user_ctx);
     SYS_ARCH_PRCTL = 158       => sys_arch_prctl(args[..2]);
     SYS_SETRLIMIT = 160        => sys_setrlimit(args[..2]);
     SYS_CHROOT = 161           => sys_chroot(args[..1]);

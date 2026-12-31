@@ -41,7 +41,7 @@ pub use process::Process;
 pub(crate) use process::{
     ExitCode, INIT_PROCESS_PID, JobControl, Pgid, Pid, ProcessGroup, ReapedChildrenStats, Session,
     Sid, Terminal, broadcast_signal_async, enqueue_signal_async, enqueue_signal_async_if,
-    spawn_init_process,
+    spawn_init_process, vm_checkpoint,
 };
 pub(crate) use process_filter::ProcessFilter;
 pub(crate) use process_vm::{INIT_STACK_SIZE, LockedHeap, ProcessVm, VmarSnapshot};

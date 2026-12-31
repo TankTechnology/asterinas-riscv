@@ -37,6 +37,7 @@ use crate::{
         signal::{Pollee, sig_queues::SigQueues},
         status::StopWaitStatus,
     },
+    security::agent_lsm::AgentPolicy,
     thread::{AsThread, Thread},
     time::clocks::ProfClock,
     vm::vmar::Vmar,
@@ -48,6 +49,7 @@ mod process_group;
 mod session;
 mod terminal;
 mod timer_manager;
+pub(crate) mod vm_checkpoint;
 
 use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 pub(crate) use init_proc::spawn_init_process;
@@ -165,6 +167,10 @@ pub struct Process {
     // Namespaces
     /// The user namespace
     user_ns: Mutex<Arc<UserNamespace>>,
+
+    // Agentic OS extensions (lazy zero-cost on normal processes)
+    vm_checkpoints: spin::Once<Mutex<vm_checkpoint::VmCheckpointTable>>,
+    agent_policy: RcuOption<Arc<AgentPolicy>>,
 }
 
 impl Drop for Process {
@@ -286,6 +292,8 @@ impl Process {
                 timer_manager,
                 start_time: aster_time::read_monotonic_time(),
                 user_ns: Mutex::new(user_ns),
+                vm_checkpoints: spin::Once::new(),
+                agent_policy: RcuOption::new(None),
             }
         })
     }
@@ -1122,6 +1130,40 @@ impl Process {
     #[doc(hidden)]
     pub(crate) fn set_cgroup(&self, cgroup: Option<Arc<CgroupNode>>) {
         self.cgroup.update(cgroup);
+    }
+
+    // ******************* Agentic OS (M4 + M5) ********************
+
+    pub(crate) fn vm_checkpoints(&self) -> &Mutex<vm_checkpoint::VmCheckpointTable> {
+        self.vm_checkpoints
+            .call_once(|| Mutex::new(vm_checkpoint::VmCheckpointTable::new()))
+    }
+
+    pub(crate) fn clear_vm_checkpoints(&self) {
+        if let Some(table) = self.vm_checkpoints.get() {
+            table.lock().clear();
+        }
+    }
+
+    pub(crate) fn agent_policy(&self) -> Option<Arc<AgentPolicy>> {
+        self.agent_policy.read().get().as_deref().map(Arc::clone)
+    }
+
+    pub(crate) fn inherit_agent_policy(&self, policy: Arc<AgentPolicy>) {
+        self.agent_policy.update(Some(policy));
+    }
+
+    /// Monotonically latches an Agent-LSM policy onto this process.
+    /// Once installed, it cannot be removed or weakened.
+    pub(crate) fn install_agent_policy(&self, policy: Arc<AgentPolicy>) -> Result<()> {
+        if !self.agent_policy.read().is_none() {
+            return Err(errno!(
+                EPERM,
+                "Asterinas Agent-LSM policy is already latched and immutable"
+            ));
+        }
+        self.agent_policy.update(Some(policy));
+        Ok(())
     }
 }
 

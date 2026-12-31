@@ -74,7 +74,25 @@ pub(super) fn openat_with_policy(
         let umask = fs_ref.umask().get();
 
         let path_resolver = fs_ref.resolver().read();
-        do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?
+        if let Some(agent_policy) = ctx.process.agent_policy() {
+            let open_args = OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
+            let is_write = open_args.access_mode.is_writable()
+                || open_args.creation_flags.contains(CreationFlags::O_CREAT)
+                || open_args.creation_flags.contains(CreationFlags::O_TRUNC);
+            if path_str.starts_with('/') {
+                agent_policy.check_open(path_str, is_write)?;
+            }
+        }
+        let handle = do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?;
+        if let Some(agent_policy) = ctx.process.agent_policy() {
+            let open_args = OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
+            let is_write = open_args.access_mode.is_writable()
+                || open_args.creation_flags.contains(CreationFlags::O_CREAT)
+                || open_args.creation_flags.contains(CreationFlags::O_TRUNC);
+            let abs = path_resolver.make_abs_path(handle.path()).into_string();
+            agent_policy.check_open(&abs, is_write)?;
+        }
+        handle
     };
 
     let notify_open =

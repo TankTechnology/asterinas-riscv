@@ -410,7 +410,7 @@ macro_rules! define_syscalls_with_generic_syscall_table {
             SYS_SETRLIMIT = 164              => sys_setrlimit(args[..2]);
             SYS_GETRUSAGE = 165              => sys_getrusage(args[..2]);
             SYS_UMASK = 166                  => sys_umask(args[..1]);
-            SYS_PRCTL = 167                  => sys_prctl(args[..5]);
+            SYS_PRCTL = 167                  => sys_prctl(args[..5], &mut user_ctx);
             SYS_GETCPU = 168                 => sys_getcpu(args[..3]);
             SYS_GETTIMEOFDAY = 169           => sys_gettimeofday(args[..2]);
             SYS_SETTIMEOFDAY = 170           => sys_settimeofday(args[..2]);

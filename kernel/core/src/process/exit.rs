@@ -29,6 +29,7 @@ pub(super) fn exit_process(current_process: &Process) {
     }
 
     // Drop fields in `Process`.
+    current_process.clear_vm_checkpoints();
     drop_after!(current_process.lock_vmar().set_vmar(None));
 
     // Move the children to the reaper process and send them signals. The children should see a new

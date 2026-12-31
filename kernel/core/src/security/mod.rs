@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+pub mod agent_lsm;
 pub mod lsm;
 
 cfg_select! {

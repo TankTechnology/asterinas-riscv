@@ -756,6 +756,9 @@ fn clone_child_process(
             &reservation,
         );
         child.set_dumpable(ctx.process.dumpable());
+        if let Some(policy) = ctx.process.agent_policy() {
+            child.inherit_agent_policy(policy);
+        }
         let child_task = child_thread_builder
             .process(Arc::downgrade(&child))
             .build()?;
