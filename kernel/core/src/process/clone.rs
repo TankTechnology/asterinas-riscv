@@ -581,6 +581,7 @@ fn clone_child_task(
     let child_thread = child_task.as_thread().unwrap();
     let mut table = pid_table::pid_table_mut();
     table.insert_thread(child_tid, child_thread);
+    global.commit(&mut table);
     let closing = reservation.commit_thread(child_thread);
     drop(table);
     if closing {
@@ -776,7 +777,7 @@ fn clone_child_process(
     };
 
     // Sets parent process and group for child process.
-    if set_parent_and_group(clone_flags, process, &child, reservation) {
+    if set_parent_and_group(clone_flags, process, &child, global, reservation) {
         child.kill_on_namespace_exit();
     }
 
@@ -982,6 +983,7 @@ fn set_parent_and_group(
     clone_flags: CloneFlags,
     parent: &Arc<Process>,
     child: &Arc<Process>,
+    global: pid_table::TidReservation,
     reservation: PidNsReservation,
 ) -> bool {
     loop {
@@ -1028,6 +1030,7 @@ fn set_parent_and_group(
 
         // Put the child process in the global table
         pid_table.insert_process(child.pid(), child);
+        global.commit(&mut pid_table);
         return reservation.commit(child);
     }
 }

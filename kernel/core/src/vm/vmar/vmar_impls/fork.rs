@@ -36,20 +36,38 @@ impl Vmar {
 
             // Pass 1 (sleepable): clone all `VmMapping` metadata and register
             // reverse mappings while tracking the bounding VA range that needs
-            // page-table copying.
+            // page-table copying. Reuse the held `Rmap` lock across adjacent
+            // mappings of the same VMO (e.g., `.text`/`.rodata`/`.data` of an
+            // ELF binary or shared library) to cut lock acquisitions ~3x.
             let mut copy_start = usize::MAX;
             let mut copy_end = 0usize;
+            let mut cached_rmap: Option<(&crate::vm::page_cache::VmoHandle, MutexGuard<'_, crate::vm::vmar::Rmap>)> = None;
             for vm_mapping in inner.vm_mappings.iter() {
-                let mut rmap = vm_mapping.lock_rmap();
+                let vmo = vm_mapping.vmo_for_rmap();
+                let same_vmo = match (vmo, &cached_rmap) {
+                    (Some(v), Some((prev_v, _))) => Arc::ptr_eq(v, prev_v),
+                    _ => false,
+                };
+                if !same_vmo {
+                    cached_rmap = None;
+                    if let Some(v) = vmo {
+                        cached_rmap = Some((v, v.rmap().lock()));
+                    }
+                }
                 let mut new_mapping = vm_mapping.new_fork();
                 new_mapping.set_shm_owner(&child_pid);
-                new_inner.insert_without_try_merge(&new_vmar, new_mapping, rmap.as_deref_mut());
+                new_inner.insert_without_try_merge(
+                    &new_vmar,
+                    new_mapping,
+                    cached_rmap.as_mut().map(|(_, guard)| &mut **guard),
+                );
 
                 if !vm_mapping.wipe_on_fork() && !vm_mapping.perms().is_empty() {
                     copy_start = copy_start.min(vm_mapping.map_to_addr());
                     copy_end = copy_end.max(vm_mapping.map_end());
                 }
             }
+            drop(cached_rmap);
 
             // Pass 2 (atomic): open ONE pair of page-table cursors covering
             // `[copy_start, copy_end)` instead of two per mapping (~50 walks).

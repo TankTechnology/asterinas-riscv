@@ -31,9 +31,16 @@ impl Vmar {
         drop(preempt_guard);
 
         // Retain range coverage until PTE removal and TLB synchronization finish.
+        // Remove all rmap entries for this VMAR from each VMO in one shot,
+        // skipping duplicate locks across adjacent segments of the same VMO.
+        let mut last_vmo: Option<&crate::vm::page_cache::VmoHandle> = None;
         for vm_mapping in inner.vm_mappings.iter() {
-            if let Some(mut rmap) = vm_mapping.lock_rmap() {
-                rmap.remove(self.weak_self.clone(), vm_mapping.map_to_addr());
+            if let Some(vmo) = vm_mapping.vmo_for_rmap() {
+                if last_vmo.is_some_and(|prev| Arc::ptr_eq(prev, vmo)) {
+                    continue;
+                }
+                last_vmo = Some(vmo);
+                vmo.rmap().lock().remove_vmar(self.weak_self.clone());
             }
         }
         inner.vm_mappings.clear();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{collections::btree_map::BTreeMap, sync::Weak, vec::Vec};
+use alloc::{collections::btree_map::BTreeMap, sync::Weak};
 use core::ops::Range;
 
 use keyable_arc::KeyableWeak;
@@ -8,6 +8,7 @@ use ostd::{
     mm::{HasPaddr, PAGE_SIZE, Paddr, PageFlags, Vaddr, tlb::TlbFlushOp, vm_space::VmQueriedItem},
     task::disable_preempt,
 };
+use smallvec::SmallVec;
 
 use crate::vm::vmar::{MmapMode, RssType, Vmar, flush_stats::Site, vmar_impls::RssDelta};
 
@@ -15,7 +16,7 @@ use crate::vm::vmar::{MmapMode, RssType, Vmar, flush_stats::Site, vmar_impls::Rs
 ///
 /// [`Vmo`]: crate::vm::page_cache::Vmo
 pub(crate) struct Rmap {
-    entries: BTreeMap<KeyableWeak<Vmar>, Vec<RmapEntry>>,
+    entries: BTreeMap<KeyableWeak<Vmar>, SmallVec<[RmapEntry; 4]>>,
 }
 
 /// A reverse mapping entry.
@@ -71,6 +72,11 @@ impl Rmap {
         if entries.is_empty() {
             map_entry.remove();
         }
+    }
+
+    /// Removes all reverse mapping entries registered by `vmar` in one lookup.
+    pub(crate) fn remove_vmar(&mut self, vmar: Weak<Vmar>) {
+        self.entries.remove(&KeyableWeak::from(vmar));
     }
 
     /// Returns whether a locked mapping currently maps this cache frame.

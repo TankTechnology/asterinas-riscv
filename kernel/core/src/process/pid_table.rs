@@ -20,7 +20,10 @@ static PID_TABLE: Mutex<PidTable> = Mutex::new(PidTable::new());
 
 /// Holds a global ID until publication or failed clone cleanup. Pending
 /// IDs must stay invisible to lookups but exclude both allocation paths.
-pub(super) struct TidReservation(Tid);
+pub(super) struct TidReservation {
+    tid: Tid,
+    committed: bool,
+}
 
 impl TidReservation {
     pub(super) fn reserve(requested: Option<Tid>) -> Result<Self> {
@@ -31,7 +34,10 @@ impl TidReservation {
                 return Err(errno!(EAGAIN));
             }
             if !table.entries.contains_key(&tid) && table.reserved.insert(tid) {
-                return Ok(Self(tid));
+                return Ok(Self {
+                    tid,
+                    committed: false,
+                });
             }
             if requested.is_some() {
                 return Err(errno!(EEXIST, "the requested PID is in use"));
@@ -40,13 +46,22 @@ impl TidReservation {
     }
 
     pub(super) fn tid(&self) -> Tid {
-        self.0
+        self.tid
+    }
+
+    /// Releases the reservation while the caller already holds `PID_TABLE`,
+    /// avoiding a redundant global `PID_TABLE` lock acquisition on drop.
+    pub(super) fn commit(mut self, table: &mut PidTable) {
+        table.reserved.remove(&self.tid);
+        self.committed = true;
     }
 }
 
 impl Drop for TidReservation {
     fn drop(&mut self) {
-        pid_table_mut().reserved.remove(&self.0);
+        if !self.committed {
+            pid_table_mut().reserved.remove(&self.tid);
+        }
     }
 }
 
