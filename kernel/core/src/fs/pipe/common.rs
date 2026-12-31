@@ -452,6 +452,7 @@ impl PipeObj {
     }
 
     fn try_write(&self, reader: &mut dyn MultiRead, packet: bool) -> Result<usize> {
+        let mut need_notify_reader = true;
         let write = || {
             if packet {
                 let mut buffer = self.reader.consumer.lock();
@@ -464,10 +465,25 @@ impl PipeObj {
                 // No sufficient space for an atomic write
                 return Ok(0);
             }
+            need_notify_reader = producer.is_empty();
             producer.write_fallible(reader)
         };
 
-        self.finish_write(self.writer.state.write_with(write))
+        let res = self.writer.state.write_with(write);
+        if res.is_ok() && need_notify_reader {
+            self.writer.state.notify_write();
+        }
+        if res.is_err_and(|e| e.error() == Errno::EPIPE)
+            && let Some(posix_thread) = current_thread!().as_posix_thread()
+        {
+            posix_thread.enqueue_signal(Box::new(UserSignal::new(
+                SIGPIPE,
+                UserSignalKind::Kill,
+                posix_thread.process().pid(),
+                posix_thread.credentials().ruid(),
+            )));
+        }
+        res
     }
 
     fn finish_write(&self, res: Result<usize>) -> Result<usize> {

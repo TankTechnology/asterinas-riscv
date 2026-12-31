@@ -291,6 +291,9 @@ fn handle_setlk(
     );
 
     let common = file.range_lock_file()?;
+    if !is_ofd && lock.type_() != RangeLockType::Unlock {
+        file_table.read_with(|table| table.mark_has_range_locks());
+    }
     common.set_range_lock(&lock, is_nonblocking)?;
 
     if lock.type_() == RangeLockType::Unlock {

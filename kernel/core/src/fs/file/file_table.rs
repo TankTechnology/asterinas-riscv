@@ -103,6 +103,9 @@ pub(crate) struct FileTable {
     table: SlotVec<FileTableEntry>,
     /// Most file tables never register F_NOTIFY; keep their close path cheap.
     registered_directory_watches: bool,
+    /// Most file tables never acquire POSIX record locks (`F_SETLK`/`F_SETLKW`);
+    /// keep their close path cheap. POSIX record locks are not inherited across `fork`.
+    has_range_locks: core::sync::atomic::AtomicBool,
 }
 
 impl FileTable {
@@ -111,6 +114,7 @@ impl FileTable {
         RwArc::new(Self {
             table: SlotVec::new(),
             registered_directory_watches: false,
+            has_range_locks: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -119,7 +123,16 @@ impl FileTable {
         RwArc::new(Self {
             table: parent.table.clone(),
             registered_directory_watches: false,
+            has_range_locks: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Marks this file table as having acquired at least one process-associated
+    /// POSIX record lock so subsequent `close()` calls release locks on the inode.
+    pub(crate) fn mark_has_range_locks(&self) {
+        if !self.has_range_locks.load(Ordering::Relaxed) {
+            self.has_range_locks.store(true, Ordering::Release);
+        }
     }
 
     /// Returns the range-lock owner of `file_table`.
@@ -281,10 +294,11 @@ impl FileTable {
         // closed by that process, even if duplicated descriptors still exist.
         //
         // Reference: <https://man7.org/linux/man-pages/man2/fcntl_locking.2.html>
-        Some(ClosedFile::new(
-            removed_entry.file,
-            self.as_range_lock_owner(),
-        ))
+        let owner = self
+            .has_range_locks
+            .load(Ordering::Acquire)
+            .then(|| self.as_range_lock_owner());
+        Some(ClosedFile::new(removed_entry.file, owner))
     }
 
     pub(crate) fn has_fd_at_or_above(&self, limit: usize) -> bool {
@@ -417,11 +431,11 @@ impl FileTableInsert for RwArc<FileTable> {
 #[must_use = "close cleanup runs when this value is dropped"]
 pub(crate) struct ClosedFile {
     file: Arc<dyn FileLike>,
-    range_lock_owner: RangeLockOwner,
+    range_lock_owner: Option<RangeLockOwner>,
 }
 
 impl ClosedFile {
-    fn new(file: Arc<dyn FileLike>, range_lock_owner: RangeLockOwner) -> Self {
+    fn new(file: Arc<dyn FileLike>, range_lock_owner: Option<RangeLockOwner>) -> Self {
         Self {
             file,
             range_lock_owner,
@@ -431,8 +445,10 @@ impl ClosedFile {
 
 impl Drop for ClosedFile {
     fn drop(&mut self) {
-        if let Ok(common) = self.file.range_lock_file() {
-            common.release_range_locks(self.range_lock_owner);
+        if let Some(owner) = self.range_lock_owner
+            && let Ok(common) = self.file.range_lock_file()
+        {
+            common.release_range_locks(owner);
         }
     }
 }
