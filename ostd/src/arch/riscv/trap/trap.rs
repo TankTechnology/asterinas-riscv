@@ -119,6 +119,9 @@ pub(in crate::arch) struct RawUserContext {
     /// Cached fast-syscall return values for `a7` in `172..=178`
     /// (`getpid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`, `gettid`).
     pub(in crate::arch) fast_ids: [usize; 7],
+    /// Pointer to the thread's `AtomicU32` umask word for `SYS_umask (166)` in `trap.S`.
+    /// Kept alive by `UserContext::fast_umask`.
+    pub(in crate::arch) fast_umask_ptr: usize,
 }
 
 impl Default for RawUserContext {
@@ -139,6 +142,7 @@ impl Default for RawUserContext {
             sepc: 0,
             fast_enabled: 0,
             fast_ids: [0; 7],
+            fast_umask_ptr: 0,
         }
     }
 }

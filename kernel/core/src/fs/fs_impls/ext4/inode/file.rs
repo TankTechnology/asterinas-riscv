@@ -66,6 +66,25 @@ impl Inode {
             return Ok(0);
         }
 
+        // Fast path for dense overwrites within the existing file size: avoids
+        // `Weak<Ext4>::upgrade()`, `DropGuard`, and extent-tree lookups, and
+        // skips dirtying the inode descriptor when the coarse mtime/ctime tick
+        // has not advanced.
+        {
+            let mut inner = self.inner.write();
+            if let Some(end) = offset.checked_add(write_len)
+                && end <= inner.file_size()
+                && end <= inner.dense_allocated_bytes
+            {
+                inner.page_cache().write(offset, reader)?;
+                let now = utils::now();
+                if inner.mtime() != now || inner.ctime() != now {
+                    inner.set_mtime_ctime(now);
+                }
+                return Ok(write_len);
+            }
+        }
+
         let fs = self.fs()?;
         let mut inner = self.inner.write();
         inner.write_at(&fs, offset, reader)

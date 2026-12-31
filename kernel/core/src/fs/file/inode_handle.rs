@@ -411,13 +411,17 @@ impl InodeHandle {
         if !self.is_regular_file || reader.remain() == 0 {
             return ops.write_at(offset, reader, flags);
         }
-        let Some(process) = crate::process::Process::current() else {
-            return ops.write_at(offset, reader, flags);
-        };
-        let max = process
-            .resource_limits()
-            .get_rlimit(ResourceType::RLIMIT_FSIZE)
-            .get_cur() as usize;
+        let max = ostd::task::Task::current()
+            .and_then(|task| {
+                task.as_posix_thread().map(|thread| {
+                    thread
+                        .process()
+                        .resource_limits()
+                        .get_rlimit(ResourceType::RLIMIT_FSIZE)
+                        .get_cur() as usize
+                })
+            })
+            .unwrap_or(usize::MAX);
         if offset >= max {
             if let Some(thread) = current_thread!().as_posix_thread() {
                 thread.enqueue_signal(Box::new(KernelSignal::new(SIGXFSZ)));

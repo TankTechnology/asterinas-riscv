@@ -734,13 +734,19 @@ impl PipeReader {
     }
 
     fn try_read(&self, writer: &mut dyn MultiWrite) -> Result<usize> {
+        let mut need_notify_writer = false;
         let read = || {
             let mut consumer = self.consumer.lock();
+            // `PipeWriter::check_io_events` reports `IoEvents::OUT` iff `free_len >= PIPE_BUF`.
+            // If the pipe already had >= PIPE_BUF free bytes and no reserved splice prefix,
+            // no writer can be blocked on `IoEvents::OUT`, so we can skip `notify_read()`.
+            let prev_free = consumer.bytes.capacity() - consumer.bytes.len();
+            need_notify_writer = prev_free < PIPE_BUF || consumer.reserved;
             consumer.read(writer)
         };
 
         let read_len = self.state.read_with(read)?;
-        if read_len > 0 {
+        if read_len > 0 && need_notify_writer {
             self.state.notify_read();
         }
 

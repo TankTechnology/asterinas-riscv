@@ -2,8 +2,8 @@
 
 //! CPU execution context control.
 
-use alloc::boxed::Box;
-use core::{arch::global_asm, fmt::Debug};
+use alloc::{boxed::Box, sync::Arc};
+use core::{arch::global_asm, fmt::Debug, sync::atomic::AtomicU32};
 
 use ostd_pod::IntoBytes;
 use riscv::{
@@ -27,6 +27,7 @@ use crate::{
 pub struct UserContext {
     user_context: RawUserContext,
     exception: Option<CpuException>,
+    fast_umask: Option<Arc<AtomicU32>>,
 }
 
 /// General registers.
@@ -179,10 +180,22 @@ impl UserContext {
     /// Configures the assembly fast-syscall cache in `RawUserContext`.
     /// When `enabled` is `false`, `trap.S` always takes the full kernel trap path.
     #[inline(always)]
-    pub fn set_fast_syscall_ids(&mut self, enabled: bool, ids: [usize; 7]) {
+    pub fn set_fast_syscall_ids(
+        &mut self,
+        enabled: bool,
+        ids: [usize; 7],
+        umask: Option<Arc<AtomicU32>>,
+    ) {
         self.user_context.fast_enabled = enabled as usize;
         if enabled {
             self.user_context.fast_ids = ids;
+            self.user_context.fast_umask_ptr = umask
+                .as_ref()
+                .map_or(0, |u| Arc::as_ptr(u) as usize);
+            self.fast_umask = umask;
+        } else {
+            self.user_context.fast_umask_ptr = 0;
+            self.fast_umask = None;
         }
     }
 }

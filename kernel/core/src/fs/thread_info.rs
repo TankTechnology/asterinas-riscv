@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicU16, Ordering};
-
-use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::vfs::path::PathResolver;
 use crate::prelude::*;
@@ -10,7 +8,7 @@ use crate::prelude::*;
 /// FS information for a POSIX thread.
 pub(crate) struct ThreadFsInfo {
     resolver: RwMutex<PathResolver>,
-    umask: AtomicFileCreationMask,
+    umask: Arc<AtomicU32>,
 }
 
 impl ThreadFsInfo {
@@ -18,7 +16,7 @@ impl ThreadFsInfo {
     pub(crate) fn new(path_resolver: PathResolver) -> Self {
         Self {
             resolver: RwMutex::new(path_resolver),
-            umask: AtomicFileCreationMask::new(FileCreationMask::default()),
+            umask: Arc::new(AtomicU32::new(FileCreationMask::default().get() as u32)),
         }
     }
 
@@ -29,12 +27,18 @@ impl ThreadFsInfo {
 
     /// Returns the associated `FileCreationMask`.
     pub(crate) fn umask(&self) -> FileCreationMask {
-        self.umask.load(Ordering::Acquire)
+        FileCreationMask((self.umask.load(Ordering::Acquire) & FileCreationMask::MASK as u32) as u16)
     }
 
     /// Sets a new `FileCreationMask`, returning the old one.
     pub(crate) fn swap_umask(&self, new_mask: FileCreationMask) -> FileCreationMask {
-        self.umask.swap(new_mask, Ordering::AcqRel)
+        let old = self.umask.swap(new_mask.get() as u32, Ordering::AcqRel);
+        FileCreationMask((old & FileCreationMask::MASK as u32) as u16)
+    }
+
+    /// Returns a shared handle to the atomic umask word for fast-syscall access.
+    pub(crate) fn umask_atomic(&self) -> Arc<AtomicU32> {
+        self.umask.clone()
     }
 }
 
@@ -42,7 +46,7 @@ impl Clone for ThreadFsInfo {
     fn clone(&self) -> Self {
         Self {
             resolver: RwMutex::new(self.resolver.read().clone()),
-            umask: AtomicFileCreationMask::new(self.umask.load(Ordering::Acquire)),
+            umask: Arc::new(AtomicU32::new(self.umask.load(Ordering::Acquire))),
         }
     }
 }
@@ -85,9 +89,3 @@ impl From<FileCreationMask> for u16 {
         value.0
     }
 }
-
-define_atomic_version_of_integer_like_type!(FileCreationMask, try_from = true, {
-    /// An atomic version of `FileCreationMask`.
-    #[derive(Debug)]
-    pub(crate) struct AtomicFileCreationMask(AtomicU16);
-});

@@ -253,6 +253,7 @@ impl UserModeHooks for Context<'_> {
             && !crate::trace::events::syscall::SYS_EXIT.enabled();
         if enabled {
             let creds = self.posix_thread.credentials();
+            let umask = self.thread_local.borrow_fs().umask_atomic();
             user_ctx.set_fast_syscall_ids(
                 true,
                 [
@@ -264,9 +265,10 @@ impl UserModeHooks for Context<'_> {
                     u32::from(creds.egid()) as usize,
                     self.posix_thread.local_tid(&self.process) as usize,
                 ],
+                Some(umask),
             );
         } else {
-            user_ctx.set_fast_syscall_ids(false, [0; 7]);
+            user_ctx.set_fast_syscall_ids(false, [0; 7], None);
         }
     }
 }

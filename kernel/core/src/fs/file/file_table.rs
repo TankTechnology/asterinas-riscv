@@ -161,10 +161,18 @@ impl FileTable {
         ceil_fd: Option<FileDesc>,
         flags: FdFlags,
     ) -> Result<FileDesc, (Error, Arc<dyn FileLike>)> {
-        let fd_limit = current!()
-            .resource_limits()
-            .get_rlimit(ResourceType::RLIMIT_NOFILE)
-            .get_cur() as usize;
+        let fd_limit = ostd::task::Task::current()
+            .and_then(|task| {
+                use crate::process::posix_thread::AsPosixThread;
+                task.as_posix_thread().map(|thread| {
+                    thread
+                        .process()
+                        .resource_limits()
+                        .get_rlimit(ResourceType::RLIMIT_NOFILE)
+                        .get_cur() as usize
+                })
+            })
+            .unwrap_or(usize::MAX);
 
         let fd_range = if let Some(ceil_fd) = ceil_fd {
             let ceil_fd = usize::from(ceil_fd);

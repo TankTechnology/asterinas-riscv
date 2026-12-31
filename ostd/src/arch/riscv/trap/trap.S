@@ -48,10 +48,25 @@ _trap_from_user:
     # Save 2 scratch regs (t0=x5, t1=x6) and check ultra-fast assembly syscall path.
     STORE_SP x5, 5
     STORE_SP x6, 6
-    # Filter a7 to [172..178] BEFORE reading scause CSR (3 ALU ops, 0 extra CSRs on miss).
+    # Filter a7 to [172..178] (pid/ppid/uid/euid/gid/egid/tid) or 166 (umask)
+    # BEFORE reading scause CSR.
     addi t0, a7, -172
     sltiu t1, t0, 7
+    bnez t1, .Lfast_id_check
+    li t1, 166                               # SYS_umask
+    bne a7, t1, _trap_save_rest
+    LOAD_SP t1, 34                           # fast_enabled
     beqz t1, _trap_save_rest
+    LOAD_SP t1, 42                           # fast_umask_ptr
+    beqz t1, _trap_save_rest
+    csrr t0, scause
+    addi t0, t0, -8                          # Exception::UserEnvCall == 8
+    bnez t0, _trap_save_rest
+    andi t0, a0, 0x1ff                       # mask & 0o777
+    amoswap.w.aqrl a0, t0, (t1)              # swap umask atomically, return old in a0
+    j .Lfast_sret
+
+.Lfast_id_check:
     LOAD_SP t1, 34                           # fast_enabled
     beqz t1, _trap_save_rest
     csrr t1, scause
@@ -60,6 +75,7 @@ _trap_from_user:
     slli t0, t0, 3                           # (a7 - 172) * XLENB
     add  t0, sp, t0
     ld   a0, 35*XLENB(t0)                    # fast_ids[a7 - 172]
+.Lfast_sret:
     csrr t0, sepc
     addi t0, t0, 4
     csrw sepc, t0
