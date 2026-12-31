@@ -117,8 +117,8 @@ fn lookup_and_parse_ldso(
     };
 
     let ldso_elf = {
-        let mut buf = Box::new([0u8; PAGE_SIZE]);
-        let len = ldso_file.read_bytes_at(0, &mut *buf)?;
+        let mut buf = [0u8; PAGE_SIZE];
+        let len = ldso_file.read_bytes_at(0, &mut buf)?;
         if len < ElfHeaders::LEN {
             return Err(errno!(EIO, "the interpreter format is invalid"));
         }

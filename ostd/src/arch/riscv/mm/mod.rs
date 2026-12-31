@@ -209,6 +209,24 @@ pub(crate) fn tlb_flush_all_excluding_global() {
     unsafe { core::arch::riscv64::sfence_vma_all() };
 }
 
+/// Flushes TLB entries for the currently active user ASID, preserving kernel
+/// global entries and other processes' cached ASID translations.
+pub(crate) fn tlb_flush_current_asid() {
+    let asid = riscv::register::satp::read().asid();
+    // SAFETY: Invalidating TLB entries does not affect memory safety.
+    unsafe {
+        if asid != 0 {
+            core::arch::asm!(
+                "sfence.vma zero, {}",
+                in(reg) asid,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            core::arch::riscv64::sfence_vma_all();
+        }
+    }
+}
+
 pub(crate) fn tlb_flush_all_including_global() {
     // SAFETY: This invalidates the TLB, which doesn't affect the memory safety.
     unsafe { core::arch::riscv64::sfence_vma_all() };

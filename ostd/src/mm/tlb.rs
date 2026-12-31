@@ -133,7 +133,11 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
 
         // Flush ourselves after sending all IPIs to save some time.
         if need_flush_on_self {
-            self.ops_stack.flush_all();
+            if self.tlb_gen.is_some() {
+                self.ops_stack.flush_all_local_user();
+            } else {
+                self.ops_stack.flush_all();
+            }
         } else {
             self.ops_stack.clear_without_flush();
         }
@@ -376,6 +380,21 @@ impl OpsStack {
 
     fn flush_all(&mut self) {
         if self.need_flush_all() {
+            crate::arch::mm::tlb_flush_all_excluding_global();
+        } else {
+            self.ops_iter().for_each(|op| {
+                op.perform_on_current();
+            });
+        }
+
+        self.clear_without_flush();
+    }
+
+    fn flush_all_local_user(&mut self) {
+        if self.need_flush_all() {
+            #[cfg(target_arch = "riscv64")]
+            crate::arch::mm::tlb_flush_current_asid();
+            #[cfg(not(target_arch = "riscv64"))]
             crate::arch::mm::tlb_flush_all_excluding_global();
         } else {
             self.ops_iter().for_each(|op| {

@@ -201,6 +201,7 @@ impl InitStack {
             envp,
             auxvec,
             map_addr: self.initial_top - self.max_size,
+            initial_top: self.initial_top,
         };
         let (auxv_range, argv_range, envp_range) = writer.write()?;
 
@@ -247,171 +248,134 @@ struct InitStackWriter<'a> {
     auxvec: AuxVec,
     /// The mapping address of the `InitStack`.
     map_addr: usize,
+    /// The top virtual address of the `InitStack`.
+    initial_top: usize,
 }
 
 impl InitStackWriter<'_> {
-    /// Writes the content to the init stack.
+    /// Writes the content to the init stack in a single batched VMO write.
     ///
     /// Returns the range of auxv, argv and envp in the init stack.
     fn write(mut self) -> Result<(Range<Vaddr>, Range<Vaddr>, Range<Vaddr>)> {
-        // FIXME: Some OSes may put the first page of the executable file here
-        // for interpreting ELF headers.
+        // Compute an upper bound on total bytes needed so all downward writes
+        // land in one contiguous buffer and commit with a single `Vmo::write`.
+        let envp_bytes: usize = self.envp.iter().map(|s| s.as_bytes_with_nul().len()).sum();
+        let argv_bytes: usize = self.argv.iter().map(|s| s.as_bytes_with_nul().len()).sum();
+        // +1 for AT_RANDOM (added below), +1 for AT_NULL
+        let auxvec_max_bytes = (self.auxvec.table().len() + 2) * (size_of::<u64>() * 2);
+        let pointers_bytes =
+            (self.envp.len() + 1 + self.argv.len() + 1 + 1) * size_of::<u64>();
+        // 16B random + up to 24B alignment/padding slack
+        let max_size = envp_bytes
+            .checked_add(argv_bytes)
+            .and_then(|n| n.checked_add(auxvec_max_bytes))
+            .and_then(|n| n.checked_add(pointers_bytes))
+            .and_then(|n| n.checked_add(48))
+            .ok_or_else(|| errno!(E2BIG, "the init stack overflows"))?;
+        if max_size > self.initial_top - self.map_addr {
+            return Err(errno!(E2BIG, "the init stack overflows"));
+        }
+
+        let buf_base = self.initial_top - max_size;
+        let mut buf = vec![0u8; max_size];
+        let mut cur_pos = self.initial_top;
+
+        let write_bytes = |pos: &mut usize, buf: &mut [u8], bytes: &[u8]| -> Result<u64> {
+            let new_pos = pos
+                .checked_sub(bytes.len())
+                .filter(|&p| p >= buf_base)
+                .ok_or_else(|| errno!(E2BIG, "the init stack overflows"))?;
+            *pos = new_pos;
+            buf[new_pos - buf_base..new_pos - buf_base + bytes.len()].copy_from_slice(bytes);
+            Ok(new_pos as u64)
+        };
+        let write_u64 = |pos: &mut usize, buf: &mut [u8], val: u64| -> Result<u64> {
+            let new_pos = pos
+                .checked_sub(size_of::<u64>())
+                .map(|p| p & !(align_of::<u64>() - 1))
+                .filter(|&p| p >= buf_base)
+                .ok_or_else(|| errno!(E2BIG, "the init stack overflows"))?;
+            *pos = new_pos;
+            buf[new_pos - buf_base..new_pos - buf_base + size_of::<u64>()]
+                .copy_from_slice(&val.to_ne_bytes());
+            Ok(new_pos as u64)
+        };
 
         // Write envp strings.
-        let envp_end = self.pos();
-        let envp_pointers = self.write_envp_strings()?;
-        let envp_start = self.pos();
+        let envp_end = cur_pos;
+        let mut envp_pointers = Vec::with_capacity(self.envp.len());
+        for envp in self.envp.iter() {
+            let pointer = write_bytes(&mut cur_pos, &mut buf, envp.as_bytes_with_nul())?;
+            envp_pointers.push(pointer);
+        }
+        let envp_start = cur_pos;
 
         // Write argv strings.
-        let argv_end = self.pos();
-        let argv_pointers = self.write_argv_strings()?;
-        let argv_start = self.pos();
+        let argv_end = cur_pos;
+        let mut argv_pointers = Vec::with_capacity(self.argv.len());
+        for argv in self.argv.iter().rev() {
+            let pointer = write_bytes(&mut cur_pos, &mut buf, argv.as_bytes_with_nul())?;
+            debug!("argv address = 0x{:x}", pointer);
+            argv_pointers.push(pointer);
+        }
+        argv_pointers.reverse();
+        let argv_start = cur_pos;
 
         // Generate random values for the auxiliary vector.
-        let random_value_pointer = {
-            let random_value = generate_random_for_aux_vec();
-            self.write_bytes(&random_value)?
-        };
+        let random_value = generate_random_for_aux_vec();
+        let random_value_pointer = write_bytes(&mut cur_pos, &mut buf, &random_value)?;
         self.auxvec.set(AuxKey::AT_RANDOM, random_value_pointer);
 
-        self.adjust_stack_alignment(&envp_pointers, &argv_pointers)?;
-        let auxv_end = self.pos();
-        self.write_aux_vec()?;
-        let auxv_start = self.pos();
-        self.write_envp_pointers(envp_pointers)?;
-        self.write_argv_pointers(argv_pointers)?;
+        // Ensure 8-byte alignment, then 16-byte alignment for final user stack top.
+        write_u64(&mut cur_pos, &mut buf, 0)?;
+        let auxvec_size = (self.auxvec.table().len() + 1) * (size_of::<u64>() * 2);
+        let envp_pointers_size = (envp_pointers.len() + 1) * size_of::<u64>();
+        let argv_pointers_size = (argv_pointers.len() + 1) * size_of::<u64>();
+        let argc_size = size_of::<u64>();
+        let to_write_size = auxvec_size + envp_pointers_size + argv_pointers_size + argc_size;
+        if !(cur_pos - to_write_size).is_multiple_of(16) {
+            write_u64(&mut cur_pos, &mut buf, 0)?;
+        }
+
+        // Write auxiliary vector.
+        let auxv_end = cur_pos;
+        write_u64(&mut cur_pos, &mut buf, 0)?;
+        write_u64(&mut cur_pos, &mut buf, AuxKey::AT_NULL as u64)?;
+        for (&aux_key, &aux_value) in self.auxvec.table().iter() {
+            write_u64(&mut cur_pos, &mut buf, aux_value)?;
+            write_u64(&mut cur_pos, &mut buf, aux_key as u64)?;
+        }
+        let auxv_start = cur_pos;
+
+        // Write envp pointers.
+        write_u64(&mut cur_pos, &mut buf, 0)?;
+        for &envp_pointer in envp_pointers.iter().rev() {
+            write_u64(&mut cur_pos, &mut buf, envp_pointer)?;
+        }
+
+        // Write argv pointers.
+        write_u64(&mut cur_pos, &mut buf, 0)?;
+        for &argv_pointer in argv_pointers.iter().rev() {
+            write_u64(&mut cur_pos, &mut buf, argv_pointer)?;
+        }
 
         // Write argc.
-        let argc = self.argv.len();
-        self.write_u64(argc as u64)?;
+        write_u64(&mut cur_pos, &mut buf, self.argv.len() as u64)?;
 
         // Ensure the stack top is 16-byte aligned.
-        debug_assert_eq!(self.pos() & !0xf, self.pos());
+        debug_assert_eq!(cur_pos & !0xf, cur_pos);
+
+        // Single batched write to the stack VMO.
+        let slice = &buf[cur_pos - buf_base..];
+        let mut reader = VmReader::from(slice).to_fallible();
+        self.vmo.write(cur_pos - self.map_addr, &mut reader)?;
+        self.pos.store(cur_pos, Ordering::Relaxed);
 
         Ok((
             auxv_start..auxv_end,
             argv_start..argv_end,
             envp_start..envp_end,
         ))
-    }
-
-    fn write_envp_strings(&self) -> Result<Vec<u64>> {
-        let mut envp_pointers = Vec::with_capacity(self.envp.len());
-        for envp in self.envp.iter() {
-            let pointer = self.write_cstring(envp)?;
-            envp_pointers.push(pointer);
-        }
-        Ok(envp_pointers)
-    }
-
-    fn write_argv_strings(&self) -> Result<Vec<u64>> {
-        let mut argv_pointers = Vec::with_capacity(self.argv.len());
-        for argv in self.argv.iter().rev() {
-            let pointer = self.write_cstring(argv)?;
-            debug!("argv address = 0x{:x}", pointer);
-            argv_pointers.push(pointer);
-        }
-        argv_pointers.reverse();
-        Ok(argv_pointers)
-    }
-
-    /// Ensures that the top address of the user stack is 16-byte aligned.
-    ///
-    /// The 16-byte alignment is required by x86-64 System V ABI.
-    /// To meet that requirement, this method may write some extra 8-byte `u64`s.
-    fn adjust_stack_alignment(&self, envp_pointers: &[u64], argv_pointers: &[u64]) -> Result<()> {
-        // Ensure 8-byte alignment.
-        self.write_u64(0)?;
-        let auxvec_size = (self.auxvec.table().len() + 1) * (size_of::<u64>() * 2);
-        let envp_pointers_size = (envp_pointers.len() + 1) * size_of::<u64>();
-        let argv_pointers_size = (argv_pointers.len() + 1) * size_of::<u64>();
-        let argc_size = size_of::<u64>();
-        let to_write_size = auxvec_size + envp_pointers_size + argv_pointers_size + argc_size;
-        if !(self.pos() - to_write_size).is_multiple_of(16) {
-            self.write_u64(0)?;
-        }
-        Ok(())
-    }
-
-    fn write_aux_vec(&self) -> Result<()> {
-        // Write a NULL auxiliary entry.
-        self.write_u64(0)?;
-        self.write_u64(AuxKey::AT_NULL as u64)?;
-        // Write the auxiliary vector.
-        let aux_vec: Vec<_> = self
-            .auxvec
-            .table()
-            .iter()
-            .map(|(aux_key, aux_value)| (*aux_key, *aux_value))
-            .collect();
-        for (aux_key, aux_value) in aux_vec.iter() {
-            self.write_u64(*aux_value)?;
-            self.write_u64(*aux_key as u64)?;
-        }
-        Ok(())
-    }
-
-    fn write_envp_pointers(&self, mut envp_pointers: Vec<u64>) -> Result<()> {
-        // Write a NULL pointer.
-        self.write_u64(0)?;
-        // Write envp pointers.
-        envp_pointers.reverse();
-        for envp_pointer in envp_pointers {
-            self.write_u64(envp_pointer)?;
-        }
-        Ok(())
-    }
-
-    fn write_argv_pointers(&self, mut argv_pointers: Vec<u64>) -> Result<()> {
-        // Write a NULL pointer.
-        self.write_u64(0)?;
-        // Write argv pointers.
-        argv_pointers.reverse();
-        for argv_pointer in argv_pointers {
-            self.write_u64(argv_pointer)?;
-        }
-        Ok(())
-    }
-
-    /// Writes a `u64` to the stack.
-    /// Returns the writing address.
-    fn write_u64(&self, val: u64) -> Result<u64> {
-        let new_pos = self.reserve_pos(size_of::<u64>(), align_of::<u64>())?;
-        let bytes = val.to_ne_bytes();
-        let mut reader = VmReader::from(bytes.as_slice()).to_fallible();
-        self.vmo.write(new_pos - self.map_addr, &mut reader)?;
-        Ok(new_pos as u64)
-    }
-
-    /// Writes a `CString` including the nul byte to the stack.
-    /// Returns the writing address.
-    fn write_cstring(&self, val: &CString) -> Result<u64> {
-        let bytes = val.as_bytes_with_nul();
-        self.write_bytes(bytes)
-    }
-
-    /// Writes bytes to the stack.
-    /// Returns the writing address.
-    fn write_bytes(&self, bytes: &[u8]) -> Result<u64> {
-        let new_pos = self.reserve_pos(bytes.len(), align_of::<u8>())?;
-        let mut reader = VmReader::from(bytes).to_fallible();
-        self.vmo.write(new_pos - self.map_addr, &mut reader)?;
-        Ok(new_pos as u64)
-    }
-
-    fn reserve_pos(&self, size: usize, align: usize) -> Result<Vaddr> {
-        if let Some(pos) = self.pos().checked_sub(size)
-            && let new_pos = pos & !(align - 1)
-            && new_pos >= self.map_addr
-        {
-            self.pos.store(new_pos, Ordering::Relaxed);
-            return Ok(new_pos);
-        }
-        Err(errno!(E2BIG, "the init stack overflows"))
-    }
-
-    fn pos(&self) -> Vaddr {
-        self.pos.load(Ordering::Relaxed)
     }
 }
 

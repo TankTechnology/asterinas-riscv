@@ -47,8 +47,8 @@ impl UndetectedExecutable {
 
     /// Consumes this executable and classifies it as an ELF image or a shebang script.
     fn detect_format(self) -> Result<DetectedExecutable> {
-        let mut first_page = Box::new([0u8; PAGE_SIZE]);
-        let len = self.file.read_bytes_at(0, &mut *first_page)?;
+        let mut first_page = [0u8; PAGE_SIZE];
+        let len = self.file.read_bytes_at(0, &mut first_page)?;
 
         let Some(interpreter_argv) = parse_shebang_line(&first_page[..len])? else {
             let headers = ElfHeaders::parse(&first_page[..len])?;
