@@ -9,7 +9,7 @@ use core::fmt;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
     io::IoMem,
-    mm::{FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, USegment, VmIo},
+    mm::{FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, USegment, VmIo, VmIoOnce},
     sync::Mutex,
 };
 use spin::Once;
@@ -175,11 +175,21 @@ impl MmzPool {
 
 static MMZ_POOL: Once<Mutex<MmzPool>> = Once::new();
 
+// Linux UAPI `O_DSYNC | O_SYNC` on RISC-V (`SYS_CACHE_MODE_NOCACHE` in ESWIN `libes_memory`)
+const O_SYNC_MASK: u32 = 0x0010_1000;
+
 /// Contiguous Die-0 DMA-BUF backing object for ESWIN `libes_memory` & NPU DMA.
+///
+/// Honors `O_SYNC` (`SYS_CACHE_MODE_NOCACHE`) by mapping through EIC7700's
+/// hardware uncached DRAM alias (`0xc0_0000_0000..0xc4_0000_0000`) for zero
+/// runtime L3 flushes, while keeping `SYS_CACHE_MODE_CACHED` buffers
+/// `CachePolicy::Writeback` so CPU-heavy loops (e.g. logits argmax) run at
+/// full L1/L2 cache speed.
 pub(super) struct NpuDmaBuf {
     segment: USegment,
     size: usize,
     mmz_slot: Option<(usize, usize)>,
+    uncached_io: Option<IoMem>,
 }
 
 impl Drop for NpuDmaBuf {
@@ -194,6 +204,10 @@ impl Drop for NpuDmaBuf {
 
 impl NpuDmaBuf {
     pub(super) fn alloc(size: usize) -> Result<Arc<Self>> {
+        Self::alloc_with_cache(size, false)
+    }
+
+    pub(super) fn alloc_with_cache(size: usize, uncached: bool) -> Result<Arc<Self>> {
         if size == 0 || size > 512 * 1024 * 1024 {
             return Err(errno!(EINVAL, "invalid dma-heap allocation size"));
         }
@@ -203,38 +217,41 @@ impl NpuDmaBuf {
         // Prefer the boot-reserved contiguous MMZ pool for >256 KiB buffers so
         // 25+ model weight allocations (including the 266 MiB Qwen2 LM head)
         // succeed deterministically without buddy fragmentation.
-        if aligned_size > 256 * 1024
+        let (segment, mmz_slot) = if aligned_size > 256 * 1024
             && let Some(pool) = MMZ_POOL.get()
             && let Some((chunk_idx, offset, segment)) = pool.lock().alloc(aligned_size)
         {
-            let paddr = segment.paddr();
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + aligned_size);
-            return Ok(Arc::new(Self {
-                segment,
-                size: aligned_size,
-                mmz_slot: Some((chunk_idx, offset)),
-            }));
-        }
-
-        let segment: USegment = if aligned_size <= 4 * 1024 * 1024 {
-            FrameAllocOptions::new()
+            (segment, Some((chunk_idx, offset)))
+        } else if aligned_size <= 4 * 1024 * 1024 {
+            let seg: USegment = FrameAllocOptions::new()
                 .alloc_segment_in(nframes, DIE0_DRAM_START..DIE0_DRAM_END)
                 .or_else(|_| FrameAllocOptions::new().alloc_segment(nframes))
                 .map_err(|_| errno!(ENOMEM, "failed to allocate contiguous Die-0 DMA buffer"))?
-                .into()
+                .into();
+            (seg, None)
         } else {
-            FrameAllocOptions::new()
+            let seg: USegment = FrameAllocOptions::new()
                 .alloc_segment(nframes)
                 .map_err(|_| errno!(ENOMEM, "failed to allocate contiguous Die-0 DMA buffer"))?
-                .into()
+                .into();
+            (seg, None)
         };
+
         let paddr = segment.paddr();
         let end = paddr + aligned_size;
         let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..end);
+        let uncached_io = if uncached {
+            ostd::mm::dma::map_eic7700_uncached_dram_alias(paddr..end)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             segment,
             size: aligned_size,
-            mmz_slot: None,
+            mmz_slot,
+            uncached_io,
         }))
     }
 
@@ -247,17 +264,98 @@ impl NpuDmaBuf {
     }
 
     pub(super) fn flush_cache(&self) {
+        if self.uncached_io.is_some() {
+            return;
+        }
         let paddr = self.segment.paddr();
         let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + self.size);
     }
 
+    /// Flushes only the 64-byte cache-line aligned subrange `[offset..offset+len]`.
+    pub(super) fn flush_range(&self, offset: usize, len: usize) {
+        if self.uncached_io.is_some() || len == 0 || offset >= self.size {
+            return;
+        }
+        let clamped_len = len.min(self.size - offset);
+        let base = self.segment.paddr();
+        let start = (base + offset) & !63usize;
+        let end = ((base + offset + clamped_len + 63) & !63usize).min(base + self.size);
+        if start < end {
+            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..end);
+        }
+    }
+
     pub(super) fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        if let Some(ref io) = self.uncached_io {
+            if offset.checked_add(dst.len()).is_none_or(|e| e > self.size) {
+                return Err(errno!(EFAULT, "dmabuf uncached read out of bounds"));
+            }
+            let mut i = 0usize;
+            if (offset & 7) == 0 {
+                while i + 8 <= dst.len() {
+                    let w = io
+                        .read_once::<u64>(offset + i)
+                        .map_err(|_| errno!(EFAULT, "dmabuf uncached read64 failed"))?;
+                    dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
+                    i += 8;
+                }
+            }
+            while i + 4 <= dst.len() {
+                let w = io
+                    .read_once::<u32>(offset + i)
+                    .map_err(|_| errno!(EFAULT, "dmabuf uncached read32 failed"))?;
+                dst[i..i + 4].copy_from_slice(&w.to_le_bytes());
+                i += 4;
+            }
+            while i < dst.len() {
+                dst[i] = io
+                    .read_once::<u8>(offset + i)
+                    .map_err(|_| errno!(EFAULT, "dmabuf uncached read8 failed"))?;
+                i += 1;
+            }
+            return Ok(());
+        }
         self.segment
             .read_bytes(offset, dst)
             .map_err(|_| errno!(EFAULT, "dmabuf read failed"))
     }
 
     pub(super) fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
+        if let Some(ref io) = self.uncached_io {
+            if offset.checked_add(src.len()).is_none_or(|e| e > self.size) {
+                return Err(errno!(EFAULT, "dmabuf uncached write out of bounds"));
+            }
+            let mut i = 0usize;
+            if (offset & 7) == 0 {
+                while i + 8 <= src.len() {
+                    let w = u64::from_le_bytes([
+                        src[i],
+                        src[i + 1],
+                        src[i + 2],
+                        src[i + 3],
+                        src[i + 4],
+                        src[i + 5],
+                        src[i + 6],
+                        src[i + 7],
+                    ]);
+                    io.write_once(offset + i, &w)
+                        .map_err(|_| errno!(EFAULT, "dmabuf uncached write64 failed"))?;
+                    i += 8;
+                }
+            }
+            while i + 4 <= src.len() {
+                let w = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+                io.write_once(offset + i, &w)
+                    .map_err(|_| errno!(EFAULT, "dmabuf uncached write32 failed"))?;
+                i += 4;
+            }
+            while i < src.len() {
+                io.write_once(offset + i, &src[i])
+                    .map_err(|_| errno!(EFAULT, "dmabuf uncached write8 failed"))?;
+                i += 1;
+            }
+            return Ok(());
+        }
         self.segment
             .write_bytes(offset, src)
             .map_err(|_| errno!(EFAULT, "dmabuf write failed"))
@@ -330,6 +428,14 @@ impl fmt::Debug for NpuDmaBufFile {
 
 impl Mappable for NpuDmaBufFile {
     fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
+        if let Some(ref io) = self.buf.uncached_io {
+            if offset >= self.buf.size {
+                return Err(errno!(EINVAL, "dmabuf mmap offset out of range"));
+            }
+            let len = (self.buf.size - offset).min(handle.size());
+            handle.map_iomem(0, io.slice(offset..offset + len));
+            return Ok(Box::new(NpuDmaBufMapHandle(Arc::clone(&self.buf))));
+        }
         let start_page = offset / PAGE_SIZE;
         for (i, frame) in self
             .buf
@@ -372,7 +478,19 @@ impl FileLike for NpuDmaBufFile {
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         match raw_ioctl.cmd() {
             DMA_BUF_IOCTL_SYNC => {
-                self.buf.flush_cache();
+                // `struct dma_buf_sync { u64 flags; }`:
+                // bit 0 = READ, bit 1 = WRITE, bit 2 = END (0 = START).
+                // Only START|READ (invalidate before CPU read) and END|WRITE
+                // (clean after CPU write) require a cache maintenance pass.
+                let flags = current_userspace!()
+                    .read_val::<u64>(raw_ioctl.arg())
+                    .unwrap_or(0x7);
+                let is_end = (flags & 0x4) != 0;
+                let is_read = (flags & 0x1) != 0;
+                let is_write = (flags & 0x2) != 0;
+                if (!is_end && is_read) || (is_end && is_write) {
+                    self.buf.flush_cache();
+                }
                 Ok(0)
             }
             DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
@@ -528,7 +646,8 @@ impl PerOpenFileOps for DmaHeapFile {
             return Err(errno!(ENOTTY, "unsupported dma_heap ioctl"));
         }
         let mut req: DmaHeapAllocationData = current_userspace!().read_val(raw_ioctl.arg())?;
-        let dmabuf = NpuDmaBuf::alloc(req.len as usize)?;
+        let uncached = (req.fd_flags & O_SYNC_MASK) != 0;
+        let dmabuf = NpuDmaBuf::alloc_with_cache(req.len as usize, uncached)?;
         let file = NpuDmaBufFile::new(dmabuf);
 
         let current_task = ostd::task::Task::current().ok_or_else(|| errno!(ESRCH))?;

@@ -310,7 +310,7 @@ fn probe_eic7700_npu() -> core::result::Result<(), &'static str> {
     });
 
     aster_logger::println!(
-        "ASTERINAS_NPU_PROBE status=ready version={:#x} top_ctrl={:#x} top_int={:#x} llc0_idr={:#x} llc1_idr={:#x} llc_spram=({},{}) spram_rw={} rst={:#x}->{:#x}",
+        "ASTERINAS_NPU_PROBE status=ready version={:#x} top_ctrl={:#x} top_int={:#x} llc0_idr={:#x} llc1_idr={:#x} llc_spram=({},{}) spram_rw={} rst={:#x}->{:#x} clk=({:#x},{:#x},{:#x})",
         version,
         top_ctrl,
         top_int_st,
@@ -321,6 +321,9 @@ fn probe_eic7700_npu() -> core::result::Result<(), &'static str> {
         spram_rw_ok,
         rst_before,
         rst_after,
+        aclk_before,
+        llc_before,
+        core_before,
     );
     Ok(())
 }
@@ -334,6 +337,15 @@ pub(super) fn read_spram(offset: usize, dst: &mut [u8]) -> Result<()> {
         .as_ref()
         .ok_or_else(|| errno!(ENODEV, "npu spram unavailable"))?;
     let mut i = 0usize;
+    if (offset & 7) == 0 {
+        while i + 8 <= dst.len() {
+            let w = spram
+                .read_once::<u64>(offset + i)
+                .map_err(|_| errno!(EIO, "spram read64 failed"))?;
+            dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
+            i += 8;
+        }
+    }
     while i + 4 <= dst.len() {
         let w = spram
             .read_once::<u32>(offset + i)
@@ -359,6 +371,24 @@ pub(super) fn write_spram(offset: usize, src: &[u8]) -> Result<()> {
         .as_ref()
         .ok_or_else(|| errno!(ENODEV, "npu spram unavailable"))?;
     let mut i = 0usize;
+    if (offset & 7) == 0 {
+        while i + 8 <= src.len() {
+            let w = u64::from_le_bytes([
+                src[i],
+                src[i + 1],
+                src[i + 2],
+                src[i + 3],
+                src[i + 4],
+                src[i + 5],
+                src[i + 6],
+                src[i + 7],
+            ]);
+            spram
+                .write_once(offset + i, &w)
+                .map_err(|_| errno!(EIO, "spram write64 failed"))?;
+            i += 8;
+        }
+    }
     while i + 4 <= src.len() {
         let w = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
         spram
@@ -377,7 +407,17 @@ pub(super) fn write_spram(offset: usize, src: &[u8]) -> Result<()> {
 
 struct NpuFile {
     pending_events: Mutex<VecDeque<(i16, u16)>>,
+    loaded_models: Mutex<Vec<u16>>,
     pollee: Pollee,
+}
+
+impl Drop for NpuFile {
+    fn drop(&mut self) {
+        let ids: Vec<u16> = core::mem::take(&mut *self.loaded_models.lock());
+        for id in ids {
+            let _ = engine::unload_model(id);
+        }
+    }
 }
 
 impl core::fmt::Debug for NpuFile {
@@ -390,6 +430,7 @@ impl NpuFile {
     fn new() -> Self {
         Self {
             pending_events: Mutex::new(VecDeque::new()),
+            loaded_models: Mutex::new(Vec::new()),
             pollee: Pollee::new(),
         }
     }
@@ -487,12 +528,16 @@ impl PerOpenFileOps for NpuFile {
             ES_NPU_IOCTL_MODEL_LOAD => {
                 let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
                 let model_id = engine::load_model(win_arg.shm_fd())?;
+                self.loaded_models.lock().push(model_id);
                 let ret_u64 = model_id as u64;
                 current_userspace!().write_val(win_arg.pret as usize, &ret_u64)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_MODEL_UNLOAD => {
                 let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                self.loaded_models
+                    .lock()
+                    .retain(|&id| id != win_arg.model_idx);
                 engine::unload_model(win_arg.model_idx)?;
                 Ok(0)
             }

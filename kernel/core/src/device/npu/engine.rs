@@ -36,7 +36,7 @@ use super::{
     e31,
     mbox::{self, MsgPayload},
     ops_conv_event::{prepare_conv_op, prepare_event_op},
-    ops_dsp::{DspOpPlan, FrameIoBufs, build_dsp_op_plan, execute_dsp_op},
+    ops_dsp::{DspOpPlan, DspScratch, FrameIoBufs, build_dsp_op_plan, execute_dsp_op},
     ops_edma::prepare_edma_op,
     ops_sdp::prepare_sdp_op,
 };
@@ -61,7 +61,7 @@ const MSG_DEC_OP_REF: u8 = 5;
 struct AddrDesc {
     mem_fd: i32,
     offset: u64,
-    _size: u64,
+    size: u64,
     flag: i32,
     bind_id: i32,
 }
@@ -71,7 +71,7 @@ impl AddrDesc {
         Self {
             mem_fd: rd_u64(b, 0) as i32,
             offset: rd_u64(b, 8),
-            _size: rd_u64(b, 16),
+            size: rd_u64(b, 16),
             flag: rd_i32(b, 32),
             bind_id: rd_i32(b, 36),
         }
@@ -222,6 +222,7 @@ pub(super) struct LoadedModel {
     pub(super) input_num: u32,
     pub(super) output_num: u32,
     frame_info: Vec<u8>,
+    frame_info_active_len: usize,
     _prog_bufs: [Option<Arc<NpuDmaBuf>>; NUM_OP_TYPE],
     _pinned_static: Vec<Arc<NpuDmaBuf>>,
     event_sink_map: BTreeMap<u32, i16>,
@@ -240,7 +241,8 @@ struct NpuEngineState {
     _host_node_dma: Arc<NpuDmaBuf>,
     next_model_id: u16,
     tiktok: u8,
-    models: BTreeMap<u16, LoadedModel>,
+    models: BTreeMap<u16, Arc<LoadedModel>>,
+    dsp_scratch: DspScratch,
 }
 
 static NPU_ENGINE: Once<core::result::Result<Mutex<NpuEngineState>, &'static str>> = Once::new();
@@ -303,6 +305,7 @@ fn init_engine_once() -> core::result::Result<Mutex<NpuEngineState>, &'static st
         next_model_id: 1,
         tiktok: 0,
         models: BTreeMap::new(),
+        dsp_scratch: DspScratch::new(),
     }))
 }
 
@@ -619,21 +622,25 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
         frame_info[130 + slot] |= (cnt & 0x0f) << shift;
     }
 
+    let frame_info_active_len =
+        (130 + num_ops.min(MAX_DTIM_DEPCNT).div_ceil(2) + 3).min(HETERO_IPC_FRAME_SIZE) & !3usize;
+
     let mut guard = eng_mutex.lock();
     let model_id = guard.next_model_id;
     guard.next_model_id = guard.next_model_id.wrapping_add(1).max(1);
     guard.models.insert(
         model_id,
-        LoadedModel {
+        Arc::new(LoadedModel {
             input_num,
             output_num,
             frame_info,
+            frame_info_active_len,
             _prog_bufs: prog_bufs,
             _pinned_static: resolver.into_pinned(),
             event_sink_map,
             event_source_map,
             dsp_ops,
-        },
+        }),
     );
 
     aster_logger::println!(
@@ -665,51 +672,59 @@ pub(super) fn submit_and_wait_frame(
     let tiktok = guard.tiktok;
     guard.tiktok = (tiktok + 1) & 1;
 
-    let (input_num, output_num, frame_info, event_sink_map, dsp_ops) = {
-        let model = guard
+    let model = Arc::clone(
+        guard
             .models
             .get(&model_id)
-            .ok_or_else(|| errno!(EINVAL, "invalid NPU model_id"))?;
-        (
-            model.input_num,
-            model.output_num,
-            model.frame_info.clone(),
-            model.event_sink_map.clone(),
-            model.dsp_ops.clone(),
-        )
-    };
+            .ok_or_else(|| errno!(EINVAL, "invalid NPU model_id"))?,
+    );
+    let input_num = model.input_num;
+    let _ = model.output_num;
 
-    // Resolve runtime input/output DMA-BUFs into `io_addr_list[16]`
+    // Resolve runtime input/output DMA-BUFs into `io_addr_list[16]`.
+    // Exact subrange `flush_range` is a zero-cost no-op for `O_SYNC` uncached
+    // buffers and maintains full DMA coherence for cached buffers.
     let mut io_addrs = [0u64; MAX_IO_TENSORS];
     let mut frame_io = FrameIoBufs {
         slots: core::array::from_fn(|_| None),
     };
-    let mut out_bufs: Vec<Arc<NpuDmaBuf>> = Vec::new();
+    let mut out_bufs: Vec<(Arc<NpuDmaBuf>, usize, usize)> = Vec::new();
     let count = io_descs_raw.len() / ADDR_DESC_SIZE;
     for i in 0..count {
         let ad = AddrDesc::parse(&io_descs_raw[i * ADDR_DESC_SIZE..(i + 1) * ADDR_DESC_SIZE]);
+        let off = ad.offset as usize;
+        let len = ad.size as usize;
         if ad.flag == MEM_FLAG_INPUT {
             let slot = ad.bind_id as usize;
             if slot < MAX_IO_TENSORS {
                 let buf = dmabuf_from_fd(ad.mem_fd)?;
-                buf.flush_cache();
+                let flush_len = if len > 0 {
+                    len
+                } else {
+                    buf.size().saturating_sub(off)
+                };
+                buf.flush_range(off, flush_len);
                 io_addrs[slot] = (buf.paddr() as u64).wrapping_add(ad.offset);
-                frame_io.slots[slot] = Some((buf, ad.offset as usize));
+                frame_io.slots[slot] = Some((buf, off));
             }
         } else if ad.flag == MEM_FLAG_OUTPUT {
             let slot = (ad.bind_id as u32 + input_num) as usize;
             if slot < MAX_IO_TENSORS {
                 let buf = dmabuf_from_fd(ad.mem_fd)?;
-                buf.flush_cache();
+                let flush_len = if len > 0 {
+                    len
+                } else {
+                    buf.size().saturating_sub(off)
+                };
+                buf.flush_range(off, flush_len);
                 io_addrs[slot] = (buf.paddr() as u64).wrapping_add(ad.offset);
-                frame_io.slots[slot] = Some((Arc::clone(&buf), ad.offset as usize));
-                out_bufs.push(buf);
+                frame_io.slots[slot] = Some((Arc::clone(&buf), off));
+                out_bufs.push((buf, off, flush_len));
             }
         }
     }
-    let _ = output_num;
 
-    // Serialize `io_addrs` (128 B) and write `frame_desc` + `io_addr_list` into E31 DTIMs
+    // Serialize `io_addrs` (128 B) and write only the active `frame_info` prefix + `io_addr_list` into E31 DTIMs
     let mut io_bytes = [0u8; NPU_IO_TENSOR_SIZE];
     for (i, &addr) in io_addrs.iter().enumerate() {
         wr_u64(&mut io_bytes, i * 8, addr);
@@ -717,7 +732,7 @@ pub(super) fn submit_and_wait_frame(
     write_iomem_slice(
         &rt.emission_dtim,
         EMISSION_FRAME_DESC_OFF + (tiktok as usize) * HETERO_IPC_FRAME_SIZE,
-        &frame_info,
+        &model.frame_info[..model.frame_info_active_len],
     );
     write_iomem_slice(
         &rt.program_dtim,
@@ -754,7 +769,7 @@ pub(super) fn submit_and_wait_frame(
                     break;
                 }
                 NOTIFY_EVENT_SINK_DONE => {
-                    let ev_id = event_sink_map.get(&op_index).copied().unwrap_or(0);
+                    let ev_id = model.event_sink_map.get(&op_index).copied().unwrap_or(0);
                     if outcome.event_count < 4 {
                         outcome.events[outcome.event_count] = ev_id;
                         outcome.event_count += 1;
@@ -778,8 +793,8 @@ pub(super) fn submit_and_wait_frame(
             if let Some((d0, _d1)) = mb.try_recv_dsp_from_e31(dsp_idx) {
                 activity = true;
                 dsp_proxied += 1;
-                if let Some(plan) = dsp_ops.get(&d0) {
-                    if let Err(err) = execute_dsp_op(plan, &frame_io) {
+                if let Some(plan) = model.dsp_ops.get(&d0) {
+                    if let Err(err) = execute_dsp_op(plan, &frame_io, &mut guard.dsp_scratch) {
                         aster_logger::println!(
                             "ASTERINAS_NPU_DSP_ERR model={} op={} err={:?}",
                             model_id,
@@ -801,9 +816,9 @@ pub(super) fn submit_and_wait_frame(
     }
     let _ = dsp_proxied;
 
-    // Flush output DMA-BUFs so CPU reads coherent NPU results.
-    for buf in &out_bufs {
-        buf.flush_cache();
+    // Flush output DMA-BUFs (exact tensor subranges) so CPU reads coherent NPU results.
+    for (buf, off, flush_len) in &out_bufs {
+        buf.flush_range(*off, *flush_len);
     }
 
     if !done {
