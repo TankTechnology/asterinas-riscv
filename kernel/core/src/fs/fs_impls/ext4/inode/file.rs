@@ -40,8 +40,16 @@ impl Inode {
             return Ok(0);
         }
 
-        let read_len = self.inner.read().read_at(offset, writer, readahead)?;
-        if read_len > 0 {
+        let (read_len, need_atime_update) = {
+            let inner = self.inner.read();
+            let read_len = inner.read_at(offset, writer, readahead)?;
+            let need_atime = read_len > 0 && {
+                let atime = inner.atime();
+                atime < inner.mtime() || atime < inner.ctime()
+            };
+            (read_len, need_atime)
+        };
+        if need_atime_update {
             self.inner.write().set_atime(utils::now());
         }
         Ok(read_len)
@@ -79,8 +87,16 @@ impl Inode {
         }
 
         let fs = self.fs()?;
-        let read_len = self.inner.read().read_direct_at(&fs, offset, writer)?;
-        if read_len > 0 {
+        let (read_len, need_atime_update) = {
+            let inner = self.inner.read();
+            let read_len = inner.read_direct_at(&fs, offset, writer)?;
+            let need_atime = read_len > 0 && {
+                let atime = inner.atime();
+                atime < inner.mtime() || atime < inner.ctime()
+            };
+            (read_len, need_atime)
+        };
+        if need_atime_update {
             self.inner.write().set_atime(utils::now());
         }
         Ok(read_len)
@@ -200,6 +216,8 @@ impl InodeInner {
         if end > old_size {
             self.ensure_size_within_limit(fs, end)?;
             self.resize_page_cache(end, old_size)?;
+        } else if end <= self.dense_allocated_bytes {
+            return Ok(());
         }
 
         // Allocate extent-backed holes as unwritten so buffered writes do not
@@ -207,6 +225,12 @@ impl InodeInner {
         // them; writeback converts unwritten extents to written only after
         // the dirty pages hit disk.
         self.allocate_range_blocks_with_mode(offset, end, AllocationMode::Unwritten)?;
+        if offset <= self.dense_allocated_bytes {
+            let aligned_end = end.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+            if aligned_end > self.dense_allocated_bytes {
+                self.dense_allocated_bytes = aligned_end;
+            }
+        }
         Ok(())
     }
 
@@ -215,6 +239,9 @@ impl InodeInner {
         if end <= old_size {
             return;
         }
+        self.dense_allocated_bytes = self
+            .dense_allocated_bytes
+            .min((old_size / BLOCK_SIZE) * BLOCK_SIZE);
         if let Err(err) = self.resize_page_cache(old_size, end) {
             error!(
                 "write_at: cleanup page cache resize failed: old_size={}, err={:?}",
@@ -497,6 +524,9 @@ impl InodeInner {
         // inode size, page-cache bounds and timestamps consistent before
         // reporting that cleanup still needs filesystem retry.
         self.set_file_size(new_size);
+        self.dense_allocated_bytes = self
+            .dense_allocated_bytes
+            .min((new_size / BLOCK_SIZE) * BLOCK_SIZE);
         self.set_mtime_ctime(utils::now());
         cleanup_result
     }

@@ -9,15 +9,27 @@ use crate::{
 pub(super) fn sys_dup(old_fd: RawFileDesc, ctx: &Context) -> Result<SyscallReturn> {
     debug!("old_fd = {}", old_fd);
 
-    let file_table = ctx.thread_local.borrow_file_table();
-    let mut file_table_locked = file_table.write();
-    let file = file_table_locked.get_file(old_fd.try_into()?)?.clone();
-    let new_fd = match file_table_locked.insert(file, FdFlags::empty()) {
-        Ok(fd) => fd,
-        Err((err, file)) => {
-            drop(file_table_locked);
-            drop(file);
-            return Err(err);
+    let old_fd = old_fd.try_into()?;
+    let mut file_table = ctx.thread_local.borrow_file_table_mut();
+    let new_fd = if let Some(table) = file_table.get_mut() {
+        let file = table.get_file(old_fd)?.clone();
+        match table.insert(file, FdFlags::empty()) {
+            Ok(fd) => fd,
+            Err((err, file)) => {
+                drop(file);
+                return Err(err);
+            }
+        }
+    } else {
+        let mut file_table_locked = file_table.write();
+        let file = file_table_locked.get_file(old_fd)?.clone();
+        match file_table_locked.insert(file, FdFlags::empty()) {
+            Ok(fd) => fd,
+            Err((err, file)) => {
+                drop(file_table_locked);
+                drop(file);
+                return Err(err);
+            }
         }
     };
 

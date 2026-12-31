@@ -422,6 +422,9 @@ struct InodeInner {
     seconds_only: bool,
     /// Whether `desc.size` changed since the last inode descriptor writeback.
     size_dirty: bool,
+    /// Upper bound of `[0, dense_allocated_bytes)` known to have all data blocks
+    /// allocated (no holes), allowing repeated overwrites to skip block-mapping lookups.
+    dense_allocated_bytes: usize,
     /// Type-specific payload stored in ext2's overloaded `i_block` area.
     payload: InodePayload,
 }
@@ -457,6 +460,7 @@ impl InodeInner {
             desc: inode_desc,
             seconds_only,
             size_dirty: false,
+            dense_allocated_bytes: 0,
             payload,
         }
     }

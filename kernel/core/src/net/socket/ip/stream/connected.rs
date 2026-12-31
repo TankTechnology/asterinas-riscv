@@ -9,7 +9,7 @@ use aster_bigtcp::{
     wire::IpEndpoint,
 };
 
-use super::{copy::CopyCursor, observer::StreamObserver};
+use super::{copy::CopyCursor, loopback::LoopbackEnd, observer::StreamObserver};
 use crate::{
     events::IoEvents,
     net::{
@@ -24,6 +24,8 @@ use crate::{
 pub(super) struct ConnectedStream {
     tcp_conn: TcpConnection,
     remote_endpoint: IpEndpoint,
+    /// Optional zero-packetization loopback fast-path channel.
+    loopback: Option<LoopbackEnd>,
     /// Indicates whether this connection is "new" in a `connect()` system call.
     ///
     /// If the connection is not new, `connect()` will fail with the error code `EISCONN`,
@@ -43,14 +45,41 @@ impl ConnectedStream {
         remote_endpoint: IpEndpoint,
         is_new_connection: bool,
     ) -> Self {
+        let loopback = LoopbackEnd::attach(&tcp_conn, remote_endpoint);
         Self {
             tcp_conn,
             remote_endpoint,
+            loopback,
             is_new_connection,
         }
     }
 
+    pub(super) fn attach_pollee(&self, pollee: Pollee) {
+        if let Some(ref lb) = self.loopback {
+            lb.set_pollee(pollee);
+        }
+    }
+
+    pub(super) fn close_loopback(&self, force_rst: bool) {
+        if let Some(ref lb) = self.loopback {
+            lb.close(force_rst);
+        }
+    }
+
     pub(super) fn shutdown(&self, cmd: SockShutdownCmd, pollee: &Pollee) -> Result<()> {
+        if let Some(ref lb) = self.loopback {
+            let mut events = IoEvents::empty();
+            if cmd.shut_read() {
+                events |= IoEvents::IN | IoEvents::RDHUP;
+            }
+            if cmd.shut_write() {
+                events |= IoEvents::OUT | IoEvents::HUP;
+            }
+            lb.shutdown(cmd);
+            pollee.notify(events);
+            return Ok(());
+        }
+
         let mut events = IoEvents::empty();
 
         if cmd.shut_read() {
@@ -78,6 +107,12 @@ impl ConnectedStream {
         flags: RecvFlags,
         cursor: &mut CopyCursor,
     ) -> Result<(usize, NeedIfacePoll)> {
+        if let Some(ref lb) = self.loopback {
+            return lb
+                .try_recv(writer, flags, cursor)
+                .map(|n| (n, NeedIfacePoll::FALSE));
+        }
+
         let mut trunc_len = if flags.contains(RecvFlags::MSG_TRUNC) {
             Some(writer.sum_lens())
         } else {
@@ -119,6 +154,12 @@ impl ConnectedStream {
         _flags: SendFlags,
         cursor: &mut CopyCursor,
     ) -> Result<(usize, NeedIfacePoll)> {
+        if let Some(ref lb) = self.loopback {
+            return lb
+                .try_send(reader, cursor)
+                .map(|n| (n, NeedIfacePoll::FALSE));
+        }
+
         let result = self
             .tcp_conn
             .send(|socket_buffer| cursor.send(reader, socket_buffer));
@@ -170,6 +211,10 @@ impl ConnectedStream {
     }
 
     pub(super) fn check_io_events(&self) -> IoEvents {
+        if let Some(ref lb) = self.loopback {
+            return lb.check_io_events();
+        }
+
         self.tcp_conn.raw_with(|socket| {
             let is_receiving_closed = socket.is_recv_shut() || !socket.may_recv_new();
             let is_sending_closed = !socket.may_send();
@@ -205,6 +250,9 @@ impl ConnectedStream {
     }
 
     pub(super) fn test_and_clear_error(&self) -> Option<Error> {
+        if let Some(ref lb) = self.loopback {
+            return lb.test_and_clear_error();
+        }
         if self.tcp_conn.clear_rst_closed() {
             Some(errno!(ECONNRESET, "the connection is reset",))
         } else {

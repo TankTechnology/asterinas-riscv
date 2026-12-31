@@ -53,6 +53,7 @@ mod connecting;
 mod copy;
 mod init;
 mod listen;
+mod loopback;
 pub(super) mod observer;
 pub(crate) mod options;
 mod util;
@@ -168,6 +169,7 @@ impl StreamSocket {
 
         let pollee = Pollee::new();
         connected_stream.init_observer(StreamObserver::new(pollee.clone()));
+        connected_stream.attach_pollee(pollee.clone());
 
         Arc::new(Self {
             net_ns,
@@ -220,7 +222,10 @@ impl StreamSocket {
 
             match connecting_stream.into_result() {
                 ConnResult::Connecting(connecting_stream) => State::Connecting(connecting_stream),
-                ConnResult::Connected(connected_stream) => State::Connected(connected_stream),
+                ConnResult::Connected(connected_stream) => {
+                    connected_stream.attach_pollee(self.pollee.clone());
+                    State::Connected(connected_stream)
+                }
                 ConnResult::Refused(init_stream) => State::Init(init_stream),
             }
         });
@@ -1128,10 +1133,14 @@ impl Drop for StreamSocket {
     fn drop(&mut self) {
         let state = self.state.get_mut().take();
 
+        let linger = self.options.get_mut().socket.linger();
         let conn = match state {
             State::Init(_) => return,
             State::Connecting(connecting_stream) => connecting_stream.into_connection(),
-            State::Connected(connected_stream) => connected_stream.into_connection(),
+            State::Connected(connected_stream) => {
+                connected_stream.close_loopback(linger.is_on() && linger.timeout().is_zero());
+                connected_stream.into_connection()
+            }
             State::Listen(listen_stream) => {
                 let listener = listen_stream.into_listener();
                 listener.close();
@@ -1140,7 +1149,6 @@ impl Drop for StreamSocket {
             }
         };
 
-        let linger = self.options.get_mut().socket.linger();
         close_and_linger(conn, linger, &self.pollee);
     }
 }

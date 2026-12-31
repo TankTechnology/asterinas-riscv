@@ -149,6 +149,10 @@ fn exit_internal(
     if is_last_thread {
         exit_process(&posix_process);
     }
+
+    // Break the `Task -> ThreadLocal -> Waker -> Arc<Task>` cycle before the
+    // task finishes so the task, kernel stack, and thread-local state are freed.
+    drop(thread_local.take_cached_waker());
 }
 
 /// Sends `SIGKILL` to all other threads in the current process.

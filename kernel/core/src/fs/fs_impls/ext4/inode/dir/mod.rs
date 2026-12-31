@@ -230,7 +230,12 @@ impl Inode {
         child_inner.set_ctime(utils::now());
         child_inner.dec_link_count(1);
         if child_inner.link_count() == 0 {
-            child_inner.write_back_inode_desc(&fs, child.ino())?;
+            // Stage only the updated inode descriptor (`link_count = 0`, `ctime`)
+            // without synchronously zero-filling unwritten data blocks on disk:
+            // the file is unlinked and `try_reclaim_deleted_inode` will free all
+            // blocks as soon as the last reference drops.
+            let raw_inode = super::RawInode::from(&*child_inner.desc);
+            fs.write_back_inode_desc(child.ino(), &raw_inode)?;
             let _ = fs.remove_inode(child.ino());
         }
         Ok(())
