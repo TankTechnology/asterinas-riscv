@@ -320,6 +320,10 @@ impl Inode for Ext4Inode {
         self.extension()
     }
 
+    fn may_have_xattr(&self) -> bool {
+        self.may_have_xattr()
+    }
+
     fn set_xattr(
         &self,
         _self_dentry: &Dentry,

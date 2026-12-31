@@ -685,6 +685,11 @@ pub(crate) trait Inode: Any + FileOps + Send + Sync {
     fn extension(&self) -> &Extension;
 
     /// Sets an extended attribute on this inode.
+    /// Returns `false` if the inode is guaranteed to have no extended attributes.
+    fn may_have_xattr(&self) -> bool {
+        true
+    }
+
     fn set_xattr(
         &self,
         self_dentry: &Dentry,

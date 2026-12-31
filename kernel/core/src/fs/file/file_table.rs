@@ -147,6 +147,25 @@ impl FileTable {
         self.insert_ceil(file, None, flags)
     }
 
+    /// Fast path for `dup(2)`: duplicates an already-installed (already-charged)
+    /// descriptor using the caller's `fd_limit`, avoiding `Task::current()` and
+    /// `FileCommon::try_charge()` virtual dispatch.
+    pub(crate) fn insert_dup(
+        &mut self,
+        file: Arc<dyn FileLike>,
+        fd_limit: usize,
+        flags: FdFlags,
+    ) -> Result<FileDesc, (Error, Arc<dyn FileLike>)> {
+        let entry = FileTableEntry::new(file, flags);
+        let min_free_fd = self.table.try_put_in(entry, 0..fd_limit).map_err(|entry| {
+            (
+                errno!(EMFILE, "no file descriptor is available in the range",),
+                entry.file,
+            )
+        })?;
+        Ok((min_free_fd as RawFileDesc).try_into().unwrap())
+    }
+
     /// Inserts `file` at the lowest-numbered available descriptor below the current
     /// process's soft `RLIMIT_NOFILE` limit.
     ///

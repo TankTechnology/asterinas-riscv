@@ -42,7 +42,7 @@ mod io_range;
 mod symlink;
 mod sync;
 
-use core::sync::atomic::{AtomicU16, AtomicU32};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32};
 
 use ostd::const_assert;
 
@@ -93,6 +93,7 @@ pub(in ext4) struct Inode {
     type_: InodeType,
     cached_mode: AtomicU16,
     cached_uid: AtomicU32,
+    has_xattr: AtomicBool,
     inner: RwMutex<InodeInner>,
     block_group_idx: usize,
     fs: Weak<Ext4>,
@@ -126,11 +127,13 @@ impl Inode {
             };
             let cached_mode = AtomicU16::new(inode_desc.perm.bits());
             let cached_uid = AtomicU32::new(inode_desc.uid);
+            let has_xattr = AtomicBool::new(inode_desc.file_acl != 0);
             Self {
                 ino,
                 type_,
                 cached_mode,
                 cached_uid,
+                has_xattr,
                 inner: RwMutex::new(InodeInner::new(inode_desc, inode_size, fs.clone())),
                 block_group_idx,
                 fs,

@@ -42,12 +42,14 @@ pub(in crate::fs) fn clear_file_priv(dentry: &Dentry) -> Result<()> {
         return Ok(());
     }
 
-    let xattr_name = XattrName::try_from_full_name(SECURITY_CAPABILITY_XATTR_NAME).unwrap();
-    match inode.remove_xattr(dentry, xattr_name) {
-        Ok(()) => Ok(()),
-        Err(error) if matches!(error.error(), Errno::ENODATA | Errno::EOPNOTSUPP) => Ok(()),
-        Err(error) => Err(error),
-    }?;
+    if inode.may_have_xattr() {
+        let xattr_name = XattrName::try_from_full_name(SECURITY_CAPABILITY_XATTR_NAME).unwrap();
+        match inode.remove_xattr(dentry, xattr_name) {
+            Ok(()) => Ok(()),
+            Err(error) if matches!(error.error(), Errno::ENODATA | Errno::EOPNOTSUPP) => Ok(()),
+            Err(error) => Err(error),
+        }?;
+    }
 
     clear_set_id_bits(dentry)
 }

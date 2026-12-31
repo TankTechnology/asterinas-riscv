@@ -10,10 +10,15 @@ pub(super) fn sys_dup(old_fd: RawFileDesc, ctx: &Context) -> Result<SyscallRetur
     debug!("old_fd = {}", old_fd);
 
     let old_fd = old_fd.try_into()?;
+    let fd_limit = ctx
+        .process
+        .resource_limits()
+        .get_rlimit(crate::process::ResourceType::RLIMIT_NOFILE)
+        .get_cur() as usize;
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let new_fd = if let Some(table) = file_table.get_mut() {
         let file = table.get_file(old_fd)?.clone();
-        match table.insert(file, FdFlags::empty()) {
+        match table.insert_dup(file, fd_limit, FdFlags::empty()) {
             Ok(fd) => fd,
             Err((err, file)) => {
                 drop(file);
@@ -23,7 +28,7 @@ pub(super) fn sys_dup(old_fd: RawFileDesc, ctx: &Context) -> Result<SyscallRetur
     } else {
         let mut file_table_locked = file_table.write();
         let file = file_table_locked.get_file(old_fd)?.clone();
-        match file_table_locked.insert(file, FdFlags::empty()) {
+        match file_table_locked.insert_dup(file, fd_limit, FdFlags::empty()) {
             Ok(fd) => fd,
             Err((err, file)) => {
                 drop(file_table_locked);

@@ -169,8 +169,10 @@ impl CachePageMeta {
 
     /// Records a cache access without taking the reclaim queue lock.
     pub(super) fn mark_referenced(&self) {
-        self.flags
-            .fetch_insert(PageFlags::REFERENCED, Ordering::Relaxed);
+        if !self.flags.load(Ordering::Relaxed).contains(PageFlags::REFERENCED) {
+            self.flags
+                .fetch_insert(PageFlags::REFERENCED, Ordering::Relaxed);
+        }
     }
 
     /// Consumes the second-chance hint for an eligible, unmapped page.

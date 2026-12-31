@@ -9,6 +9,8 @@
 
 #![short_vis_path::add(ext4)]
 
+use core::sync::atomic::Ordering;
+
 use device_id::DeviceId;
 
 use crate::{
@@ -196,6 +198,7 @@ impl Inode {
             .ok_or_else(|| errno!(EPERM, "xattr not supported on this inode type"))?;
         xattr.set_xattr(name, value_reader, flags)?;
         let new_bid = xattr.bid();
+        self.has_xattr.store(new_bid != 0, Ordering::Release);
 
         let mut inner = self.inner.write();
         inner.set_file_acl(new_bid);
@@ -211,10 +214,17 @@ impl Inode {
             .ok_or_else(|| errno!(EPERM, "xattr not supported on this inode type"))?;
         xattr.remove_xattr(name)?;
         let new_bid = xattr.bid();
+        self.has_xattr.store(new_bid != 0, Ordering::Release);
 
         let mut inner = self.inner.write();
         inner.set_file_acl(new_bid);
         inner.set_ctime(utils::now());
         Ok(())
+    }
+
+    /// Returns whether this inode may currently have an xattr block.
+    #[inline(always)]
+    pub(in ext4) fn may_have_xattr(&self) -> bool {
+        self.has_xattr.load(Ordering::Acquire)
     }
 }
