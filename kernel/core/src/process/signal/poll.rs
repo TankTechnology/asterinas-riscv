@@ -171,6 +171,19 @@ impl Pollee {
         poller.pollees.push(Arc::downgrade(&self.inner));
     }
 
+    /// Notifies pollers of some events when the caller is serialized with
+    /// `poll_with`'s `check` closure via a shared lock.
+    ///
+    /// Because the shared lock establishes happens-before between any prior
+    /// `register_poller` / `poll_with` and this notification, relaxed loads
+    /// suffice to observe both cached poll state and registered observers.
+    #[inline(always)]
+    pub(crate) fn notify_serialized(&self, events: IoEvents) {
+        self.invalidate_if_cached();
+
+        self.inner.subject.notify_observers_serialized(&events);
+    }
+
     /// Notifies pollers of some events.
     ///
     /// This method invalidates the (internal) cached events and wakes up all registered pollers
@@ -182,6 +195,19 @@ impl Pollee {
         self.invalidate();
 
         self.inner.subject.notify_observers(&events);
+    }
+
+    /// Invalidates the (internal) cached events only if a cached or in-progress
+    /// poll state is currently observed.
+    ///
+    /// Callers must only use this when serialized with `poll_with`'s `check`
+    /// closure via a shared lock (so a concurrent `poll_with` cannot have stored
+    /// a non-`INV_STATE` value without being visible here).
+    #[inline(always)]
+    pub(crate) fn invalidate_if_cached(&self) {
+        if self.inner.state.load(Ordering::Relaxed) != INV_STATE {
+            self.inner.state.store(INV_STATE, Ordering::Release);
+        }
     }
 
     /// Invalidates the (internal) cached events.

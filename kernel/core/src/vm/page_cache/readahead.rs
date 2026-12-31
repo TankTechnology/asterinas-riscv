@@ -2,7 +2,10 @@
 
 //! Readahead policy for loading file pages before they are requested.
 
-use core::ops::Range;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::{CachePage, CachePageExt, Vmo};
 use crate::prelude::*;
@@ -70,12 +73,16 @@ use crate::prelude::*;
 /// B faults on page 24 --> next window: [32 P*] [33..63 P]
 /// ```
 pub struct Readahead {
+    /// Exclusive end offset of the last recorded buffered read, in bytes (`usize::MAX` = none).
+    /// Stored atomically outside `state` so `finish_read()` avoids taking a mutex on every `read()`.
+    prev_pos: AtomicUsize,
     state: Mutex<ReadaheadState>,
 }
 
 impl Default for Readahead {
     fn default() -> Self {
         Self {
+            prev_pos: AtomicUsize::new(usize::MAX),
             state: Mutex::new(ReadaheadState::default()),
         }
     }
@@ -98,7 +105,9 @@ impl Readahead {
         let Some(mut state) = self.state.try_lock() else {
             return;
         };
-        let (range, marker_idx) = state.on_read_miss(read_pages, request_start_idx);
+        let raw_prev = self.prev_pos.load(Ordering::Relaxed);
+        let prev_pos = (raw_prev != usize::MAX).then_some(raw_prev);
+        let (range, marker_idx) = state.on_read_miss(read_pages, request_start_idx, prev_pos);
         drop(state);
 
         let _ = vmo.readahead(range, marker_idx);
@@ -130,6 +139,7 @@ impl Readahead {
     }
 
     /// Records the number of bytes actually read for sequential-read detection.
+    #[inline(always)]
     pub(crate) fn finish_read(&self, offset: usize, read_len: usize) {
         if read_len == 0 {
             return;
@@ -137,7 +147,9 @@ impl Readahead {
         let Some(read_end) = offset.checked_add(read_len) else {
             return;
         };
-        self.state.lock().prev_pos = Some(read_end);
+        if read_end != usize::MAX {
+            self.prev_pos.store(read_end, Ordering::Relaxed);
+        }
     }
 
     /// Prefetches around a mapping fault if the page is missing from the cache,
@@ -177,8 +189,6 @@ const MAX_READAHEAD_PAGES: usize = 64;
 /// Per-open-file readahead heuristic state.
 #[derive(Debug, Default)]
 struct ReadaheadState {
-    /// Exclusive end offset of the last recorded buffered read, in bytes.
-    prev_pos: Option<usize>,
     /// Page index where the most recent readahead window started.
     start_page_idx: usize,
     /// Total size of the most recent readahead window in pages.
@@ -254,10 +264,11 @@ impl ReadaheadState {
         &mut self,
         read_pages: Range<usize>,
         request_start_idx: usize,
+        prev_pos: Option<usize>,
     ) -> (Range<usize>, Option<usize>) {
         let first_missing = read_pages.start;
         let nr_requested_pages = (read_pages.end - first_missing).min(MAX_READAHEAD_PAGES);
-        if !self.is_sequential_read(request_start_idx) {
+        if !Self::is_sequential_read(prev_pos, request_start_idx) {
             // A standalone random request must not seed the next window or
             // inherit a marker from an unrelated stream.
             return (first_missing..first_missing + nr_requested_pages, None);
@@ -285,8 +296,8 @@ impl ReadaheadState {
     }
 
     /// Returns whether the read continues the previous page-level stream.
-    fn is_sequential_read(&self, read_start_idx: usize) -> bool {
-        let Some(prev_pos) = self.prev_pos else {
+    fn is_sequential_read(prev_pos: Option<usize>, read_start_idx: usize) -> bool {
+        let Some(prev_pos) = prev_pos else {
             return read_start_idx == 0;
         };
 

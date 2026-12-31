@@ -4,15 +4,19 @@ use core::{
     cell::UnsafeCell,
     fmt,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use super::WaitQueue;
 use crate::task::atomic_mode;
 
+const UNLOCKED: u8 = 0;
+const LOCKED: u8 = 1;
+const CONTENDED: u8 = 2;
+
 /// A mutex with waitqueue.
 pub struct Mutex<T: ?Sized> {
-    lock: AtomicBool,
+    state: AtomicU8,
     queue: WaitQueue,
     val: UnsafeCell<T>,
 }
@@ -21,7 +25,7 @@ impl<T> Mutex<T> {
     /// Creates a new mutex.
     pub const fn new(val: T) -> Self {
         Self {
-            lock: AtomicBool::new(false),
+            state: AtomicU8::new(UNLOCKED),
             queue: WaitQueue::new(),
             val: UnsafeCell::new(val),
         }
@@ -53,7 +57,12 @@ impl<T: ?Sized> Mutex<T> {
     #[cold]
     #[track_caller]
     fn lock_slow(&self) -> MutexGuard<'_, T> {
-        self.queue.wait_until(|| self.try_lock())
+        self.queue.wait_until(|| {
+            // Transition through `CONTENDED` so any subsequent unlock knows waiters may exist.
+            (self.state.swap(CONTENDED, Ordering::Acquire) == UNLOCKED)
+                // SAFETY: The lock was just acquired by swapping `UNLOCKED` -> `CONTENDED`.
+                .then(|| unsafe { MutexGuard::new(self) })
+        })
     }
 
     /// Tries to acquire the mutex immediately.
@@ -78,23 +87,18 @@ impl<T: ?Sized> Mutex<T> {
     /// # Safety
     ///
     /// The caller must ensure that it has acquired the lock.
+    #[inline(always)]
     unsafe fn unlock(&self) {
-        // SAFETY: The safety is upheld by the caller.
-        unsafe { self.release_lock() };
-        self.queue.wake_one();
+        if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+            self.queue.wake_one();
+        }
     }
 
+    #[inline(always)]
     fn acquire_lock(&self) -> bool {
-        self.lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        self.state
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-    }
-
-    /// # Safety
-    ///
-    /// The caller must ensure that it has acquired the lock.
-    unsafe fn release_lock(&self) {
-        self.lock.store(false, Ordering::Release);
     }
 }
 

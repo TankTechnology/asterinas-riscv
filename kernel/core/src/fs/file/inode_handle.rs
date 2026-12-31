@@ -45,6 +45,7 @@ pub(crate) struct InodeHandle {
     open_permit: Option<OpenPermit>,
     is_regular_file: bool,
     is_offset_aware: bool,
+    has_page_cache: bool,
     /// Path and common states of the handle.
     //
     // This field is placed last so that its `Path` keeps the corresponding filesystem alive
@@ -190,6 +191,11 @@ impl InodeHandle {
         } else {
             inode.type_().is_seekable()
         };
+        let has_page_cache = is_regular_file
+            && open_file
+                .as_ref()
+                .is_none_or(|file| file.supports_readahead())
+            && inode.page_cache().is_some();
 
         Ok(Self {
             open_file,
@@ -200,6 +206,7 @@ impl InodeHandle {
             open_permit,
             is_regular_file,
             is_offset_aware,
+            has_page_cache,
             common: FileCommon::new(path, access_mode, status_flags),
         })
     }
@@ -337,18 +344,16 @@ impl InodeHandle {
     }
 
     /// Returns the readahead state eligible for this buffered read.
+    #[inline(always)]
     fn readahead_for_read(
         &self,
         writer: &VmWriter,
         status_flags: StatusFlags,
     ) -> Option<&Readahead> {
-        if !writer.has_avail() || status_flags.contains(StatusFlags::O_DIRECT) {
-            return None;
-        }
-
-        let readahead = self.readahead()?;
-        let inode = self.path().inode();
-        (inode.type_().is_regular_file() && inode.page_cache().is_some()).then_some(readahead)
+        (self.has_page_cache
+            && writer.has_avail()
+            && !status_flags.contains(StatusFlags::O_DIRECT))
+            .then_some(&self.readahead)
     }
 
     fn read_at_impl(

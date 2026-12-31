@@ -380,7 +380,7 @@ impl PageTable<KernelPtConfig> {
     /// This should be the only way to create the user page table, that is to
     /// duplicate the kernel page table with all the kernel mappings shared.
     pub(in crate::mm) fn create_user_page_table(&'static self) -> PageTable<UserPtConfig> {
-        let new_root = PageTableNode::alloc(PagingConsts::NR_LEVELS);
+        let new_root = PageTableNode::alloc_unzeroed(PagingConsts::NR_LEVELS);
 
         const {
             assert!(!KernelPtConfig::TOP_LEVEL_CAN_UNMAP);
@@ -394,21 +394,25 @@ impl PageTable<KernelPtConfig> {
         // All top-level kernel PTEs are pre-populated once in `new_kernel_page_table`
         // and never unmapped (`!TOP_LEVEL_CAN_UNMAP`). Both `KernelPtConfig` and
         // `UserPtConfig` use the same `PageTableEntry` layout, and `new_root` is
-        // freshly allocated and exclusively owned here, so a direct non-overlapping
-        // copy of the upper-half PTEs avoids locking the global kernel root and
-        // performing 256 per-entry atomic parses/stores on every `fork`/`exec`.
+        // freshly allocated and exclusively owned here: zero only the lower (user)
+        // entries and directly copy the upper (kernel) entries.
         let start = KernelPtConfig::TOP_LEVEL_INDEX_RANGE.start;
         let count = KernelPtConfig::TOP_LEVEL_INDEX_RANGE.end - start;
+        let total = nr_subpage_per_huge::<PagingConsts>();
         let src = super::paddr_to_vaddr(self.root.paddr()) as *const PageTableEntry;
         let dst = super::paddr_to_vaddr(new_root.paddr()) as *mut PageTableEntry;
         // SAFETY:
         // - `src` points to the static kernel root page table whose upper-half
         //   PTEs in `TOP_LEVEL_INDEX_RANGE` are immutable after init.
         // - `dst` points to the freshly allocated, uniquely owned `new_root` page.
-        // - Both ranges `[start..start + count)` are within one 4 KiB page and
-        //   do not overlap.
+        // - `[0..start)` and `[start + count..total)` are zeroed and `[start..start + count)`
+        //   is copied from `src`, covering every PTE slot in the 4 KiB page.
         unsafe {
+            core::ptr::write_bytes(dst, 0, start);
             core::ptr::copy_nonoverlapping(src.add(start), dst.add(start), count);
+            if start + count < total {
+                core::ptr::write_bytes(dst.add(start + count), 0, total - (start + count));
+            }
         }
 
         PageTable::<UserPtConfig> { root: new_root }

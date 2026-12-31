@@ -173,6 +173,22 @@ impl<E: Events, F: EventsFilter<E>> SyncSubject<E, F> {
             return;
         }
 
+        self.notify_observers_slow(events);
+    }
+
+    /// Notifies events to all registered observers when the caller is serialized
+    /// with observer registration / state checks via a shared lock.
+    #[inline(always)]
+    pub(crate) fn notify_observers_serialized(&self, events: &E) {
+        if self.num_observers.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+
+        self.notify_observers_slow(events);
+    }
+
+    #[cold]
+    fn notify_observers_slow(&self, events: &E) {
         // Slow path: broadcast the new events to all observers.
         let mut num_freed = 0;
         let mut table = self.observers.lock();

@@ -21,8 +21,11 @@ use ostd_pod::Pod;
 
 const POOLED_SEGMENT_BYTES: usize = 1_048_576;
 const POOLED_SEGMENT_MAX: usize = 16;
+const PIPE_SEGMENT_BYTES: usize = 65_536;
+const PIPE_SEGMENT_MAX: usize = 16;
 
 static SEGMENT_POOL: SpinLock<Vec<Segment<()>>> = SpinLock::new(Vec::new());
+static PIPE_SEGMENT_POOL: SpinLock<Vec<Segment<()>>> = SpinLock::new(Vec::new());
 
 /// A lock-free single-producer single-consumer (SPSC) FIFO ring buffer.
 ///
@@ -64,12 +67,18 @@ pub struct RingBuffer<T> {
 
 impl<T> Drop for RingBuffer<T> {
     fn drop(&mut self) {
-        if let Some(segment) = self.segment.take()
-            && segment.size() == POOLED_SEGMENT_BYTES
-        {
-            let mut pool = SEGMENT_POOL.lock();
-            if pool.len() < POOLED_SEGMENT_MAX {
-                pool.push(segment);
+        if let Some(segment) = self.segment.take() {
+            let size = segment.size();
+            if size == POOLED_SEGMENT_BYTES {
+                let mut pool = SEGMENT_POOL.lock();
+                if pool.len() < POOLED_SEGMENT_MAX {
+                    pool.push(segment);
+                }
+            } else if size == PIPE_SEGMENT_BYTES {
+                let mut pool = PIPE_SEGMENT_POOL.lock();
+                if pool.len() < PIPE_SEGMENT_MAX {
+                    pool.push(segment);
+                }
             }
         }
     }
@@ -128,6 +137,8 @@ impl<T> RingBuffer<T> {
         let nframes = nbytes.div_ceil(PAGE_SIZE);
         let segment = if nbytes == POOLED_SEGMENT_BYTES {
             SEGMENT_POOL.lock().pop()
+        } else if nbytes == PIPE_SEGMENT_BYTES {
+            PIPE_SEGMENT_POOL.lock().pop()
         } else {
             None
         };
@@ -249,6 +260,52 @@ impl<T> RingBuffer<T> {
     pub fn clear(&mut self) {
         self.tail.store(0, Ordering::Release);
         self.head.store(0, Ordering::Release);
+    }
+
+    /// Resets `head` and `tail` to 0 without fences when the caller holds
+    /// exclusive access (`&mut self`) and the buffer is already empty.
+    #[inline(always)]
+    pub fn reset_if_empty(&mut self) {
+        if *self.tail.get_mut() == *self.head.get_mut() {
+            *self.tail.get_mut() = 0;
+            *self.head.get_mut() = 0;
+        }
+    }
+
+    /// Returns the number of buffered items without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn len_mut(&mut self) -> usize {
+        (*self.tail.get_mut()).wrapping_sub(*self.head.get_mut())
+    }
+
+    /// Returns the free capacity without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn free_len_mut(&mut self) -> usize {
+        self.capacity - self.len_mut()
+    }
+
+    /// Returns the head counter without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn head_mut(&mut self) -> Wrapping<usize> {
+        Wrapping(*self.head.get_mut())
+    }
+
+    /// Returns the tail counter without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn tail_mut(&mut self) -> Wrapping<usize> {
+        Wrapping(*self.tail.get_mut())
+    }
+
+    /// Advances the tail counter without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn commit_write_mut(&mut self, len: usize) {
+        *self.tail.get_mut() = (*self.tail.get_mut()).wrapping_add(len);
+    }
+
+    /// Advances the head counter without atomics (exclusive `&mut self`).
+    #[inline(always)]
+    pub fn commit_read_mut(&mut self, len: usize) {
+        *self.head.get_mut() = (*self.head.get_mut()).wrapping_add(len);
     }
 }
 

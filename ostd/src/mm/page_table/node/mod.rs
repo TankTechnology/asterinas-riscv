@@ -76,6 +76,16 @@ impl<C: PageTableConfig> PageTableNode<C> {
             .expect("Failed to allocate a page table node")
     }
 
+    /// Allocates an unzeroed page table node; the caller must initialize all
+    /// PTE slots before exposing the node.
+    pub(super) fn alloc_unzeroed(level: PagingLevel) -> Self {
+        let meta = PageTablePageMeta::new(level);
+        FrameAllocOptions::new()
+            .zeroed(false)
+            .alloc_frame_with(meta)
+            .expect("Failed to allocate a page table node")
+    }
+
     /// Activates the page table assuming it is a root page table.
     ///
     /// Here we ensure not dropping an active page table by making a

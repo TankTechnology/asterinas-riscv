@@ -183,6 +183,30 @@ impl<T: AsRef<EndpointState>> Endpoint<T> {
         self.this_end().as_ref().pollee.invalidate();
     }
 
+    /// Notifies only the remote [`Pollee`] that data have been written,
+    /// optionally invalidating the local cached readiness when the local
+    /// endpoint may have become non-writable.
+    ///
+    /// Callers must only use this when both endpoints' `check_io_events` and
+    /// I/O paths serialize on a shared lock.
+    #[inline(always)]
+    pub(crate) fn notify_peer_write_serialized(&self, invalidate_self: bool) {
+        self.peer_end()
+            .as_ref()
+            .pollee
+            .notify_serialized(IoEvents::IN);
+        if invalidate_self {
+            self.this_end().as_ref().pollee.invalidate_if_cached();
+        }
+    }
+
+    /// Invalidates the local [`Pollee`] if it currently holds a cached or
+    /// in-progress poll state.
+    #[inline(always)]
+    pub(crate) fn invalidate_self_if_cached(&self) {
+        self.this_end().as_ref().pollee.invalidate_if_cached();
+    }
+
     /// Polls the I/O events in the local [`Pollee`].
     pub(crate) fn poll_with<F>(
         &self,
