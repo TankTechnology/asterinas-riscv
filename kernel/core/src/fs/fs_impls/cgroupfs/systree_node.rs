@@ -71,7 +71,10 @@ use crate::{
         utils::current_fs_ids,
     },
     prelude::*,
-    process::{Gid, Pid, Process, Uid, pid_table},
+    process::{
+        Gid, Pid, Process, Uid, pid_table,
+        signal::{constants::SIGKILL, signals::kernel::KernelSignal},
+    },
 };
 
 /// A type that provides synchronized access to cgroup membership and sub-controller state.
@@ -466,6 +469,7 @@ impl CgroupNode {
             SysStr::from("cgroup.freeze"),
             SysPerms::DEFAULT_RW_ATTR_PERMS,
         );
+        builder.add(SysStr::from("cgroup.kill"), SysPerms::OWNER_W);
         builder.add(
             SysStr::from("cgroup.max.depth"),
             SysPerms::DEFAULT_RW_ATTR_PERMS,
@@ -608,6 +612,44 @@ impl CgroupNode {
         let inner_ref = inner.as_mut()?;
 
         Some(op(&mut inner_ref.processes))
+    }
+
+    /// Collects all live processes in this cgroup and its descendant cgroups.
+    ///
+    /// Callers must hold [`CgroupMembership::write_lock`] to prevent concurrent
+    /// forks or migrations from escaping the traversal.
+    fn collect_subtree_processes(&self, out: &mut Vec<Arc<Process>>) -> Result<()> {
+        let inner = self.inner.read();
+        let Some(inner_ref) = inner.as_ref() else {
+            return Err(Error::IsDead);
+        };
+        for process in inner_ref.processes.values().filter_map(Weak::upgrade) {
+            out.push(process);
+        }
+        let children: Vec<Arc<CgroupNode>> = {
+            let children_guard = self.fields.children_ref().read();
+            children_guard
+                .values()
+                .filter_map(|child| Arc::downcast::<CgroupNode>(child.clone()).ok())
+                .collect()
+        };
+        drop(inner);
+
+        for child in children {
+            let _ = child.collect_subtree_processes(out);
+        }
+        Ok(())
+    }
+
+    /// Atomically sends `SIGKILL` to all processes in this cgroup subtree.
+    fn kill_subtree(&self) -> Result<()> {
+        let _membership = CgroupMembership::write_lock();
+        let mut processes = Vec::new();
+        self.collect_subtree_processes(&mut processes)?;
+        for process in processes {
+            process.enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
+        }
+        Ok(())
     }
 
     /// Marks this cgroup node as dead.
@@ -798,6 +840,7 @@ inherit_sys_branch_node!(CgroupNode, fields, {
                     Ok::<usize, Error>(printer.bytes_written())
                 })
                 .ok_or(Error::IsDead)?,
+            "cgroup.kill" => return Err(Error::PermissionDenied),
             "cgroup.procs" => self
                 .with_inner(|processes| {
                     let observer = current!();
@@ -838,6 +881,17 @@ inherit_sys_branch_node!(CgroupNode, fields, {
         }
 
         match name {
+            "cgroup.kill" => {
+                let (content, len) = reader
+                    .read_cstring_until_end(MAX_ATTR_SIZE)
+                    .map_err(|_| Error::PageFault)?;
+                let val = content.to_str().ok().map(str::trim);
+                if val != Some("1") {
+                    return Err(Error::InvalidOperation);
+                }
+                self.kill_subtree()?;
+                Ok(len)
+            }
             "cgroup.procs" => {
                 let target: Arc<dyn CgroupSysNode> =
                     self.fields.weak_self().upgrade().ok_or(Error::IsDead)?;
