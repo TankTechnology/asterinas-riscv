@@ -206,10 +206,9 @@ impl Default for RLimit64 {
 
 impl Clone for RLimit64 {
     fn clone(&self) -> Self {
-        let raw_limit = self.get_raw_rlimit();
         Self {
-            cur: AtomicU64::new(raw_limit.cur),
-            max: AtomicU64::new(raw_limit.max),
+            cur: AtomicU64::new(self.cur.load(Ordering::Relaxed)),
+            max: AtomicU64::new(self.max.load(Ordering::Relaxed)),
             lock: SpinLock::new(()),
         }
     }

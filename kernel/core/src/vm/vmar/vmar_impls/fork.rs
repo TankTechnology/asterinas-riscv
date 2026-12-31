@@ -30,52 +30,81 @@ impl Vmar {
             let mut new_inner = new_vmar.inner.write();
 
             let mut rss_delta = RssDelta::new(&new_vmar);
-            let mut remaining = inner.vm_mappings.len();
+            const MAX_SELECTIVE_FLUSH_PAGES: usize = 8;
+            let mut protected_vas = [0usize; MAX_SELECTIVE_FLUSH_PAGES];
+            let mut protected_count = 0usize;
 
-            // Clone mappings.
+            // Pass 1 (sleepable): clone all `VmMapping` metadata and register
+            // reverse mappings while tracking the bounding VA range that needs
+            // page-table copying.
+            let mut copy_start = usize::MAX;
+            let mut copy_end = 0usize;
             for vm_mapping in inner.vm_mappings.iter() {
-                remaining -= 1;
-
-                let base = vm_mapping.map_to_addr();
-                let range = base..vm_mapping.map_end();
-
                 let mut rmap = vm_mapping.lock_rmap();
-
-                // Clone the `VmMapping` to the new VMAR.
                 let mut new_mapping = vm_mapping.new_fork();
                 new_mapping.set_shm_owner(&child_pid);
                 new_inner.insert_without_try_merge(&new_vmar, new_mapping, rmap.as_deref_mut());
 
-                let preempt_guard = disable_preempt();
-                let new_vmspace = new_vmar.vm_space();
-                let mut new_cursor = new_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
-                let cur_vmspace = vmar.vm_space();
-                let mut cur_cursor = cur_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
+                if !vm_mapping.wipe_on_fork() && !vm_mapping.perms().is_empty() {
+                    copy_start = copy_start.min(vm_mapping.map_to_addr());
+                    copy_end = copy_end.max(vm_mapping.map_end());
+                }
+            }
 
-                // Leaving wipe-on-fork pages unmapped in the child lets the first
-                // page fault allocate fresh zero pages while the flag is inherited.
-                let num_copied = if vm_mapping.wipe_on_fork() {
-                    0
-                } else {
-                    cow_copy_pt(
+            // Pass 2 (atomic): open ONE pair of page-table cursors covering
+            // `[copy_start, copy_end)` instead of two per mapping (~50 walks).
+            if copy_start < copy_end {
+                let full_range = copy_start..copy_end;
+                let preempt_guard = disable_preempt();
+                let mut new_cursor = new_vmar
+                    .vm_space()
+                    .cursor_mut(&preempt_guard, &full_range)
+                    .unwrap();
+                let mut cur_cursor = vmar
+                    .vm_space()
+                    .cursor_mut(&preempt_guard, &full_range)
+                    .unwrap();
+
+                for vm_mapping in inner.vm_mappings.iter() {
+                    if vm_mapping.wipe_on_fork() || vm_mapping.perms().is_empty() {
+                        continue;
+                    }
+                    let base = vm_mapping.map_to_addr();
+                    if cur_cursor.virt_addr() != base {
+                        cur_cursor.jump(base).unwrap();
+                    }
+                    if new_cursor.virt_addr() != base {
+                        new_cursor.jump(base).unwrap();
+                    }
+
+                    let num_copied = cow_copy_pt(
                         &mut cur_cursor,
                         &mut new_cursor,
                         vm_mapping.map_size(),
                         vm_mapping.is_device(),
-                    )
-                };
+                        &mut protected_vas,
+                        &mut protected_count,
+                    );
 
-                // We need to ensure that no writes can be performed to COW
-                // pages only after `fork()` returns. So we can perform a full
-                // TLB flush only when handling the last mapping.
-                if remaining == 0 {
-                    cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+                    rss_delta.add(vm_mapping.rss_type(), num_copied as isize);
+                }
+
+                // Flush only the parent pages whose write permission was actually
+                // revoked for COW, reusing the already-open parent cursor.
+                if protected_count > 0 {
+                    if protected_count <= MAX_SELECTIVE_FLUSH_PAGES {
+                        for &va in &protected_vas[..protected_count] {
+                            cur_cursor
+                                .flusher()
+                                .issue_tlb_flush(TlbFlushOp::for_single(va));
+                        }
+                    } else {
+                        cur_cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+                    }
                     cur_cursor.flusher().dispatch_tlb_flush();
                     Site::Fork.record();
                     cur_cursor.flusher().sync_tlb_flush();
                 }
-
-                rss_delta.add(vm_mapping.rss_type(), num_copied as isize);
             }
         }
 
@@ -95,6 +124,8 @@ fn cow_copy_pt(
     dst: &mut CursorMut<'_>,
     size: usize,
     preserve_write: bool,
+    protected_vas: &mut [Vaddr],
+    protected_count: &mut usize,
 ) -> usize {
     let start_va = src.virt_addr();
     let end_va = start_va + size;
@@ -122,7 +153,9 @@ fn cow_copy_pt(
                     // and never use COW; already read-only pages (`.text`,
                     // `.rodata`, shared libraries) already lack `PageFlags::W`,
                     // so we skip the redundant parent PTE write.
-                    dst.jump(mapped_va).unwrap();
+                    if dst.virt_addr() != mapped_va {
+                        dst.jump(mapped_va).unwrap();
+                    }
                     dst.map(frame, prop);
                     num_copied += 1;
 
@@ -133,8 +166,14 @@ fn cow_copy_pt(
                     src.jump(next_va).unwrap();
                 } else {
                     src.protect_next(end_va - mapped_va, op).unwrap();
+                    if *protected_count < protected_vas.len() {
+                        protected_vas[*protected_count] = mapped_va;
+                    }
+                    *protected_count += 1;
 
-                    dst.jump(mapped_va).unwrap();
+                    if dst.virt_addr() != mapped_va {
+                        dst.jump(mapped_va).unwrap();
+                    }
                     op(&mut prop.flags, &mut prop.cache);
                     dst.map(frame, prop);
 
@@ -144,7 +183,9 @@ fn cow_copy_pt(
             VmQueriedItem::MappedIoMem { paddr, prop } => {
                 // For MMIO pages, find the corresponding `IoMem` and map it
                 let (iomem, offset) = src.find_iomem_by_paddr(paddr).unwrap();
-                dst.jump(mapped_va).unwrap();
+                if dst.virt_addr() != mapped_va {
+                    dst.jump(mapped_va).unwrap();
+                }
                 dst.map_iomem(iomem, prop, PAGE_SIZE, offset);
 
                 // Manually advance the source cursor.
