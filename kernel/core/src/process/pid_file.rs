@@ -205,6 +205,7 @@ impl Pollable for PidFile {
         };
         process
             .pidfile_pollee
+            .call_once(crate::process::signal::Pollee::new)
             .poll_with(mask, poller, || self.check_io_events())
     }
 }

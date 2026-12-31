@@ -55,7 +55,9 @@ pub(super) fn exit_process(current_process: &Process) {
         namespace.notify_process_exit();
     }
 
-    current_process.pidfile_pollee.notify(IoEvents::IN);
+    if let Some(pollee) = current_process.pidfile_pollee.get() {
+        pollee.notify(IoEvents::IN);
+    }
 
     if let Some(parent) = parent {
         send_child_death_signal(current_process, &parent);

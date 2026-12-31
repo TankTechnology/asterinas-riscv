@@ -99,7 +99,7 @@ pub struct Process {
     vmar: Mutex<ProcessVmarState>,
     /// Wait for child status changed
     children_wait_queue: WaitQueue,
-    pub(super) pidfile_pollee: Pollee,
+    pub(super) pidfile_pollee: spin::Once<Pollee>,
 
     // Mutable Part
     /// The threads
@@ -169,7 +169,9 @@ pub struct Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.pidfile_pollee.notify(IoEvents::HUP);
+        if let Some(pollee) = self.pidfile_pollee.get() {
+            pollee.notify(IoEvents::HUP);
+        }
     }
 }
 
@@ -260,7 +262,7 @@ impl Process {
                 local_pids: reservation.local_ids(),
                 vmar: Mutex::new(ProcessVmarState::new(vmar)),
                 children_wait_queue,
-                pidfile_pollee: Pollee::new(),
+                pidfile_pollee: spin::Once::new(),
                 tasks: Mutex::new(TaskSet::new()),
                 status: ProcessStatus::default(),
                 parent: ParentProcess::new(Weak::new()),

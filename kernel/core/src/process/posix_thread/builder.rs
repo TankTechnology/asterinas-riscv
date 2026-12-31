@@ -220,8 +220,6 @@ impl PosixThreadBuilder {
 
         let posix_thread = {
             let prof_clock = ProfClock::new();
-            let virtual_timer_manager = TimerManager::new(prof_clock.user_clock().clone());
-            let prof_timer_manager = TimerManager::new(prof_clock.clone());
 
             PosixThread {
                 process,
@@ -244,8 +242,8 @@ impl PosixThreadBuilder {
                 prof_clock,
                 usage: Default::default(),
                 perf_counters: crate::perf::TaskCounters::new(),
-                virtual_timer_manager,
-                prof_timer_manager,
+                virtual_timer_manager: Once::new(),
+                prof_timer_manager: Once::new(),
                 robust_list_head: AtomicUsize::new(0),
                 syscall_diagnostics: Default::default(),
                 blocked_stack: STACK_CAPTURE

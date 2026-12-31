@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Maximum number of pre-mapped kernel stacks cached for fast task creation (`fork`/`clone`).
-const KERNEL_STACK_POOL_CAP: usize = 16;
+const KERNEL_STACK_POOL_CAP: usize = 32;
 
 static KERNEL_STACK_POOL: SpinLock<Vec<KernelStackInner>> = SpinLock::new(Vec::new());
 

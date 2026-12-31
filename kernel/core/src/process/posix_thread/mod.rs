@@ -182,9 +182,9 @@ pub struct PosixThread {
     perf_counters: crate::perf::TaskCounters,
     pub(crate) usage: super::stats::TaskUsageCounts,
     /// A manager that manages timers based on the user CPU time of the current thread.
-    virtual_timer_manager: Arc<TimerManager>,
+    virtual_timer_manager: Once<Arc<TimerManager>>,
     /// A manager that manages timers based on the profiling clock of the current thread.
-    prof_timer_manager: Arc<TimerManager>,
+    prof_timer_manager: Once<Arc<TimerManager>>,
 
     robust_list_head: AtomicUsize,
     syscall_diagnostics: crate::syscall::diagnostics::ThreadDiagnostics,
@@ -532,19 +532,27 @@ impl PosixThread {
 
     /// Creates a timer based on the profiling CPU clock of the current thread.
     pub(crate) fn create_prof_timer<F: TimerFn>(&self, func: F) -> Arc<Timer<F>> {
-        self.prof_timer_manager.create_timer(func)
+        self.prof_timer_manager
+            .call_once(|| TimerManager::new(self.prof_clock.clone()))
+            .create_timer(func)
     }
 
     /// Creates a timer based on the user CPU clock of the current thread.
     pub(crate) fn create_virtual_timer<F: TimerFn>(&self, func: F) -> Arc<Timer<F>> {
-        self.virtual_timer_manager.create_timer(func)
+        self.virtual_timer_manager
+            .call_once(|| TimerManager::new(self.prof_clock.user_clock().clone()))
+            .create_timer(func)
     }
 
     /// Checks both user and profiling CPU timers.
     /// If any have timed out, call the corresponding callback functions.
     pub(crate) fn process_expired_timers(&self) {
-        self.virtual_timer_manager.process_expired_timers();
-        self.prof_timer_manager.process_expired_timers();
+        if let Some(virtual_timer_manager) = self.virtual_timer_manager.get() {
+            virtual_timer_manager.process_expired_timers();
+        }
+        if let Some(prof_timer_manager) = self.prof_timer_manager.get() {
+            prof_timer_manager.process_expired_timers();
+        }
     }
 
     /// Gets the read-only credentials of the thread.
