@@ -300,7 +300,13 @@ impl BlockGroup {
     /// Used on journaled mounts where dirty inode-table blocks are staged into
     /// the pending JBD2 transaction instead of being written directly to disk.
     pub(super) fn sync_inodes_without_table(&self) -> Result<()> {
-        let inodes: Vec<Arc<Inode>> = self.inode_cache.read().values().cloned().collect();
+        let inodes: Vec<Arc<Inode>> = {
+            let cache = self.inode_cache.read();
+            if cache.is_empty() {
+                return Ok(());
+            }
+            cache.values().cloned().collect()
+        };
         for inode in inodes {
             inode.sync_all()?;
         }

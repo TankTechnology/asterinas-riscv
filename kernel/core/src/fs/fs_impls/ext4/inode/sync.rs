@@ -129,6 +129,13 @@ impl InodeInner {
                 block_manager,
             } => {
                 if self.desc.type_ == InodeType::Dir && fs.has_journal() {
+                    // Directory mutations always mark the inode descriptor or
+                    // block-mapping metadata dirty; skip clean cached directories
+                    // so `fsync()` does not re-journal every cached directory on
+                    // the filesystem.
+                    if !self.is_dirty() && !block_manager.has_dirty_metadata() {
+                        return Ok(());
+                    }
                     let num_blocks = file_size.div_ceil(BLOCK_SIZE);
                     let end = u32::try_from(num_blocks)
                         .map_err(|_| errno!(EIO, "directory block index overflow"))?;
