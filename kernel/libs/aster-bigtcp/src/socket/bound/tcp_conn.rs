@@ -420,61 +420,66 @@ impl<E: Ext> TcpConnection<E> {
     where
         F: FnMut(&mut [u8]) -> Result<usize, (CopyErr, usize)>,
     {
-        let common = self.iface().common();
-        let mut iface = common.interface();
+        let result = {
+            // Copy from user memory while holding only the per-connection socket
+            // lock so concurrent TCP streams do not serialize on the global
+            // interface spinlock during bulk payload copies.
+            let mut socket = self.0.inner.lock();
 
-        let mut socket = self.0.inner.lock();
+            if socket.is_rst_closed {
+                socket.is_rst_closed = false;
+                return Err(IoError::Socket(SendError::ConnReset));
+            }
 
-        if socket.is_rst_closed {
-            socket.is_rst_closed = false;
-            return Err(IoError::Socket(SendError::ConnReset));
-        }
+            let mut total_sent_bytes = 0;
+            let mut need_wrap_continuation = true;
 
-        let mut total_sent_bytes = 0;
-        let mut need_wrap_continuation = true;
+            loop {
+                let mut sent_bytes = 0;
+                let mut socket_buffer_len = 0;
 
-        let result = loop {
-            let mut sent_bytes = 0;
-            let mut socket_buffer_len = 0;
-
-            // `socket.send` exposes the largest contiguous writable range. If the free space in
-            // the transmit ring buffer wraps, one logical stream write may span two such ranges,
-            // so continue at most once while holding the same socket lock to avoid an avoidable
-            // short write.
-            let send_result = socket.send(|socket_buffer| {
-                socket_buffer_len = socket_buffer.len();
-                match f(socket_buffer) {
-                    Ok(current_sent_bytes) => {
-                        sent_bytes = current_sent_bytes;
-                        (current_sent_bytes, Ok(()))
+                // `socket.send` exposes the largest contiguous writable range. If the free space in
+                // the transmit ring buffer wraps, one logical stream write may span two such ranges,
+                // so continue at most once while holding the same socket lock to avoid an avoidable
+                // short write.
+                let send_result = socket.send(|socket_buffer| {
+                    socket_buffer_len = socket_buffer.len();
+                    match f(socket_buffer) {
+                        Ok(current_sent_bytes) => {
+                            sent_bytes = current_sent_bytes;
+                            (current_sent_bytes, Ok(()))
+                        }
+                        // A fault does not commit the partially copied buffer.
+                        Err((err, _)) => (0, Err(err)),
                     }
-                    // A fault does not commit the partially copied buffer.
-                    Err((err, _)) => (0, Err(err)),
+                });
+
+                let copy_result = match send_result {
+                    Err(_) if total_sent_bytes > 0 => break total_sent_bytes,
+                    res => res?,
+                };
+
+                total_sent_bytes += sent_bytes;
+
+                if let Err(err) = copy_result {
+                    if total_sent_bytes == 0 {
+                        return Err(IoError::Copy(err));
+                    }
+                    break total_sent_bytes;
                 }
-            });
 
-            let copy_result = match send_result {
-                Err(_) if total_sent_bytes > 0 => break total_sent_bytes,
-                res => res?,
-            };
-
-            total_sent_bytes += sent_bytes;
-
-            if let Err(err) = copy_result {
-                if total_sent_bytes == 0 {
-                    return Err(IoError::Copy(err));
+                if sent_bytes < socket_buffer_len || !need_wrap_continuation {
+                    break total_sent_bytes;
                 }
-                break total_sent_bytes;
-            }
 
-            if sent_bytes < socket_buffer_len || !need_wrap_continuation {
-                break total_sent_bytes;
+                need_wrap_continuation = false;
             }
-
-            need_wrap_continuation = false;
         };
 
         let result = NonZeroUsize::new(result).ok_or(IoError::NoProgress)?;
+        let common = self.iface().common();
+        let mut iface = common.interface();
+        let socket = self.0.inner.lock();
         let poll_at = socket.poll_at(iface.context_mut());
         let need_poll = iface.update_next_poll_at_ms(&self.0, poll_at);
 
@@ -492,50 +497,55 @@ impl<E: Ext> TcpConnection<E> {
     where
         CopyFn: FnMut(&[u8]) -> Result<usize, (CopyErr, usize)>,
     {
-        let common = self.iface().common();
-        let mut iface = common.interface();
+        let result = {
+            // Copy to user memory while holding only the per-connection socket
+            // lock so concurrent TCP streams do not serialize on the global
+            // interface spinlock during bulk payload copies.
+            let mut socket = self.0.inner.lock();
 
-        let mut socket = self.0.inner.lock();
+            if socket.is_recv_shut && socket.recv_queue() == 0 {
+                return Err(IoError::Socket(RecvError::Finished));
+            }
 
-        if socket.is_recv_shut && socket.recv_queue() == 0 {
-            return Err(IoError::Socket(RecvError::Finished));
-        }
-
-        // Defer consumption until the entire copy succeeds. In particular a
-        // fault after the ring wraps must leave the first slice available.
-        let result = socket.recv_slices(|first, second| {
-            let mut copied = 0;
-            for part in [first, second] {
-                if part.is_empty() {
-                    break;
-                }
-                match copy_fn(part) {
-                    Ok(count) => {
-                        debug_assert!(count <= part.len());
-                        copied += count;
-                        if count < part.len() {
-                            break;
-                        }
+            // Defer consumption until the entire copy succeeds. In particular a
+            // fault after the ring wraps must leave the first slice available.
+            let result = socket.recv_slices(|first, second| {
+                let mut copied = 0;
+                for part in [first, second] {
+                    if part.is_empty() {
+                        break;
                     }
-                    Err((err, _)) => return (0, Err(err)),
+                    match copy_fn(part) {
+                        Ok(count) => {
+                            debug_assert!(count <= part.len());
+                            copied += count;
+                            if count < part.len() {
+                                break;
+                            }
+                        }
+                        Err((err, _)) => return (0, Err(err)),
+                    }
                 }
+                let consumed = if behavior.will_consume_data() {
+                    copied
+                } else {
+                    0
+                };
+                (consumed, Ok(copied))
+            });
+            match result {
+                Err(_) if socket.is_rst_closed => {
+                    socket.is_rst_closed = false;
+                    return Err(IoError::Socket(RecvError::ConnReset));
+                }
+                res => res?.map_err(IoError::Copy)?,
             }
-            let consumed = if behavior.will_consume_data() {
-                copied
-            } else {
-                0
-            };
-            (consumed, Ok(copied))
-        });
-        let result = match result {
-            Err(_) if socket.is_rst_closed => {
-                socket.is_rst_closed = false;
-                return Err(IoError::Socket(RecvError::ConnReset));
-            }
-            res => res?.map_err(IoError::Copy)?,
         };
 
         let result = NonZeroUsize::new(result).ok_or(IoError::NoProgress)?;
+        let common = self.iface().common();
+        let mut iface = common.interface();
+        let socket = self.0.inner.lock();
         let poll_at = socket.poll_at(iface.context_mut());
         let need_poll = iface.update_next_poll_at_ms(&self.0, poll_at);
 

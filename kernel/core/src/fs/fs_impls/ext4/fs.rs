@@ -893,6 +893,8 @@ impl Ext4 {
         }
         .min(nr_block_groups - 1);
 
+        let mut first_io_err = None;
+
         // Pass 1: when allocating multiple blocks, prefer a group that can
         // satisfy the full contiguous run before falling back to fragmented
         // allocations in the goal group.
@@ -901,7 +903,15 @@ impl Ext4 {
                 let group_idx = (goal_group + group_search_offset) % nr_block_groups;
                 let group = &self.block_groups[group_idx];
 
-                let range = group.alloc_blocks_contiguous(count)?;
+                let range = match group.alloc_blocks_contiguous(count) {
+                    Ok(range) => range,
+                    Err(err) => {
+                        if first_io_err.is_none() {
+                            first_io_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
                 if !range.is_empty() {
                     let allocated_count = range.end - range.start;
                     let mut state = sb.write_state();
@@ -921,7 +931,15 @@ impl Ext4 {
             let group_idx = (goal_group + group_search_offset) % nr_block_groups;
             let group = &self.block_groups[group_idx];
 
-            let range = group.alloc_blocks(count)?;
+            let range = match group.alloc_blocks(count) {
+                Ok(range) => range,
+                Err(err) => {
+                    if first_io_err.is_none() {
+                        first_io_err = Some(err);
+                    }
+                    continue;
+                }
+            };
             if !range.is_empty() {
                 let allocated_count = range.end - range.start;
                 // The group guard has been released before publishing counts.
@@ -934,6 +952,10 @@ impl Ext4 {
                 reservation.consume(allocated_count);
                 return Ok(range);
             }
+        }
+
+        if let Some(err) = first_io_err {
+            return Err(err);
         }
 
         Err(errno!(ENOSPC, "no free blocks available in any group"))
@@ -1212,17 +1234,24 @@ impl Ext4 {
         let _synchronization = self.allocator.synchronize();
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut bitmap_payloads = Vec::new();
-        let mut group_desc_dirty = false;
+        let mut dirty_desc_block_indices = Vec::new();
+        let group_desc_size = self.super_block.group_desc_size();
         let mut total_free_blocks = 0u32;
         let mut total_free_inodes = 0u32;
-        for group in &self.block_groups {
+        for (group_idx, group) in self.block_groups.iter().enumerate() {
             bitmap_payloads.extend(group.allocation_bitmap_snapshots());
-            group_desc_dirty |= group.stage_descriptor(&self.group_descriptors_segment)?;
+            if group.stage_descriptor(&self.group_descriptors_segment)? {
+                let block_idx = (group_idx * group_desc_size) / BLOCK_SIZE;
+                if dirty_desc_block_indices.last() != Some(&block_idx) {
+                    dirty_desc_block_indices.push(block_idx);
+                }
+            }
             total_free_blocks += u32::from(group.free_blocks_count());
             total_free_inodes += u32::from(group.free_inodes_count());
         }
 
-        let sb_writes = {
+        let group_desc_dirty = !dirty_desc_block_indices.is_empty();
+        let primary_sb = {
             let mut state = self.super_block.write_state();
             if group_desc_dirty {
                 state.set_wtime(utils::now());
@@ -1233,30 +1262,24 @@ impl Ext4 {
                 state.set_free_inodes_count(total_free_inodes);
                 state.set_wtime(utils::now());
 
-                let sb = &self.super_block;
-                let raw = sb.to_raw(&state);
-                let mut writes = vec![(raw, SUPER_BLOCK_OFFSET, sb.group_descriptors_bid(0))];
-                for group_idx in 1..sb.nr_block_groups() as usize {
-                    if !sb.is_backup_group(group_idx) {
-                        continue;
-                    }
-                    let mut backup = raw;
-                    backup.block_group_idx = group_idx as u16;
-                    writes.push((
-                        backup,
-                        Bid::new(u64::from(sb.bid(group_idx))).to_offset(),
-                        sb.group_descriptors_bid(group_idx),
-                    ));
-                }
+                let raw = self.super_block.to_raw(&state);
                 state.clear_dirty();
-                writes
+                Some(raw)
             } else {
-                Vec::new()
+                None
             }
         };
 
-        for (raw_sb, sb_offset, group_desc_bid) in sb_writes {
-            self.stage_sb_and_group_descs(&raw_sb, sb_offset, group_desc_bid)?;
+        if let Some(raw_sb) = primary_sb {
+            // Only journal the primary superblock and the specific dirty primary
+            // group-descriptor blocks (matching Linux ext4; backup superblocks
+            // are not rewritten on every journal commit).
+            self.stage_primary_sb_and_dirty_group_descs(
+                &raw_sb,
+                SUPER_BLOCK_OFFSET,
+                self.super_block.group_descriptors_bid(0),
+                &dirty_desc_block_indices,
+            )?;
         }
 
         let pending = core::mem::take(&mut *self.pending_metadata.lock());
@@ -1279,17 +1302,21 @@ impl Ext4 {
         Ok(())
     }
 
-    fn stage_sb_and_group_descs(
+    fn stage_primary_sb_and_dirty_group_descs(
         &self,
         raw_sb: &RawSuperBlock,
         sb_offset: usize,
         group_desc_bid: Ext4Bid,
+        dirty_desc_block_indices: &[usize],
     ) -> Result<()> {
         let group_desc_bytes =
             (self.super_block.nr_block_groups() as usize) * self.super_block.group_desc_size();
-        for index in 0..group_desc_bytes.div_ceil(BLOCK_SIZE) {
-            let mut payload = vec![0u8; BLOCK_SIZE];
+        for &index in dirty_desc_block_indices {
             let offset = index * BLOCK_SIZE;
+            if offset >= group_desc_bytes {
+                continue;
+            }
+            let mut payload = vec![0u8; BLOCK_SIZE];
             let len = (group_desc_bytes - offset).min(BLOCK_SIZE);
             self.group_descriptors_segment
                 .read_bytes(offset, &mut payload[..len])?;
