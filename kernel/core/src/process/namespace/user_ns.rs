@@ -243,6 +243,12 @@ impl UserNamespace {
         }
     }
 
+    /// Returns whether this is the initial (root) user namespace.
+    #[inline(always)]
+    pub(crate) fn is_init(&self) -> bool {
+        self.parent.is_none()
+    }
+
     /// Maps a global kernel UID to the UID visible inside this namespace.
     ///
     /// Unmapped IDs become the overflow UID (65534), matching Linux's

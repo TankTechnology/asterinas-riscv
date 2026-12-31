@@ -179,12 +179,10 @@ impl UserContext {
     /// Configures the assembly fast-syscall cache in `RawUserContext`.
     /// When `enabled` is `false`, `trap.S` always takes the full kernel trap path.
     #[inline(always)]
-    pub fn set_fast_syscall_ids(&mut self, enabled: bool, pid: usize, ppid: usize, tid: usize) {
+    pub fn set_fast_syscall_ids(&mut self, enabled: bool, ids: [usize; 7]) {
         self.user_context.fast_enabled = enabled as usize;
         if enabled {
-            self.user_context.fast_pid = pid;
-            self.user_context.fast_ppid = ppid;
-            self.user_context.fast_tid = tid;
+            self.user_context.fast_ids = ids;
         }
     }
 }

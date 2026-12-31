@@ -28,8 +28,8 @@ use crate::{
     util::{MultiRead, MultiWrite},
 };
 
-const CHUNK_CAP: usize = 128 * 1024;
-const LOOPBACK_RING_CAP: usize = 512 * 1024;
+const CHUNK_CAP: usize = 256 * 1024;
+const LOOPBACK_RING_CAP: usize = 1024 * 1024;
 const SMALL_WRITE_THRESHOLD: usize = 4096;
 const MAX_POOLED_CHUNKS: usize = 64;
 const MAX_UNPAIRED_CHANNELS: usize = 256;

@@ -136,7 +136,10 @@ impl UserMode {
             if let Some(return_reason) = return_reason {
                 #[cfg(target_arch = "riscv64")]
                 let need_refresh = !matches!(return_reason, ReturnReason::UserSyscall)
-                    || matches!(self.context.a7(), 167 | 220 | 221 | 277 | 435);
+                    || matches!(
+                        self.context.a7(),
+                        97 | 143..=147 | 149 | 167 | 220 | 221 | 268 | 277 | 281 | 435
+                    );
                 if on_return_fn(hooks, return_reason, &mut self.context) {
                     return;
                 }

@@ -116,12 +116,9 @@ pub(in crate::arch) struct RawUserContext {
     /// Non-zero when the assembly fast-syscall path in `trap.S` is permitted
     /// (no ptrace, seccomp, pending signals, or syscall tracepoints).
     pub(in crate::arch) fast_enabled: usize,
-    /// Cached local PID for `SYS_getpid (172)` in `trap.S`.
-    pub(in crate::arch) fast_pid: usize,
-    /// Cached local PPID for `SYS_getppid (173)` in `trap.S`.
-    pub(in crate::arch) fast_ppid: usize,
-    /// Cached local TID for `SYS_gettid (178)` in `trap.S`.
-    pub(in crate::arch) fast_tid: usize,
+    /// Cached fast-syscall return values for `a7` in `172..=178`
+    /// (`getpid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`, `gettid`).
+    pub(in crate::arch) fast_ids: [usize; 7],
 }
 
 impl Default for RawUserContext {
@@ -141,9 +138,7 @@ impl Default for RawUserContext {
             sstatus: SSTATUS_UXL_64 | fpu_status,
             sepc: 0,
             fast_enabled: 0,
-            fast_pid: 0,
-            fast_ppid: 0,
-            fast_tid: 0,
+            fast_ids: [0; 7],
         }
     }
 }

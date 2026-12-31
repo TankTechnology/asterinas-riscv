@@ -243,21 +243,30 @@ impl UserModeHooks for Context<'_> {
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
     fn prepare_fast_syscall(&self, user_ctx: &mut UserContext, _guard: &DisabledLocalIrqGuard) {
-        let enabled = self.posix_thread.tracer().is_none()
+        let user_ns = self.thread_local.borrow_user_ns();
+        let enabled = user_ns.is_init()
+            && self.posix_thread.tracer().is_none()
             && self.posix_thread.seccomp_mode() == 0
             && !self.has_kernel_event()
             && !self.thread.is_exited()
             && !crate::trace::events::syscall::SYS_ENTER.enabled()
             && !crate::trace::events::syscall::SYS_EXIT.enabled();
         if enabled {
+            let creds = self.posix_thread.credentials();
             user_ctx.set_fast_syscall_ids(
                 true,
-                self.process.local_pid() as usize,
-                self.process.local_ppid() as usize,
-                self.posix_thread.local_tid(&self.process) as usize,
+                [
+                    self.process.local_pid() as usize,
+                    self.process.local_ppid() as usize,
+                    u32::from(creds.ruid()) as usize,
+                    u32::from(creds.euid()) as usize,
+                    u32::from(creds.rgid()) as usize,
+                    u32::from(creds.egid()) as usize,
+                    self.posix_thread.local_tid(&self.process) as usize,
+                ],
             );
         } else {
-            user_ctx.set_fast_syscall_ids(false, 0, 0, 0);
+            user_ctx.set_fast_syscall_ids(false, [0; 7]);
         }
     }
 }

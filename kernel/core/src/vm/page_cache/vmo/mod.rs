@@ -708,6 +708,32 @@ impl Vmo {
         }
         let read_end = offset + read_len;
 
+        // Single-page resident fast path: avoids initializing a 16-slot stack array.
+        let start_idx = offset / PAGE_SIZE;
+        let end_idx = (read_end - 1) / PAGE_SIZE;
+        if start_idx == end_idx {
+            let hit = {
+                let guard = disable_preempt();
+                self.pages.cursor(&guard, start_idx as u64).load().and_then(|page| {
+                    let state = page.state();
+                    if (state.is_up_to_date() || state.is_dirty())
+                        && !(readahead.is_some() && page.has_readahead_marker())
+                    {
+                        if self.has_backend() {
+                            page.metadata().mark_referenced();
+                        }
+                        Some(page.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(page) = hit {
+                page.reader().skip(offset % PAGE_SIZE).read_fallible(writer)?;
+                return Ok(());
+            }
+        }
+
         const STACK_RESIDENT_BATCH: usize = 16;
 
         let range = offset..read_end;
@@ -783,6 +809,48 @@ impl Vmo {
             return Ok(());
         }
         let write_end = offset + write_len;
+
+        // Single-page resident fast path: skips heap `Vec` allocation and batching
+        // when overwriting an already-cached page (e.g. 1–4 KiB buffered writes).
+        let start_idx = offset / PAGE_SIZE;
+        let end_idx = (write_end - 1) / PAGE_SIZE;
+        if start_idx == end_idx && self.has_backend() {
+            let hit = {
+                let guard = disable_preempt();
+                self.pages.cursor(&guard, start_idx as u64).load().and_then(|page| {
+                    let state = page.state();
+                    if state.is_dirty() || state.is_up_to_date() {
+                        Some(page.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(page) = hit {
+                let locked_page = page.lock();
+                let state = locked_page.state();
+                if state.is_dirty() || state.is_up_to_date() {
+                    match locked_page
+                        .writer()
+                        .skip(offset % PAGE_SIZE)
+                        .write_fallible(reader)
+                    {
+                        Ok(written_size) => {
+                            if written_size > 0 && !state.is_dirty() {
+                                locked_page.set_dirty();
+                            }
+                            return Ok(());
+                        }
+                        Err((err, written_size)) => {
+                            if written_size > 0 && state.is_up_to_date() {
+                                locked_page.set_dirty();
+                            }
+                            return Err(Error::from(err));
+                        }
+                    }
+                }
+            }
+        }
 
         let write_range = offset..write_end;
         let mut page_offset = offset % PAGE_SIZE;

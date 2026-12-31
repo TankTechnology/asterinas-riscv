@@ -54,26 +54,12 @@ _trap_from_user:
     beqz t1, _trap_save_rest
     LOAD_SP t1, 34                           # fast_enabled
     beqz t1, _trap_save_rest
-    csrr t0, scause
-    li t1, 8                                 # Exception::UserEnvCall
-    bne t0, t1, _trap_save_rest
-    li t1, 173                               # SYS_getppid
-    beq a7, t1, .Lfast_ppid
-    li t1, 172                               # SYS_getpid
-    beq a7, t1, .Lfast_pid
-    li t1, 178                               # SYS_gettid
-    beq a7, t1, .Lfast_tid
-    j _trap_save_rest
-
-.Lfast_ppid:
-    LOAD_SP a0, 36
-    j .Lfast_sret
-.Lfast_pid:
-    LOAD_SP a0, 35
-    j .Lfast_sret
-.Lfast_tid:
-    LOAD_SP a0, 37
-.Lfast_sret:
+    csrr t1, scause
+    addi t1, t1, -8                          # Exception::UserEnvCall == 8
+    bnez t1, _trap_save_rest
+    slli t0, t0, 3                           # (a7 - 172) * XLENB
+    add  t0, sp, t0
+    ld   a0, 35*XLENB(t0)                    # fast_ids[a7 - 172]
     csrr t0, sepc
     addi t0, t0, 4
     csrw sepc, t0
