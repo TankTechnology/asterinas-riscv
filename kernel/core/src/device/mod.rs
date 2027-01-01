@@ -3,6 +3,8 @@
 mod cpu_sysfs;
 #[cfg(target_arch = "riscv64")]
 mod dri;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod dsp;
 mod evdev;
 mod fb;
 pub(crate) mod kmsg;
@@ -95,6 +97,8 @@ pub(crate) fn init_in_first_kthread() {
     npu::init_in_first_kthread();
     #[cfg(target_arch = "riscv64")]
     vpu::init_in_first_kthread();
+    #[cfg(target_arch = "riscv64")]
+    dsp::init_in_first_kthread();
     // TODO: Transfer ownership of the boot framebuffer to DRM and skip registering the
     // legacy framebuffer device once DRM has initialized successfully.
     fb::init_in_first_kthread();

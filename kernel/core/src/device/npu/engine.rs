@@ -34,13 +34,17 @@ use super::{
     },
     dmabuf::{NpuDmaBuf, dmabuf_from_fd},
     e31,
+    hw_dsp::{HwDspModelState, RawDspOpItem},
     mbox::{self, MsgPayload},
     ops_conv_event::{prepare_conv_op, prepare_event_op},
     ops_dsp::{DspOpPlan, DspScratch, FrameIoBufs, build_dsp_op_plan, execute_dsp_op},
     ops_edma::prepare_edma_op,
     ops_sdp::prepare_sdp_op,
 };
-use crate::prelude::*;
+use crate::{
+    device::dsp::{DspMode, dsp_mode},
+    prelude::*,
+};
 
 const NPU_EDMA_S_BASE: usize = 0x51d1_0000;
 const NPU_RDMA_WRAPPER_S_BASE: usize = 0x51d2_8000;
@@ -228,6 +232,7 @@ pub(super) struct LoadedModel {
     event_sink_map: BTreeMap<u32, i16>,
     event_source_map: BTreeMap<u16, u32>,
     dsp_ops: BTreeMap<u32, DspOpPlan>,
+    hw_dsp: Option<HwDspModelState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -449,6 +454,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
     let mut event_sink_map = BTreeMap::new();
     let mut event_source_map = BTreeMap::new();
     let mut dsp_ops = BTreeMap::new();
+    let mut raw_dsp_items: Vec<RawDspOpItem<'_>> = Vec::new();
 
     for i in 0..num_ops {
         let common = &common_table[i * DLA_COMMON_OP_DESC_SIZE..(i + 1) * DLA_COMMON_OP_DESC_SIZE];
@@ -498,19 +504,13 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
             DLA_KMD_OP_DSP_0 | DLA_KMD_OP_DSP_1 | DLA_KMD_OP_DSP_2 | DLA_KMD_OP_DSP_3 => {
                 let slot = &mut prog_staging[pcer][k * DSP_DEV_SIZE..(k + 1) * DSP_DEV_SIZE];
                 dep_info_set_current_op(&mut slot[0..NPU_DEP_INFO_SIZE], op_idx);
-                // Pack `es_dsp_h2d_msg`: low32 = op_idx, hi32 = command(1)|allow_eval(1<<4)|poll_mode(1<<5)|(op_idx<<21)
-                let hi: u32 = 1 | (1 << 4) | (1 << 5) | ((op_idx & 0x7ff) << 21);
-                let eval_param: u64 = (op_idx as u64) | ((hi as u64) << 32);
-                dep_info_set_lut_addr(&mut slot[0..NPU_DEP_INFO_SIZE], eval_param);
-
-                let plan = build_dsp_op_plan(
-                    &mut resolver,
-                    net.op_config_idx,
+                raw_dsp_items.push(RawDspOpItem {
+                    core_id: (op_type - DLA_KMD_OP_DSP_0) as usize,
                     op_idx,
+                    pcer_slot: k,
                     op_bytes,
                     surf_bytes,
-                )?;
-                dsp_ops.insert(op_idx, plan);
+                });
             }
             DLA_OP_EVENT_SINK => {
                 let slot =
@@ -532,6 +532,68 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
         }
 
         pcer_pos[pcer] += 1;
+    }
+
+    // Build DSP execution path: either true hardware Vision DSP offload (`HwDspModelState`)
+    // or CPU software-DSP proxy (`ops_dsp.rs`), governed by `asterinas.dsp=...`.
+    let mut hw_dsp: Option<HwDspModelState> = None;
+    if !raw_dsp_items.is_empty() {
+        let mode = dsp_mode();
+        let mut use_sw_proxy = mode == DspMode::Disabled;
+        if !use_sw_proxy {
+            match HwDspModelState::build(&mut resolver, net.op_config_idx, &raw_dsp_items) {
+                Ok((state, eval_params)) => {
+                    for p in eval_params {
+                        let pcer = IDX_KMD_DSP0 + p.core_id;
+                        let slot = &mut prog_staging[pcer]
+                            [p.pcer_slot * DSP_DEV_SIZE..(p.pcer_slot + 1) * DSP_DEV_SIZE];
+                        dep_info_set_current_op(&mut slot[0..NPU_DEP_INFO_SIZE], p.op_idx);
+                        dep_info_set_lut_addr(&mut slot[0..NPU_DEP_INFO_SIZE], p.eval_param);
+                    }
+                    hw_dsp = Some(state);
+                    aster_logger::println!(
+                        "ASTERINAS_NPU_DSP_MODE mode=hw ops={}",
+                        raw_dsp_items.len()
+                    );
+                }
+                Err(err) if mode == DspMode::Auto => {
+                    aster_logger::println!(
+                        "ASTERINAS_NPU_DSP_FALLBACK mode=sw ops={} err={:?}",
+                        raw_dsp_items.len(),
+                        err
+                    );
+                    use_sw_proxy = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if use_sw_proxy {
+            if let Ok(mb) = mbox::mailbox() {
+                for item in &raw_dsp_items {
+                    mb.ensure_sw_dsp_proxy(item.core_id);
+                }
+            }
+            for item in &raw_dsp_items {
+                let pcer = IDX_KMD_DSP0 + item.core_id;
+                let slot = &mut prog_staging[pcer]
+                    [item.pcer_slot * DSP_DEV_SIZE..(item.pcer_slot + 1) * DSP_DEV_SIZE];
+                // Pack software-proxy `es_dsp_h2d_msg`: low32 = op_idx,
+                // hi32 = command(1)|allow_eval(1<<4)|poll_mode(1<<5)|(op_idx<<21)
+                let hi: u32 = 1 | (1 << 4) | (1 << 5) | ((item.op_idx & 0x7ff) << 21);
+                let eval_param: u64 = (item.op_idx as u64) | ((hi as u64) << 32);
+                dep_info_set_lut_addr(&mut slot[0..NPU_DEP_INFO_SIZE], eval_param);
+
+                let plan = build_dsp_op_plan(
+                    &mut resolver,
+                    net.op_config_idx,
+                    item.op_idx,
+                    item.op_bytes,
+                    item.surf_bytes,
+                )?;
+                dsp_ops.insert(item.op_idx, plan);
+            }
+            aster_logger::println!("ASTERINAS_NPU_DSP_MODE mode=sw ops={}", raw_dsp_items.len());
+        }
     }
 
     // `parse_dep.c::dependency_consumer2producer`:
@@ -640,6 +702,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
             event_sink_map,
             event_source_map,
             dsp_ops,
+            hw_dsp,
         }),
     );
 
@@ -740,6 +803,15 @@ pub(super) fn submit_and_wait_frame(
         &io_bytes,
     );
 
+    // If hardware Vision DSP offload is active for this model, map runtime I/O
+    // DMA-BUFs into DSP SMMU space and patch `es_dsp_flat1_desc` buffers before
+    // E31 starts executing the DAG.
+    let _hw_dsp_io_guard = if let Some(ref hw_dsp) = model.hw_dsp {
+        Some(hw_dsp.prepare_frame_io(&frame_io)?)
+    } else {
+        None
+    };
+
     // Send `FRAME_READY` over `d0_mbox2` TX
     mb.send_to_e31(MsgPayload {
         msg_type: FRAME_READY,
@@ -789,25 +861,27 @@ pub(super) fn submit_and_wait_frame(
                 }
             }
         }
-        for dsp_idx in 0..4 {
-            if let Some((d0, _d1)) = mb.try_recv_dsp_from_e31(dsp_idx) {
-                activity = true;
-                dsp_proxied += 1;
-                if let Some(plan) = model.dsp_ops.get(&d0) {
-                    if let Err(err) = execute_dsp_op(plan, &frame_io, &mut guard.dsp_scratch) {
-                        aster_logger::println!(
-                            "ASTERINAS_NPU_DSP_ERR model={} op={} err={:?}",
-                            model_id,
-                            d0,
-                            err
-                        );
+        if model.hw_dsp.is_none() {
+            for dsp_idx in 0..4 {
+                if let Some((d0, _d1)) = mb.try_recv_dsp_from_e31(dsp_idx) {
+                    activity = true;
+                    dsp_proxied += 1;
+                    if let Some(plan) = model.dsp_ops.get(&d0) {
+                        if let Err(err) = execute_dsp_op(plan, &frame_io, &mut guard.dsp_scratch) {
+                            aster_logger::println!(
+                                "ASTERINAS_NPU_DSP_ERR model={} op={} err={:?}",
+                                model_id,
+                                d0,
+                                err
+                            );
+                        }
                     }
+                    let _ = mb.send_to_e31(MsgPayload {
+                        msg_type: DSP_EVAL_DONE,
+                        param: dsp_idx as u8,
+                        lparam: 0,
+                    });
                 }
-                let _ = mb.send_to_e31(MsgPayload {
-                    msg_type: DSP_EVAL_DONE,
-                    param: dsp_idx as u8,
-                    lparam: 0,
-                });
             }
         }
         if !activity {
@@ -822,6 +896,9 @@ pub(super) fn submit_and_wait_frame(
     }
 
     if !done {
+        if let Some(ref hw_dsp) = model.hw_dsp {
+            hw_dsp.log_timeout_diagnostics();
+        }
         let (tx_fifo, tx_d1, rx_fifo, dsp0_fifo) = mb.debug_status();
         let em_sig = rt.emission_dtim.read_once::<u32>(0).unwrap_or(0);
         let pr_sig = rt.program_dtim.read_once::<u32>(0).unwrap_or(0);

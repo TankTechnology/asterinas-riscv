@@ -8,8 +8,7 @@ use spin::Once;
 // Physical bases (`eswin-win2030-die0-soc.dtsi`: `d0_mbox2: mbox@50a40000`)
 const CRG_LSP_CLK_EN1: usize = 0x5182_8204;
 const CRG_MBOX_RST_CTRL: usize = 0x5182_8430;
-const MBOX_USED_MASK: u32 =
-    (1 << 4) | (1 << 5) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
+const MBOX_USED_MASK: u32 = 0xff00 | (1 << 4) | (1 << 5);
 const MBOX_TX_BASE: usize = 0x50a4_0000; // Mailbox 4: U84/DSP -> NPU0
 const MBOX_RX_BASE: usize = 0x50a5_0000; // Mailbox 5: NPU0 -> U84
 const MBOX_DSP_BASES: [usize; 4] = [0x50a8_0000, 0x50aa_0000, 0x50ac_0000, 0x50ae_0000]; // Mailboxes 8,10,12,14: E31 -> DSP0..3
@@ -57,7 +56,7 @@ impl MsgPayload {
 pub(super) struct NpuMailbox {
     tx: IoMem,
     rx: IoMem,
-    dsp_rx: [Option<IoMem>; 4],
+    dsp_rx: Mutex<[Option<IoMem>; 4]>,
     tx_lock: Mutex<()>,
 }
 
@@ -94,31 +93,43 @@ fn init_mailbox_once() -> core::result::Result<NpuMailbox, &'static str> {
     let _ = rx.write_once(MBOX_INT_CTRL, &0x1u32);
     let _ = rx.write_once(MBOX_WR_LOCK, &MBOX_RX_LOCK_BIT);
 
+    // When hardware Vision DSP is enabled (`asterinas.dsp=1|hw|auto`), leave
+    // Mailboxes 8/10/12/14 unacquired so `device::dsp::hw` owns TX and host
+    // software polling never steals E31 -> DSP messages.
+    let acquire_sw_dsp = !crate::device::dsp::is_hw_dsp_enabled();
     let dsp_rx: [Option<IoMem>; 4] = core::array::from_fn(|i| {
-        let base = MBOX_DSP_BASES[i];
-        let io = IoMem::acquire(base..base + MBOX_APERTURE_SIZE).ok()?;
-        for _ in 0..8 {
-            let _ = io.read_once::<u32>(MBOX_RD_DATA0);
-            if io.read_once::<u32>(MBOX_RD_DATA1).unwrap_or(0) == 0 {
-                break;
-            }
-            let _ = io.write_once(MBOX_RD_DATA1, &0u32);
+        if !acquire_sw_dsp {
+            return None;
         }
-        Some(io)
+        acquire_sw_dsp_mbox(i)
     });
 
     aster_logger::println!(
-        "ASTERINAS_NPU_MBOX status=ready tx={:#x} rx={:#x} dsp_rx={}",
+        "ASTERINAS_NPU_MBOX status=ready tx={:#x} rx={:#x} dsp_rx={} hw_dsp={}",
         MBOX_TX_BASE,
         MBOX_RX_BASE,
         dsp_rx.iter().filter(|x| x.is_some()).count(),
+        !acquire_sw_dsp,
     );
     Ok(NpuMailbox {
         tx,
         rx,
-        dsp_rx,
+        dsp_rx: Mutex::new(dsp_rx),
         tx_lock: Mutex::new(()),
     })
+}
+
+fn acquire_sw_dsp_mbox(i: usize) -> Option<IoMem> {
+    let base = *MBOX_DSP_BASES.get(i)?;
+    let io = IoMem::acquire(base..base + MBOX_APERTURE_SIZE).ok()?;
+    for _ in 0..8 {
+        let _ = io.read_once::<u32>(MBOX_RD_DATA0);
+        if io.read_once::<u32>(MBOX_RD_DATA1).unwrap_or(0) == 0 {
+            break;
+        }
+        let _ = io.write_once(MBOX_RD_DATA1, &0u32);
+    }
+    Some(io)
 }
 
 pub(super) fn mailbox() -> core::result::Result<&'static NpuMailbox, &'static str> {
@@ -172,9 +183,21 @@ impl NpuMailbox {
         Some((d0, d1))
     }
 
+    /// Lazily acquires E31 -> DSP mailbox `dsp_idx` for software-DSP fallback mode
+    /// (used only when `asterinas.dsp=auto` fell back to `ops_dsp`).
+    pub(super) fn ensure_sw_dsp_proxy(&self, dsp_idx: usize) {
+        let mut slots = self.dsp_rx.lock();
+        if let Some(slot) = slots.get_mut(dsp_idx)
+            && slot.is_none()
+        {
+            *slot = acquire_sw_dsp_mbox(dsp_idx);
+        }
+    }
+
     /// Poll E31 -> DSP mailbox (`0x50a8_0000` + `dsp_idx * 0x2_0000`) for a DSP op request.
     pub(super) fn try_recv_dsp_from_e31(&self, dsp_idx: usize) -> Option<(u32, u32)> {
-        let io = self.dsp_rx.get(dsp_idx)?.as_ref()?;
+        let slots = self.dsp_rx.lock();
+        let io = slots.get(dsp_idx)?.as_ref()?;
         let d0 = io.read_once::<u32>(MBOX_RD_DATA0).unwrap_or(0);
         let d1 = io.read_once::<u32>(MBOX_RD_DATA1).unwrap_or(0);
         if d1 == 0 {
@@ -188,7 +211,7 @@ impl NpuMailbox {
         let tx_fifo = self.tx.read_once::<u32>(MBOX_FIFO_STATUS).unwrap_or(0);
         let tx_d1 = self.tx.read_once::<u32>(MBOX_RD_DATA1).unwrap_or(0);
         let rx_fifo = self.rx.read_once::<u32>(MBOX_FIFO_STATUS).unwrap_or(0);
-        let dsp0_fifo = self.dsp_rx[0]
+        let dsp0_fifo = self.dsp_rx.lock()[0]
             .as_ref()
             .and_then(|io| io.read_once::<u32>(MBOX_FIFO_STATUS).ok())
             .unwrap_or(0);

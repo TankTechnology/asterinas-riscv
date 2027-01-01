@@ -185,7 +185,7 @@ const O_SYNC_MASK: u32 = 0x0010_1000;
 /// runtime L3 flushes, while keeping `SYS_CACHE_MODE_CACHED` buffers
 /// `CachePolicy::Writeback` so CPU-heavy loops (e.g. logits argmax) run at
 /// full L1/L2 cache speed.
-pub(in crate::device) struct NpuDmaBuf {
+pub(crate) struct NpuDmaBuf {
     segment: USegment,
     size: usize,
     mmz_slot: Option<(usize, usize)>,
@@ -205,11 +205,11 @@ impl Drop for NpuDmaBuf {
 }
 
 impl NpuDmaBuf {
-    pub(super) fn alloc(size: usize) -> Result<Arc<Self>> {
+    pub(crate) fn alloc(size: usize) -> Result<Arc<Self>> {
         Self::alloc_with_cache(size, false)
     }
 
-    pub(super) fn alloc_with_cache(size: usize, uncached: bool) -> Result<Arc<Self>> {
+    pub(crate) fn alloc_with_cache(size: usize, uncached: bool) -> Result<Arc<Self>> {
         if size == 0 || size > 512 * 1024 * 1024 {
             return Err(errno!(EINVAL, "invalid dma-heap allocation size"));
         }
@@ -257,11 +257,11 @@ impl NpuDmaBuf {
         }))
     }
 
-    pub(in crate::device) fn paddr(&self) -> usize {
+    pub(crate) fn paddr(&self) -> usize {
         self.segment.paddr()
     }
 
-    pub(in crate::device) fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.size
     }
 
@@ -269,7 +269,7 @@ impl NpuDmaBuf {
         &self.segment
     }
 
-    pub(in crate::device) fn flush_cache(&self) {
+    pub(crate) fn flush_cache(&self) {
         if self.uncached_io.is_some() {
             return;
         }
@@ -278,7 +278,7 @@ impl NpuDmaBuf {
     }
 
     /// Flushes only the 64-byte cache-line aligned subrange `[offset..offset+len]`.
-    pub(super) fn flush_range(&self, offset: usize, len: usize) {
+    pub(crate) fn flush_range(&self, offset: usize, len: usize) {
         if self.uncached_io.is_some() || len == 0 || offset >= self.size {
             return;
         }
@@ -291,7 +291,7 @@ impl NpuDmaBuf {
         }
     }
 
-    pub(super) fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
         if let Some(ref io) = self.uncached_io {
             if offset.checked_add(dst.len()).is_none_or(|e| e > self.size) {
                 return Err(errno!(EFAULT, "dmabuf uncached read out of bounds"));
@@ -326,7 +326,7 @@ impl NpuDmaBuf {
             .map_err(|_| errno!(EFAULT, "dmabuf read failed"))
     }
 
-    pub(super) fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
+    pub(crate) fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
         if let Some(ref io) = self.uncached_io {
             if offset.checked_add(src.len()).is_none_or(|e| e > self.size) {
                 return Err(errno!(EFAULT, "dmabuf uncached write out of bounds"));
@@ -408,7 +408,7 @@ impl NpuDmaBufFile {
     }
 }
 
-pub(super) fn dmabuf_from_fd(fd: i32) -> Result<Arc<NpuDmaBuf>> {
+pub(crate) fn dmabuf_from_fd(fd: i32) -> Result<Arc<NpuDmaBuf>> {
     let current_task = ostd::task::Task::current().ok_or_else(|| errno!(ESRCH))?;
     let thread_local = current_task
         .as_thread_local()
@@ -803,7 +803,7 @@ pub(in crate::device) fn lookup_dmabuf_file(file: &dyn FileLike) -> Option<Arc<N
 
 static DMA_HEAPS_REGISTERED: Once<()> = Once::new();
 
-pub(super) fn register_dma_heaps() {
+pub(crate) fn register_dma_heaps() {
     DMA_HEAPS_REGISTERED.call_once(|| {
         MMZ_POOL.call_once(|| Mutex::new(MmzPool::init_boot_pool()));
         let heaps: &[(u32, &'static str)] = &[

@@ -40,9 +40,10 @@ use crate::{
 };
 
 mod abi;
-mod dmabuf;
+pub(crate) mod dmabuf;
 mod e31;
 mod engine;
+mod hw_dsp;
 mod mbox;
 mod ops_conv_event;
 mod ops_dsp;
