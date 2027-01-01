@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "aster-box-rs"
+version = "0.2.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Zero-dependency native Rust sandbox engine for Asterinas Agentic OS (<2ms cold create)"
+
+[profile.release]
+opt-level = 3
+strip = true
