@@ -173,6 +173,16 @@ impl FairAttr {
         self.runtime.lock().value
     }
 
+    /// Returns the live virtual runtime including `elapsed_delta` since the
+    /// last tick/dispatch without mutating stored state (used for interactive
+    /// wakeup preemption checks).
+    pub(super) fn live_vruntime(&self, elapsed_delta: u64) -> u64 {
+        let weight = self.weight.load(Ordering::Relaxed) & !HAS_PENDING;
+        let w = if weight == 0 { WEIGHT_0 } else { weight };
+        let delta_v = elapsed_delta.saturating_mul(WEIGHT_0) / w;
+        self.runtime.lock().value.saturating_add(delta_v)
+    }
+
     pub(super) fn leave_queue(&self, cpu: CpuId, group: usize, minimum: u64) {
         self.runtime.lock().origin = Some((cpu, group, minimum));
     }

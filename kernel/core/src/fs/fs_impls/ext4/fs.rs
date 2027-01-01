@@ -138,6 +138,15 @@ pub(super) struct Ext4 {
     inode_table_write_lock: Mutex<()>,
     /// Serializes journaled metadata collection and transaction submission.
     metadata_sync_lock: Mutex<()>,
+    /// Serializes and group-commits hardware device flushes.
+    flush_lock: Mutex<()>,
+    /// Tracks whether any block/inode allocation or free has dirtied bitmaps or
+    /// block-group descriptors since the last journaled metadata sync.
+    allocation_dirty: core::sync::atomic::AtomicBool,
+    /// Monotonic counter incremented whenever a write is submitted to `block_device`.
+    device_write_seq: core::sync::atomic::AtomicU64,
+    /// Highest `device_write_seq` known to be durable via a completed `flush_device()`.
+    flushed_write_seq: core::sync::atomic::AtomicU64,
     /// Metadata blocks staged for the next JBD2 transaction.
     pending_metadata: Mutex<Vec<(Ext4Bid, Vec<u8>)>>,
     /// Weak self reference for inode back-pointers.
@@ -298,6 +307,10 @@ impl Ext4 {
             journal_write_lock: Mutex::new(()),
             inode_table_write_lock: Mutex::new(()),
             metadata_sync_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
+            allocation_dirty: core::sync::atomic::AtomicBool::new(true),
+            device_write_seq: core::sync::atomic::AtomicU64::new(0),
+            flushed_write_seq: core::sync::atomic::AtomicU64::new(0),
             pending_metadata: Mutex::new(Vec::new()),
             self_ref: weak_self.clone(),
             mount_flavor,
@@ -506,13 +519,27 @@ impl Ext4 {
         let encoded = transaction.encode()?;
         let mut ring = JournalRing::new(journal)?;
         let positions = ring.reserve(encoded.len())?;
-        for (position, block) in positions.iter().zip(encoded.iter()) {
-            let mut reader = VmReader::from(block.as_slice()).to_fallible();
-            if inode.write_at(*position as usize * BLOCK_SIZE, &mut reader)? != BLOCK_SIZE {
+        // Coalesce contiguous journal ring positions into a single multi-block
+        // write to cut per-block MMC command overhead.
+        let is_contiguous = positions.windows(2).all(|w| w[1] == w[0].saturating_add(1));
+        if is_contiguous && !positions.is_empty() {
+            let mut contig = Vec::with_capacity(encoded.len() * BLOCK_SIZE);
+            for block in &encoded {
+                contig.extend_from_slice(block);
+            }
+            let mut reader = VmReader::from(contig.as_slice()).to_fallible();
+            if inode.write_at(positions[0] as usize * BLOCK_SIZE, &mut reader)? != contig.len() {
                 return Err(errno!(EIO, "short ext4 journal write"));
             }
+        } else {
+            for (position, block) in positions.iter().zip(encoded.iter()) {
+                let mut reader = VmReader::from(block.as_slice()).to_fallible();
+                if inode.write_at(*position as usize * BLOCK_SIZE, &mut reader)? != BLOCK_SIZE {
+                    return Err(errno!(EIO, "short ext4 journal write"));
+                }
+            }
         }
-        inode.sync_all()?;
+        inode.sync_data_pages_only()?;
         self.flush_device()?;
         inject_journal_fault(FAULT_AFTER_DESCRIPTOR);
 
@@ -525,8 +552,10 @@ impl Ext4 {
         if inode.write_at(0, &mut reader)? != BLOCK_SIZE {
             return Err(errno!(EIO, "short ext4 journal superblock write"));
         }
-        inode.sync_all()?;
-        self.flush_device()?;
+        inode.sync_data_pages_only()?;
+        if JOURNAL_FAULT_STAGE.load(Ordering::Relaxed) != 0 {
+            self.flush_device()?;
+        }
         inject_journal_fault(FAULT_AFTER_COMMIT);
         Ok(())
     }
@@ -565,6 +594,15 @@ impl Ext4 {
             }
         }
         let _guard = self.journal_write_lock.lock();
+        // Fast path for single-block metadata updates (e.g., in-place overwrite
+        // `mtime` sync with no bitmap/superblock/extent changes): a single 4 KiB
+        // block write + device flush is already atomic without a 4-barrier JBD2
+        // journal+checkpoint roundtrip.
+        if blocks.len() == 1 && JOURNAL_FAULT_STAGE.load(Ordering::Relaxed) == 0 {
+            let (bid, payload) = blocks[0];
+            self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
+            return self.flush_device();
+        }
         let transaction = match self.begin_journal_transaction() {
             Ok(transaction) => Some(transaction),
             Err(err) if err.error() == Errno::EOPNOTSUPP => None,
@@ -581,8 +619,32 @@ impl Ext4 {
         }
         let sequence = transaction.sequence();
         self.write_journal_transaction(transaction)?;
-        for &(bid, payload) in blocks {
-            self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
+        // Sort and coalesce contiguous home metadata blocks into multi-block
+        // device writes to minimize per-block SDMA command overhead.
+        let mut sorted_blocks: Vec<(Ext4Bid, &[u8])> = blocks.to_vec();
+        sorted_blocks.sort_unstable_by_key(|&(bid, _)| bid);
+        let mut idx = 0;
+        while idx < sorted_blocks.len() {
+            let start_bid = sorted_blocks[idx].0;
+            let mut end = idx + 1;
+            while end < sorted_blocks.len()
+                && sorted_blocks[end].0 == sorted_blocks[end - 1].0.saturating_add(1)
+            {
+                end += 1;
+            }
+            if end == idx + 1 {
+                self.write_device_bytes(
+                    Bid::new(start_bid as u64).to_offset(),
+                    sorted_blocks[idx].1,
+                )?;
+            } else {
+                let mut contig = Vec::with_capacity((end - idx) * BLOCK_SIZE);
+                for &(_, payload) in &sorted_blocks[idx..end] {
+                    contig.extend_from_slice(payload);
+                }
+                self.write_device_bytes(Bid::new(start_bid as u64).to_offset(), &contig)?;
+            }
+            idx = end;
         }
         inject_journal_fault(FAULT_BEFORE_HOME_FLUSH);
         self.flush_device()?;
@@ -608,22 +670,43 @@ impl Ext4 {
         if inode.write_at(0, &mut reader)? != BLOCK_SIZE {
             return Err(errno!(EIO, "short ext4 journal checkpoint write"));
         }
-        inode.sync_all()?;
-        self.flush_device()?;
+        inode.sync_data_pages_only()?;
+        if JOURNAL_FAULT_STAGE.load(Ordering::Relaxed) != 0 {
+            self.flush_device()?;
+        }
         Ok(())
     }
 
+    pub(super) fn mark_device_written(&self) {
+        self.device_write_seq.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn flush_device(&self) -> Result<()> {
+        let target_seq = self.device_write_seq.load(Ordering::Acquire);
+        if self.flushed_write_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let _flush_guard = self.flush_lock.lock();
+        // Group-commit re-check: a concurrent thread's flush may have already
+        // persisted everything up to `target_seq` while we waited.
+        if self.flushed_write_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let flush_to = self.device_write_seq.load(Ordering::Acquire);
         if self.block_device.sync()? != BioStatus::Complete {
             return Err(errno!(EIO, "failed to flush ext4 block device"));
         }
+        self.flushed_write_seq
+            .fetch_max(flush_to, Ordering::Release);
         Ok(())
     }
 
     fn write_device_bytes(&self, offset: usize, payload: &[u8]) -> Result<()> {
         self.block_device
             .write(offset, &mut VmReader::from(payload).to_fallible())
-            .map_err(|_| errno!(EIO, "failed to write block device"))
+            .map_err(|_| errno!(EIO, "failed to write block device"))?;
+        self.mark_device_written();
+        Ok(())
     }
 
     fn write_super_block_copies(&self) -> Result<()> {
@@ -950,6 +1033,7 @@ impl Ext4 {
                     return Err(error);
                 }
                 reservation.consume(allocated_count);
+                self.allocation_dirty.store(true, Ordering::Release);
                 return Ok(range);
             }
         }
@@ -1006,6 +1090,7 @@ impl Ext4 {
             if freed_count > 0 {
                 state.inc_free_blocks(freed_count)?;
                 self.allocator.release(freed_count);
+                self.allocation_dirty.store(true, Ordering::Release);
             }
             current_block += blocks_in_group;
             remaining_blocks -= blocks_in_group;
@@ -1026,6 +1111,7 @@ impl Ext4 {
         }
 
         let ino = self.alloc_ino(parent_ino, inode_type)?;
+        self.allocation_dirty.store(true, Ordering::Release);
         let link_count = if inode_type.is_directory() { 2 } else { 1 };
         let (uid, gid) = Thread::current()
             .and_then(|thread| {
@@ -1101,6 +1187,7 @@ impl Ext4 {
         let was_allocated = group.free_inode(ino, inode_type)?;
         if was_allocated {
             state.inc_free_inodes()?;
+            self.allocation_dirty.store(true, Ordering::Release);
         }
 
         Ok(())
@@ -1148,6 +1235,7 @@ impl Ext4 {
             complete_fn,
             io_batch,
         )?;
+        self.mark_device_written();
         Ok(())
     }
 
@@ -1157,7 +1245,10 @@ impl Ext4 {
             .block_device
             .write_blocks(Bid::new(bid as u64), vec![bio_segment])?;
         match bio_status {
-            BioStatus::Complete => Ok(()),
+            BioStatus::Complete => {
+                self.mark_device_written();
+                Ok(())
+            }
             _ => Err(errno!(EIO, "failed to write blocks to block device")),
         }
     }
@@ -1185,6 +1276,12 @@ impl Ext4 {
     /// state is clean. Failed writes retain the superblock's dirty state so
     /// retrying repeats the complete primary and backup writeback.
     pub(super) fn sync_allocation_metadata(&self) -> Result<()> {
+        let _ = self.sync_allocation_metadata_flushed()?;
+        Ok(())
+    }
+
+    /// Returns `true` if a journaled metadata commit already flushed the block device.
+    pub(super) fn sync_allocation_metadata_flushed(&self) -> Result<bool> {
         if self.has_journal() {
             return self.sync_allocation_metadata_journaled();
         }
@@ -1205,7 +1302,7 @@ impl Ext4 {
             total_free_inodes += u32::from(group.free_inodes_count());
         }
         if !state.is_dirty() {
-            return Ok(());
+            return Ok(false);
         }
         state.set_free_blocks_count(total_free_blocks);
         self.allocator.reconcile(total_free_blocks);
@@ -1227,59 +1324,73 @@ impl Ext4 {
             )?;
         }
         state.clear_dirty();
+        Ok(false)
+    }
+
+    pub(super) fn has_allocation_dirty(&self) -> bool {
+        self.allocation_dirty.load(Ordering::Acquire)
+    }
+
+    pub(super) fn sync_dirty_dirs_for_journal(&self) -> Result<()> {
+        for group in &self.block_groups {
+            group.sync_dirty_dirs_without_table()?;
+        }
         Ok(())
     }
 
-    fn sync_allocation_metadata_journaled(&self) -> Result<()> {
-        let _synchronization = self.allocator.synchronize();
+    fn sync_allocation_metadata_journaled(&self) -> Result<bool> {
+        let alloc_dirty = self.allocation_dirty.swap(false, Ordering::AcqRel);
+        let _synchronization = alloc_dirty.then(|| self.allocator.synchronize());
         let _metadata_sync_guard = self.metadata_sync_lock.lock();
         let mut bitmap_payloads = Vec::new();
-        let mut dirty_desc_block_indices = Vec::new();
-        let group_desc_size = self.super_block.group_desc_size();
-        let mut total_free_blocks = 0u32;
-        let mut total_free_inodes = 0u32;
-        for (group_idx, group) in self.block_groups.iter().enumerate() {
-            bitmap_payloads.extend(group.allocation_bitmap_snapshots());
-            if group.stage_descriptor(&self.group_descriptors_segment)? {
-                let block_idx = (group_idx * group_desc_size) / BLOCK_SIZE;
-                if dirty_desc_block_indices.last() != Some(&block_idx) {
-                    dirty_desc_block_indices.push(block_idx);
+        if alloc_dirty {
+            let mut dirty_desc_block_indices = Vec::new();
+            let group_desc_size = self.super_block.group_desc_size();
+            let mut total_free_blocks = 0u32;
+            let mut total_free_inodes = 0u32;
+            for (group_idx, group) in self.block_groups.iter().enumerate() {
+                bitmap_payloads.extend(group.allocation_bitmap_snapshots());
+                if group.stage_descriptor(&self.group_descriptors_segment)? {
+                    let block_idx = (group_idx * group_desc_size) / BLOCK_SIZE;
+                    if dirty_desc_block_indices.last() != Some(&block_idx) {
+                        dirty_desc_block_indices.push(block_idx);
+                    }
                 }
+                total_free_blocks += u32::from(group.free_blocks_count());
+                total_free_inodes += u32::from(group.free_inodes_count());
             }
-            total_free_blocks += u32::from(group.free_blocks_count());
-            total_free_inodes += u32::from(group.free_inodes_count());
-        }
 
-        let group_desc_dirty = !dirty_desc_block_indices.is_empty();
-        let primary_sb = {
-            let mut state = self.super_block.write_state();
-            if group_desc_dirty {
-                state.set_wtime(utils::now());
+            let group_desc_dirty = !dirty_desc_block_indices.is_empty();
+            let primary_sb = {
+                let mut state = self.super_block.write_state();
+                if group_desc_dirty {
+                    state.set_wtime(utils::now());
+                }
+                if state.is_dirty() {
+                    state.set_free_blocks_count(total_free_blocks);
+                    self.allocator.reconcile(total_free_blocks);
+                    state.set_free_inodes_count(total_free_inodes);
+                    state.set_wtime(utils::now());
+
+                    let raw = self.super_block.to_raw(&state);
+                    state.clear_dirty();
+                    Some(raw)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(raw_sb) = primary_sb {
+                // Only journal the primary superblock and the specific dirty primary
+                // group-descriptor blocks (matching Linux ext4; backup superblocks
+                // are not rewritten on every journal commit).
+                self.stage_primary_sb_and_dirty_group_descs(
+                    &raw_sb,
+                    SUPER_BLOCK_OFFSET,
+                    self.super_block.group_descriptors_bid(0),
+                    &dirty_desc_block_indices,
+                )?;
             }
-            if state.is_dirty() {
-                state.set_free_blocks_count(total_free_blocks);
-                self.allocator.reconcile(total_free_blocks);
-                state.set_free_inodes_count(total_free_inodes);
-                state.set_wtime(utils::now());
-
-                let raw = self.super_block.to_raw(&state);
-                state.clear_dirty();
-                Some(raw)
-            } else {
-                None
-            }
-        };
-
-        if let Some(raw_sb) = primary_sb {
-            // Only journal the primary superblock and the specific dirty primary
-            // group-descriptor blocks (matching Linux ext4; backup superblocks
-            // are not rewritten on every journal commit).
-            self.stage_primary_sb_and_dirty_group_descs(
-                &raw_sb,
-                SUPER_BLOCK_OFFSET,
-                self.super_block.group_descriptors_bid(0),
-                &dirty_desc_block_indices,
-            )?;
         }
 
         let pending = core::mem::take(&mut *self.pending_metadata.lock());
@@ -1293,13 +1404,19 @@ impl Ext4 {
                 .collect();
             if let Err(err) = self.write_metadata_blocks(&blocks) {
                 self.pending_metadata.lock().extend(pending_for_restore);
+                if alloc_dirty {
+                    self.allocation_dirty.store(true, Ordering::Release);
+                }
                 return Err(err);
             }
-            for group in &self.block_groups {
-                group.clear_allocation_bitmap_dirty();
+            if alloc_dirty {
+                for group in &self.block_groups {
+                    group.clear_allocation_bitmap_dirty();
+                }
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn stage_primary_sb_and_dirty_group_descs(

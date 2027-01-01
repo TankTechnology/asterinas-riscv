@@ -45,8 +45,11 @@ pub(crate) use self::{
 
 type SchedEntity = (Arc<Task>, Arc<Thread>);
 
+static SCHEDULER_INSTANCE: spin::Once<&'static ClassScheduler> = spin::Once::new();
+
 pub(crate) fn init() {
     let scheduler = Box::leak(Box::new(ClassScheduler::new()));
+    SCHEDULER_INSTANCE.call_once(|| scheduler);
 
     // Inject the scheduler into the ostd for actual scheduling work.
     inject_scheduler(scheduler);
@@ -64,6 +67,19 @@ pub(crate) fn init_on_each_cpu() {
     enable_preemption_on_cpu();
 }
 
+/// Lock-free check whether the current CPU has another runnable task waiting in
+/// its local runqueue (used by `sched_yield` fast path).
+pub(crate) fn has_other_runnable_on_current_cpu() -> bool {
+    let Some(sched) = SCHEDULER_INSTANCE.get() else {
+        return true;
+    };
+    let cpu = ostd::cpu::CpuId::current_racy().as_usize();
+    sched
+        .rq_queue_lens
+        .get(cpu)
+        .is_none_or(|len| len.load(Ordering::Relaxed) != 0)
+}
+
 /// Represents the middle layer between scheduling classes and generic scheduler
 /// traits. It consists of all the sets of run queues for CPU cores. Other global
 /// information may also be stored here.
@@ -76,6 +92,8 @@ pub(crate) struct ClassScheduler {
     rqs: Box<[SpinLock<PerCpuClassRqSet, LocalIrqDisabled>]>,
     /// Lock-free mirror of each CPU runqueue's `queue_len` for fast `select_cpu`.
     rq_queue_lens: Box<[core::sync::atomic::AtomicU32]>,
+    /// Lock-free bitmask of CPUs currently running the idle task (bit `i` = CPU `i` idle).
+    idle_cpus: core::sync::atomic::AtomicU64,
     last_chosen_cpu: AtomicCpuId,
 }
 
@@ -317,9 +335,10 @@ impl Scheduler for ClassScheduler {
             .then(|| crate::thread::task_ids(&task));
         let waiting = rq.load_stats().queue_len != 0;
         let wake_preempt = rq.enqueue_entity((task, thread), Some(flags), sched_clock());
-        let new_qlen = rq.load_stats().queue_len;
-        self.rq_queue_lens[cpu.as_usize()].store(new_qlen, Ordering::Relaxed);
-        let now_waiting = new_qlen != 0;
+        let new_stats = rq.load_stats();
+        self.rq_queue_lens[cpu.as_usize()].store(new_stats.queue_len, Ordering::Relaxed);
+        self.set_cpu_idle(cpu.as_usize(), new_stats.is_idle);
+        let now_waiting = new_stats.queue_len != 0;
         if waiting != now_waiting {
             crate::pressure::cpu_queue_changed(cpu.as_usize(), now_waiting);
         }
@@ -340,9 +359,10 @@ impl Scheduler for ClassScheduler {
         self.pull_fair_if_needed(guard.current_cpu(), &mut lock);
         let waiting = lock.load_stats().queue_len != 0;
         f(&mut *lock);
-        let new_qlen = lock.load_stats().queue_len;
-        self.rq_queue_lens[cpu].store(new_qlen, Ordering::Relaxed);
-        let now_waiting = new_qlen != 0;
+        let new_stats = lock.load_stats();
+        self.rq_queue_lens[cpu].store(new_stats.queue_len, Ordering::Relaxed);
+        self.set_cpu_idle(cpu, new_stats.is_idle);
+        let now_waiting = new_stats.queue_len != 0;
         if waiting != now_waiting {
             crate::pressure::cpu_queue_changed(cpu, now_waiting);
         }
@@ -371,8 +391,29 @@ impl ClassScheduler {
             rq_queue_lens: all_cpus()
                 .map(|_| core::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            idle_cpus: core::sync::atomic::AtomicU64::new(0),
             last_chosen_cpu: AtomicCpuId::default(),
         }
+    }
+
+    #[inline]
+    fn set_cpu_idle(&self, cpu_idx: usize, is_idle: bool) {
+        if cpu_idx < 64 {
+            let bit = 1u64 << cpu_idx;
+            if is_idle {
+                self.idle_cpus.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                self.idle_cpus.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_cpu_idle_and_empty(&self, idle_mask: u64, cpu: CpuId) -> bool {
+        let idx = cpu.as_usize();
+        idx < 64
+            && (idle_mask & (1u64 << idx)) != 0
+            && self.rq_queue_lens[idx].load(Ordering::Relaxed) == 0
     }
 
     fn select_cpu(&self, thread: &Thread, flags: EnqueueFlags) -> CpuId {
@@ -380,18 +421,45 @@ impl ClassScheduler {
         let guard = disable_local();
         let current_cpu = guard.current_cpu();
 
-        // Fast path for synchronous IPC wakeups (`lat_pipe`, `lat_unix`, `lat_ctx`,
-        // Wayland client<->compositor): if `current_cpu` is allowed by the wakee's
-        // affinity and has no other queued tasks (`queue_len == 0`), pull the wakee
-        // onto `current_cpu` to avoid remote runqueue locks, cross-CPU SBI IPIs,
-        // and cache/ASID ping-pong. If the waker stays CPU-bound instead of
-        // blocking, idle CPUs steal the queued task via `pull_fair_if_needed`.
-        if flags == EnqueueFlags::Wake
-            && affinity.contains(current_cpu)
-            && self.rq_queue_lens[current_cpu.as_usize()].load(Ordering::Relaxed) == 0
-        {
-            self.last_chosen_cpu.set_anyway(current_cpu);
-            return current_cpu;
+        // Fast idle-CPU placement on wakeup: if an idle CPU exists in the
+        // wakee's affinity mask, immediately dispatch it there (preferring
+        // cache-warm `last_cpu` first) so it wakes from `wfi` via IPI instead
+        // of queuing behind a still-running waker on `current_cpu`.
+        if flags == EnqueueFlags::Wake {
+            let last_cpu = thread.sched_attr().last_cpu();
+            let cur_empty = affinity.contains(current_cpu)
+                && self.rq_queue_lens[current_cpu.as_usize()].load(Ordering::Relaxed) == 0;
+
+            // Keep tight synchronous IPC (`hackbench`, `Nginx`) on `current_cpu`
+            // with zero remote runqueue locks and zero SBI IPIs whenever the
+            // wakee's warm `last_cpu` is already `current_cpu` or no other CPU
+            // is idle.
+            let idle_mask = self.idle_cpus.load(Ordering::Relaxed);
+            if cur_empty && (last_cpu == Some(current_cpu) || idle_mask == 0) {
+                self.last_chosen_cpu.set_anyway(current_cpu);
+                return current_cpu;
+            }
+
+            if idle_mask != 0 {
+                if let Some(last) = last_cpu
+                    && affinity.contains(last)
+                    && self.is_cpu_idle_and_empty(idle_mask, last)
+                {
+                    self.last_chosen_cpu.set_anyway(last);
+                    return last;
+                }
+                for candidate in Self::cycle_after(current_cpu, &affinity) {
+                    if self.is_cpu_idle_and_empty(idle_mask, candidate) {
+                        self.last_chosen_cpu.set_anyway(candidate);
+                        return candidate;
+                    }
+                }
+            }
+
+            if cur_empty {
+                self.last_chosen_cpu.set_anyway(current_cpu);
+                return current_cpu;
+            }
         }
 
         // Only consider CPUs in the thread's affinity mask. On spawn, ties favor
@@ -478,6 +546,8 @@ impl ClassScheduler {
             remote.fair.leave_queue(thread.as_ref(), group_id);
             let cur_group = remote.current_fair_group;
             remote.fair.prune(group_id, cur_group);
+            let remote_qlen = remote.load_stats().queue_len;
+            self.rq_queue_lens[src.as_usize()].store(remote_qlen, Ordering::Relaxed);
             drop(remote);
 
             task.cpu().set_to_none();
@@ -526,10 +596,30 @@ impl PerCpuClassRqSet {
         flags: Option<EnqueueFlags>,
         now: u64,
     ) -> bool {
+        let sleep_dur = if flags == Some(EnqueueFlags::Wake) {
+            thread.sched_attr().sched_info().take_sleep_duration(now)
+        } else {
+            0
+        };
         thread.sched_attr().sched_info().enqueue_at(now);
-        let current_fair_vruntime = self.current.as_ref().and_then(|((_, current), _)| {
-            (current.sched_attr().policy_kind() == SchedPolicyKind::Fair)
-                .then(|| current.sched_attr().fair.vruntime())
+        // Only apply immediate `live_vruntime` wakeup preemption for threads
+        // that slept >= 4 * base_slice (~3 ms, e.g. `schbench` workers) on a
+        // lightly loaded core (`fair.len() <= 2`), never on saturated IPC
+        // queues (`hackbench` with ~10 tasks/core or `Nginx`), eliminating
+        // cross-CPU OpenSBI IPI preemption storms.
+        let interactive_wake =
+            sleep_dur >= time::base_slice_clocks().saturating_mul(4) && self.fair.len() <= 2;
+        let current_fair_vruntime = self.current.as_ref().and_then(|((_, current), rt)| {
+            (current.sched_attr().policy_kind() == SchedPolicyKind::Fair).then(|| {
+                if interactive_wake {
+                    current
+                        .sched_attr()
+                        .fair
+                        .live_vruntime(now.saturating_sub(rt.start))
+                } else {
+                    current.sched_attr().fair.vruntime()
+                }
+            })
         });
         let new_is_fair =
             flags.is_some() && matches!(thread.sched_attr().policy(), SchedPolicy::Fair(_));
@@ -632,8 +722,10 @@ impl LocalRunQueue for PerCpuClassRqSet {
             self.fair.prune(group, None);
         }
         self.current.take().map(|((cur_task, thread), mut rt)| {
-            rt.update_at(sched_clock());
+            let now = sched_clock();
+            rt.update_at(now);
             thread.sched_attr().sched_info().charge_runtime(rt.delta);
+            thread.sched_attr().sched_info().record_sleep(now);
             cur_task.schedule_info().cpu.set_to_none();
             cur_task
         })

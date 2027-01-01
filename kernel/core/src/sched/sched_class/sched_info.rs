@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) struct SchedInfo {
     queued: AtomicBool,
     queued_at: AtomicU64,
+    sleep_start: AtomicU64,
     runtime_ticks: AtomicU64,
     run_delay_ticks: AtomicU64,
     dispatches: AtomicU64,
@@ -28,9 +29,25 @@ impl SchedInfo {
         Self {
             queued: AtomicBool::new(false),
             queued_at: AtomicU64::new(0),
+            sleep_start: AtomicU64::new(0),
             runtime_ticks: AtomicU64::new(0),
             run_delay_ticks: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
+        }
+    }
+
+    /// Records the timestamp when this thread leaves the CPU to sleep.
+    pub(crate) fn record_sleep(&self, now: u64) {
+        self.sleep_start.store(now, Ordering::Relaxed);
+    }
+
+    /// Returns how long this thread slept since `record_sleep`, resetting it.
+    pub(crate) fn take_sleep_duration(&self, now: u64) -> u64 {
+        let start = self.sleep_start.swap(0, Ordering::Relaxed);
+        if start == 0 {
+            0
+        } else {
+            now.saturating_sub(start)
         }
     }
 

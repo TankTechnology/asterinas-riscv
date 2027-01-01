@@ -622,7 +622,9 @@ impl AnyNetworkDevice for DwmacDevice {
         match packet {
             Ok(buffer) => {
                 self.rx_poll.record_received();
-                self.record_received_frame(&buffer);
+                if ostd::log::max_level() >= ostd::log::LevelFilter::Debug {
+                    self.record_received_frame(&buffer);
+                }
                 Ok(buffer)
             }
             Err(QueueError::Allocation) => Err(NetError::NoMemory),
@@ -642,13 +644,15 @@ impl AnyNetworkDevice for DwmacDevice {
             Err(QueueError::Full) => return Err(NetError::Busy),
             Err(_) => return Err(NetError::NotReady),
         };
-        let mut prefix = [0u8; RX_DIAGNOSTIC_PREFIX_LEN];
-        let mut payload = packet.reader();
-        let prefix_len = payload.remain().min(prefix.len());
-        payload.limit(prefix_len);
-        let copied = payload.read(&mut VmWriter::from(&mut prefix[..prefix_len]));
-        if self.tx_diagnostics.record_frame(&prefix[..copied]) {
-            ostd::info!("ASTERINAS_GMAC_TX stage=tcp-data-submitted");
+        if ostd::log::max_level() >= ostd::log::LevelFilter::Debug {
+            let mut prefix = [0u8; RX_DIAGNOSTIC_PREFIX_LEN];
+            let mut payload = packet.reader();
+            let prefix_len = payload.remain().min(prefix.len());
+            payload.limit(prefix_len);
+            let copied = payload.read(&mut VmWriter::from(&mut prefix[..prefix_len]));
+            if self.tx_diagnostics.record_frame(&prefix[..copied]) {
+                ostd::debug!("ASTERINAS_GMAC_TX stage=tcp-data-submitted");
+            }
         }
         dma_write_barrier();
         self.write(DMA_CHANNEL0_TX_TAIL_POINTER.offset(), tail as u32)
@@ -674,7 +678,7 @@ impl AnyNetworkDevice for DwmacDevice {
                 if self.irq.rearm().is_err() {
                     self.fatal = true;
                 } else if let Some(stats) = self.rx_poll.record_rearmed() {
-                    ostd::info!(
+                    ostd::debug!(
                         "ASTERINAS_GMAC_RX_POLL received={} budget_exhaustions={} reschedules={} plic_rearms={} rx_buffer_unavailable={}",
                         stats.received,
                         stats.budget_exhaustions,
@@ -691,67 +695,69 @@ impl AnyNetworkDevice for DwmacDevice {
             PollEndAction::Stop => {}
         }
         if let Some(rx) = self.rx_poll.take_progress_report() {
-            self.log_hardware_state("rx-progress");
-            match self.read(MTL_RX_QUEUE0_MISSED_PACKET_OVERFLOW_COUNTER.offset()) {
-                Ok(register) => self.mtl_rx_loss.record(decode_mtl_rx_loss(register)),
-                Err(_) => self.mtl_rx_loss.record_read_failure(),
+            if ostd::log::max_level() >= ostd::log::LevelFilter::Debug {
+                self.log_hardware_state("rx-progress");
+                match self.read(MTL_RX_QUEUE0_MISSED_PACKET_OVERFLOW_COUNTER.offset()) {
+                    Ok(register) => self.mtl_rx_loss.record(decode_mtl_rx_loss(register)),
+                    Err(_) => self.mtl_rx_loss.record_read_failure(),
+                }
+                let tx = self.queue.progress();
+                let diagnostics = self.rx_diagnostics.report();
+                let mtl_rx_loss = self.mtl_rx_loss.report();
+                let tx_diagnostics = self.tx_diagnostics.report();
+                ostd::debug!(
+                    "ASTERINAS_GMAC_DATAPATH rx={} rx_budget={} rx_reschedules={} plic_rearms={} rx_buffer_unavailable={} tx_submitted={} tx_reclaimed={} tx_outstanding={} rx_head={} rx_tail={:#018x} dma_status={:#010x}",
+                    rx.received,
+                    rx.budget_exhaustions,
+                    rx.reschedules,
+                    rx.plic_rearms,
+                    rx.rx_buffer_unavailable,
+                    tx.tx_submitted,
+                    tx.tx_reclaimed,
+                    tx.tx_outstanding,
+                    tx.rx_head,
+                    tx.rx_tail,
+                    dma_status,
+                );
+                ostd::debug!(
+                    "ASTERINAS_GMAC_MTL_RX_LOSS missed_packets={} missed_counter_overflows={} fifo_overflow_packets={} fifo_counter_overflows={} read_failures={}",
+                    mtl_rx_loss.missed_packets,
+                    mtl_rx_loss.missed_counter_overflows,
+                    mtl_rx_loss.fifo_overflow_packets,
+                    mtl_rx_loss.fifo_counter_overflows,
+                    mtl_rx_loss.read_failures,
+                );
+                ostd::debug!(
+                    "ASTERINAS_GMAC_RX_CLASS observed={} arp={} arp_requests={} arp_replies={} arp_replies_to_us={} ipv4_other={} tcp_syn={} tcp_syn_ack={} tcp_other={} other={} malformed={} descriptor_fragmented={} descriptor_receive_error={} descriptor_frame_too_long={} descriptor_other={}",
+                    diagnostics.observed,
+                    diagnostics.arp,
+                    diagnostics.arp_requests,
+                    diagnostics.arp_replies,
+                    diagnostics.arp_replies_to_us,
+                    diagnostics.ipv4_other,
+                    diagnostics.tcp_syn,
+                    diagnostics.tcp_syn_ack,
+                    diagnostics.tcp_other,
+                    diagnostics.other,
+                    diagnostics.malformed,
+                    diagnostics.descriptor_fragmented,
+                    diagnostics.descriptor_receive_error,
+                    diagnostics.descriptor_frame_too_long,
+                    diagnostics.descriptor_other,
+                );
+                ostd::debug!(
+                    "ASTERINAS_GMAC_TX_CLASS observed={} arp={} ipv4_other={} tcp_syn={} tcp_ack_only={} tcp_data={} tcp_other={} other={} malformed={}",
+                    tx_diagnostics.observed,
+                    tx_diagnostics.arp,
+                    tx_diagnostics.ipv4_other,
+                    tx_diagnostics.tcp_syn,
+                    tx_diagnostics.tcp_ack_only,
+                    tx_diagnostics.tcp_data,
+                    tx_diagnostics.tcp_other,
+                    tx_diagnostics.other,
+                    tx_diagnostics.malformed,
+                );
             }
-            let tx = self.queue.progress();
-            let diagnostics = self.rx_diagnostics.report();
-            let mtl_rx_loss = self.mtl_rx_loss.report();
-            let tx_diagnostics = self.tx_diagnostics.report();
-            ostd::info!(
-                "ASTERINAS_GMAC_DATAPATH rx={} rx_budget={} rx_reschedules={} plic_rearms={} rx_buffer_unavailable={} tx_submitted={} tx_reclaimed={} tx_outstanding={} rx_head={} rx_tail={:#018x} dma_status={:#010x}",
-                rx.received,
-                rx.budget_exhaustions,
-                rx.reschedules,
-                rx.plic_rearms,
-                rx.rx_buffer_unavailable,
-                tx.tx_submitted,
-                tx.tx_reclaimed,
-                tx.tx_outstanding,
-                tx.rx_head,
-                tx.rx_tail,
-                dma_status,
-            );
-            ostd::info!(
-                "ASTERINAS_GMAC_MTL_RX_LOSS missed_packets={} missed_counter_overflows={} fifo_overflow_packets={} fifo_counter_overflows={} read_failures={}",
-                mtl_rx_loss.missed_packets,
-                mtl_rx_loss.missed_counter_overflows,
-                mtl_rx_loss.fifo_overflow_packets,
-                mtl_rx_loss.fifo_counter_overflows,
-                mtl_rx_loss.read_failures,
-            );
-            ostd::info!(
-                "ASTERINAS_GMAC_RX_CLASS observed={} arp={} arp_requests={} arp_replies={} arp_replies_to_us={} ipv4_other={} tcp_syn={} tcp_syn_ack={} tcp_other={} other={} malformed={} descriptor_fragmented={} descriptor_receive_error={} descriptor_frame_too_long={} descriptor_other={}",
-                diagnostics.observed,
-                diagnostics.arp,
-                diagnostics.arp_requests,
-                diagnostics.arp_replies,
-                diagnostics.arp_replies_to_us,
-                diagnostics.ipv4_other,
-                diagnostics.tcp_syn,
-                diagnostics.tcp_syn_ack,
-                diagnostics.tcp_other,
-                diagnostics.other,
-                diagnostics.malformed,
-                diagnostics.descriptor_fragmented,
-                diagnostics.descriptor_receive_error,
-                diagnostics.descriptor_frame_too_long,
-                diagnostics.descriptor_other,
-            );
-            ostd::info!(
-                "ASTERINAS_GMAC_TX_CLASS observed={} arp={} ipv4_other={} tcp_syn={} tcp_ack_only={} tcp_data={} tcp_other={} other={} malformed={}",
-                tx_diagnostics.observed,
-                tx_diagnostics.arp,
-                tx_diagnostics.ipv4_other,
-                tx_diagnostics.tcp_syn,
-                tx_diagnostics.tcp_ack_only,
-                tx_diagnostics.tcp_data,
-                tx_diagnostics.tcp_other,
-                tx_diagnostics.other,
-                tx_diagnostics.malformed,
-            );
         }
     }
 }

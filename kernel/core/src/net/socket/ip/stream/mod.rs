@@ -136,36 +136,38 @@ impl StreamSocket {
         listener_timeouts: &SocketTimeouts,
         is_nonblocking: bool,
     ) -> Arc<Self> {
-        let options = connected_stream.raw_with(|raw_tcp_socket| {
-            let mut options = OptionSet::new();
+        let options = connected_stream
+            .raw_with(|raw_tcp_socket| {
+                let mut options = OptionSet::new();
 
-            // Inherit socket options from `raw_tcp_socket` first, then fall
-            // back to `listener_options` for options the raw socket cannot
-            // expose.
-            //
-            // The raw socket is created when a connection arrives, before
-            // `accept()` returns it. If the listener's options are changed
-            // after that but before `accept()` returns, using only
-            // `listener_options` would give the accepted socket "new" options
-            // while its raw socket still has the "old" ones.
+                // Inherit socket options from `raw_tcp_socket` first, then fall
+                // back to `listener_options` for options the raw socket cannot
+                // expose.
+                //
+                // The raw socket is created when a connection arrives, before
+                // `accept()` returns it. If the listener's options are changed
+                // after that but before `accept()` returns, using only
+                // `listener_options` would give the accepted socket "new" options
+                // while its raw socket still has the "old" ones.
 
-            if let Some(interval) = raw_tcp_socket.keep_alive() {
-                options.socket.set_keep_alive(true);
-                options.tcp.set_keep_intvl(interval.secs() as u32);
-            } else {
+                if let Some(interval) = raw_tcp_socket.keep_alive() {
+                    options.socket.set_keep_alive(true);
+                    options.tcp.set_keep_intvl(interval.secs() as u32);
+                } else {
+                    options
+                        .tcp
+                        .set_keep_intvl(listener_options.tcp.keep_intvl());
+                }
+
+                if !raw_tcp_socket.nagle_enabled() {
+                    options.tcp.set_no_delay(true);
+                }
+
+                // TODO: Update other options for a newly-accepted socket
+
                 options
-                    .tcp
-                    .set_keep_intvl(listener_options.tcp.keep_intvl());
-            }
-
-            if !raw_tcp_socket.nagle_enabled() {
-                options.tcp.set_no_delay(true);
-            }
-
-            // TODO: Update other options for a newly-accepted socket
-
-            options
-        });
+            })
+            .unwrap_or_else(|| listener_options.clone());
 
         let pollee = Pollee::new();
         connected_stream.init_observer(StreamObserver::new(pollee.clone()));
@@ -279,6 +281,21 @@ impl StreamSocket {
                 Ok(endpoint) => endpoint,
                 Err(err) => return (State::Init(init_stream), (Some(Err(err)), None)),
             };
+
+            // Direct zero-packetization loopback connect/accept fast path:
+            // pairs directly with a local ListenStream in O(1), bypassing
+            // 512 KiB smoltcp buffers, 3-way SYN/ACK, and TIME_WAIT.
+            let mapped_endpoint = super::common::map_unspecified_to_localhost(endpoint);
+            if let Some((client_lb, local_ep, remote_ep)) = loopback::try_direct_connect(
+                &self.net_ns,
+                mapped_endpoint,
+                init_stream.local_endpoint(),
+            ) {
+                let connected = ConnectedStream::new_direct(client_lb, local_ep, remote_ep, false);
+                connected.attach_pollee(self.pollee.clone());
+                return (State::Connected(connected), (Some(Ok(())), None));
+            }
+
             let (target_state, iface_to_poll) = match init_stream.connect(
                 &self.net_ns,
                 &endpoint,
@@ -337,29 +354,59 @@ impl StreamSocket {
             return Err(errno!(EINVAL, "the socket is not listening"));
         };
 
-        let accepted = listen_stream.try_accept().map(|connected_stream| {
-            let remote_endpoint = connected_stream.remote_endpoint();
-            let listener_options = self.options.read();
-            let accepted_socket = Self::new_accepted(
-                self.net_ns.clone(),
-                connected_stream,
-                self.family,
-                &listener_options,
-                &self.timeouts,
-                is_nonblocking,
-            );
-            (
-                accepted_socket as _,
-                self.family.socket_addr(remote_endpoint),
-            )
-        });
-        let iface_to_poll = listen_stream.iface().clone();
+        let accepted = listen_stream
+            .try_accept()
+            .map(|(connected_stream, is_direct)| {
+                let remote_endpoint = connected_stream.remote_endpoint();
+                let listener_options = self.options.read();
+                let accepted_socket = Self::new_accepted(
+                    self.net_ns.clone(),
+                    connected_stream,
+                    self.family,
+                    &listener_options,
+                    &self.timeouts,
+                    is_nonblocking,
+                );
+                (
+                    (
+                        accepted_socket as Arc<dyn FileLike>,
+                        self.family.socket_addr(remote_endpoint),
+                    ),
+                    is_direct,
+                )
+            });
+        let should_poll_iface = !matches!(accepted, Ok((_, true)));
+        let iface_to_poll = should_poll_iface.then(|| listen_stream.iface().clone());
 
         drop(state);
         self.pollee.invalidate();
-        iface_to_poll.poll();
+        if let Some(iface) = iface_to_poll {
+            iface.poll();
+        }
 
-        accepted
+        accepted.map(|(pair, _)| pair)
+    }
+
+    /// Zero-bounce `sendfile` fast path for loopback TCP sockets.
+    ///
+    /// Returns `None` if this socket is not on the loopback fast path so the
+    /// caller can fall back to the generic buffered `sendfile` loop.
+    pub(crate) fn try_sendfile_from(
+        &self,
+        in_file: &dyn FileLike,
+        offset: Option<usize>,
+        count: usize,
+    ) -> Option<Result<usize>> {
+        let tx_handle = {
+            let state = self.read_updated_state();
+            let State::Connected(connected_stream) = state.as_ref() else {
+                return None;
+            };
+            connected_stream.loopback_tx_handle()?
+        };
+        let res = tx_handle.try_sendfile_from(in_file, offset, count);
+        self.pollee.invalidate();
+        Some(res)
     }
 
     fn try_recv(
@@ -393,7 +440,9 @@ impl StreamSocket {
         self.pollee.invalidate();
 
         let (recv_bytes, need_poll) = result?;
-        let iface_to_poll = need_poll.then(|| connected_stream.iface().clone());
+        let iface_to_poll = need_poll
+            .then(|| connected_stream.iface().cloned())
+            .flatten();
         let remote_endpoint = connected_stream.remote_endpoint();
 
         drop(state);
@@ -437,7 +486,9 @@ impl StreamSocket {
         self.pollee.invalidate();
 
         let (sent_bytes, need_poll) = result?;
-        let iface_to_poll = need_poll.then(|| connected_stream.iface().clone());
+        let iface_to_poll = need_poll
+            .then(|| connected_stream.iface().cloned())
+            .flatten();
 
         drop(state);
         if let Some(iface) = iface_to_poll {
@@ -560,10 +611,14 @@ impl Socket for StreamSocket {
                 }
             };
 
+            let can_reuse = options.socket.reuse_addr();
             let listen_stream = match init_stream.listen(
+                &self.net_ns,
+                can_reuse,
                 backlog,
                 &raw_option,
                 StreamObserver::new(self.pollee.clone()),
+                self.pollee.clone(),
             ) {
                 Ok(listen_stream) => listen_stream,
                 Err((err, init_stream)) => {
@@ -588,7 +643,7 @@ impl Socket for StreamSocket {
         let (result, iface_to_poll) = match state.as_ref() {
             State::Connected(connected_stream) => (
                 connected_stream.shutdown(cmd, &self.pollee),
-                connected_stream.iface().clone(),
+                connected_stream.iface().cloned(),
             ),
             // TODO: shutdown listening stream
             _ => return Err(errno!(EINVAL, "cannot shutdown")),
@@ -597,7 +652,9 @@ impl Socket for StreamSocket {
         drop(state);
         // No need to call `Pollee::invalidate` because `ConnectedStream::shutdown` will call
         // `Pollee::notify`.
-        iface_to_poll.poll();
+        if let Some(iface) = iface_to_poll {
+            iface.poll();
+        }
 
         result
     }
@@ -630,7 +687,10 @@ impl Socket for StreamSocket {
                 // Linux moves TIME_WAIT handling to a separate socket and sets the original
                 // socket to TCP_CLOSE. smoltcp keeps TIME_WAIT on the original socket.
                 // Reference: <https://elixir.bootlin.com/linux/v7.1/source/net/ipv4/tcp_minisocks.c#L393>.
-                if !connected_stream.raw_with(|socket| socket.is_open()) {
+                if !connected_stream
+                    .raw_with(|socket| socket.is_open())
+                    .unwrap_or(true)
+                {
                     return Err(errno!(ENOTCONN, "the socket is not connected"));
                 }
                 connected_stream.remote_endpoint()
@@ -1045,7 +1105,7 @@ impl State {
             State::Connecting(connecting_stream) => {
                 Some(connecting_stream.set_raw_option(set_option))
             }
-            State::Connected(connected_stream) => Some(connected_stream.set_raw_option(set_option)),
+            State::Connected(connected_stream) => connected_stream.set_raw_option(set_option),
             State::Listen(listen_stream) => Some(listen_stream.set_raw_option(set_option)),
         }
     }
@@ -1054,7 +1114,7 @@ impl State {
         match self {
             State::Init(_) => None,
             State::Connecting(connecting_stream) => Some(connecting_stream.iface()),
-            State::Connected(connected_stream) => Some(connected_stream.iface()),
+            State::Connected(connected_stream) => connected_stream.iface(),
             State::Listen(listen_stream) => Some(listen_stream.iface()),
         }
     }
@@ -1069,7 +1129,13 @@ impl State {
                 }
             }
             State::Connecting(connecting_stream) => connecting_stream.bound_port(),
-            State::Connected(connected_stream) => connected_stream.bound_port(),
+            State::Connected(connected_stream) => {
+                if let Some(bound_port) = connected_stream.bound_port() {
+                    bound_port
+                } else {
+                    return;
+                }
+            }
             // Setting a listening address as reusable has no effect,
             // since no other sockets can bind to a listening port.
             State::Listen(_) => return,
@@ -1139,7 +1205,10 @@ impl Drop for StreamSocket {
             State::Connecting(connecting_stream) => connecting_stream.into_connection(),
             State::Connected(connected_stream) => {
                 connected_stream.close_loopback(linger.is_on() && linger.timeout().is_zero());
-                connected_stream.into_connection()
+                match connected_stream.into_connection() {
+                    Some(conn) => conn,
+                    None => return,
+                }
             }
             State::Listen(listen_stream) => {
                 let listener = listen_stream.into_listener();

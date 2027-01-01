@@ -16,10 +16,29 @@ impl Inode {
     /// Writes xattrs, data pages, and mapping nodes back before staging dirty
     /// inode metadata in the block group's inode-table page cache.
     pub(in ext4) fn sync_all(&self) -> Result<()> {
+        let _ = self.sync_all_if_dirty()?;
+        Ok(())
+    }
+
+    /// Writes dirty xattrs and data pages, staging the inode descriptor only
+    /// when metadata is dirty, and returns whether metadata was staged.
+    pub(in ext4) fn sync_all_if_dirty(&self) -> Result<bool> {
         if let Some(xattr) = &self.xattr {
             xattr.flush()?;
         }
-        self.sync_data()
+        let fs = self.fs()?;
+        let mut inner = self.inner.write();
+        inner.sync_data_pages(&fs)?;
+        inner.write_back_inode_desc_if_dirty(&fs, self.ino)
+    }
+
+    /// Writes dirty data pages to the block device without updating or staging
+    /// the inode descriptor (used for pre-allocated internal journal writes so
+    /// journal commits do not re-dirty inode #8 into `pending_metadata`).
+    pub(in ext4) fn sync_data_pages_only(&self) -> Result<()> {
+        let fs = self.fs()?;
+        let inner = self.inner.read();
+        inner.sync_data_pages(&fs)
     }
 
     /// Writes dirty file data and mapping nodes, then stages the inode descriptor.
@@ -96,11 +115,20 @@ impl InodeInner {
     /// state available for retry. Successful staging clears inode-local dirty
     /// flags; the block group remains responsible for flushing the inode table.
     pub(super) fn write_back_inode_desc(&mut self, fs: &Ext4, ino: Ext4Ino) -> Result<()> {
+        let _ = self.write_back_inode_desc_if_dirty(fs, ino)?;
+        Ok(())
+    }
+
+    pub(super) fn write_back_inode_desc_if_dirty(
+        &mut self,
+        fs: &Ext4,
+        ino: Ext4Ino,
+    ) -> Result<bool> {
         let raw_block_ptrs = self.raw_block_ptrs();
         let mapping_changed = self.desc.block_ptrs != raw_block_ptrs.block_ptrs
             || self.desc.sector_count != raw_block_ptrs.sector_count;
         if !self.is_dirty() && !mapping_changed {
-            return Ok(());
+            return Ok(false);
         }
 
         self.sync_mapping_metadata()?;
@@ -111,7 +139,7 @@ impl InodeInner {
         let raw_inode = RawInode::from(&*self.desc);
         fs.write_back_inode_desc(ino, &raw_inode)?;
         self.clear_dirty();
-        Ok(())
+        Ok(true)
     }
 
     fn sync_data_pages(&self, fs: &Ext4) -> Result<()> {

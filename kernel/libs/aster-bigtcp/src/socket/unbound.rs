@@ -63,8 +63,8 @@ pub(super) fn recycle_tcp_buffers(bufs: (Option<Vec<u8>>, Option<Vec<u8>>)) {
 // is increased from 64K to 128K.
 //
 // TODO: Consider allowing user programs to set the socket buffer length via `setsockopt` system calls.
-pub const TCP_RECV_BUF_LEN: usize = 65536 * 2;
-pub const TCP_SEND_BUF_LEN: usize = 65536 * 2;
+pub const TCP_RECV_BUF_LEN: usize = 65536 * 8;
+pub const TCP_SEND_BUF_LEN: usize = 65536 * 8;
 
 // UDP socket memory limits:
 pub const UDP_SEND_MEM_LIMIT: usize = 65536;

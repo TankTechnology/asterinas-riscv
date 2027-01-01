@@ -9,18 +9,20 @@
 //! sender and receiver run concurrently on separate CPU cores.
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use aster_bigtcp::{
     iface::InterfaceType,
-    wire::{IpAddress, IpEndpoint},
+    wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 
 use super::copy::CopyCursor;
 use crate::{
     events::IoEvents,
+    fs::file::FileLike,
     net::{
         iface::TcpConnection,
+        net_ns::NetNamespace,
         socket::util::{RecvFlags, SockShutdownCmd},
     },
     prelude::*,
@@ -28,10 +30,10 @@ use crate::{
     util::{MultiRead, MultiWrite},
 };
 
-const CHUNK_CAP: usize = 128 * 1024;
+const CHUNK_CAP: usize = 72 * 1024;
 const LOOPBACK_RING_CAP: usize = 1024 * 1024;
 const SMALL_WRITE_THRESHOLD: usize = 4096;
-const MAX_POOLED_CHUNKS: usize = 64;
+const MAX_POOLED_CHUNKS: usize = 128;
 const MAX_UNPAIRED_CHANNELS: usize = 256;
 
 static CHUNK_POOL: SpinLock<Vec<Vec<u8>>> = SpinLock::new(Vec::new());
@@ -124,6 +126,11 @@ struct LoopbackChannel {
     ring_0_to_1: SpinLock<DirQueue>,
     /// Direction 1 -> 0 (`side == 1` writes, `side == 0` reads).
     ring_1_to_0: SpinLock<DirQueue>,
+    /// Receiver-private active front chunk per side. Lock order: `rx_fronts[side]`
+    /// BEFORE `rx_ring(side)`. Senders never touch `rx_fronts`, so large or
+    /// partial user-space reads run concurrently with sends without spinlock
+    /// contention.
+    rx_fronts: [SpinLock<Option<Chunk>>; 2],
     pollees: [SpinLock<Option<Pollee>>; 2],
     /// Sticky `ECONNRESET` reported once per side.
     rst_pending: [AtomicBool; 2],
@@ -134,6 +141,7 @@ impl LoopbackChannel {
         Arc::new(Self {
             ring_0_to_1: SpinLock::new(DirQueue::new()),
             ring_1_to_0: SpinLock::new(DirQueue::new()),
+            rx_fronts: [SpinLock::new(None), SpinLock::new(None)],
             pollees: [SpinLock::new(None), SpinLock::new(None)],
             rst_pending: [AtomicBool::new(false), AtomicBool::new(false)],
         })
@@ -191,14 +199,350 @@ struct PairKey {
 static PENDING_PAIRS: SpinLock<BTreeMap<PairKey, Arc<LoopbackChannel>>> =
     SpinLock::new(BTreeMap::new());
 
-pub(super) struct LoopbackEnd {
-    channel: Arc<LoopbackChannel>,
-    side: usize,
-    key: PairKey,
+static NEXT_DIRECT_PORT: AtomicU16 = AtomicU16::new(49152);
+
+fn alloc_direct_ephemeral_port() -> u16 {
+    loop {
+        let p = NEXT_DIRECT_PORT.fetch_add(1, Ordering::Relaxed);
+        if p >= 49152 {
+            return p;
+        }
+        let _ = NEXT_DIRECT_PORT.compare_exchange(
+            p.wrapping_add(1),
+            49152,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn is_loopback_ip(addr: IpAddress) -> bool {
+    match addr {
+        IpAddress::Ipv4(v4) => v4.is_loopback(),
+        IpAddress::Ipv6(v6) => v6.is_loopback(),
+    }
+}
+
+fn is_unspecified_ip(addr: IpAddress) -> bool {
+    match addr {
+        IpAddress::Ipv4(v4) => v4.is_unspecified(),
+        IpAddress::Ipv6(v6) => v6.is_unspecified(),
+    }
+}
+
+fn unspecified_for(addr: IpAddress) -> IpAddress {
+    match addr {
+        IpAddress::Ipv4(_) => IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
+        IpAddress::Ipv6(_) => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DirectListenerKey {
+    net_ns_ptr: usize,
+    ep: EndpointKey,
+}
+
+pub(super) struct DirectPendingConn {
+    pub(super) loopback: LoopbackEnd,
+    pub(super) local_endpoint: IpEndpoint,
+    pub(super) remote_endpoint: IpEndpoint,
+}
+
+struct DirectListenerEntry {
+    queue: SpinLock<VecDeque<DirectPendingConn>>,
+    backlog: usize,
+    pollee: Pollee,
     closed: AtomicBool,
 }
 
+static DIRECT_LISTENERS: SpinLock<BTreeMap<DirectListenerKey, Arc<DirectListenerEntry>>> =
+    SpinLock::new(BTreeMap::new());
+
+pub(super) struct DirectListenerGuard {
+    key: DirectListenerKey,
+    entry: Arc<DirectListenerEntry>,
+}
+
+impl DirectListenerGuard {
+    pub(super) fn try_pop(&self) -> Option<DirectPendingConn> {
+        self.entry.queue.lock().pop_front()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.entry.queue.lock().is_empty()
+    }
+}
+
+impl Drop for DirectListenerGuard {
+    fn drop(&mut self) {
+        self.entry.closed.store(true, Ordering::Release);
+        {
+            let mut map = DIRECT_LISTENERS.lock();
+            if let Some(existing) = map.get(&self.key)
+                && Arc::ptr_eq(existing, &self.entry)
+            {
+                map.remove(&self.key);
+            }
+        }
+        let mut q = self.entry.queue.lock();
+        while let Some(pending) = q.pop_front() {
+            pending.loopback.close(true);
+        }
+    }
+}
+
+pub(super) fn register_direct_listener(
+    net_ns: &Arc<NetNamespace>,
+    local_ep: IpEndpoint,
+    backlog: usize,
+    pollee: Pollee,
+) -> Option<DirectListenerGuard> {
+    if !is_loopback_ip(local_ep.addr) && !is_unspecified_ip(local_ep.addr) {
+        return None;
+    }
+    let key = DirectListenerKey {
+        net_ns_ptr: Arc::as_ptr(net_ns) as usize,
+        ep: EndpointKey::from(local_ep),
+    };
+    let entry = Arc::new(DirectListenerEntry {
+        queue: SpinLock::new(VecDeque::new()),
+        backlog: backlog.max(1),
+        pollee,
+        closed: AtomicBool::new(false),
+    });
+    DIRECT_LISTENERS.lock().insert(key, entry.clone());
+    Some(DirectListenerGuard { key, entry })
+}
+
+/// Directly pairs a loopback `connect()` with a registered local `ListenStream`,
+/// bypassing `smoltcp` socket buffer allocation (512 KiB/conn), 3-way SYN/ACK
+/// packetization, and `TIME_WAIT` teardown.
+pub(super) fn try_direct_connect(
+    net_ns: &Arc<NetNamespace>,
+    remote_ep: IpEndpoint,
+    explicit_local_ep: Option<IpEndpoint>,
+) -> Option<(LoopbackEnd, IpEndpoint, IpEndpoint)> {
+    if !is_loopback_ip(remote_ep.addr) || remote_ep.port == 0 {
+        return None;
+    }
+    if let Some(local) = explicit_local_ep
+        && !is_loopback_ip(local.addr)
+        && !is_unspecified_ip(local.addr)
+    {
+        return None;
+    }
+    let net_ns_ptr = Arc::as_ptr(net_ns) as usize;
+    let exact_key = DirectListenerKey {
+        net_ns_ptr,
+        ep: EndpointKey::from(remote_ep),
+    };
+    let wild_key = DirectListenerKey {
+        net_ns_ptr,
+        ep: EndpointKey::from(IpEndpoint::new(
+            unspecified_for(remote_ep.addr),
+            remote_ep.port,
+        )),
+    };
+    let entry = {
+        let map = DIRECT_LISTENERS.lock();
+        map.get(&exact_key)
+            .or_else(|| map.get(&wild_key))
+            .cloned()?
+    };
+    if entry.closed.load(Ordering::Acquire) {
+        return None;
+    }
+    let client_port = explicit_local_ep
+        .map(|ep| ep.port)
+        .filter(|&p| p != 0)
+        .unwrap_or_else(alloc_direct_ephemeral_port);
+    let client_ep = IpEndpoint::new(remote_ep.addr, client_port);
+    let (client_lb, server_lb) = LoopbackEnd::new_pair();
+    {
+        let mut q = entry.queue.lock();
+        if entry.closed.load(Ordering::Acquire) || q.len() >= entry.backlog {
+            return None;
+        }
+        q.push_back(DirectPendingConn {
+            loopback: server_lb,
+            local_endpoint: remote_ep,
+            remote_endpoint: client_ep,
+        });
+    }
+    entry.pollee.notify(IoEvents::IN);
+    Some((client_lb, client_ep, remote_ep))
+}
+
+pub(super) struct LoopbackEnd {
+    channel: Arc<LoopbackChannel>,
+    side: usize,
+    key: Option<PairKey>,
+    closed: AtomicBool,
+}
+
+pub(super) struct LoopbackTxHandle {
+    channel: Arc<LoopbackChannel>,
+    side: usize,
+}
+
+impl LoopbackTxHandle {
+    /// Zero-bounce `sendfile` fast path: reads directly from `in_file` into a
+    /// recycled 128 KiB loopback chunk (1 copy instead of 2).
+    ///
+    /// Called with preemption enabled (after dropping `StreamSocket::state`) so
+    /// `in_file.read_bytes_at` may safely acquire sleeping VFS/page-cache locks.
+    pub(super) fn try_sendfile_from(
+        &self,
+        in_file: &dyn FileLike,
+        offset: Option<usize>,
+        count: usize,
+    ) -> Result<usize> {
+        if self.channel.rst_pending[self.side].swap(false, Ordering::AcqRel) {
+            return Err(errno!(ECONNRESET, "the connection is reset"));
+        }
+        if count == 0 {
+            let ring = self.channel.tx_ring(self.side).lock();
+            if ring.rst {
+                return Err(errno!(ECONNRESET, "the connection is reset"));
+            }
+            if ring.writer_closed || ring.reader_closed {
+                return Err(errno!(EPIPE, "the connection is closed"));
+            }
+            return Ok(0);
+        }
+
+        let max_copy = {
+            let ring = self.channel.tx_ring(self.side).lock();
+            if ring.rst {
+                return Err(errno!(ECONNRESET, "the connection is reset"));
+            }
+            if ring.writer_closed || ring.reader_closed {
+                return Err(errno!(EPIPE, "the connection is closed"));
+            }
+            let free = ring.free_space();
+            if free == 0 {
+                return Err(errno!(EAGAIN, "the send buffer is full"));
+            }
+            count.min(free).min(CHUNK_CAP)
+        };
+
+        // Small-file fast path (e.g. Nginx 4 KiB responses): read into a stack
+        // buffer and coalesce directly behind the HTTP response header in the
+        // existing back chunk, avoiding a 128 KiB chunk-pool trip and letting
+        // the peer receive header + body in a single `read()` syscall.
+        if max_copy <= SMALL_WRITE_THRESHOLD {
+            let mut stack_buf = [0u8; SMALL_WRITE_THRESHOLD];
+            let read_res = if let Some(off) = offset {
+                in_file.read_bytes_at(off, &mut stack_buf[..max_copy])
+            } else {
+                in_file.read_bytes(&mut stack_buf[..max_copy])
+            };
+            let read_len = match read_res {
+                Ok(0) => return Ok(0),
+                Ok(n) => n,
+                Err(e) => return Err(e),
+            };
+
+            let was_empty = {
+                let mut ring = self.channel.tx_ring(self.side).lock();
+                if ring.rst {
+                    return Err(errno!(ECONNRESET, "the connection is reset"));
+                }
+                if ring.writer_closed || ring.reader_closed {
+                    return Err(errno!(EPIPE, "the connection is closed"));
+                }
+                let was_empty = ring.is_empty();
+                if let Some(back) = ring.chunks.back_mut()
+                    && back.tail_space() >= read_len
+                {
+                    let wp = back.write_pos;
+                    back.buf[wp..wp + read_len].copy_from_slice(&stack_buf[..read_len]);
+                    back.write_pos += read_len;
+                    ring.len += read_len;
+                } else {
+                    let mut buf = alloc_chunk_buf();
+                    buf[..read_len].copy_from_slice(&stack_buf[..read_len]);
+                    ring.chunks.push_back(Chunk::new(buf, read_len));
+                    ring.len += read_len;
+                }
+                was_empty
+            };
+
+            if was_empty {
+                self.channel.notify_peer(self.side, IoEvents::IN);
+            }
+            return Ok(read_len);
+        }
+
+        let mut buf = alloc_chunk_buf();
+        let read_res = if let Some(off) = offset {
+            in_file.read_bytes_at(off, &mut buf[..max_copy])
+        } else {
+            in_file.read_bytes(&mut buf[..max_copy])
+        };
+        let read_len = match read_res {
+            Ok(0) => {
+                recycle_chunk_buf(buf);
+                return Ok(0);
+            }
+            Ok(n) => n,
+            Err(e) => {
+                recycle_chunk_buf(buf);
+                return Err(e);
+            }
+        };
+
+        let was_empty = {
+            let mut ring = self.channel.tx_ring(self.side).lock();
+            if ring.rst {
+                drop(ring);
+                recycle_chunk_buf(buf);
+                return Err(errno!(ECONNRESET, "the connection is reset"));
+            }
+            if ring.writer_closed || ring.reader_closed {
+                drop(ring);
+                recycle_chunk_buf(buf);
+                return Err(errno!(EPIPE, "the connection is closed"));
+            }
+            let was_empty = ring.is_empty();
+            ring.chunks.push_back(Chunk::new(buf, read_len));
+            ring.len += read_len;
+            was_empty
+        };
+
+        if was_empty {
+            self.channel.notify_peer(self.side, IoEvents::IN);
+        }
+        Ok(read_len)
+    }
+}
+
 impl LoopbackEnd {
+    pub(super) fn tx_handle(&self) -> LoopbackTxHandle {
+        LoopbackTxHandle {
+            channel: self.channel.clone(),
+            side: self.side,
+        }
+    }
+
+    pub(super) fn new_pair() -> (Self, Self) {
+        let channel = LoopbackChannel::new();
+        (
+            Self {
+                channel: channel.clone(),
+                side: 0,
+                key: None,
+                closed: AtomicBool::new(false),
+            },
+            Self {
+                channel,
+                side: 1,
+                key: None,
+                closed: AtomicBool::new(false),
+            },
+        )
+    }
     /// Attaches or creates the shared loopback channel for an established
     /// loopback TCP connection. Returns `None` for non-loopback or self-connect.
     pub(super) fn attach(tcp_conn: &TcpConnection, remote_endpoint: IpEndpoint) -> Option<Self> {
@@ -244,7 +588,7 @@ impl LoopbackEnd {
         Some(Self {
             channel,
             side,
-            key,
+            key: Some(key),
             closed: AtomicBool::new(false),
         })
     }
@@ -374,64 +718,79 @@ impl LoopbackEnd {
         let trunc = flags.contains(RecvFlags::MSG_TRUNC);
         let want = writer.sum_lens();
 
-        // Fast path: non-peek, non-trunc — pop one or more whole chunks under
-        // the lock and copy to user space WITHOUT holding the channel lock.
+        // Fast path: non-peek, non-trunc — drain from the receiver-private
+        // `rx_fronts[side]` slot WITHOUT holding `rx_ring(side)` during
+        // `copy_to_user`, popping whole chunks from `rx_ring(side)` only when
+        // `rx_front` becomes empty (20 ns lock once per 64–128 KiB chunk!).
+        // Also seamlessly drains consecutive chunks (e.g. HTTP header + 64 KiB
+        // sendfile body) in a single `read()` syscall.
         if !peek && !trunc {
-            let (popped, was_full) = {
-                let mut ring = self.channel.rx_ring(self.side).lock();
-                if ring.is_empty() {
-                    if self.channel.rst_pending[self.side].swap(false, Ordering::AcqRel) {
-                        return Err(errno!(ECONNRESET, "the connection is reset"));
+            let mut rx_front = self.channel.rx_fronts[self.side].lock();
+            let mut total = 0usize;
+            let mut rem = want;
+            let mut notify_out = false;
+
+            while rem > 0 {
+                if rx_front.is_none() {
+                    let mut ring = self.channel.rx_ring(self.side).lock();
+                    if let Some(chunk) = ring.chunks.pop_front() {
+                        let was_full = ring.is_full();
+                        ring.len -= chunk.len();
+                        if was_full {
+                            notify_out = true;
+                        }
+                        *rx_front = Some(chunk);
+                    } else {
+                        if total > 0 {
+                            break;
+                        }
+                        if self.channel.rst_pending[self.side].swap(false, Ordering::AcqRel) {
+                            return Err(errno!(ECONNRESET, "the connection is reset"));
+                        }
+                        if ring.reader_closed || ring.writer_closed || ring.rst {
+                            return Ok(0);
+                        }
+                        return Err(errno!(EAGAIN, "the receive buffer is empty"));
                     }
-                    if ring.reader_closed || ring.writer_closed || ring.rst {
-                        return Ok(0);
-                    }
-                    return Err(errno!(EAGAIN, "the receive buffer is empty"));
                 }
 
-                let was_full = ring.is_full();
-                if let Some(front) = ring.chunks.front()
-                    && front.len() <= want
-                {
-                    let chunk = ring.chunks.pop_front().unwrap();
-                    ring.len -= chunk.len();
-                    (Some(chunk), was_full)
-                } else {
-                    (None, was_full)
-                }
-            };
-
-            if let Some(mut chunk) = popped {
-                let total = match cursor.recv(writer, &chunk.buf[chunk.read_pos..chunk.write_pos]) {
+                let chunk = rx_front.as_mut().unwrap();
+                let take = rem.min(chunk.len());
+                let rp = chunk.read_pos;
+                match cursor.recv(writer, &chunk.buf[rp..rp + take]) {
                     Ok(n) => {
                         chunk.read_pos += n;
-                        n
+                        total += n;
+                        rem -= n;
+                        if chunk.len() == 0 {
+                            *rx_front = None;
+                        }
+                        if n < take {
+                            break;
+                        }
                     }
                     Err((err, _)) => {
-                        // Put the uncopied chunk back at the front.
-                        let mut ring = self.channel.rx_ring(self.side).lock();
-                        ring.len += chunk.len();
-                        ring.chunks.push_front(chunk);
+                        if total > 0 {
+                            break;
+                        }
                         return Err(err.into());
                     }
-                };
-                if chunk.len() > 0 {
-                    let mut ring = self.channel.rx_ring(self.side).lock();
-                    ring.len += chunk.len();
-                    ring.chunks.push_front(chunk);
                 }
-                writer.skip_some(total);
-                if was_full && total > 0 {
-                    self.channel.notify_peer(self.side, IoEvents::OUT);
-                }
-                return Ok(total);
             }
+
+            drop(rx_front);
+            writer.skip_some(total);
+            if notify_out && total > 0 {
+                self.channel.notify_peer(self.side, IoEvents::OUT);
+            }
+            return Ok(total);
         }
 
-        // Slow/partial/peek/trunc path: operate under the lock.
+        // Slow/peek/trunc path: lock `rx_front` first, then `rx_ring` (same lock order).
+        let mut rx_front = self.channel.rx_fronts[self.side].lock();
         let (received, was_full) = {
             let mut ring = self.channel.rx_ring(self.side).lock();
-            if ring.is_empty() {
+            if rx_front.is_none() && ring.is_empty() {
                 if self.channel.rst_pending[self.side].swap(false, Ordering::AcqRel) {
                     return Err(errno!(ECONNRESET, "the connection is reset"));
                 }
@@ -444,9 +803,18 @@ impl LoopbackEnd {
             let was_full = ring.is_full();
             let mut total = 0usize;
             if trunc {
-                let mut rem = want.min(ring.len);
+                let front_len = rx_front.as_ref().map_or(0, Chunk::len);
+                let mut rem = want.min(front_len + ring.len);
                 total = rem;
                 if !peek {
+                    if let Some(front) = rx_front.as_mut() {
+                        let take = rem.min(front.len());
+                        front.read_pos += take;
+                        rem -= take;
+                        if front.len() == 0 {
+                            *rx_front = None;
+                        }
+                    }
                     ring.len -= rem;
                     while rem > 0 {
                         let front = ring.chunks.front_mut().unwrap();
@@ -460,6 +828,17 @@ impl LoopbackEnd {
                 }
             } else if peek {
                 let mut rem = want;
+                if let Some(front) = rx_front.as_ref() {
+                    let slice = &front.buf[front.read_pos..front.write_pos];
+                    let take = rem.min(slice.len());
+                    match cursor.recv(writer, &slice[..take]) {
+                        Ok(n) => {
+                            total += n;
+                            rem -= n;
+                        }
+                        Err((err, _)) => return Err(err.into()),
+                    }
+                }
                 for chunk in &ring.chunks {
                     if rem == 0 {
                         break;
@@ -499,6 +878,7 @@ impl LoopbackEnd {
             }
             (total, was_full)
         };
+        drop(rx_front);
 
         writer.skip_some(received);
         if !peek && was_full && received > 0 {
@@ -529,9 +909,11 @@ impl LoopbackEnd {
             return;
         }
         let had_unread = {
+            let mut rx_front = self.channel.rx_fronts[self.side].lock();
+            let front_unread = rx_front.take().is_some_and(|c| c.len() > 0);
             let mut rx = self.channel.rx_ring(self.side).lock();
             rx.reader_closed = true;
-            let unread = !rx.is_empty();
+            let unread = front_unread || !rx.is_empty();
             if force_rst || unread {
                 rx.rst = true;
             }
@@ -563,11 +945,13 @@ impl LoopbackEnd {
     pub(super) fn check_io_events(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         {
+            let rx_front = self.channel.rx_fronts[self.side].lock();
+            let has_front = rx_front.as_ref().is_some_and(|c| c.len() > 0);
             let rx = self.channel.rx_ring(self.side).lock();
             let rx_closed = rx.reader_closed || rx.writer_closed || rx.rst;
             if rx_closed {
                 events |= IoEvents::IN | IoEvents::RDHUP;
-            } else if !rx.is_empty() {
+            } else if has_front || !rx.is_empty() {
                 events |= IoEvents::IN;
             }
             if rx.rst {
@@ -605,14 +989,17 @@ impl LoopbackEnd {
 impl Drop for LoopbackEnd {
     fn drop(&mut self) {
         self.close(false);
+        let Some(key) = self.key else {
+            return;
+        };
         let mut pairs = PENDING_PAIRS.lock();
-        if let Some(existing) = pairs.get(&self.key)
+        if let Some(existing) = pairs.get(&key)
             && Arc::ptr_eq(existing, &self.channel)
             && Arc::strong_count(&self.channel) == 2
         {
             let has_buffered = !self.channel.tx_ring(self.side).lock().is_empty();
             if !has_buffered {
-                pairs.remove(&self.key);
+                pairs.remove(&key);
             }
         }
     }

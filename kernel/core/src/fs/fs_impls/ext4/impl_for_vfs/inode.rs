@@ -280,13 +280,22 @@ impl Inode for Ext4Inode {
             return Ok(());
         }
         if fs.has_journal() {
-            if matches!(mode, SyncMode::Data) {
-                let meta_written = self.sync_data_fast()?;
-                if !meta_written && !fs.has_pending_metadata() {
-                    return fs.flush_device();
+            let meta_written = match mode {
+                SyncMode::Data => self.sync_data_fast()?,
+                SyncMode::Full => self.sync_all_if_dirty()?,
+            };
+            let alloc_dirty = fs.has_allocation_dirty();
+            if alloc_dirty && matches!(mode, SyncMode::Full) {
+                // Coalesce dirty parent directory blocks into the same JBD2
+                // transaction as file creation/unlink so `fsync(file) + fsync(dir)`
+                // (e.g., SQLite DELETE rollback journals) share one commit.
+                fs.sync_dirty_dirs_for_journal()?;
+            }
+            if meta_written || fs.has_pending_metadata() || alloc_dirty {
+                if fs.sync_allocation_metadata_flushed()? {
+                    return Ok(());
                 }
             }
-            fs.sync_all()?;
             return fs.flush_device();
         }
         let meta_written = match mode {

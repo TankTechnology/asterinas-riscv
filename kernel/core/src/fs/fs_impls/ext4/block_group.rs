@@ -313,6 +313,26 @@ impl BlockGroup {
         Ok(())
     }
 
+    pub(super) fn sync_dirty_dirs_without_table(&self) -> Result<()> {
+        let dirs: Vec<Arc<Inode>> = {
+            let cache = self.inode_cache.read();
+            if cache.is_empty() {
+                return Ok(());
+            }
+            let mut found = Vec::new();
+            for inode in cache.values() {
+                if crate::fs::vfs::inode::Inode::type_(inode.as_ref()) == InodeType::Dir {
+                    found.push(inode.clone());
+                }
+            }
+            found
+        };
+        for dir in dirs {
+            let _ = dir.sync_all_if_dirty()?;
+        }
+        Ok(())
+    }
+
     /// Stages cached inode state and flushes the local inode table.
     pub(super) fn sync_inodes(&self) -> Result<()> {
         // Clone the `Arc` handles under the read lock, then drop the lock before

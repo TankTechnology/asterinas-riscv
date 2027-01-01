@@ -276,7 +276,9 @@ impl BlockMapping {
     ) -> Result<()> {
         let mut manager = self.manager.write();
         match &mut *manager {
-            MappingTreeType::ExtentTree(tree) => tree.update_xattr_block_accounting(old_bid, new_bid),
+            MappingTreeType::ExtentTree(tree) => {
+                tree.update_xattr_block_accounting(old_bid, new_bid)
+            }
             MappingTreeType::BlockPtrTree(tree) => {
                 tree.update_xattr_block_accounting(old_bid, new_bid)
             }
@@ -542,6 +544,7 @@ impl BlockAsPageCacheBackend for BlockMapping {
                             self,
                             io_batch,
                         )?;
+                        fs.mark_device_written();
                     }
                     Backing::Unwritten { physical_start } => {
                         has_unwritten = true;
@@ -553,6 +556,7 @@ impl BlockAsPageCacheBackend for BlockMapping {
                             self,
                             io_batch,
                         )?;
+                        fs.mark_device_written();
                     }
                     Backing::Hole => {
                         return Err(errno!(EIO, "unexpected hole after writeback allocation"));

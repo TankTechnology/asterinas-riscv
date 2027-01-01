@@ -12,6 +12,7 @@ use crate::{
     events::IoEvents,
     net::{
         iface::BoundTcpPort,
+        net_ns::NetNamespace,
         route::is_broadcast_endpoint,
         socket::{
             ip::{
@@ -25,6 +26,7 @@ use crate::{
         },
     },
     prelude::*,
+    process::signal::Pollee,
 };
 
 pub(super) struct InitStream {
@@ -134,10 +136,37 @@ impl InitStream {
                     InitStream::new_bound(bound_port),
                 ));
             }
-            if let Err(error) = crate::net::route::lookup_iface(net_ns, remote_endpoint.addr) {
-                return Err((error, InitStream::new_refused(bound_port)));
+            let target_iface = match crate::net::route::lookup_iface(net_ns, remote_endpoint.addr) {
+                Ok(iface) => iface,
+                Err(error) => return Err((error, InitStream::new_refused(bound_port))),
+            };
+            // POSIX/Linux: if the socket was bound to INADDR_ANY (0.0.0.0 / ::)
+            // before `connect()` (e.g., `netperf` control socket), re-bind onto
+            // the routed output interface (such as `lo` for 127.0.0.1) so SYN
+            // packets are not sent out of the wrong interface.
+            if bound_port.addr().is_unspecified() && !Arc::ptr_eq(&target_iface, bound_port.iface())
+            {
+                let saved_port = bound_port.port();
+                let saved_reuse = can_reuse;
+                drop(bound_port);
+                let mut endpoint = match get_ephemeral_endpoint(net_ns, &remote_endpoint) {
+                    Ok(ep) => ep,
+                    Err(err) => return Err((err, InitStream::new())),
+                };
+                endpoint.port = saved_port;
+                match bind_port(net_ns, &endpoint, saved_reuse, false) {
+                    Ok(rebound) => rebound,
+                    Err(_) => {
+                        endpoint.port = 0;
+                        match bind_port(net_ns, &endpoint, saved_reuse, false) {
+                            Ok(rebound) => rebound,
+                            Err(err) => return Err((err, InitStream::new())),
+                        }
+                    }
+                }
+            } else {
+                bound_port
             }
-            bound_port
         } else {
             let endpoint = match get_ephemeral_endpoint(net_ns, &remote_endpoint) {
                 Ok(endpoint) => endpoint,
@@ -181,9 +210,12 @@ impl InitStream {
 
     pub(super) fn listen(
         self,
+        net_ns: &Arc<NetNamespace>,
+        can_reuse: bool,
         backlog: usize,
         option: &RawTcpOption,
         observer: StreamObserver,
+        pollee: Pollee,
     ) -> Result<ListenStream, (Error, Self)> {
         if !self.is_connect_done {
             // See the comments of `is_connect_done`.
@@ -197,17 +229,21 @@ impl InitStream {
             ));
         }
 
-        let Some(bound_port) = self.bound_port else {
-            // FIXME: The socket should be bound to INADDR_ANY (i.e., 0.0.0.0) with an ephemeral
-            // port. However, INADDR_ANY is not yet supported, so we need to return an error first.
-            warn!("listen() without bind() is not implemented");
-            return Err((
-                errno!(EINVAL, "listen() without bind() is not implemented"),
-                self,
-            ));
+        let bound_port = match self.bound_port {
+            Some(bound_port) => bound_port,
+            None => {
+                // POSIX/Linux: `listen()` on an unbound socket auto-binds to
+                // `0.0.0.0:0` (ephemeral port on all interfaces). Required by
+                // standard tools like `netperf`/`netserver`.
+                let unspec = IpEndpoint::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED).into(), 0);
+                match bind_port(net_ns, &unspec, can_reuse, false) {
+                    Ok(bound_port) => bound_port,
+                    Err(err) => return Err((err, self)),
+                }
+            }
         };
 
-        match ListenStream::new(bound_port, backlog, option, observer) {
+        match ListenStream::new(net_ns, bound_port, backlog, option, observer, pollee) {
             Ok(listen_stream) => Ok(listen_stream),
             Err((bound_port, error)) => Err((error, Self::new_bound(bound_port))),
         }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::boxed::Box;
+
 use ostd::mm::VmIo;
 
 use super::SyscallReturn;
@@ -13,6 +15,39 @@ use crate::{
     },
     prelude::*,
 };
+
+const SENDFILE_STACK_BUF_SIZE: usize = 8 * 1024;
+const SENDFILE_POOL_BUF_SIZE: usize = 128 * 1024;
+const SENDFILE_POOL_CAP: usize = 16;
+
+static SENDFILE_BUF_POOL: SpinLock<Vec<Box<[u8]>>> = SpinLock::new(Vec::new());
+
+struct PooledSendfileBuf(Option<Box<[u8]>>);
+
+impl PooledSendfileBuf {
+    fn acquire() -> Self {
+        let buf = SENDFILE_BUF_POOL
+            .lock()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; SENDFILE_POOL_BUF_SIZE].into_boxed_slice());
+        Self(Some(buf))
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for PooledSendfileBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            let mut pool = SENDFILE_BUF_POOL.lock();
+            if pool.len() < SENDFILE_POOL_CAP {
+                pool.push(buf);
+            }
+        }
+    }
+}
 
 pub(super) fn sys_sendfile(
     out_fd: RawFileDesc,
@@ -117,11 +152,80 @@ pub(super) fn sys_sendfile(
         return Err(errno!(EINVAL, "out_file is opened with O_APPEND"));
     }
 
-    const BUFFER_SIZE: usize = PAGE_SIZE;
-    let mut buffer = vec![0u8; BUFFER_SIZE].into_boxed_slice();
     let mut total_len = 0;
     let mut offset = offset.map(|offset| offset.cast_unsigned());
     let mut short_write_occurs = false;
+
+    // Zero-bounce fast path for loopback TCP sockets: reads `in_file` directly
+    // into a recycled 128 KiB loopback channel chunk (eliminating the second
+    // full-payload copy on Nginx/wrk `sendfile`!).
+    if let Some(stream_sock) = out_file.downcast_ref::<crate::net::socket::ip::StreamSocket>() {
+        let mut used_fast_path = false;
+        while total_len < count {
+            let remaining = count - total_len;
+            match stream_sock.try_sendfile_from(in_file.as_ref(), offset, remaining) {
+                Some(Ok(0)) => {
+                    used_fast_path = true;
+                    break;
+                }
+                Some(Ok(n)) => {
+                    used_fast_path = true;
+                    total_len += n;
+                    if let Some(off) = offset.as_mut() {
+                        *off += n;
+                    }
+                    if n < remaining && n < SENDFILE_POOL_BUF_SIZE {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    if total_len > 0 {
+                        if e.error() != Errno::EAGAIN {
+                            warn!("error occurs when trying to write file: {:?}", e);
+                        }
+                        short_write_occurs = true;
+                        used_fast_path = true;
+                        break;
+                    }
+                    if e.error() == Errno::EAGAIN
+                        && !out_file.status_flags().contains(StatusFlags::O_NONBLOCK)
+                    {
+                        break;
+                    }
+                    if offset.is_none() {
+                        in_file.seek(SeekFrom::Start(origin_f_pos.unwrap()))?;
+                    }
+                    return Err(e);
+                }
+                None => break,
+            }
+        }
+        if used_fast_path {
+            if let Some(offset) = offset {
+                let Some(offset_val) = i64::try_from(offset)
+                    .ok()
+                    .and_then(|val| isize::try_from(val).ok())
+                else {
+                    return Err(errno!(EOVERFLOW, "offset overflow"));
+                };
+                ctx.user_space().write_val(offset_ptr, &offset_val)?;
+            } else if short_write_occurs {
+                in_file.seek(SeekFrom::Start(origin_f_pos.unwrap() + total_len))?;
+            }
+            return Ok(SyscallReturn::Return(total_len as _));
+        }
+    }
+
+    let mut stack_buf = [0u8; SENDFILE_STACK_BUF_SIZE];
+    let mut pooled_buf = if count > SENDFILE_STACK_BUF_SIZE {
+        Some(PooledSendfileBuf::acquire())
+    } else {
+        None
+    };
+    let buffer: &mut [u8] = match pooled_buf.as_mut() {
+        Some(b) => b.as_mut_slice(),
+        None => &mut stack_buf[..],
+    };
 
     while total_len < count {
         // The offset decides how to read from `in_file`.
@@ -171,7 +275,9 @@ pub(super) fn sys_sendfile(
             }
             Err(e) => {
                 if total_len > 0 {
-                    warn!("error occurs when trying to write file: {:?}", e);
+                    if e.error() != Errno::EAGAIN {
+                        warn!("error occurs when trying to write file: {:?}", e);
+                    }
                     short_write_occurs = true;
                     break;
                 }

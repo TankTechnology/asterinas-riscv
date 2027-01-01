@@ -79,13 +79,6 @@ pub(crate) fn futex_wait_bitset(
     let user_space = ctx.user_space();
     let futex_key = FutexKey::new(futex_addr, bitset, &user_space, visibility)?;
     let (index, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let location = Arc::new(AtomicUsize::new(index));
-    let (waiter, waker) = Waiter::new_pair();
-    let futex_item = FutexItem {
-        key: futex_key,
-        waker,
-        location: location.clone(),
-    };
 
     let (mut futex_bucket, val) = loop {
         // Lock the futex bucket first to avoid race conditions.
@@ -119,6 +112,13 @@ pub(crate) fn futex_wait_bitset(
         ));
     }
 
+    let location = Arc::new(AtomicUsize::new(index));
+    let (waiter, waker) = Waiter::new_pair();
+    let futex_item = FutexItem {
+        key: futex_key,
+        waker,
+        location: location.clone(),
+    };
     futex_bucket.add_item(futex_item);
 
     // Release the lock.
@@ -174,10 +174,59 @@ pub(crate) fn futex_wake_bitset(
 
     let futex_key = FutexKey::new(futex_addr, bitset, &current_userspace!(), visibility)?;
     let (_, futex_bucket_ref) = get_futex_bucket(&futex_key);
-    let mut futex_bucket = futex_bucket_ref.lock();
-    let res = futex_bucket.remove_and_wake_items(&futex_key, max_count);
+    let mut woken = 0usize;
+    loop {
+        let remaining = max_count.saturating_sub(woken);
+        if remaining == 0 {
+            break;
+        }
+        // Detach matching wakers under the bucket lock, then wake outside the
+        // lock so scheduler runqueue locks and IPIs never contend with futex ops.
+        let mut stack_wakers: [Option<Arc<Waker>>; 8] = Default::default();
+        let mut stack_len = 0usize;
+        let mut heap_wakers: Vec<Arc<Waker>> = Vec::new();
+        {
+            let mut futex_bucket = futex_bucket_ref.lock();
+            let mut i = 0;
+            while i < futex_bucket.items.len() && (stack_len + heap_wakers.len()) < remaining {
+                if futex_bucket.items[i].key.match_up(&futex_key) {
+                    let item = futex_bucket.items.remove(i);
+                    if stack_len < stack_wakers.len() {
+                        stack_wakers[stack_len] = Some(item.waker);
+                        stack_len += 1;
+                    } else {
+                        heap_wakers.push(item.waker);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let popped = stack_len + heap_wakers.len();
+        if popped == 0 {
+            break;
+        }
+        let mut newly_woken = 0usize;
+        for waker in stack_wakers[..stack_len]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            if waker.wake_up() {
+                newly_woken += 1;
+            }
+        }
+        for waker in heap_wakers {
+            if waker.wake_up() {
+                newly_woken += 1;
+            }
+        }
+        woken += newly_woken;
+        if newly_woken == popped {
+            break;
+        }
+    }
 
-    Ok(res)
+    Ok(woken)
 }
 
 /// One validated futex target for `futex_waitv(2)`.

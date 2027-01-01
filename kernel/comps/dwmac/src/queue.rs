@@ -19,15 +19,16 @@ use crate::{
     descriptor::{Descriptor, DescriptorError, DmaAddress},
 };
 
-pub const QUEUE_SIZE: usize = 64;
+pub const QUEUE_SIZE: usize = 256;
 pub const BUFFER_SIZE: usize = 2048;
-pub const POLL_BUDGET: usize = 32;
+pub const POLL_BUDGET: usize = 128;
 const TX_RING_OFFSET: usize = 0;
 const RX_RING_OFFSET: usize = QUEUE_SIZE * size_of::<Descriptor>();
 const RING_BYTES: usize = RX_RING_OFFSET + QUEUE_SIZE * size_of::<Descriptor>();
+const RING_PAGES: usize = RING_BYTES.div_ceil(PAGE_SIZE);
 const MAX_FRAME_SIZE: usize = 1514;
-const POOL_INIT_PAGES: usize = 32;
-const POOL_HIGH_WATERMARK: usize = 64;
+const POOL_INIT_PAGES: usize = 128;
+const POOL_HIGH_WATERMARK: usize = 256;
 
 static RX_POOL: Once<Arc<DmaPool<FromDevice>>> = Once::new();
 static TX_POOL: Once<Arc<DmaPool<ToDevice>>> = Once::new();
@@ -168,7 +169,7 @@ pub(super) struct DmaQueue {
 
 impl DmaQueue {
     pub(super) fn new() -> Result<Self, QueueError> {
-        const { assert!(RING_BYTES <= PAGE_SIZE) };
+        const { assert!(RING_BYTES <= RING_PAGES * PAGE_SIZE) };
         RX_POOL
             .call_once(|| DmaPool::new(BUFFER_SIZE, POOL_INIT_PAGES, POOL_HIGH_WATERMARK, false));
         TX_POOL
@@ -177,7 +178,7 @@ impl DmaQueue {
         // Hardware and the CPU update adjacent 16-byte descriptors independently.
         // An uncached mapping prevents one side from writing back a stale sibling
         // descriptor while synchronizing their shared 64-byte cache line.
-        let ring = DmaCoherent::alloc(1, false)
+        let ring = DmaCoherent::alloc(RING_PAGES, false)
             .and_then(DmaCoherent::into_uncached)
             .map_err(|_| QueueError::Allocation)?;
         let rx_ring = ring.daddr() + RX_RING_OFFSET;

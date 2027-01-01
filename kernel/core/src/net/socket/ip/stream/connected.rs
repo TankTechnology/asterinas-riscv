@@ -9,7 +9,11 @@ use aster_bigtcp::{
     wire::IpEndpoint,
 };
 
-use super::{copy::CopyCursor, loopback::LoopbackEnd, observer::StreamObserver};
+use super::{
+    copy::CopyCursor,
+    loopback::{LoopbackEnd, LoopbackTxHandle},
+    observer::StreamObserver,
+};
 use crate::{
     events::IoEvents,
     net::{
@@ -22,7 +26,8 @@ use crate::{
 };
 
 pub(super) struct ConnectedStream {
-    tcp_conn: TcpConnection,
+    tcp_conn: Option<TcpConnection>,
+    local_endpoint: IpEndpoint,
     remote_endpoint: IpEndpoint,
     /// Optional zero-packetization loopback fast-path channel.
     loopback: Option<LoopbackEnd>,
@@ -45,13 +50,34 @@ impl ConnectedStream {
         remote_endpoint: IpEndpoint,
         is_new_connection: bool,
     ) -> Self {
+        let local_endpoint = tcp_conn.connected_local_endpoint();
         let loopback = LoopbackEnd::attach(&tcp_conn, remote_endpoint);
         Self {
-            tcp_conn,
+            tcp_conn: Some(tcp_conn),
+            local_endpoint,
             remote_endpoint,
             loopback,
             is_new_connection,
         }
+    }
+
+    pub(super) fn new_direct(
+        loopback: LoopbackEnd,
+        local_endpoint: IpEndpoint,
+        remote_endpoint: IpEndpoint,
+        is_new_connection: bool,
+    ) -> Self {
+        Self {
+            tcp_conn: None,
+            local_endpoint,
+            remote_endpoint,
+            loopback: Some(loopback),
+            is_new_connection,
+        }
+    }
+
+    pub(super) fn loopback_tx_handle(&self) -> Option<LoopbackTxHandle> {
+        self.loopback.as_ref().map(|lb| lb.tx_handle())
     }
 
     pub(super) fn attach_pollee(&self, pollee: Pollee) {
@@ -80,17 +106,18 @@ impl ConnectedStream {
             return Ok(());
         }
 
+        let tcp_conn = self.tcp_conn.as_ref().unwrap();
         let mut events = IoEvents::empty();
 
         if cmd.shut_read() {
-            if !self.tcp_conn.shut_recv() {
+            if !tcp_conn.shut_recv() {
                 return Err(errno!(ENOTCONN, "the socket is not connected"));
             }
             events |= IoEvents::IN | IoEvents::RDHUP;
         }
 
         if cmd.shut_write() {
-            if !self.tcp_conn.shut_send() {
+            if !tcp_conn.shut_send() {
                 return Err(errno!(ENOTCONN, "the socket is not connected"));
             }
             events |= IoEvents::OUT | IoEvents::HUP;
@@ -118,17 +145,19 @@ impl ConnectedStream {
         } else {
             None
         };
-        let result = self
-            .tcp_conn
-            .recv(flags.receive_behavior(), |socket_buffer| {
-                if let Some(remaining) = trunc_len.as_mut() {
-                    let recv_len = socket_buffer.len().min(*remaining);
-                    *remaining -= recv_len;
-                    Ok(recv_len)
-                } else {
-                    cursor.recv(writer, socket_buffer)
-                }
-            });
+        let result =
+            self.tcp_conn
+                .as_ref()
+                .unwrap()
+                .recv(flags.receive_behavior(), |socket_buffer| {
+                    if let Some(remaining) = trunc_len.as_mut() {
+                        let recv_len = socket_buffer.len().min(*remaining);
+                        *remaining -= recv_len;
+                        Ok(recv_len)
+                    } else {
+                        cursor.recv(writer, socket_buffer)
+                    }
+                });
 
         match result {
             Ok((recv_bytes, need_poll)) => {
@@ -162,6 +191,8 @@ impl ConnectedStream {
 
         let result = self
             .tcp_conn
+            .as_ref()
+            .unwrap()
             .send(|socket_buffer| cursor.send(reader, socket_buffer));
 
         match result {
@@ -182,19 +213,19 @@ impl ConnectedStream {
     }
 
     pub(super) fn local_endpoint(&self) -> IpEndpoint {
-        self.tcp_conn.connected_local_endpoint()
+        self.local_endpoint
     }
 
     pub(super) fn remote_endpoint(&self) -> IpEndpoint {
         self.remote_endpoint
     }
 
-    pub(super) fn iface(&self) -> &Arc<Iface> {
-        self.tcp_conn.iface()
+    pub(super) fn iface(&self) -> Option<&Arc<Iface>> {
+        self.tcp_conn.as_ref().map(|c| c.iface())
     }
 
-    pub(super) fn bound_port(&self) -> &BoundTcpPort {
-        self.tcp_conn.bound_port()
+    pub(super) fn bound_port(&self) -> Option<&BoundTcpPort> {
+        self.tcp_conn.as_ref().map(|c| c.bound_port())
     }
 
     pub(super) fn finish_last_connect(&mut self) -> Result<()> {
@@ -207,7 +238,9 @@ impl ConnectedStream {
     }
 
     pub(super) fn init_observer(&self, observer: StreamObserver) {
-        self.tcp_conn.init_observer(observer);
+        if let Some(ref tcp_conn) = self.tcp_conn {
+            tcp_conn.init_observer(observer);
+        }
     }
 
     pub(super) fn check_io_events(&self) -> IoEvents {
@@ -215,7 +248,7 @@ impl ConnectedStream {
             return lb.check_io_events();
         }
 
-        self.tcp_conn.raw_with(|socket| {
+        self.tcp_conn.as_ref().unwrap().raw_with(|socket| {
             let is_receiving_closed = socket.is_recv_shut() || !socket.may_recv_new();
             let is_sending_closed = !socket.may_send();
 
@@ -253,7 +286,7 @@ impl ConnectedStream {
         if let Some(ref lb) = self.loopback {
             return lb.test_and_clear_error();
         }
-        if self.tcp_conn.clear_rst_closed() {
+        if self.tcp_conn.as_ref().unwrap().clear_rst_closed() {
             Some(errno!(ECONNRESET, "the connection is reset",))
         } else {
             None
@@ -263,15 +296,15 @@ impl ConnectedStream {
     pub(super) fn set_raw_option<R>(
         &self,
         set_option: impl FnOnce(&dyn RawTcpSetOption) -> R,
-    ) -> R {
-        set_option(&self.tcp_conn)
+    ) -> Option<R> {
+        self.tcp_conn.as_ref().map(|c| set_option(c))
     }
 
-    pub(super) fn raw_with<R>(&self, f: impl FnOnce(&RawTcpSocketExt) -> R) -> R {
-        self.tcp_conn.raw_with(f)
+    pub(super) fn raw_with<R>(&self, f: impl FnOnce(&RawTcpSocketExt) -> R) -> Option<R> {
+        self.tcp_conn.as_ref().map(|c| c.raw_with(f))
     }
 
-    pub(super) fn into_connection(self) -> TcpConnection {
+    pub(super) fn into_connection(self) -> Option<TcpConnection> {
         self.tcp_conn
     }
 }

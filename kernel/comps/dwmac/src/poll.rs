@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-pub(crate) const RX_POLL_BUDGET: usize = 32;
+pub(crate) const RX_POLL_BUDGET: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PollEndAction {
