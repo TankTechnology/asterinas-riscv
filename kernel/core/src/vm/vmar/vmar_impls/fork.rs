@@ -2,7 +2,7 @@
 
 use ostd::{
     mm::{
-        CachePolicy, PageFlags,
+        CachePolicy, HasPaddr, HasSize, PageFlags,
         tlb::TlbFlushOp,
         vm_space::{CursorMut, VmQueriedItem},
     },
@@ -150,6 +150,7 @@ fn cow_copy_pt(
     let mut remain_size = size;
 
     let mut num_copied = 0;
+    let mut cached_iomem: Option<ostd::io::IoMem> = None;
 
     let op = |flags: &mut PageFlags, _cache: &mut CachePolicy| {
         *flags -= PageFlags::W;
@@ -199,21 +200,51 @@ fn cow_copy_pt(
                 }
             }
             VmQueriedItem::MappedIoMem { paddr, prop } => {
-                // For MMIO pages, find the corresponding `IoMem` and map it
-                let (iomem, offset) = src.find_iomem_by_paddr(paddr).unwrap();
+                // Fast path: reuse the previously matched `IoMem` instead of
+                // linearly scanning `src.iomems` on every 4 KiB page.
+                let (iomem, start_offset) = match cached_iomem.as_ref() {
+                    Some(prev)
+                        if paddr >= prev.paddr() && paddr < prev.paddr() + prev.size() =>
+                    {
+                        (prev.clone(), paddr - prev.paddr())
+                    }
+                    _ => {
+                        let (found, off) = src.find_iomem_by_paddr(paddr).unwrap();
+                        cached_iomem = Some(found.clone());
+                        (found, off)
+                    }
+                };
+                // Coalesce contiguous pages belonging to the same `IoMem` and
+                // `PageProperty` into a single `dst.map_iomem` call so `fork()`
+                // stays O(runs) rather than O(pages * iomems) under `disable_preempt`.
+                let iomem_end = iomem.paddr() + iomem.size();
+                let mut run_len = PAGE_SIZE;
+                let mut next_va = mapped_va + PAGE_SIZE;
+                let mut expected_paddr = paddr + PAGE_SIZE;
+                while next_va < end_va && expected_paddr < iomem_end {
+                    src.jump(next_va).unwrap();
+                    match src.query().unwrap() {
+                        (_, Some(VmQueriedItem::MappedIoMem { paddr: np, prop: nprop }))
+                            if np == expected_paddr && nprop == prop =>
+                        {
+                            run_len += PAGE_SIZE;
+                            next_va += PAGE_SIZE;
+                            expected_paddr += PAGE_SIZE;
+                        }
+                        _ => break,
+                    }
+                }
                 if dst.virt_addr() != mapped_va {
                     dst.jump(mapped_va).unwrap();
                 }
-                dst.map_iomem(iomem, prop, PAGE_SIZE, offset);
+                dst.map_iomem(iomem, prop, run_len, start_offset);
 
-                // Manually advance the source cursor.
-                // In the `MappedRam` case, the cursor is advanced by `protect_next`.
-                // However, this does not apply to the `MappedIoMem` case.
-                let next_va = mapped_va + PAGE_SIZE;
                 if next_va == end_va {
                     break;
                 }
-                src.jump(next_va).unwrap();
+                if src.virt_addr() != next_va {
+                    src.jump(next_va).unwrap();
+                }
             }
         }
 

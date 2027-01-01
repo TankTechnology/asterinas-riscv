@@ -56,7 +56,9 @@ pub(super) const DRM_IOCTL_PVR_SRVKM_INIT: u32 = 0x4004_6445;
 const POWERVR_BVNC: u64 = 0x001e_0003_0198_0065;
 
 // Bridge group IDs
-const BRIDGE_SRVCORE: u32 = 1;
+pub(super) const BRIDGE_SRVCORE: u32 = 1;
+pub(super) const BRIDGE_SRVCORE_EVENT_WAIT: u32 = 5;
+pub(super) const BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT: u32 = 13;
 const BRIDGE_SYNC: u32 = 2;
 const BRIDGE_MM: u32 = 6;
 const BRIDGE_DMABUF: u32 = 11;
@@ -215,16 +217,18 @@ const VOLCANIC_HEAPS: [HeapDef; 14] = [
     },
 ];
 
-/// Minimum PMR size (`1 MiB`) eligible for EIC7700 hardware uncached DRAM alias
-/// mapping (`0xc0_0000_0000`). Smaller control/sync/info PMRs remain mapped on
-/// cacheable DRAM so RISC-V `lr/sc` and `amo*` atomics always succeed.
-const UNCACHED_ALIAS_MIN_BYTES: usize = 1024 * 1024;
+/// Minimum PMR size (`256 KiB`) eligible for EIC7700 hardware uncached DRAM
+/// alias mapping (`0xc0_0000_0000`). Large render targets, texture atlases,
+/// and staging buffers bypass L3 `FLUSH64` sweeps, while smaller buffers stay
+/// on cacheable DRAM so `vm_space.iomems` remains compact and atomics succeed.
+const UNCACHED_ALIAS_MIN_BYTES: usize = 256 * 1024;
 
 pub(super) struct PvrPmr {
     pub(super) size: usize,
     pub(super) frames: Vec<UFrame>,
     pub(super) paddrs: Vec<usize>,
     pub(super) flags: u64,
+    pub(super) allow_uncached_alias: bool,
     pub(super) cpu_mapped: AtomicBool,
     pub(super) cpu_mapped_uncached_alias: AtomicBool,
 }
@@ -261,6 +265,14 @@ fn for_each_contiguous_run(paddrs: &[usize], mut f: impl FnMut(usize, usize, usi
 
 impl PvrPmr {
     fn alloc(size: usize, flags: u64) -> Result<Arc<Self>> {
+        Self::alloc_with_alias(size, flags, false)
+    }
+
+    fn alloc_with_alias(
+        size: usize,
+        flags: u64,
+        allow_uncached_alias: bool,
+    ) -> Result<Arc<Self>> {
         let num_pages = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
         let mut frames = Vec::with_capacity(num_pages);
         let mut paddrs = Vec::with_capacity(num_pages);
@@ -305,6 +317,7 @@ impl PvrPmr {
             frames,
             paddrs,
             flags,
+            allow_uncached_alias,
             cpu_mapped: AtomicBool::new(false),
             cpu_mapped_uncached_alias: AtomicBool::new(false),
         });
@@ -328,13 +341,17 @@ impl PvrPmr {
 
     /// Maps this PMR into a userspace VMA starting at `start_page`.
     ///
-    /// Large (`>= 1 MiB`) non-cached PMRs are mapped through the EIC7700
-    /// hardware non-cacheable DRAM alias when available so CPU writes hit DRAM
-    /// directly and subsequent GPU kicks require zero L3 `FLUSH64` sweeps.
+    /// Non-cached GPU buffer PMRs (VBOs, textures, shaders, command buffers)
+    /// are mapped through the EIC7700 hardware non-cacheable DRAM alias when
+    /// available so CPU writes hit DRAM directly and subsequent GPU kicks
+    /// require zero L3 `FLUSH64` sweeps. Control/sync/info PMRs keep
+    /// `allow_uncached_alias = false` so RISC-V `lr/sc` and `amo*` atomics
+    /// always succeed.
     pub(super) fn map_into_userspace(&self, start_page: usize, handle: &mut MapHandle) {
         self.mark_cpu_mapped();
         let slice_paddrs = self.paddrs.get(start_page..).unwrap_or(&[]);
         if !self.is_cpu_cached()
+            && self.allow_uncached_alias
             && self.size >= UNCACHED_ALIAS_MIN_BYTES
             && !slice_paddrs.is_empty()
         {
@@ -595,6 +612,7 @@ pub(super) struct PvrBridgeState {
     info_page_pmr: Option<u64>,
     tdm_shared_pmr: Option<u64>,
     pmrs: BTreeMap<u64, Arc<PvrPmr>>,
+    pmr_refs: BTreeMap<u64, u32>,
     gem_pmrs: BTreeMap<u32, Arc<PvrPmr>>,
     sync_blocks: BTreeMap<u64, SyncBlock>,
     mem_ctxs: BTreeMap<u64, DevMemCtx>,
@@ -615,6 +633,7 @@ impl PvrBridgeState {
             info_page_pmr: None,
             tdm_shared_pmr: None,
             pmrs: BTreeMap::new(),
+            pmr_refs: BTreeMap::new(),
             gem_pmrs: BTreeMap::new(),
             sync_blocks: BTreeMap::new(),
             mem_ctxs: BTreeMap::new(),
@@ -651,6 +670,14 @@ impl PvrBridgeState {
 
     pub(super) fn remove_gem_pmr(&mut self, gem_handle: u32) {
         self.gem_pmrs.remove(&gem_handle);
+    }
+
+    fn flush_sync_blocks(&self) {
+        for sb in self.sync_blocks.values() {
+            if let Some(pmr) = self.pmrs.get(&sb.pmr_handle) {
+                pmr.flush_cache();
+            }
+        }
     }
 
     pub(super) fn dispatch(&mut self, pkg: &DrmPvrSrvkmCmd) -> Result<()> {
@@ -705,9 +732,10 @@ impl PvrBridgeState {
             (BRIDGE_SYNC, 7) | (BRIDGE_SYNC, 8) => write_u32(&mut out_buf, 0, PVRSRV_OK), // SYNCALLOCEVENT / SYNCFREEEVENT
 
             // ===== Bridge 6: mm =====
-            (BRIDGE_MM, 1) | (BRIDGE_MM, 7) | (BRIDGE_MM, 20) => {
+            (BRIDGE_MM, 1) | (BRIDGE_MM, 20) => {
                 write_u32(&mut out_buf, 0, PVRSRV_OK);
-            } // PMRUNEXPORTPMR / PMRUNREFPMR / DEVMEMINVALIDATEFBSCTABLE
+            } // PMRUNEXPORTPMR / DEVMEMINVALIDATEFBSCTABLE
+            (BRIDGE_MM, 7) => self.mm_unref_pmr(&in_buf, &mut out_buf),
             (BRIDGE_MM, 3) => {
                 // PMRMAKELOCALIMPORTHANDLE: in { hBuffer: u64 }, out { hExtMem: u64, eError: u32 }
                 let h_buf = read_u64(&in_buf, 0);
@@ -892,27 +920,58 @@ impl PvrBridgeState {
         write_u32(out_buf, 0, PVRSRV_OK);
     }
 
-    fn mm_local_import_pmr(&self, in_buf: &[u8], out_buf: &mut [u8]) {
+    fn mm_local_import_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
         // in: { hExtHandle: u64 (0) }
         // out: { uiAlign: u64 (0), uiSize: u64 (8), hPMR: u64 (16), eError: u32 (24) }
         let h = read_u64(in_buf, 0);
-        let Some(pmr) = self.pmrs.get(&h) else {
+        let Some(size) = self.pmrs.get(&h).map(|p| p.size) else {
             write_u32(out_buf, 24, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
+        if let Some(rc) = self.pmr_refs.get_mut(&h) {
+            *rc = rc.saturating_add(1);
+        }
         write_u64(out_buf, 0, PAGE_SIZE as u64);
-        write_u64(out_buf, 8, pmr.size as u64);
+        write_u64(out_buf, 8, size as u64);
         write_u64(out_buf, 16, h);
         write_u32(out_buf, 24, PVRSRV_OK);
+    }
+
+    fn mm_unref_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // in: { hPMR: u64 (0) }, out: { eError: u32 (0) }
+        let h = read_u64(in_buf, 0);
+        if self.info_page_pmr != Some(h) && self.tdm_shared_pmr != Some(h) {
+            let should_remove = match self.pmr_refs.get_mut(&h) {
+                Some(rc) if *rc > 1 => {
+                    *rc -= 1;
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            // Never drop physical frames while any GPU MMU context still has
+            // their physical addresses mapped; `GpuMmu4` retains those PTEs
+            // until the context or render FD is destroyed.
+            let still_gpu_mapped = self
+                .mem_ctxs
+                .values()
+                .any(|ctx| ctx.mapped_pmrs.contains(&h));
+            if should_remove && !still_gpu_mapped {
+                self.pmr_refs.remove(&h);
+                self.pmrs.remove(&h);
+            }
+        }
+        write_u32(out_buf, 0, PVRSRV_OK);
     }
 
     fn mm_new_ram_backed_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) -> Result<()> {
         // in (56 B): uiSize (0, u64), ..., uiFlags (48, u64)
         let ui_size = read_u64(in_buf, 0) as usize;
         let ui_flags = read_u64(in_buf, 48);
-        let pmr = PvrPmr::alloc(ui_size, ui_flags)?;
+        let pmr = PvrPmr::alloc_with_alias(ui_size, ui_flags, true)?;
         let handle = self.alloc_handle();
         self.pmrs.insert(handle, pmr);
+        self.pmr_refs.insert(handle, 1);
         // out (20 B): hPMRPtr (0, u64), eError (8, u32), uiOutFlags (12, u64)
         write_u64(out_buf, 0, handle);
         write_u32(out_buf, 8, PVRSRV_OK);
@@ -1219,6 +1278,7 @@ impl PvrBridgeState {
                     frames,
                     paddrs,
                     flags: ui_flags,
+                    allow_uncached_alias: true,
                     cpu_mapped: AtomicBool::new(false),
                     cpu_mapped_uncached_alias: AtomicBool::new(false),
                 });
@@ -1231,6 +1291,7 @@ impl PvrBridgeState {
         let size = pmr.size;
         let handle = self.alloc_handle();
         self.pmrs.insert(handle, pmr);
+        self.pmr_refs.insert(handle, 1);
         write_u64(out_buf, 0, PAGE_SIZE as u64);
         write_u64(out_buf, 8, size as u64);
         write_u64(out_buf, 16, handle);
@@ -1740,9 +1801,9 @@ impl PvrBridgeState {
             cnt_3d_upd,
         )?;
 
-        // Flush only non-CPU_CACHED CPU-mapped PMRs (WC/uncached command/VBO/shader
-        // buffers). CPU_CACHED PMRs (e.g. large wl_shm texture uploads) are already
-        // flushed for their exact dirty byte range via BRIDGE_CACHE CacheOpQueue/Exec.
+        self.flush_sync_blocks();
+        // Flush only non-CPU_CACHED CPU-mapped PMRs that could not use the
+        // EIC7700 uncached DRAM alias.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
         {
@@ -1928,6 +1989,7 @@ impl PvrBridgeState {
             Ok(())
         });
 
+        self.flush_sync_blocks();
         // Invalidate small uncached CPU-mapped PMRs after TA/3D completes.
         if let Some(rc) = self.render_ctxs.get(&h_rc)
             && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
@@ -2056,6 +2118,7 @@ impl PvrBridgeState {
             cnt_upd,
         )?;
 
+        self.flush_sync_blocks();
         let mapped_ids: Vec<u64> = self
             .compute_ctxs
             .get(&h_cc)
@@ -2117,6 +2180,7 @@ impl PvrBridgeState {
             Ok(())
         });
 
+        self.flush_sync_blocks();
         for &pmr_h in &mapped_ids {
             if let Some(pmr) = self.pmrs.get(&pmr_h)
                 && pmr.size <= 256 * 1024
@@ -2256,6 +2320,7 @@ impl PvrBridgeState {
             cnt_upd,
         )?;
 
+        self.flush_sync_blocks();
         let mapped_ids: Vec<u64> = self
             .transfer_ctxs
             .get(&h_tc)
@@ -2331,6 +2396,7 @@ impl PvrBridgeState {
             Ok(())
         });
 
+        self.flush_sync_blocks();
         // Invalidate small CPU-mapped PMRs (e.g. glReadPixels staging buffers)
         // after TDM completes without re-flushing multi-MB display textures.
         for &pmr_h in &mapped_ids {

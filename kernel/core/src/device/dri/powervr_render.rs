@@ -22,9 +22,11 @@ use ostd::{
 };
 
 use super::powervr_bridge::{
+    BRIDGE_SRVCORE, BRIDGE_SRVCORE_EVENT_WAIT, BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT,
     DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
     DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrDmaBufFile,
 };
+use super::powervr_probe::power::{irq_count, wait_for_gpu_event_since};
 use crate::{
     context::current_userspace,
     device::{Device, DeviceType, DevtmpfsNodeMeta, registry::char},
@@ -729,6 +731,30 @@ impl PerOpenFileOps for PvrRenderFile {
             }
             DRM_IOCTL_PVR_SRVKM_CMD => {
                 let pkg: DrmPvrSrvkmCmd = current_userspace!().read_val(raw_ioctl.arg())?;
+                // Sleep outside `self.bridge` lock for EventObjectWait/Timeout so
+                // background PowerVR threads (e.g. `TQM free mem`) wait on real
+                // GPU IRQs instead of busy-spinning 100% CPU or blocking Renderer.
+                if pkg.bridge_id == BRIDGE_SRVCORE
+                    && (pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT
+                        || pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT)
+                {
+                    let mut wait_us = 10_000u64;
+                    if pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT
+                        && pkg.in_data_size >= 16
+                        && pkg.in_data_ptr != 0
+                    {
+                        let mut raw = [0u8; 16];
+                        if current_userspace!()
+                            .read_bytes(pkg.in_data_ptr as usize, &mut raw)
+                            .is_ok()
+                        {
+                            let req_us = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                            wait_us = req_us.clamp(1_000, 16_000);
+                        }
+                    }
+                    let seq = irq_count();
+                    wait_for_gpu_event_since(seq, core::time::Duration::from_micros(wait_us));
+                }
                 self.bridge.lock().dispatch(&pkg)?;
                 Ok(0)
             }

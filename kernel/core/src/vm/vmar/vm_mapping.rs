@@ -604,6 +604,26 @@ impl VmMapping {
                 self.perms,
             );
         } else if let MappedMemory::Device(ref mapped_obj) = self.mapped_mem {
+            {
+                let preempt_guard = disable_preempt();
+                let mut cursor = vm_space.cursor(
+                    &preempt_guard,
+                    &(page_aligned_addr..page_aligned_addr + PAGE_SIZE),
+                )?;
+                if let (va, Some(item)) = cursor.query()? {
+                    let prop = match item {
+                        VmQueriedItem::MappedRam { prop, .. }
+                        | VmQueriedItem::MappedIoMem { prop, .. } => prop,
+                    };
+                    if VmPerms::from(prop.flags).contains(page_fault_info.required_perms) {
+                        // The page is already mapped with sufficient permissions;
+                        // flush any stale local TLB/page-walk cache entry and retry.
+                        TlbFlushOp::for_range(va).perform_on_current();
+                        return Ok(());
+                    }
+                }
+            }
+
             let handle = MapHandle {
                 vm_mapping: self,
                 vm_space,
@@ -1603,6 +1623,7 @@ impl MapHandle<'_, '_, '_> {
             return;
         }
         cursor.map(frame, page_prop);
+        TlbFlushOp::for_range(map_range).perform_on_current();
         self.rss_delta.add(Self::DEVICE_RSS_TYPE, 1);
     }
 
@@ -1635,6 +1656,7 @@ impl MapHandle<'_, '_, '_> {
             return;
         }
         cursor.map_iomem(io_mem, page_prop, map_len, 0);
+        TlbFlushOp::for_range(map_range).perform_on_current();
     }
 }
 
