@@ -14,12 +14,15 @@ use core::{
 };
 
 use ostd::{
-    mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo},
+    io::IoMem,
+    mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo, VmIoOnce},
     task::Task,
 };
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static TIMEOUT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static TDM_TIMEOUT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static UNHANDLED_BRIDGE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Tracks active GPU Client CCBs `(ctl_gpu_vaddr, target_woff)` submitted
 /// asynchronously so cross-context handoffs (e.g. Firefox -> Weston),
 /// DC8000 scanout flips, TDM transfers, and context teardown drain cleanly
@@ -43,7 +46,34 @@ fn ccb_reached(roff: u32, target: u32) -> bool {
     (roff.wrapping_sub(target) & CLIENT_CCB_WRAP_MASK) < (CLIENT_CCB_SIZE as u32 / 2)
 }
 
-fn wait_ccb_target_unlocked(ctl_gpu_vaddr: usize, target: u32, timeout_ms: u64) -> u32 {
+fn log_ccb_timeout(tag: &str, target: u32, roff: u32) {
+    let allow = if tag == "TDM" {
+        TDM_TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16
+    } else {
+        TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 24
+    };
+    if allow {
+        let _ = with_runtime(|rt| {
+            let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
+            let (f1, fpm) = rt.read_mmu_faults();
+            let hwr = rt.hwr_first_record();
+            ostd::warn!(
+                "ASTERINAS_POWERVR_CCB_TIMEOUT tag={} target={} roff={} st={:?} f1={:#x} fpm={:#x} hwr={:#x?} irq={}",
+                tag,
+                target,
+                roff,
+                st,
+                f1,
+                fpm,
+                hwr,
+                irq_count()
+            );
+            Ok(())
+        });
+    }
+}
+
+fn wait_ccb_target_unlocked(tag: &str, ctl_gpu_vaddr: usize, target: u32, timeout_ms: u64) -> u32 {
     let start = aster_time::read_monotonic_time();
     let deadline = start + core::time::Duration::from_millis(timeout_ms);
     let spin_until = start + core::time::Duration::from_micros(120);
@@ -70,10 +100,16 @@ fn wait_ccb_target_unlocked(ctl_gpu_vaddr: usize, target: u32, timeout_ms: u64) 
             wait_for_gpu_event_since(irq_seq, core::time::Duration::from_millis(2));
         }
     }
+    log_ccb_timeout(tag, target, roff);
     roff
 }
 
-fn wait_ccb_space_unlocked(ctl_gpu_vaddr: usize, write_offset: u32, min_free: u32, timeout_ms: u64) {
+fn wait_ccb_space_unlocked(
+    ctl_gpu_vaddr: usize,
+    write_offset: u32,
+    min_free: u32,
+    timeout_ms: u64,
+) {
     let start = aster_time::read_monotonic_time();
     let deadline = start + core::time::Duration::from_millis(timeout_ms);
     loop {
@@ -114,7 +150,7 @@ fn drain_pending_ccbs_except(skip_a: Option<usize>, skip_b: Option<usize>) {
         drained
     };
     for (ctl, target) in to_drain {
-        let _ = wait_ccb_target_unlocked(ctl, target, 250);
+        let _ = wait_ccb_target_unlocked("DRAIN", ctl, target, 250);
     }
 }
 
@@ -168,6 +204,7 @@ const BRIDGE_SYNC: u32 = 2;
 const BRIDGE_MM: u32 = 6;
 const BRIDGE_DMABUF: u32 = 11;
 const BRIDGE_CACHE: u32 = 13;
+const BRIDGE_MMEXTMEM: u32 = 22;
 const BRIDGE_RGXCMP: u32 = 129;
 const BRIDGE_RGXTA3D: u32 = 130;
 const BRIDGE_RGXTQ2: u32 = 137;
@@ -191,7 +228,12 @@ const RGXFWIF_CCB_CMD_TYPE_PADDING: u32 = 0x2abc_00dd;
 
 // Volcanic FWIF Kernel CCB command types
 const RGXFWIF_KCCB_CMD_KICK: u32 = 0x2abc_0065;
+const RGXFWIF_KCCB_CMD_CLEANUP: u32 = 0x2abc_0069;
 const RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK: u32 = 0x2abc_0071;
+
+const RGXFWIF_CLEANUP_FWCOMMONCONTEXT: u32 = 0;
+const RGXFWIF_CLEANUP_HWRTDATA: u32 = 1;
+const RGXFWIF_CLEANUP_FREELIST: u32 = 2;
 
 const CLIENT_CCB_SIZE: usize = 64 * 1024;
 const CLIENT_CCB_WRAP_MASK: u32 = (CLIENT_CCB_SIZE - 1) as u32;
@@ -322,12 +364,12 @@ const VOLCANIC_HEAPS: [HeapDef; 14] = [
     },
 ];
 
-/// Minimum PMR size (`16 KiB`) eligible for EIC7700 hardware uncached DRAM
-/// alias mapping (`0xc0_0000_0000`). Render targets, texture atlases, VBOs,
-/// shaders, and staging buffers bypass L3 `FLUSH64` sweeps, while small
-/// 4-8 KiB control/sync buffers stay on cacheable DRAM so RISC-V atomics
-/// succeed and `vm_space.iomems` remains compact.
-const UNCACHED_ALIAS_MIN_BYTES: usize = 16 * 1024;
+/// Minimum PMR size (`4 KiB`) eligible for EIC7700 hardware uncached DRAM
+/// alias mapping (`0xc0_0000_0000`). Mapping all non-CPU_CACHED GPU buffers
+/// (including SyncPrim blocks and 4-8 KiB TDM/PDS/USC command rings) via the
+/// hardware uncached alias guarantees zero CPU L3 `FLUSH64` writeback
+/// clobbering of concurrent GPU writes.
+const UNCACHED_ALIAS_MIN_BYTES: usize = PAGE_SIZE;
 
 pub(super) struct PvrPmr {
     pub(super) size: usize,
@@ -374,11 +416,7 @@ impl PvrPmr {
         Self::alloc_with_alias(size, flags, false)
     }
 
-    fn alloc_with_alias(
-        size: usize,
-        flags: u64,
-        allow_uncached_alias: bool,
-    ) -> Result<Arc<Self>> {
+    fn alloc_with_alias(size: usize, flags: u64, allow_uncached_alias: bool) -> Result<Arc<Self>> {
         let num_pages = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
         let mut frames = Vec::with_capacity(num_pages);
         let mut paddrs = Vec::with_capacity(num_pages);
@@ -548,6 +586,7 @@ impl PvrPmr {
 struct SyncBlock {
     pmr_handle: u64,
     fw_obj: FwObject,
+    uncached_io: Option<IoMem>,
 }
 
 struct DevMemCtx {
@@ -558,7 +597,7 @@ struct DevMemCtx {
 
 struct DevMemHeap {
     ctx_handle: u64,
-    _heap_index: u32,
+    log2_page_size: u32,
 }
 
 struct Reservation {
@@ -566,6 +605,7 @@ struct Reservation {
     dev_vaddr: u64,
     size: u64,
     pmr_handle: u64,
+    log2_page_size: u32,
 }
 
 struct ClientCcb {
@@ -733,9 +773,45 @@ pub(super) struct PvrBridgeState {
 
 impl Drop for PvrBridgeState {
     fn drop(&mut self) {
-        if !self.render_ctxs.is_empty() || !self.transfer_ctxs.is_empty() {
+        if !self.render_ctxs.is_empty()
+            || !self.transfer_ctxs.is_empty()
+            || !self.compute_ctxs.is_empty()
+        {
             drain_all_pending_ccbs();
         }
+        // Tell META firmware to detach all contexts/RTs/freelists and
+        // invalidate the GPU MMU TLB before freeing page tables & PMRs.
+        let _ = with_runtime(|rt| {
+            let mut send_cleanup = |kind: u32, fw_addr: u32| {
+                let mut payload = [0u8; 8];
+                payload[0..4].copy_from_slice(&kind.to_le_bytes());
+                payload[4..8].copy_from_slice(&fw_addr.to_le_bytes());
+                let _ = rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_CLEANUP, 0, &payload, 50);
+            };
+            for rc in self.render_ctxs.values() {
+                send_cleanup(RGXFWIF_CLEANUP_FWCOMMONCONTEXT, rc.fw_render_ctx.fw_addr);
+                send_cleanup(
+                    RGXFWIF_CLEANUP_FWCOMMONCONTEXT,
+                    rc.fw_render_ctx.fw_addr + 232,
+                );
+            }
+            for tc in self.transfer_ctxs.values() {
+                send_cleanup(RGXFWIF_CLEANUP_FWCOMMONCONTEXT, tc.fw_tdm_ctx.fw_addr);
+            }
+            for cc in self.compute_ctxs.values() {
+                send_cleanup(RGXFWIF_CLEANUP_FWCOMMONCONTEXT, cc.fw_cdm_ctx.fw_addr);
+            }
+            for hw_rt in self.hw_rt_datas.values() {
+                send_cleanup(RGXFWIF_CLEANUP_HWRTDATA, hw_rt.fw_obj.fw_addr);
+            }
+            for fl in self.freelists.values() {
+                send_cleanup(RGXFWIF_CLEANUP_FREELIST, fl.fw_obj.fw_addr);
+            }
+            if !self.mem_ctxs.is_empty() {
+                let _ = rt.invalidate_mmu_cache(0);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -788,7 +864,9 @@ impl PvrBridgeState {
 
     pub(super) fn flush_sync_blocks(&self) {
         for sb in self.sync_blocks.values() {
-            if let Some(pmr) = self.pmrs.get(&sb.pmr_handle) {
+            if let Some(pmr) = self.pmrs.get(&sb.pmr_handle)
+                && !(sb.uncached_io.is_some() && pmr.is_mapped_uncached_alias())
+            {
                 pmr.flush_cache();
             }
         }
@@ -858,15 +936,11 @@ impl PvrBridgeState {
             (BRIDGE_MM, 10) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTCTXDESTROY
             (BRIDGE_MM, 11) => self.mm_devmem_heap_create(&in_buf, &mut out_buf),
             (BRIDGE_MM, 12) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTHEAPDESTROY
+            (BRIDGE_MM, 13) => self.mm_devmem_map_pmr(&in_buf, &mut out_buf),
             (BRIDGE_MM, 14) | (BRIDGE_MM, 17) | (BRIDGE_MM, 25) => {
                 write_u32(&mut out_buf, 0, PVRSRV_OK)
             }
-            (BRIDGE_MM, 15) => {
-                // DEVMEMINTRESERVERANGE: out { hReservation: u64, eError: u32 }
-                let h = self.alloc_handle();
-                write_u64(&mut out_buf, 0, h);
-                write_u32(&mut out_buf, 8, PVRSRV_OK);
-            }
+            (BRIDGE_MM, 15) => self.mm_devmem_reserve_range(&in_buf, &mut out_buf),
             (BRIDGE_MM, 16) => self.mm_reserve_and_map_pmr(&in_buf, &mut out_buf),
             (BRIDGE_MM, 18) => write_u32(&mut out_buf, 0, PVRSRV_OK), // CHANGESPARSEMEM
             (BRIDGE_MM, 22) => {
@@ -894,6 +968,16 @@ impl PvrBridgeState {
             (BRIDGE_CACHE, 0) => self.cache_op_queue(&in_buf, &mut out_buf)?,
             (BRIDGE_CACHE, 1) => self.cache_op_exec(&in_buf, &mut out_buf),
 
+            // ===== Bridge 22: mmextmem =====
+            (BRIDGE_MMEXTMEM, 0) => {
+                // PHYSMEMWRAPEXTMEM: out { hPMRPtr: u64 (0), eError: u32 (8) }
+                // Cleanly report NOT_SUPPORTED at offset 8 (leaving hPMRPtr = 0)
+                // so libGLESv2_PVR_MESA uses its fast internal staging-buffer
+                // upload path instead of receiving a corrupted handle + OK!
+                write_u64(&mut out_buf, 0, 0);
+                write_u32(&mut out_buf, 8, PVRSRV_ERROR_NOT_SUPPORTED);
+            }
+
             // ===== Bridge 129: rgxcmp (Compute DM / Vulkan) =====
             (BRIDGE_RGXCMP, 0) => self.rgx_create_compute_context(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXCMP, 1)
@@ -905,8 +989,22 @@ impl PvrBridgeState {
             (BRIDGE_RGXCMP, 9) => self.rgx_kick_cdm(&in_buf, &mut out_buf)?,
 
             // ===== Bridge 130: rgxta3d =====
-            (BRIDGE_RGXTA3D, 0) | (BRIDGE_RGXTA3D, 5) | (BRIDGE_RGXTA3D, 6) => {
+            (BRIDGE_RGXTA3D, 0)
+            | (BRIDGE_RGXTA3D, 2)
+            | (BRIDGE_RGXTA3D, 4)
+            | (BRIDGE_RGXTA3D, 5)
+            | (BRIDGE_RGXTA3D, 6)
+            | (BRIDGE_RGXTA3D, 7) // RGXSendZSStoreDisable
+            | (BRIDGE_RGXTA3D, 8) // RGXSetRenderContextPriority
+            | (BRIDGE_RGXTA3D, 9) // RGXRenderContextStalled
+            | (BRIDGE_RGXTA3D, 11) => {
                 write_u32(&mut out_buf, 0, PVRSRV_OK);
+            }
+            (BRIDGE_RGXTA3D, 1) | (BRIDGE_RGXTA3D, 3) => {
+                // RGXCreateZSBuffer / RGXPopulateZSBuffer: out { handle: u64 (0), eError: u32 (8) }
+                let h = self.alloc_handle();
+                write_u64(&mut out_buf, 0, h);
+                write_u32(&mut out_buf, 8, PVRSRV_OK);
             }
             (BRIDGE_RGXTA3D, 10) => self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXTA3D, 13) => self.rgx_create_freelist(&in_buf, &mut out_buf),
@@ -920,13 +1018,17 @@ impl PvrBridgeState {
             (BRIDGE_RGXTQ2, 5) => self.rgx_tdm_get_shared_memory(&mut out_buf)?,
 
             (bid, fid) => {
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_BRIDGE unhandled bridge={} func={} in={} out={}",
-                    bid,
-                    fid,
-                    in_len,
-                    out_len,
-                );
+                // Rate-limit unhandled bridge diagnostics so unexpected ioctls
+                // never flood the synchronous 115200-baud UART console.
+                if UNHANDLED_BRIDGE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                    ostd::warn!(
+                        "ASTERINAS_POWERVR_BRIDGE unhandled bridge={} func={} in={} out={}",
+                        bid,
+                        fid,
+                        in_len,
+                        out_len,
+                    );
+                }
                 if out_len >= 4 {
                     write_u32(&mut out_buf, 0, PVRSRV_ERROR_NOT_SUPPORTED);
                 }
@@ -986,8 +1088,14 @@ impl PvrBridgeState {
     }
 
     fn sync_alloc_primitive_block(&mut self, out_buf: &mut [u8]) -> Result<()> {
-        let pmr = PvrPmr::alloc(PAGE_SIZE, 0)?;
+        // Allocate SyncPrim pages with the EIC7700 hardware uncached DRAM alias
+        // so neither kernel `sync_prim_set` nor userspace polling ever dirties
+        // a 64-byte CPU cache line shared with live GPU SyncPrim updates.
+        let pmr = PvrPmr::alloc_with_alias(PAGE_SIZE, 0, true)?;
         let paddr = pmr.paddrs[0];
+        let uncached_io = ostd::mm::dma::map_eic7700_uncached_dram_alias(paddr..paddr + PAGE_SIZE)
+            .ok()
+            .flatten();
         let fw_obj =
             match with_runtime(|rt| rt.map_fw_external_pages(&[paddr], false, false, false)) {
                 Ok(obj) => obj,
@@ -1000,8 +1108,14 @@ impl PvrBridgeState {
         self.pmrs.insert(pmr_handle, pmr);
         let sync_handle = self.alloc_handle();
         let fw_addr = fw_obj.fw_addr;
-        self.sync_blocks
-            .insert(sync_handle, SyncBlock { pmr_handle, fw_obj });
+        self.sync_blocks.insert(
+            sync_handle,
+            SyncBlock {
+                pmr_handle,
+                fw_obj,
+                uncached_io,
+            },
+        );
         // out: { hSyncHandle: u64 (0), hhSyncPMR: u64 (8), eError: u32 (16), ui32SyncPrimBlockSize: u32 (20), ui32SyncPrimVAddr: u32 (24) }
         write_u64(out_buf, 0, sync_handle);
         write_u64(out_buf, 8, pmr_handle);
@@ -1023,8 +1137,13 @@ impl PvrBridgeState {
         if let Some(pmr) = self.pmrs.get(&sb.pmr_handle)
             && idx * 4 + 4 <= pmr.size
         {
-            let _ = pmr.frames[0].write_bytes(idx * 4, &val.to_le_bytes());
-            pmr.flush_cache();
+            if let Some(ref io) = sb.uncached_io {
+                let _ = io.write_once(idx * 4, &val);
+                core::sync::atomic::fence(Ordering::SeqCst);
+            } else {
+                let _ = pmr.frames[0].write_bytes(idx * 4, &val.to_le_bytes());
+                pmr.flush_cache();
+            }
         }
         write_u32(out_buf, 0, PVRSRV_OK);
     }
@@ -1143,18 +1262,85 @@ impl PvrBridgeState {
     fn mm_devmem_heap_create(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
         // in (16 B): hDevmemCtx (0, u64), ui32HeapConfigIndex (8, u32), ui32HeapIndex (12, u32)
         let ctx_handle = read_u64(in_buf, 0);
-        let heap_index = read_u32(in_buf, 12);
+        let heap_index = read_u32(in_buf, 12) as usize;
+        let log2_page_size = VOLCANIC_HEAPS
+            .get(heap_index)
+            .map_or(12, |def| def.log2_page_size);
         let h = self.alloc_handle();
         self.heaps.insert(
             h,
             DevMemHeap {
                 ctx_handle,
-                _heap_index: heap_index,
+                log2_page_size,
             },
         );
         // out (12 B): hDevmemHeapPtr (0, u64), eError (8, u32)
         write_u64(out_buf, 0, h);
         write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_devmem_reserve_range(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_DEVMEMINTRESERVERANGE (32 B):
+        // sAddress (0, u64), uiLength (8, u64), hDevmemServerHeap (16, u64), uiFlags (24, u64)
+        // OUT (12 B): hReservation (0, u64), eError (8, u32)
+        let dev_vaddr = read_u64(in_buf, 0);
+        let size = read_u64(in_buf, 8);
+        let heap_h = read_u64(in_buf, 16);
+        let Some(heap) = self.heaps.get(&heap_h) else {
+            write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let ctx_handle = heap.ctx_handle;
+        let log2_page_size = heap.log2_page_size;
+        let res_handle = self.alloc_handle();
+        self.reservations.insert(
+            res_handle,
+            Reservation {
+                ctx_handle,
+                dev_vaddr,
+                size,
+                pmr_handle: 0,
+                log2_page_size,
+            },
+        );
+        write_u64(out_buf, 0, res_handle);
+        write_u32(out_buf, 8, PVRSRV_OK);
+    }
+
+    fn mm_devmem_map_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        // PVRSRV_BRIDGE_IN_DEVMEMINTMAPPMR (16 B): hPMR (0, u64), hReservation (8, u64)
+        // OUT (4 B): eError (0, u32)
+        let h_pmr = read_u64(in_buf, 0);
+        let h_res = read_u64(in_buf, 8);
+        let Some((ctx_handle, dev_vaddr)) = self.reservations.get_mut(&h_res).map(|r| {
+            r.pmr_handle = h_pmr;
+            (r.ctx_handle, r.dev_vaddr)
+        }) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        let Some(ctx) = self.mem_ctxs.get_mut(&ctx_handle) else {
+            write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+            return;
+        };
+        if ctx
+            .mmu
+            .map_external_pages(dev_vaddr as usize, &pmr.paddrs, false, false)
+            .is_err()
+        {
+            write_u32(out_buf, 0, PVRSRV_ERROR_OUT_OF_MEMORY);
+            return;
+        }
+        if !ctx.mapped_pmrs.contains(&h_pmr) {
+            ctx.mapped_pmrs.push(h_pmr);
+        }
+        let fw_mem_ctx_addr = ctx.fw_mem_ctx.fw_addr;
+        let _ = with_runtime(|rt| rt.invalidate_mmu_cache(fw_mem_ctx_addr));
+        write_u32(out_buf, 0, PVRSRV_OK);
     }
 
     fn mm_reserve_and_map_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
@@ -1170,6 +1356,7 @@ impl PvrBridgeState {
             return;
         };
         let ctx_handle = heap.ctx_handle;
+        let log2_page_size = heap.log2_page_size;
         let Some(pmr) = self.pmrs.get(&pmr_handle).cloned() else {
             write_u32(out_buf, 8, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
@@ -1203,6 +1390,7 @@ impl PvrBridgeState {
                 dev_vaddr,
                 size: length,
                 pmr_handle,
+                log2_page_size,
             },
         );
         // out (12 B): hReservation (0, u64), eError (8, u32)
@@ -1222,6 +1410,7 @@ impl PvrBridgeState {
             return;
         };
         let ctx_handle = heap.ctx_handle;
+        let log2_page_size = heap.log2_page_size;
         let res_handle = self.alloc_handle();
         self.reservations.insert(
             res_handle,
@@ -1230,6 +1419,7 @@ impl PvrBridgeState {
                 dev_vaddr,
                 size,
                 pmr_handle: 0,
+                log2_page_size,
             },
         );
         write_u64(out_buf, 0, res_handle);
@@ -1245,12 +1435,14 @@ impl PvrBridgeState {
         let page_count = read_u32(in_buf, 16) as usize;
         let phys_off = read_u32(in_buf, 20) as usize;
         let virt_off = read_u32(in_buf, 24) as usize;
-        let Some((res_ctx_handle, res_dev_vaddr)) = self.reservations.get_mut(&h_res).map(|r| {
-            if r.pmr_handle == 0 {
-                r.pmr_handle = h_pmr;
-            }
-            (r.ctx_handle, r.dev_vaddr)
-        }) else {
+        let Some((res_ctx_handle, res_dev_vaddr, log2_page_size)) =
+            self.reservations.get_mut(&h_res).map(|r| {
+                if r.pmr_handle == 0 {
+                    r.pmr_handle = h_pmr;
+                }
+                (r.ctx_handle, r.dev_vaddr, r.log2_page_size)
+            })
+        else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
@@ -1258,13 +1450,17 @@ impl PvrBridgeState {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
-        let end_phys = phys_off.saturating_add(page_count).min(pmr.paddrs.len());
-        if phys_off >= end_phys {
+        let subpages = 1usize << log2_page_size.saturating_sub(12);
+        let phys_4k = phys_off.saturating_mul(subpages);
+        let count_4k = page_count.saturating_mul(subpages);
+        let virt_4k = virt_off.saturating_mul(subpages);
+        let end_phys = phys_4k.saturating_add(count_4k).min(pmr.paddrs.len());
+        if phys_4k >= end_phys {
             write_u32(out_buf, 0, PVRSRV_OK);
             return;
         }
         let target_va = res_dev_vaddr
-            .saturating_add((virt_off as u64).saturating_mul(PAGE_SIZE as u64))
+            .saturating_add((virt_4k as u64).saturating_mul(PAGE_SIZE as u64))
             as usize;
         let Some(ctx) = self.mem_ctxs.get_mut(&res_ctx_handle) else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
@@ -1272,7 +1468,7 @@ impl PvrBridgeState {
         };
         if ctx
             .mmu
-            .map_external_pages(target_va, &pmr.paddrs[phys_off..end_phys], false, false)
+            .map_external_pages(target_va, &pmr.paddrs[phys_4k..end_phys], false, false)
             .is_err()
         {
             write_u32(out_buf, 0, PVRSRV_ERROR_OUT_OF_MEMORY);
@@ -1537,25 +1733,31 @@ impl PvrBridgeState {
         let state_va = res.dev_vaddr;
         let base_va = state_va.saturating_add(FREELIST_OFFSET);
 
-        let mut ready_pages = ((init_pages.saturating_mul(grow_threshold)) / 100) & !7u32;
-        if ready_pages > grow_pages {
-            ready_pages = grow_pages;
-        }
-        if ready_pages >= init_pages {
-            ready_pages = 0;
-        }
-        let current_pages = init_pages - ready_pages;
+        // Pre-populate Parameter Buffer pages up to min(max_pages, 2048) (8 MiB)
+        // with grow_pages = 0 so high-resolution 2560x1600 multi-FBO scenes never
+        // stall waiting on an asynchronous FWCCB freelist-grow request.
+        let pmr_max_entries = (fl_pmr.size.saturating_sub(FREELIST_OFFSET as usize) / 4) as u32;
+        let alloc_pages = max_pages
+            .min(2048)
+            .min(pmr_max_entries)
+            .max(init_pages.min(pmr_max_entries))
+            & !7u32;
+        let alloc_pages = alloc_pages.max(init_pages.min(pmr_max_entries)).max(1);
+        let ready_pages = 0u32;
+        let grow_pages = 0u32;
+        let _ = grow_threshold;
+        let current_pages = alloc_pages;
 
         // Allocate real 4 KiB Die-0 physical Parameter Buffer pages and populate
         // the FreeList page-entry array with (paddr >> 12) u32 entries.
-        let Ok(pb_pmr) = PvrPmr::alloc((init_pages as usize) * PAGE_SIZE, 0) else {
+        let Ok(pb_pmr) = PvrPmr::alloc((alloc_pages as usize) * PAGE_SIZE, 0) else {
             write_u32(out_buf, 8, PVRSRV_ERROR_OUT_OF_MEMORY);
             return;
         };
-        let start_page = max_pages.saturating_sub(init_pages) as usize;
+        let start_page = max_pages.saturating_sub(alloc_pages) as usize;
         let entries_off = (FREELIST_OFFSET as usize) + ((start_page * 4) & !31usize);
-        let mut entries = Vec::with_capacity((init_pages as usize) * 4);
-        for &paddr in pb_pmr.paddrs.iter().take(init_pages as usize) {
+        let mut entries = Vec::with_capacity((alloc_pages as usize) * 4);
+        for &paddr in pb_pmr.paddrs.iter().take(alloc_pages as usize) {
             let pfn = (paddr >> 12) as u32;
             entries.extend_from_slice(&pfn.to_le_bytes());
         }
@@ -1564,7 +1766,7 @@ impl PvrBridgeState {
         // Write RGX_PM_FREELISTSTATE_BUFFER at offset 0 of fl_pmr.
         // On 30.3.408.101, RGX_FEATURE_PM_BYTE_ALIGNED_BASE_ADDRESSES is set:
         // ALIGNSHIFT=5, SHIFT=5 => u32_0..u32_1 holds (sFLBaseAddr & !31) directly.
-        let fl_base_addr = (base_va + ((max_pages - init_pages + ready_pages) as u64) * 4) & !31u64;
+        let fl_base_addr = (base_va + (start_page as u64) * 4) & !31u64;
         let mut fl_state = [0u8; 32];
         fl_state[0..8].copy_from_slice(&fl_base_addr.to_le_bytes());
         fl_state[8..12].copy_from_slice(&current_pages.saturating_sub(1).to_le_bytes());
@@ -2511,7 +2713,7 @@ impl PvrBridgeState {
         });
 
         if res.is_ok() && kccb_ok {
-            let _ = wait_ccb_target_unlocked(tdm_ctl_vaddr, tdm_woff, 250);
+            let _ = wait_ccb_target_unlocked("TDM", tdm_ctl_vaddr, tdm_woff, 250);
         }
 
         self.flush_sync_blocks();
