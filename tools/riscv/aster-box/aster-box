@@ -477,9 +477,10 @@ def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
             headers = {}
             for k, v in self.headers.items():
                 lk = k.lower()
-                if lk in ("host", "authorization", "x-api-key", "content-length", "connection"):
+                if lk in ("host", "authorization", "x-api-key", "content-length", "connection", "accept-encoding"):
                     continue
                 headers[k] = v
+            headers["Accept-Encoding"] = "identity"
             if real_key:
                 headers["Authorization"] = f"Bearer {real_key}"
                 headers["x-api-key"] = real_key
