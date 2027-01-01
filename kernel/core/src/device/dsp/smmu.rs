@@ -19,6 +19,7 @@
 use core::sync::atomic::{Ordering, fence};
 
 use ostd::{
+    arch::boot::DEVICE_TREE,
     io::IoMem,
     mm::{HasPaddr, VmIo, VmIoOnce, dma::DmaCoherent},
 };
@@ -344,6 +345,15 @@ fn ensure_tcu_clocks_and_resets() {
 }
 
 fn init_smmu0_once() -> core::result::Result<Mutex<SmmuController>, &'static str> {
+    let tree = DEVICE_TREE.get().ok_or("smmu0_no_fdt")?;
+    if tree.find_compatible(&["arm,smmu-v3"]).is_none()
+        || tree
+            .find_compatible(&["eswin,win2030-scu-sys-con"])
+            .is_none()
+    {
+        return Err("smmu0_not_in_fdt");
+    }
+
     ensure_tcu_clocks_and_resets();
 
     let base = IoMem::acquire(SMMU0_BASE..SMMU0_BASE + SMMU_REG_SZ)

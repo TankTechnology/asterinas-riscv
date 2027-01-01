@@ -14,14 +14,17 @@ echo "=== 2. Firmware & Xtensa operator packages ==="
 ls -lh /lib/firmware/eic7700_dsp_fw 2>&1 || true
 ls -1 /lib/firmware/dsp_kernels/es_*.pkg.lib 2>/dev/null | head -n 20 || echo "No .pkg.lib found in /lib/firmware/dsp_kernels"
 
-echo "=== 3. Build & run dsp_probe ==="
+echo "=== 3. Build & run dsp_probe (with rms_norm_f16s8 hardware compute check) ==="
 PROBE_SRC="${PROBE_SRC:-/root/dsp_probe.c}"
 PROBE_BIN="/tmp/dsp_probe"
 FIRST_OP="$(ls -1 /lib/firmware/dsp_kernels/es_*.pkg.lib 2>/dev/null | head -n 1 | sed 's|.*/es_||; s|\.pkg\.lib$||' || true)"
 
 if [ -f "$PROBE_SRC" ] && command -v gcc >/dev/null 2>&1; then
-    gcc -O2 -Wall -Wextra -o "$PROBE_BIN" "$PROBE_SRC"
-    if [ -n "$FIRST_OP" ]; then
+    gcc -O2 -Wall -Wextra -o "$PROBE_BIN" "$PROBE_SRC" -lm
+    if [ -f /lib/firmware/dsp_kernels/es_rms_norm_f16s8.pkg.lib ]; then
+        echo "Probing all 4 DSP cores with real rms_norm_f16s8 hardware execution + CPU parity check"
+        "$PROBE_BIN" --op rms_norm_f16s8 --compute
+    elif [ -n "$FIRST_OP" ]; then
         echo "Probing all 4 DSP cores with operator: $FIRST_OP"
         "$PROBE_BIN" --op "$FIRST_OP"
     else

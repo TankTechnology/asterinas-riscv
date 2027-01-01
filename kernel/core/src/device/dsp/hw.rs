@@ -4,7 +4,7 @@
 //! power/clock/reset control, mailbox IPC, SMMU-mapped DMA buffers, and
 //! per-core operator/task runtime.
 
-use ostd::{io::IoMem, mm::VmIoOnce};
+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
 use spin::Once;
 
 use super::{
@@ -131,6 +131,15 @@ fn power_on_dsp_pmu_domains() {
 }
 
 fn init_dsp_subsys_once() -> core::result::Result<Mutex<DspSubsysHw>, &'static str> {
+    let tree = DEVICE_TREE.get().ok_or("dsp_no_fdt")?;
+    if tree
+        .find_compatible(&["es-dsp-subsys", "eswin-dsp"])
+        .is_none()
+        || tree.find_compatible(&["eswin,eic7700-clock"]).is_none()
+    {
+        return Err("dsp_not_in_fdt");
+    }
+
     // 1. Power on PMU domains for DSP1..3 (DSP0 is always-on).
     power_on_dsp_pmu_domains();
 
