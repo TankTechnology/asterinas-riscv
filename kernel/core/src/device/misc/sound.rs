@@ -291,7 +291,7 @@ impl SoundPcmFile {
         }
 
         let frames_written = total_bytes / 4;
-        self.pcm.lock().advance(frames_written as u64);
+        self.pcm.lock().on_writei_frames(frames_written as u64);
         xferi.result = frames_written as i64;
         current_userspace!().write_val(arg, &xferi.result)?;
         Ok(())
@@ -302,7 +302,7 @@ impl SoundPcmFile {
         if !self.configured.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (hw_ptr, format, channels, frame_bytes, buffer_frames) = {
+        let (drained_ptr, format, channels, frame_bytes, buffer_frames) = {
             let pcm = self.pcm.lock();
             let params = pcm.params();
             let fmt = params.map(|p| p.format).unwrap_or(DEV_FORMAT);
@@ -313,17 +313,16 @@ impl SoundPcmFile {
             let bf = params
                 .map(|p| p.buffer_frames as usize)
                 .unwrap_or(DEV_BUFFER_FRAMES as usize);
-            (pcm.hw_ptr(), fmt, ch, fb, bf)
+            (pcm.drained_ptr(), fmt, ch, fb, bf)
         };
-        let pending = appl_ptr.saturating_sub(hw_ptr) as usize;
+        let pending = appl_ptr.saturating_sub(drained_ptr) as usize;
         if pending == 0 || buffer_frames == 0 {
             return Ok(());
         }
-        self.start_device()?;
         let frames_to_drain = pending.min(buffer_frames);
         let ring_bytes = buffer_frames * frame_bytes;
         let mut raw = vec![0u8; frames_to_drain * frame_bytes];
-        let start_byte = ((hw_ptr as usize) % buffer_frames) * frame_bytes;
+        let start_byte = ((drained_ptr as usize) % buffer_frames) * frame_bytes;
         let first_len = (ring_bytes - start_byte).min(raw.len());
         self.mmap_buf.read(
             start_byte,
@@ -347,7 +346,9 @@ impl SoundPcmFile {
             }
             total += copied;
         }
-        self.pcm.lock().advance((total / 4) as u64);
+        let mut pcm = self.pcm.lock();
+        pcm.advance_drained((total / 4) as u64);
+        pcm.update_hw_ptr_from_clock();
         Ok(())
     }
 }
@@ -469,15 +470,25 @@ impl PerOpenFileOps for SoundPcmFile {
             }
             cmd @ StatusExt => {
                 let _ = cmd.read()?;
-                let status = self.pcm.lock().build_status();
+                let status = {
+                    let mut pcm = self.pcm.lock();
+                    pcm.update_hw_ptr_from_clock();
+                    pcm.build_status()
+                };
                 cmd.write(&status)?;
                 Ok(0)
             }
             _cmd @ Hwsync => {
+                self.pcm.lock().update_hw_ptr_from_clock();
                 Ok(0)
             }
             cmd @ Delay => {
-                cmd.write(&0i64)?;
+                let delay = {
+                    let mut pcm = self.pcm.lock();
+                    pcm.update_hw_ptr_from_clock();
+                    pcm.delay_frames()
+                };
+                cmd.write(&delay)?;
                 Ok(0)
             }
             cmd @ ChannelInfo => {
@@ -501,6 +512,8 @@ impl PerOpenFileOps for SoundPcmFile {
             }
             _cmd @ Start => {
                 self.start_device()?;
+                let appl_ptr = self.pcm.lock().appl_ptr();
+                let _ = self.drain_mmap_frames(appl_ptr);
                 Ok(0)
             }
             _cmd @ Pause => {
@@ -520,17 +533,43 @@ impl PerOpenFileOps for SoundPcmFile {
                 self.stop_device()?;
                 Ok(0)
             }
+            _cmd @ Xrun => {
+                self.stop_device()?;
+                self.pcm.lock().on_xrun();
+                Ok(0)
+            }
+            _cmd @ Resume => {
+                self.start_device()?;
+                Ok(0)
+            }
+            Rewind | Forward => {
+                Ok(0)
+            }
             cmd @ WriteiFrames => {
                 let xferi = cmd.read()?;
                 self.writei(xferi, raw_ioctl.arg())?;
                 Ok(0)
             }
             cmd @ SyncPtr => {
+                const SNDRV_PCM_SYNC_PTR_APPL: u32 = 1 << 1;
                 let mut sync_ptr = cmd.read()?;
-                if sync_ptr.control.appl_ptr > self.pcm.lock().hw_ptr() {
-                    let _ = self.drain_mmap_frames(sync_ptr.control.appl_ptr);
+                let (started, appl_ptr) = {
+                    let mut pcm = self.pcm.lock();
+                    if (sync_ptr.flags & SNDRV_PCM_SYNC_PTR_APPL) == 0 {
+                        pcm.set_appl_ptr(sync_ptr.control.appl_ptr);
+                    } else {
+                        sync_ptr.control.appl_ptr = pcm.appl_ptr();
+                    }
+                    (pcm.is_started(), pcm.appl_ptr())
+                };
+                if started {
+                    let _ = self.drain_mmap_frames(appl_ptr);
                 }
-                sync_ptr.status = self.pcm.lock().build_mmap_status();
+                sync_ptr.status = {
+                    let mut pcm = self.pcm.lock();
+                    pcm.update_hw_ptr_from_clock();
+                    pcm.build_mmap_status()
+                };
                 cmd.write(&sync_ptr)?;
                 Ok(0)
             }
@@ -969,15 +1008,25 @@ impl PerOpenFileOps for SoundCaptureFile {
             }
             cmd @ StatusExt => {
                 let _ = cmd.read()?;
-                let status = self.pcm.lock().build_status();
+                let status = {
+                    let mut pcm = self.pcm.lock();
+                    pcm.update_hw_ptr_from_clock();
+                    pcm.build_status()
+                };
                 cmd.write(&status)?;
                 Ok(0)
             }
             _cmd @ Hwsync => {
+                self.pcm.lock().update_hw_ptr_from_clock();
                 Ok(0)
             }
             cmd @ Delay => {
-                cmd.write(&0i64)?;
+                let delay = {
+                    let mut pcm = self.pcm.lock();
+                    pcm.update_hw_ptr_from_clock();
+                    pcm.delay_frames()
+                };
+                cmd.write(&delay)?;
                 Ok(0)
             }
             _cmd @ Prepare => {

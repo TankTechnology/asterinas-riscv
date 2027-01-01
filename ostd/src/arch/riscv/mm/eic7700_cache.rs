@@ -9,7 +9,6 @@ use crate::{
     arch::boot::DEVICE_TREE,
     io::{IoMem, IoMemAllocatorBuilder, Sensitive},
     mm::{CachePolicy, Paddr},
-    sync::SpinLock,
 };
 
 const CACHE_LINE_SIZE: usize = 64;
@@ -62,7 +61,13 @@ pub(super) const fn select_uncached_dma_path(
     }
 }
 
-static L3_FLUSH_REGISTER: Once<SpinLock<IoMem<Sensitive>>> = Once::new();
+// SiFive Composable Cache `FLUSH64` (`0x0201_0200`) is a stateless 64-bit
+// write-only command register: each aligned 64-bit store atomically enqueues
+// one cache-line flush in hardware. Accessing it lock-free matches Linux's
+// `sifive_ccache_flush_range()` and avoids both same-CPU IRQ/softirq
+// self-deadlocks (e.g., DWMAC DMA sync interrupting DC8200 framebuffer clean)
+// and multi-millisecond preemption stalls across all cores.
+static L3_FLUSH_REGISTER: Once<IoMem<Sensitive>> = Once::new();
 
 /// Returns whether one device-tree `compatible` string identifies an ESWIN
 /// EIC7700 SoC.
@@ -110,7 +115,7 @@ pub(super) fn init(io_mem_builder: &IoMemAllocatorBuilder) {
         DIE0_L3_FLUSH_REGISTER..DIE0_L3_FLUSH_REGISTER + size_of::<u64>(),
         CachePolicy::Uncacheable,
     );
-    L3_FLUSH_REGISTER.call_once(|| SpinLock::new(flush_register));
+    L3_FLUSH_REGISTER.call_once(|| flush_register);
     crate::info!(
         "EIC7700 L3 cache flush registered (ccache config={:#010x}, way_enable {}->{})",
         config,
@@ -121,7 +126,7 @@ pub(super) fn init(io_mem_builder: &IoMemAllocatorBuilder) {
 
 pub(super) fn sync_to_device(range: Range<Paddr>) -> Result<()> {
     let lines = checked_cache_line_range(range).ok_or(Error::InvalidArgs)?;
-    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?.lock();
+    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?;
 
     // Order all prior cacheable DRAM stores before submitting flush commands to
     // the SiFive ccache MMIO aperture (PMA Strongly-Ordered I/O preserves
@@ -160,7 +165,7 @@ pub(super) fn sync_rect_to_device(
     // Validate that the entire span from first row to last row lies within Die 0 DRAM.
     let _ = checked_cache_line_range(first_row_start..last_row_end).ok_or(Error::InvalidArgs)?;
 
-    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?.lock();
+    let flush_register = L3_FLUSH_REGISTER.get().ok_or(Error::AccessDenied)?;
     crate::arch::device::io_mem::fence();
     for row_idx in 0..rows {
         let row_addr = first_row_start + row_idx * pitch;

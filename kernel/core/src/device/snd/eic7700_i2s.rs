@@ -9,7 +9,7 @@
 
 use core::hint::spin_loop;
 
-use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce, sync::Mutex, task::Task};
 use spin::Once;
 
 use crate::prelude::*;
@@ -59,24 +59,23 @@ const HDMI_AUD_CONF0_I2S0_EN: u32 = 0x21;
 // Standard I2S mode (0x00) | 16-bit sample width (16 = 0x10)
 const HDMI_AUD_CONF1_I2S_16BIT: u32 = 0x10;
 
-// Bounded spin budget per FIFO refill check (~few hundred microseconds max).
-const FIFO_WAIT_BUDGET: usize = 4096;
+// Fast bounded poll budget per FIFO burst (~2 us) so audio writes never burn a
+// full CPU core if no HDMI sink audio clock is draining the TX FIFO.
+const FIFO_WAIT_BUDGET: usize = 32;
 const FIFO_BURST_FRAMES: usize = 8;
 
 static EIC7700_I2S_BACKEND: Once<Option<Arc<Eic7700I2sAudio>>> = Once::new();
 
 /// Native EIC7700 DesignWare I2S0 → DW-HDMI audio playback backend.
 pub(crate) struct Eic7700I2sAudio {
-    i2s: SpinLock<IoMem>,
-    hdmi: Option<SpinLock<IoMem>>,
+    i2s: Mutex<IoMem>,
+    hdmi: Option<Mutex<IoMem>>,
 }
 
 impl Eic7700I2sAudio {
     /// Returns the discovered EIC7700 I2S0 HDMI audio backend, if present in the DTB.
     pub(crate) fn probe() -> Option<Arc<Self>> {
-        EIC7700_I2S_BACKEND
-            .call_once(Self::probe_from_dtb)
-            .clone()
+        EIC7700_I2S_BACKEND.call_once(Self::probe_from_dtb).clone()
     }
 
     fn probe_from_dtb() -> Option<Arc<Self>> {
@@ -137,13 +136,13 @@ impl Eic7700I2sAudio {
         let hdmi = if found_hdmi {
             IoMem::acquire(HDMI_REG_START..HDMI_REG_START + HDMI_REG_SIZE)
                 .ok()
-                .map(SpinLock::new)
+                .map(Mutex::new)
         } else {
             None
         };
 
         Some(Arc::new(Self {
-            i2s: SpinLock::new(i2s),
+            i2s: Mutex::new(i2s),
             hdmi,
         }))
     }
@@ -207,12 +206,17 @@ impl Eic7700I2sAudio {
         let mut written = 0usize;
         while written < frames {
             // Wait (bounded) for TX FIFO empty flag before pushing a burst.
-            for _ in 0..FIFO_WAIT_BUDGET {
+            // Yield periodically so audio writes never starve input/display tasks.
+            for attempt in 0..FIFO_WAIT_BUDGET {
                 let isr: u32 = i2s.read_once(I2S_ISR0).unwrap_or(I2S_ISR_TXFE);
                 if (isr & I2S_ISR_TXFE) != 0 {
                     break;
                 }
-                spin_loop();
+                if attempt & 0x3f == 0x3f {
+                    Task::yield_now();
+                } else {
+                    spin_loop();
+                }
             }
             let burst = (frames - written).min(FIFO_BURST_FRAMES);
             for _ in 0..burst {

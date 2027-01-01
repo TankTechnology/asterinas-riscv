@@ -19,6 +19,7 @@ use ostd::{
 };
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static TIMEOUT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 use super::powervr_probe::{
     dma::FwObject,
@@ -1076,11 +1077,12 @@ impl PvrBridgeState {
         let page_count = read_u32(in_buf, 16) as usize;
         let phys_off = read_u32(in_buf, 20) as usize;
         let virt_off = read_u32(in_buf, 24) as usize;
-        let Some((res_ctx_handle, res_dev_vaddr)) = self
-            .reservations
-            .get(&h_res)
-            .map(|r| (r.ctx_handle, r.dev_vaddr))
-        else {
+        let Some((res_ctx_handle, res_dev_vaddr)) = self.reservations.get_mut(&h_res).map(|r| {
+            if r.pmr_handle == 0 {
+                r.pmr_handle = h_pmr;
+            }
+            (r.ctx_handle, r.dev_vaddr)
+        }) else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
@@ -1852,15 +1854,26 @@ impl PvrBridgeState {
                     RGXFWIF_KCCB_CMD_COMBINED_TA_3D_KICK,
                     RGXFWIF_DM_GEOM,
                     &payload,
-                    500,
+                    250,
                 )?;
-                let ta_roff = rc.ta_ccb.wait_drained(rt, ta_woff, 250);
-                let r3d_roff = rc.r3d_ccb.wait_drained(rt, r3d_woff, 250);
-                if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                let (ta_roff, r3d_roff) = if r == w {
+                    (
+                        rc.ta_ccb.wait_drained(rt, ta_woff, 250),
+                        rc.r3d_ccb.wait_drained(rt, r3d_woff, 250),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let timed_out = r != w || ta_roff != ta_woff || r3d_roff != r3d_woff;
+                if (timed_out && TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12)
+                    || KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6
+                {
                     let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                     let (f1, fpm) = rt.read_mmu_faults();
+                    let hwr = rt.hwr_first_record();
                     ostd::warn!(
-                        "ASTERINAS_POWERVR_KICK type=TA3D ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} irq={}",
+                        "ASTERINAS_POWERVR_KICK type=TA3D timeout={} ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?} irq={}",
+                        timed_out,
                         ta_woff,
                         ta_roff,
                         r3d_woff,
@@ -1871,6 +1884,7 @@ impl PvrBridgeState {
                         st,
                         f1,
                         fpm,
+                        hwr,
                         irq_count()
                     );
                 }
@@ -2287,13 +2301,22 @@ impl PvrBridgeState {
             payload[4..8].copy_from_slice(&woff.to_le_bytes());
             payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
             let (w, r, rtn) =
-                rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_TDM, &payload, 500)?;
-            let tdm_roff = tc.tdm_ccb.wait_drained(rt, woff, 250);
-            if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+                rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_TDM, &payload, 250)?;
+            let tdm_roff = if r == w {
+                tc.tdm_ccb.wait_drained(rt, woff, 250)
+            } else {
+                0
+            };
+            let timed_out = r != w || tdm_roff != woff;
+            if (timed_out && TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12)
+                || KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6
+            {
                 let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                 let (f1, fpm) = rt.read_mmu_faults();
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_KICK type=TDM w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x}",
+                let hwr = rt.hwr_first_record();
+                ostd::warn!(
+                    "ASTERINAS_POWERVR_KICK type=TDM timeout={} w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?}",
+                    timed_out,
                     woff,
                     tdm_roff,
                     w,
@@ -2301,7 +2324,8 @@ impl PvrBridgeState {
                     rtn,
                     st,
                     f1,
-                    fpm
+                    fpm,
+                    hwr
                 );
             }
             Ok(())

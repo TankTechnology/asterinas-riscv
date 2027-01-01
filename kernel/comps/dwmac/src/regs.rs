@@ -5,6 +5,7 @@
 const RX_BUFFER_SIZE: RegisterField = RegisterField::new(0x0000_7ffe, 1);
 const MAC_FEATURE1_RX_FIFO_SIZE: RegisterField = RegisterField::new(0x0000_001f, 0);
 const MAC_FEATURE1_TX_FIFO_SIZE: RegisterField = RegisterField::new(0x0000_07c0, 6);
+const MAC_FEATURE1_ADDR64: RegisterField = RegisterField::new(0x0000_c000, 14);
 const MAC_RX_QUEUE0_ENABLE: RegisterField = RegisterField::new(0x0000_0003, 0);
 const MTL_TX_QUEUE0_ENABLE: RegisterField = RegisterField::new(0x0000_000c, 2);
 const MTL_TX_QUEUE0_SIZE: RegisterField = RegisterField::new(0x01ff_0000, 16);
@@ -227,9 +228,22 @@ pub const fn dma_status_needs_rx_resume(status: u32) -> bool {
     status & DMA_INTERRUPT_RX_BUFFER_UNAVAILABLE != 0
 }
 
+/// Returns whether `MAC_HW_FEATURE1.ADDR64` advertises >32-bit DMA addressing.
+pub const fn mac_supports_extended_dma(mac_feature1: u32) -> bool {
+    MAC_FEATURE1_ADDR64.decode(mac_feature1) != 0
+}
+
 /// Builds the fixed EIC7700 AXI policy and enables 64-bit DMA when required.
 pub const fn dma_system_bus_mode(tx_high: u32, rx_high: u32) -> u32 {
-    let extended = if tx_high != 0 || rx_high != 0 {
+    dma_system_bus_mode_for_feature(0, tx_high, rx_high)
+}
+
+/// Builds the EIC7700 AXI policy, enabling `EAME` whenever the controller
+/// advertises >32-bit DMA addressing (so packet buffers allocated above 4 GiB
+/// work even when the descriptor rings themselves live below 4 GiB) or when
+/// either ring base already exceeds 32 bits.
+pub const fn dma_system_bus_mode_for_feature(mac_feature1: u32, tx_high: u32, rx_high: u32) -> u32 {
+    let extended = if mac_supports_extended_dma(mac_feature1) || tx_high != 0 || rx_high != 0 {
         DMA_EXTENDED_ADDRESS_MODE
     } else {
         0

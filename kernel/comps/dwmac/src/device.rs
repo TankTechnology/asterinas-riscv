@@ -40,8 +40,9 @@ use crate::{
         MTL_RX_QUEUE0_MISSED_PACKET_OVERFLOW_COUNTER, MTL_RX_QUEUE0_OPERATION_MODE,
         MTL_TX_QUEUE0_OPERATION_MODE, configure_flow_control, configure_queue_zero,
         decode_flow_control_debug, decode_mtl_rx_loss, dma_interrupt_enable,
-        dma_status_needs_rx_resume, dma_system_bus_mode, encode_ring_length, encode_rx_buffer_size,
-        mac_tx_flow_control_busy, validate_flow_control_readback, validate_rx_fifo_readback,
+        dma_status_needs_rx_resume, dma_system_bus_mode_for_feature, encode_ring_length,
+        encode_rx_buffer_size, mac_tx_flow_control_busy, validate_flow_control_readback,
+        validate_rx_fifo_readback,
     },
 };
 
@@ -215,7 +216,7 @@ fn configure_selected(
         read(MAC_RX_QUEUE_CONTROL0.offset())?,
     )
     .map_err(|_| DeviceError::RegisterEncoding)?;
-    let system_bus_mode = dma_system_bus_mode(tx_high, rx_high);
+    let system_bus_mode = dma_system_bus_mode_for_feature(mac_feature1, tx_high, rx_high);
     write(DMA_SYSTEM_BUS_MODE.offset(), system_bus_mode)?;
     write(DMA_CHANNEL0_CONTROL.offset(), 0)?;
     write(DMA_CHANNEL0_TX_DESCRIPTOR_LIST_HIGH.offset(), tx_high)?;
@@ -567,6 +568,10 @@ impl DwmacDevice {
     /// the next receive interrupt, so a stall is noticed on the same path that
     /// can fix it.
     fn watch_tx_progress(&mut self) {
+        if self.queue.reclaim_tx(POLL_BUDGET).is_err() {
+            self.fatal = true;
+            return;
+        }
         let progress = self.queue.progress();
         let now = Jiffies::elapsed();
 

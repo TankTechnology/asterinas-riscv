@@ -28,6 +28,7 @@ use ostd::{
         HasPaddr, VmIoOnce,
         dma::{sync_eic7700_dram_rect_to_device, sync_eic7700_dram_to_device},
     },
+    sync::WaitQueue,
 };
 use spin::Once;
 
@@ -78,6 +79,7 @@ const PRIMARY_FLIP_IN_PROGRESS_BIT: u32 = 1 << 6;
 const DC_STATUS_BITS: u32 = PRIMARY_UNDERFLOW_BIT | PRIMARY_FLIP_IN_PROGRESS_BIT;
 
 static NATIVE_BACKEND: Once<Arc<Eic7700Scanout>> = Once::new();
+static FLIP_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
 /// The native display stage adopts firmware's mode and takes ownership of the
 /// primary plane address and hardware cursor registers when requested.
@@ -251,7 +253,9 @@ impl Eic7700Scanout {
     }
 
     fn wait_for_flip_idle_on(registers: &IoMem) -> Result<u32> {
-        let deadline = aster_time::read_monotonic_time().saturating_add(FLIP_WAIT_TIMEOUT);
+        let start = aster_time::read_monotonic_time();
+        let spin_until = start.saturating_add(Duration::from_micros(100));
+        let deadline = start.saturating_add(FLIP_WAIT_TIMEOUT);
         loop {
             let config = registers
                 .read_once::<u32>(PRIMARY_CONFIG)
@@ -259,10 +263,16 @@ impl Eic7700Scanout {
             if config & (PRIMARY_SHADOW_FREEZE_BIT | PRIMARY_FLIP_IN_PROGRESS_BIT) == 0 {
                 return Ok(config);
             }
-            if aster_time::read_monotonic_time() >= deadline {
+            let now = aster_time::read_monotonic_time();
+            if now >= deadline {
                 return Err(errno!(EBUSY, "DC shadow or flip timed out"));
             }
-            spin_loop();
+            if now < spin_until {
+                spin_loop();
+            } else {
+                let _ = FLIP_WAIT_QUEUE
+                    .wait_until_or_timeout(|| Option::<()>::None, &Duration::from_millis(1));
+            }
         }
     }
 

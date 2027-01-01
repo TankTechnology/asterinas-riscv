@@ -11,6 +11,8 @@
 //!
 //! Reference: `include/uapi/sound/asound.h` (SNDRV_PCM_VERSION 2.0.17).
 
+use core::time::Duration;
+
 use crate::prelude::*;
 
 /// The ALSA PCM protocol version we report (`SNDRV_PROTOCOL_VERSION(2, 0, 17)`).
@@ -288,6 +290,10 @@ pub(crate) mod ioctl_defs {
     pub(crate) type Drop = ioc!(SNDRV_PCM_IOCTL_DROP, b'A', 0x43, NoData);
     pub(crate) type Drain = ioc!(SNDRV_PCM_IOCTL_DRAIN, b'A', 0x44, NoData);
     pub(crate) type Pause = ioc!(SNDRV_PCM_IOCTL_PAUSE, b'A', 0x45, InData<i32>);
+    pub(crate) type Rewind = ioc!(SNDRV_PCM_IOCTL_REWIND, b'A', 0x46, InData<u64>);
+    pub(crate) type Resume = ioc!(SNDRV_PCM_IOCTL_RESUME, b'A', 0x47, NoData);
+    pub(crate) type Xrun = ioc!(SNDRV_PCM_IOCTL_XRUN, b'A', 0x48, NoData);
+    pub(crate) type Forward = ioc!(SNDRV_PCM_IOCTL_FORWARD, b'A', 0x49, InData<u64>);
     pub(crate) type WriteiFrames = ioc!(SNDRV_PCM_IOCTL_WRITEI_FRAMES, b'A', 0x50, InData<SndXferi>);
     pub(crate) type ReadiFrames = ioc!(SNDRV_PCM_IOCTL_READI_FRAMES, b'A', 0x51, OutData<SndXferi>);
 }
@@ -359,6 +365,10 @@ pub(crate) struct PcmStream {
     state: i32,
     params: Option<PcmParams>,
     hw_ptr: u64,
+    appl_ptr: u64,
+    drained_ptr: u64,
+    start_time: Option<Duration>,
+    hw_ptr_at_start: u64,
     started: bool,
 }
 
@@ -368,8 +378,59 @@ impl PcmStream {
             state: SNDRV_PCM_STATE_OPEN,
             params: None,
             hw_ptr: 0,
+            appl_ptr: 0,
+            drained_ptr: 0,
+            start_time: None,
+            hw_ptr_at_start: 0,
             started: false,
         }
+    }
+
+    pub(crate) fn appl_ptr(&self) -> u64 {
+        self.appl_ptr
+    }
+
+    pub(crate) fn set_appl_ptr(&mut self, ptr: u64) {
+        self.appl_ptr = ptr;
+    }
+
+    pub(crate) fn drained_ptr(&self) -> u64 {
+        self.drained_ptr
+    }
+
+    pub(crate) fn advance_drained(&mut self, frames: u64) {
+        self.drained_ptr = self.drained_ptr.wrapping_add(frames);
+    }
+
+    pub(crate) fn on_writei_frames(&mut self, frames: u64) {
+        self.appl_ptr = self.appl_ptr.wrapping_add(frames);
+        self.drained_ptr = self.drained_ptr.wrapping_add(frames);
+        self.update_hw_ptr_from_clock();
+    }
+
+    /// Advances `hw_ptr` according to elapsed wall-clock time at `DEV_RATE` (48 kHz),
+    /// keeping at least 1 frame queued while the application is actively feeding so
+    /// `libasound` sees realistic buffer delay and never hits spurious `XRUN` (`EPIPE`).
+    pub(crate) fn update_hw_ptr_from_clock(&mut self) {
+        if !self.started {
+            return;
+        }
+        let Some(start) = self.start_time else {
+            return;
+        };
+        let elapsed_ns = aster_time::read_monotonic_time()
+            .saturating_sub(start)
+            .as_nanos();
+        let elapsed_frames = (elapsed_ns.saturating_mul(DEV_RATE as u128) / 1_000_000_000) as u64;
+        let clock_hw = self.hw_ptr_at_start.saturating_add(elapsed_frames);
+        let max_hw = self.appl_ptr.saturating_sub(1);
+        if clock_hw > self.hw_ptr {
+            self.hw_ptr = clock_hw.min(max_hw).max(self.hw_ptr);
+        }
+    }
+
+    pub(crate) fn delay_frames(&self) -> i64 {
+        self.appl_ptr.saturating_sub(self.hw_ptr) as i64
     }
 
     pub(crate) fn params(&self) -> Option<PcmParams> {
@@ -514,34 +575,62 @@ impl PcmStream {
     /// Handles `PREPARE` state transition.
     pub(crate) fn on_prepare(&mut self) {
         self.state = SNDRV_PCM_STATE_PREPARED;
+        self.hw_ptr = 0;
+        self.appl_ptr = 0;
+        self.drained_ptr = 0;
+        self.start_time = None;
+        self.hw_ptr_at_start = 0;
         self.started = false;
     }
 
     /// Handles `START` state transition.
     pub(crate) fn on_start(&mut self) {
         self.state = SNDRV_PCM_STATE_RUNNING;
+        self.start_time = Some(aster_time::read_monotonic_time());
+        self.hw_ptr_at_start = self.hw_ptr;
         self.started = true;
     }
 
     /// Handles `DROP`/`DRAIN` state transition.
     pub(crate) fn on_stop(&mut self) {
+        self.update_hw_ptr_from_clock();
         self.state = SNDRV_PCM_STATE_SETUP;
+        self.start_time = None;
+        self.started = false;
+    }
+
+    /// Handles `XRUN` state transition (`SNDRV_PCM_STATE_XRUN = 4`).
+    pub(crate) fn on_xrun(&mut self) {
+        const SNDRV_PCM_STATE_XRUN: i32 = 4;
+        self.update_hw_ptr_from_clock();
+        self.state = SNDRV_PCM_STATE_XRUN;
+        self.start_time = None;
         self.started = false;
     }
 
     /// Handles `RESET`: zeroes the hardware pointer.
     pub(crate) fn on_reset(&mut self) {
         self.hw_ptr = 0;
+        self.appl_ptr = 0;
+        self.drained_ptr = 0;
+        self.hw_ptr_at_start = 0;
+        if self.started {
+            self.start_time = Some(aster_time::read_monotonic_time());
+        }
     }
 
     /// Handles `PAUSE`: transitions between `PAUSED` (6) and `RUNNING`.
     pub(crate) fn on_pause(&mut self, paused: bool) {
         const SNDRV_PCM_STATE_PAUSED: i32 = 6;
         if paused {
+            self.update_hw_ptr_from_clock();
             self.state = SNDRV_PCM_STATE_PAUSED;
+            self.start_time = None;
             self.started = false;
         } else {
             self.state = SNDRV_PCM_STATE_RUNNING;
+            self.start_time = Some(aster_time::read_monotonic_time());
+            self.hw_ptr_at_start = self.hw_ptr;
             self.started = true;
         }
     }
@@ -576,15 +665,17 @@ impl PcmStream {
             channels: DEV_CHANNELS,
             buffer_frames: DEV_BUFFER_FRAMES,
         });
+        let pending = self.appl_ptr.saturating_sub(self.hw_ptr);
+        let avail = (params.buffer_frames as u64).saturating_sub(pending);
         SndPcmStatus {
             state: self.state,
             pad1: 0,
             trigger_tstamp: SndTimespec::default(),
             tstamp: SndTimespec::default(),
-            appl_ptr: self.hw_ptr,
+            appl_ptr: self.appl_ptr,
             hw_ptr: self.hw_ptr,
-            delay: 0,
-            avail: params.buffer_frames as u64,
+            delay: pending as i64,
+            avail,
             avail_max: params.buffer_frames as u64,
             overrange: 0,
             suspended_state: SNDRV_PCM_STATE_OPEN,
