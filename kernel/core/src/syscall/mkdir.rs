@@ -24,11 +24,18 @@ pub(super) fn sys_mkdirat(
     let (dir_path, name) = {
         let path = path.to_string_lossy();
         let fs_path = FsPath::from_fd_at(dirfd, &path, EmptyPathStr::Reject)?;
-        fs_ref
-            .resolver()
-            .read()
+        let resolver = fs_ref.resolver().read();
+        let (dir_path, name) = resolver
             .lookup_unresolved_no_follow(&fs_path)?
-            .into_parent_and_basename()?
+            .into_parent_and_basename()?;
+        if let Some(domain) = ctx.process.landlock_domain() {
+            let parent_abs = resolver.make_abs_path(&dir_path).into_string();
+            domain.check_fs(
+                &parent_abs,
+                crate::security::landlock::LANDLOCK_ACCESS_FS_MAKE_DIR,
+            )?;
+        }
+        (dir_path, name)
     };
 
     let inode_mode = dir_path.effective_child_mode(mode, fs_ref.umask().get());

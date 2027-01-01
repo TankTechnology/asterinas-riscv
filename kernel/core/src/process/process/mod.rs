@@ -37,7 +37,10 @@ use crate::{
         signal::{Pollee, sig_queues::SigQueues},
         status::StopWaitStatus,
     },
-    security::agent_lsm::AgentPolicy,
+    security::{
+        agent_lsm::AgentPolicy,
+        landlock::{LandlockDomain, LandlockLayer},
+    },
     thread::{AsThread, Thread},
     time::clocks::ProfClock,
     vm::vmar::Vmar,
@@ -171,6 +174,7 @@ pub struct Process {
     // Agentic OS extensions (lazy zero-cost on normal processes)
     vm_checkpoints: spin::Once<Mutex<vm_checkpoint::VmCheckpointTable>>,
     agent_policy: RcuOption<Arc<AgentPolicy>>,
+    landlock_domain: RcuOption<Arc<LandlockDomain>>,
 }
 
 impl Drop for Process {
@@ -294,6 +298,7 @@ impl Process {
                 user_ns: Mutex::new(user_ns),
                 vm_checkpoints: spin::Once::new(),
                 agent_policy: RcuOption::new(None),
+                landlock_domain: RcuOption::new(None),
             }
         })
     }
@@ -1163,6 +1168,21 @@ impl Process {
             ));
         }
         self.agent_policy.update(Some(policy));
+        Ok(())
+    }
+
+    pub(crate) fn landlock_domain(&self) -> Option<Arc<LandlockDomain>> {
+        self.landlock_domain.read().get().as_deref().map(Arc::clone)
+    }
+
+    pub(crate) fn inherit_landlock_domain(&self, domain: Arc<LandlockDomain>) {
+        self.landlock_domain.update(Some(domain));
+    }
+
+    pub(crate) fn push_landlock_layer(&self, layer: LandlockLayer) -> Result<()> {
+        let existing = self.landlock_domain();
+        let next = LandlockDomain::push_layer(existing.as_ref(), layer)?;
+        self.landlock_domain.update(Some(next));
         Ok(())
     }
 }

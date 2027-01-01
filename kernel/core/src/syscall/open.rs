@@ -74,23 +74,70 @@ pub(super) fn openat_with_policy(
         let umask = fs_ref.umask().get();
 
         let path_resolver = fs_ref.resolver().read();
-        if let Some(agent_policy) = ctx.process.agent_policy() {
-            let open_args = OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
+        if ctx.process.agent_policy().is_some() || ctx.process.landlock_domain().is_some() {
+            let open_args =
+                OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
             let is_write = open_args.access_mode.is_writable()
                 || open_args.creation_flags.contains(CreationFlags::O_CREAT)
                 || open_args.creation_flags.contains(CreationFlags::O_TRUNC);
             if path_str.starts_with('/') {
-                agent_policy.check_open(path_str, is_write)?;
+                if let Some(agent_policy) = ctx.process.agent_policy() {
+                    agent_policy.check_open(path_str, is_write)?;
+                }
+                if let Some(domain) = ctx.process.landlock_domain() {
+                    use crate::security::landlock::*;
+                    let mut req = 0u64;
+                    if open_args.creation_flags.contains(CreationFlags::O_CREAT) {
+                        req |= LANDLOCK_ACCESS_FS_MAKE_REG;
+                    }
+                    if open_args.access_mode.is_writable() {
+                        req |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+                    }
+                    if open_args.creation_flags.contains(CreationFlags::O_TRUNC) {
+                        req |= LANDLOCK_ACCESS_FS_TRUNCATE;
+                    }
+                    if req != 0 {
+                        domain.check_fs(path_str, req)?;
+                    }
+                }
             }
         }
         let handle = do_open(&path_resolver, &fs_path, flags, mode, umask, policy, ctx)?;
-        if let Some(agent_policy) = ctx.process.agent_policy() {
-            let open_args = OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
+        if ctx.process.agent_policy().is_some() || ctx.process.landlock_domain().is_some() {
+            let open_args =
+                OpenArgs::from_flags_and_mode(flags, InodeMode::from_bits_truncate(mode))?;
             let is_write = open_args.access_mode.is_writable()
                 || open_args.creation_flags.contains(CreationFlags::O_CREAT)
                 || open_args.creation_flags.contains(CreationFlags::O_TRUNC);
             let abs = path_resolver.make_abs_path(handle.path()).into_string();
-            agent_policy.check_open(&abs, is_write)?;
+            if let Some(agent_policy) = ctx.process.agent_policy() {
+                agent_policy.check_open(&abs, is_write)?;
+            }
+            if let Some(domain) = ctx.process.landlock_domain() {
+                use crate::security::landlock::*;
+                let mut req = 0u64;
+                if handle.path().type_() == InodeType::Dir {
+                    if open_args.access_mode.is_readable() {
+                        req |= LANDLOCK_ACCESS_FS_READ_DIR;
+                    }
+                } else {
+                    if open_args.access_mode.is_readable() {
+                        req |= LANDLOCK_ACCESS_FS_READ_FILE;
+                    }
+                    if open_args.access_mode.is_writable() {
+                        req |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+                    }
+                    if open_args.creation_flags.contains(CreationFlags::O_CREAT) {
+                        req |= LANDLOCK_ACCESS_FS_MAKE_REG;
+                    }
+                    if open_args.creation_flags.contains(CreationFlags::O_TRUNC) {
+                        req |= LANDLOCK_ACCESS_FS_TRUNCATE;
+                    }
+                }
+                if req != 0 {
+                    domain.check_fs(&abs, req)?;
+                }
+            }
         }
         handle
     };

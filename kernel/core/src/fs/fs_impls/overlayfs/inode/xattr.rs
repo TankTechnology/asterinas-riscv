@@ -114,6 +114,9 @@ impl OverlayXattrType {
         namespace: XattrNamespace,
         value: &mut [u8],
     ) -> Result<usize> {
+        if !real_dentry.inode().may_have_xattr() {
+            return Err(errno!(ENODATA, "inode has no xattrs"));
+        }
         let name = self.construct_xattr_name(namespace);
         let mut value_writer = VmWriter::from(value).to_fallible();
         real_dentry.inode().get_xattr(name, &mut value_writer)

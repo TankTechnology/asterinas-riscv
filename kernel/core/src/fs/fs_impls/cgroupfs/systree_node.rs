@@ -51,7 +51,7 @@
 
 use core::{
     str::FromStr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use aster_systree::{
@@ -73,7 +73,10 @@ use crate::{
     prelude::*,
     process::{
         Gid, Pid, Process, Uid, pid_table,
-        signal::{constants::SIGKILL, signals::kernel::KernelSignal},
+        signal::{
+            constants::{SIGCONT, SIGKILL, SIGSTOP},
+            signals::kernel::KernelSignal,
+        },
     },
 };
 
@@ -326,6 +329,8 @@ pub(crate) struct CgroupNode {
     /// either on itself or in any of its descendant nodes. Consequently,
     /// a count > 0 indicates that this node is populated.
     populated_count: AtomicUsize,
+    /// Whether this cgroup subtree is frozen via `cgroup.freeze`.
+    frozen: AtomicBool,
     /// Stable identity for the fixed `cgroup.events` attribute and its watches.
     pub(super) events_inode: EventsInodeCache,
 }
@@ -499,6 +504,7 @@ impl CgroupNode {
                 inner: RwMutex::new(Some(Inner::default())),
                 depth,
                 populated_count: AtomicUsize::new(0),
+                frozen: AtomicBool::new(false),
                 events_inode: EventsInodeCache::new(),
             }
         })
@@ -649,6 +655,20 @@ impl CgroupNode {
         for process in processes {
             process.enqueue_signal(Box::new(KernelSignal::forced(SIGKILL)));
         }
+        Ok(())
+    }
+
+    /// Freezes (`freeze == true`) or thaws (`freeze == false`) all processes in this cgroup subtree.
+    fn set_frozen(&self, freeze: bool) -> Result<()> {
+        let _membership = CgroupMembership::write_lock();
+        let mut processes = Vec::new();
+        self.collect_subtree_processes(&mut processes)?;
+        self.frozen.store(freeze, Ordering::Release);
+        let sig = if freeze { SIGSTOP } else { SIGCONT };
+        for process in processes {
+            process.enqueue_signal(Box::new(KernelSignal::forced(sig)));
+        }
+        self.events_inode.notify_modified();
         Ok(())
     }
 
@@ -826,16 +846,16 @@ inherit_sys_branch_node!(CgroupNode, fields, {
                     };
 
                     writeln!(printer, "populated {}", res)?;
-                    // Currently we have not enabled writing to the "cgroup.freeze"
-                    // attribute so the "frozen" field is always zero.
-                    writeln!(printer, "frozen {}", 0)?;
+                    let frozen = usize::from(self.frozen.load(Ordering::Acquire));
+                    writeln!(printer, "frozen {}", frozen)?;
 
                     Ok::<usize, Error>(printer.bytes_written())
                 })
                 .ok_or(Error::IsDead)?,
             "cgroup.freeze" => self
                 .with_inner(|_| {
-                    writeln!(printer, "0")?;
+                    let frozen = usize::from(self.frozen.load(Ordering::Acquire));
+                    writeln!(printer, "{}", frozen)?;
 
                     Ok::<usize, Error>(printer.bytes_written())
                 })
@@ -881,6 +901,17 @@ inherit_sys_branch_node!(CgroupNode, fields, {
         }
 
         match name {
+            "cgroup.freeze" => {
+                let (content, len) = reader
+                    .read_cstring_until_end(MAX_ATTR_SIZE)
+                    .map_err(|_| Error::PageFault)?;
+                match content.to_str().ok().map(str::trim) {
+                    Some("1") => self.set_frozen(true)?,
+                    Some("0") => self.set_frozen(false)?,
+                    _ => return Err(Error::InvalidOperation),
+                }
+                Ok(len)
+            }
             "cgroup.kill" => {
                 let (content, len) = reader
                     .read_cstring_until_end(MAX_ATTR_SIZE)

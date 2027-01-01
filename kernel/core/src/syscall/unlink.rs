@@ -50,6 +50,14 @@ pub(super) fn sys_unlinkat(
             }
         }
 
+        if let Some(domain) = ctx.process.landlock_domain() {
+            let parent_abs = path_resolver.make_abs_path(&dir_path).into_string();
+            domain.check_fs(
+                &parent_abs,
+                crate::security::landlock::LANDLOCK_ACCESS_FS_REMOVE_FILE,
+            )?;
+        }
+
         (dir_path, target_name)
     };
 

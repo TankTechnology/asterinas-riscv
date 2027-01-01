@@ -18,6 +18,12 @@ pub(super) fn sys_connect(
     if let Some(policy) = ctx.process.agent_policy() {
         policy.check_connect(&socket_addr)?;
     }
+    if let Some(domain) = ctx.process.landlock_domain() {
+        domain.check_net(
+            &socket_addr,
+            crate::security::landlock::LANDLOCK_ACCESS_NET_CONNECT_TCP,
+        )?;
+    }
 
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, sockfd.try_into()?);

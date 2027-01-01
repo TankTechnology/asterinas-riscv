@@ -759,6 +759,9 @@ fn clone_child_process(
         if let Some(policy) = ctx.process.agent_policy() {
             child.inherit_agent_policy(policy);
         }
+        if let Some(domain) = ctx.process.landlock_domain() {
+            child.inherit_landlock_domain(domain);
+        }
         let child_task = child_thread_builder
             .process(Arc::downgrade(&child))
             .build()?;
