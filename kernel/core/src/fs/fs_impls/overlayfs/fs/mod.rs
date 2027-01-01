@@ -94,8 +94,11 @@ impl FileSystem for OverlayFs {
         OVERLAY_FS_NAME
     }
 
-    /// Syncs the upper layer; a mount without an upper has nothing to sync.
+    /// Syncs the upper layer; a volatile mount or mount without an upper skips syncing.
     fn sync(&self) -> Result<()> {
+        if self.policy.is_volatile() {
+            return Ok(());
+        }
         match self.layer_stack.upper_layer().ok() {
             Some(upper) => upper.fs().sync(),
             None => Ok(()),

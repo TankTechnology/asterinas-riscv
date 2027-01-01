@@ -411,12 +411,7 @@ impl MountOptions {
             Some(FsyncMode::Strict) => {
                 warn!("`fsync=strict`: metadata copy-up is not synced");
             }
-            Some(FsyncMode::Volatile) => {
-                warn!(
-                    "`fsync=volatile`: not implemented; durability follows the underlying filesystem"
-                );
-            }
-            Some(FsyncMode::Auto) | None => {}
+            Some(FsyncMode::Volatile) | Some(FsyncMode::Auto) | None => {}
         }
         if self.is_default_permissions {
             warn!("`default_permissions`: inert; the mount already behaves as requested");
@@ -427,6 +422,11 @@ impl MountOptions {
     /// Returns the `uuid` mode the caller requested, applying the default.
     pub(super) fn requested_uuid_mode(&self) -> UuidMode {
         self.uuid_mode.unwrap_or_default()
+    }
+
+    /// Returns whether `volatile` / `fsync=volatile` was requested.
+    pub(super) fn is_volatile(&self) -> bool {
+        self.fsync_mode == Some(FsyncMode::Volatile)
     }
 }
 

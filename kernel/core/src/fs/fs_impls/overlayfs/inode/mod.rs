@@ -440,7 +440,21 @@ impl Inode for OverlayInode {
     }
 
     fn sync(&self, mode: SyncMode) -> Result<()> {
+        if let Some(fs) = self.fs.upgrade()
+            && fs.policy().is_volatile()
+        {
+            return Ok(());
+        }
         self.sync_impl(mode)
+    }
+
+    fn may_have_xattr(&self) -> bool {
+        if let Some(upper) = self.upper.get() {
+            return upper.real_inode().may_have_xattr();
+        }
+        self.lowers
+            .first()
+            .is_some_and(|lower| lower.real_inode().may_have_xattr())
     }
 
     fn read_link(&self) -> Result<SymbolicLink> {

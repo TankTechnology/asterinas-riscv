@@ -591,7 +591,8 @@ impl LocalRunQueue for PerCpuClassRqSet {
     }
 
     fn update_current(&mut self, flags: UpdateFlags) -> bool {
-        self.fair.replenish(sched_clock());
+        self.fair
+            .replenish(crate::fs::cgroupfs::CpuGroup::bandwidth_clock_ns());
         let (should_preempt, mut lookahead) = if let Some(((_, cur), rt)) = &mut self.current {
             rt.update_at(sched_clock());
             let attr = &cur.sched_attr();

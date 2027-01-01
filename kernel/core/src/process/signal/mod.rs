@@ -161,11 +161,19 @@ pub(crate) fn handle_pending_signal(user_ctx: &mut UserContext, ctx: &Context) {
 
                 match sig_default_action {
                     SigDefaultAction::Core | SigDefaultAction::Term => {
-                        warn!(
-                            "PID {}: terminating on signal {}",
-                            ctx.process.pid(),
-                            sig_num.sig_name()
-                        );
+                        if sig_default_action == SigDefaultAction::Core {
+                            warn!(
+                                "PID {}: terminating on signal {}",
+                                ctx.process.pid(),
+                                sig_num.sig_name()
+                            );
+                        } else {
+                            debug!(
+                                "PID {}: terminating on signal {}",
+                                ctx.process.pid(),
+                                sig_num.sig_name()
+                            );
+                        }
                         // The signal terminates the current process. Therefore, we should exit here.
                         let status = if sig_default_action == SigDefaultAction::Core
                             && core_dump::write_core(ctx, user_ctx, sig_num).is_ok()

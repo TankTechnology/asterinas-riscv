@@ -111,13 +111,68 @@ def cg_dir(name: str) -> Path:
     return CG_PARENT / name
 
 
-def mount_overlay(lowers: list[Path], upper: Path, work: Path, merged: Path) -> None:
-    upper.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
+def overlay_available() -> bool:
+    mode = os.environ.get("ASTER_BOX_FS", "auto").lower()
+    if mode == "copy":
+        return False
+    if mode == "overlay":
+        return True
+    try:
+        return "overlay" in Path("/proc/filesystems").read_text()
+    except OSError:
+        return False
+
+
+def clone_tree_fast(src: Path, dst: Path) -> None:
+    """Fast copy/hardlink clone for kernels without overlayfs module (e.g. RockOS without overlay.ko)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        target_root = dst / rel
+        target_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            sp = Path(root) / d
+            dp = target_root / d
+            if sp.is_symlink():
+                if not dp.exists() and not dp.is_symlink():
+                    dp.symlink_to(os.readlink(sp))
+            else:
+                dp.mkdir(exist_ok=True)
+                try:
+                    os.chmod(dp, sp.stat().st_mode & 0o7777)
+                except OSError:
+                    pass
+        for f in files:
+            sp = Path(root) / f
+            dp = target_root / f
+            if dp.exists() or dp.is_symlink():
+                dp.unlink()
+            if sp.is_symlink():
+                dp.symlink_to(os.readlink(sp))
+            else:
+                st = sp.lstat()
+                if (st.st_mode & 0o170000) == 0o020000:  # char device
+                    os.mknod(dp, st.st_mode & 0o7777 | 0o020000, st.st_rdev)
+                else:
+                    shutil.copy2(sp, dp)
+
+
+def mount_overlay(lowers: list[Path], upper: Path, work: Path, merged: Path) -> str:
     merged.mkdir(parents=True, exist_ok=True)
-    lower_str = ":".join(str(p) for p in lowers)
-    opts = f"lowerdir={lower_str},upperdir={upper},workdir={work}"
-    run(["mount", "-t", "overlay", "overlay", "-o", opts, str(merged)])
+    if overlay_available():
+        upper.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+        lower_str = ":".join(str(p) for p in lowers)
+        opts = f"lowerdir={lower_str},upperdir={upper},workdir={work},volatile"
+        cp = run(["mount", "-t", "overlay", "overlay", "-o", opts, str(merged)], check=False)
+        if cp.returncode != 0:
+            opts_fb = f"lowerdir={lower_str},upperdir={upper},workdir={work}"
+            run(["mount", "-t", "overlay", "overlay", "-o", opts_fb, str(merged)])
+        return "overlay"
+    # Fallback: apply lowers from bottom to top into merged directory
+    for layer in reversed(lowers):
+        clone_tree_fast(layer, merged)
+    return "copy"
 
 
 def is_mounted(path: Path) -> bool:
@@ -138,7 +193,7 @@ def create_box(
     lowers: list[Path] | None = None,
     mem_mb: int = 512,
     pids_max: int = 64,
-    cpu_pct: int = 100,
+    cpu_pct: int = 0,
     seccomp: bool = True,
     proxy_url: str | None = None,
 ) -> dict:
@@ -153,7 +208,7 @@ def create_box(
     work = bdir / "work"
     merged = bdir / "merged"
     bdir.mkdir(parents=True, exist_ok=True)
-    mount_overlay(lowers, upper, work, merged)
+    fs_backend = mount_overlay(lowers, upper, work, merged)
 
     # Configure cgroup v2 limits
     cg = cg_dir(name)
@@ -166,16 +221,18 @@ def create_box(
         (cg / "memory.max").write_text(f"{mem_mb * 1024 * 1024}\n")
     except OSError:
         pass
-    try:
-        quota = int(cpu_pct * 1000)
-        (cg / "cpu.max").write_text(f"{quota} 100000\n")
-    except OSError:
-        pass
+    if cpu_pct > 0:
+        try:
+            quota = int(cpu_pct * 1000)
+            (cg / "cpu.max").write_text(f"{quota} 100000\n")
+        except OSError:
+            pass
 
     meta = {
         "name": name,
         "created_at": time.time(),
         "lowers": [str(p) for p in lowers],
+        "fs_backend": fs_backend,
         "mem_mb": mem_mb,
         "pids_max": pids_max,
         "cpu_pct": cpu_pct,
@@ -208,10 +265,15 @@ def kill_box(name: str) -> int:
                     os.kill(int(line.strip()), 9)
                 except OSError:
                     pass
-    for _ in range(40):
+    for i in range(1000):
         if not procs_file.exists() or not procs_file.read_text().strip():
             break
-        time.sleep(0.01)
+        if i > 0 and i % 15 == 0 and kill_file.exists():
+            try:
+                kill_file.write_text("1\n")
+            except OSError:
+                pass
+        time.sleep(0.001)
     return now_ms() - t0
 
 
@@ -221,10 +283,15 @@ def reset_box(name: str) -> int:
     meta = json.loads((bdir / "meta.json").read_text())
     kill_box(name)
     merged = bdir / "merged"
-    if is_mounted(merged):
-        run(["umount", "-l", str(merged)], check=False)
-    shutil.rmtree(bdir / "upper", ignore_errors=True)
-    shutil.rmtree(bdir / "work", ignore_errors=True)
+    if meta.get("fs_backend", "overlay") == "overlay":
+        if is_mounted(merged):
+            run(["umount", str(merged)], check=False)
+            if is_mounted(merged):
+                run(["umount", "-l", str(merged)], check=False)
+        shutil.rmtree(bdir / "upper", ignore_errors=True)
+        shutil.rmtree(bdir / "work", ignore_errors=True)
+    else:
+        shutil.rmtree(merged, ignore_errors=True)
     lowers = [Path(p) for p in meta["lowers"]]
     mount_overlay(lowers, bdir / "upper", bdir / "work", merged)
     return now_ms() - t0
@@ -240,16 +307,19 @@ def snapshot_box(name: str, snap_name: str) -> dict:
 
     kill_box(name)
     merged = bdir / "merged"
-    if is_mounted(merged):
-        run(["umount", str(merged)])
-
-    # Move current upperdir to become an immutable snapshot layer (O(1) rename!)
     sdir.mkdir(parents=True, exist_ok=True)
     layer_dir = sdir / "layer"
-    shutil.move(str(bdir / "upper"), str(layer_dir))
-    shutil.rmtree(bdir / "work", ignore_errors=True)
+    if meta.get("fs_backend", "overlay") == "overlay":
+        if is_mounted(merged):
+            run(["umount", str(merged)])
+        # Move current upperdir to become an immutable snapshot layer (O(1) rename!)
+        shutil.move(str(bdir / "upper"), str(layer_dir))
+        shutil.rmtree(bdir / "work", ignore_errors=True)
+        new_lowers = [layer_dir] + [Path(p) for p in meta["lowers"]]
+    else:
+        clone_tree_fast(merged, layer_dir)
+        new_lowers = [layer_dir]
 
-    new_lowers = [layer_dir] + [Path(p) for p in meta["lowers"]]
     meta["lowers"] = [str(p) for p in new_lowers]
     (bdir / "meta.json").write_text(json.dumps(meta, indent=2))
     (sdir / "meta.json").write_text(json.dumps({
@@ -260,7 +330,8 @@ def snapshot_box(name: str, snap_name: str) -> dict:
     }, indent=2))
 
     # Remount source box with the new lower layer + fresh empty upper
-    mount_overlay(new_lowers, bdir / "upper", bdir / "work", merged)
+    if meta.get("fs_backend", "overlay") == "overlay":
+        mount_overlay(new_lowers, bdir / "upper", bdir / "work", merged)
     return {"snapshot": snap_name, "lowers": meta["lowers"], "elapsed_ms": now_ms() - t0}
 
 
@@ -299,7 +370,7 @@ def exec_box(
     bdir = box_dir(name)
     meta = json.loads((bdir / "meta.json").read_text())
     merged = bdir / "merged"
-    if not is_mounted(merged):
+    if meta.get("fs_backend", "overlay") == "overlay" and not is_mounted(merged):
         mount_overlay([Path(p) for p in meta["lowers"]], bdir / "upper", bdir / "work", merged)
 
     exec_cmd = [

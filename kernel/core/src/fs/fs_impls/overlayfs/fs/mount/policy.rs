@@ -33,6 +33,8 @@ pub(in overlayfs) struct MountPolicy {
     redirect_dir_mode: RedirectDirMode,
     /// Whether this mount follows and creates metadata-only copy-up records.
     metacopy: bool,
+    /// Whether `volatile` / `fsync=volatile` skips syncing the upper filesystem.
+    is_volatile: bool,
     /// The filesystem options this filesystem records and reports for `/proc`.
     fs_options: FsOptionsRecorder,
 }
@@ -66,6 +68,7 @@ impl MountPolicy {
         metacopy: bool,
     ) -> Self {
         let uuid_request = options.requested_uuid_mode();
+        let is_volatile = options.is_volatile();
         let MountOptions {
             is_default_permissions,
             lower_dirs,
@@ -83,6 +86,7 @@ impl MountPolicy {
             xattr_namespace,
             redirect_dir_mode,
             metacopy,
+            is_volatile,
             fs_options: FsOptionsRecorder {
                 lower_dirs,
                 is_lowerdir_plus_seen,
@@ -102,6 +106,11 @@ impl MountPolicy {
             self.settled_uuid_mode(),
             self.xattr_namespace,
         )
+    }
+
+    /// Returns whether this overlay skips upper-filesystem syncing (`-o volatile`).
+    pub(in overlayfs) fn is_volatile(&self) -> bool {
+        self.is_volatile
     }
 
     /// Returns the `uuid` mode this mount reports.

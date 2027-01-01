@@ -257,7 +257,7 @@ impl FairGroupRq {
         &mut self,
         current_group: Option<GroupId>,
     ) -> Option<(Arc<Task>, GroupId)> {
-        let now = sched_clock();
+        let now = CpuGroup::bandwidth_clock_ns();
         self.replenish(now);
         loop {
             let mut id = ROOT;
@@ -317,8 +317,7 @@ impl FairGroupRq {
                 .vruntime
                 .saturating_add(runtime.delta.saturating_mul(DEFAULT_GROUP_WEIGHT) / weight);
             let vruntime = group.vruntime;
-            let deadline =
-                policy.charge(runtime.start.saturating_sub(runtime.delta), runtime.start);
+            let deadline = policy.charge(runtime.delta);
             self.groups
                 .get_mut(&parent)
                 .unwrap()

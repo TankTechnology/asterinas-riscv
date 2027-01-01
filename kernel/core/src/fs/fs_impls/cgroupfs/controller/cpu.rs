@@ -77,14 +77,25 @@ struct CpuBandwidth {
 
 static BANDWIDTH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn usec_to_clocks(usec: u64) -> u64 {
-    u64::try_from(u128::from(usec) * u128::from(ostd::arch::cycle_freq()) / 1_000_000)
+/// Returns a globally synchronized monotonic timestamp in nanoseconds for
+/// cross-CPU cgroup bandwidth accounting (uses `read_tsc`/`rdtime`, which is
+/// synchronized across all SMP cores and never pauses in `wfi`).
+pub(crate) fn bandwidth_clock_ns() -> u64 {
+    let freq = ostd::arch::tsc_freq().max(1);
+    u64::try_from(u128::from(ostd::arch::read_tsc()) * 1_000_000_000 / u128::from(freq))
         .unwrap_or(u64::MAX)
-        .max(1)
 }
 
-fn clocks_to_usec(clocks: u64) -> u64 {
-    u64::try_from(u128::from(clocks) * 1_000_000 / u128::from(ostd::arch::cycle_freq()))
+fn usec_to_ns(usec: u64) -> u64 {
+    usec.saturating_mul(1_000)
+}
+
+fn ns_to_usec(ns: u64) -> u64 {
+    ns / 1_000
+}
+
+fn clocks_to_ns(clocks: u64) -> u64 {
+    u64::try_from(u128::from(clocks) * 1_000_000_000 / u128::from(ostd::arch::cycle_freq().max(1)))
         .unwrap_or(u64::MAX)
 }
 
@@ -184,7 +195,11 @@ impl CpuGroup {
         BANDWIDTH_GENERATION.load(Ordering::Acquire)
     }
 
-    pub(crate) fn charge(&self, start: u64, end: u64) -> Option<u64> {
+    pub(crate) fn bandwidth_clock_ns() -> u64 {
+        bandwidth_clock_ns()
+    }
+
+    pub(crate) fn charge(&self, runtime_clocks: u64) -> Option<u64> {
         let control = self.control();
         if !control.limited.load(Ordering::Acquire) {
             return None;
@@ -193,6 +208,9 @@ impl CpuGroup {
         if bandwidth.config.quota_usec == u64::MAX {
             return None;
         }
+        let end = bandwidth_clock_ns();
+        let delta_ns = clocks_to_ns(runtime_clocks);
+        let start = end.saturating_sub(delta_ns);
         // Attribute runtime on both sides of a period boundary to the
         // corresponding windows. Other CPUs may already have advanced it.
         bandwidth.refresh(start);
@@ -206,14 +224,14 @@ impl CpuGroup {
         bandwidth.eligibility(end)
     }
 
-    pub(crate) fn throttled_until(&self, now: u64) -> Option<u64> {
+    pub(crate) fn throttled_until(&self, now_ns: u64) -> Option<u64> {
         let control = self.control();
         if !control.limited.load(Ordering::Acquire) {
             return None;
         }
         let mut bandwidth = control.max.lock();
         (bandwidth.config.quota_usec != u64::MAX)
-            .then(|| bandwidth.eligibility(now))
+            .then(|| bandwidth.eligibility(now_ns))
             .flatten()
     }
 }
@@ -288,7 +306,7 @@ impl CpuController {
                 let in_progress = bandwidth.throttle_start.map_or(0, |start| {
                     bandwidth
                         .deadline
-                        .min(ostd::arch::read_cycle())
+                        .min(bandwidth_clock_ns())
                         .saturating_sub(start)
                 });
                 (
@@ -299,7 +317,7 @@ impl CpuController {
             };
             writeln!(printer, "nr_periods {}", periods)?;
             writeln!(printer, "nr_throttled {}", throttled_count)?;
-            writeln!(printer, "throttled_usec {}", clocks_to_usec(throttled))?;
+            writeln!(printer, "throttled_usec {}", ns_to_usec(throttled))?;
             writeln!(printer, "nr_bursts 0")?;
             writeln!(printer, "burst_usec 0")?;
         }
@@ -469,15 +487,15 @@ impl super::SubControl for CpuController {
                 let mut max = control.max.lock();
                 let period_usec = period_usec.unwrap_or(max.config.period_usec);
                 if max.config.quota_usec != quota_usec || max.config.period_usec != period_usec {
-                    let now = ostd::arch::read_cycle();
+                    let now = bandwidth_clock_ns();
                     let throttle_end = now.min(max.deadline);
                     max.finish_throttle(throttle_end);
                     max.config = CpuMax {
                         quota_usec,
                         period_usec,
                     };
-                    max.quota = usec_to_clocks(quota_usec);
-                    max.period = usec_to_clocks(period_usec);
+                    max.quota = usec_to_ns(quota_usec);
+                    max.period = usec_to_ns(period_usec);
                     max.deadline = 0;
                     max.overrun = 0;
                     control
