@@ -242,7 +242,7 @@ impl UserModeHooks for Context<'_> {
 
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
-    fn prepare_fast_syscall(&self, user_ctx: &mut UserContext, _guard: &DisabledLocalIrqGuard) {
+    fn prepare_fast_syscall(&self, user_ctx: &mut UserContext) {
         let user_ns = self.thread_local.borrow_user_ns();
         let enabled = user_ns.is_init()
             && self.posix_thread.tracer().is_none()

@@ -119,10 +119,7 @@ impl UserMode {
         crate::task::atomic_mode::might_sleep();
 
         #[cfg(target_arch = "riscv64")]
-        {
-            let irq_guard = crate::irq::disable_local();
-            hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
-        }
+        hooks.prepare_fast_syscall(&mut self.context);
 
         loop {
             crate::task::scheduler::might_preempt();
@@ -138,15 +135,14 @@ impl UserMode {
                 let need_refresh = !matches!(return_reason, ReturnReason::UserSyscall)
                     || matches!(
                         self.context.a7(),
-                        97 | 143..=147 | 149 | 167 | 220 | 221 | 268 | 277 | 281 | 435
+                        97 | 117 | 143..=147 | 149 | 167 | 220 | 221 | 268 | 277 | 281 | 435
                     );
                 if on_return_fn(hooks, return_reason, &mut self.context) {
                     return;
                 }
                 #[cfg(target_arch = "riscv64")]
                 if need_refresh {
-                    let irq_guard = crate::irq::disable_local();
-                    hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
+                    hooks.prepare_fast_syscall(&mut self.context);
                 }
             } else {
                 // A timer interrupt can return to the same user task without
@@ -154,9 +150,7 @@ impl UserMode {
                 // here so that such a hart cannot stall reclamation on others.
                 #[cfg(target_arch = "riscv64")]
                 {
-                    let irq_guard = crate::irq::disable_local();
-                    hooks.prepare_fast_syscall(&mut self.context, &irq_guard);
-                    drop(irq_guard);
+                    hooks.prepare_fast_syscall(&mut self.context);
                     // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
                     unsafe { crate::sync::finish_grace_period() };
                 }
@@ -213,9 +207,12 @@ pub trait UserModeHooks {
     fn post_user_run(&self, _guard: &DisabledLocalIrqGuard) {}
 
     /// Optional hook to populate the architecture fast-syscall cache before
-    /// entering user space with local IRQs disabled.
+    /// entering user space.
+    ///
+    /// Called with local IRQs enabled in non-atomic context because checking
+    /// pending signals may acquire sleepable locks.
     #[inline(always)]
-    fn prepare_fast_syscall(&self, _user_ctx: &mut UserContext, _guard: &DisabledLocalIrqGuard) {}
+    fn prepare_fast_syscall(&self, _user_ctx: &mut UserContext) {}
 }
 
 /// A struct that provides dummy (no-op) user mode hooks.
