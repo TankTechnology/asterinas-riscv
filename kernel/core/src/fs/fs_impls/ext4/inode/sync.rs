@@ -21,15 +21,18 @@ impl Inode {
     }
 
     /// Writes dirty xattrs and data pages, staging the inode descriptor only
-    /// when metadata is dirty, and returns whether metadata was staged.
-    pub(in ext4) fn sync_all_if_dirty(&self) -> Result<bool> {
+    /// when metadata is dirty, and returns `(data_written, meta_written)`.
+    pub(in ext4) fn sync_all_if_dirty(&self) -> Result<(bool, bool)> {
+        let mut meta_written = false;
         if let Some(xattr) = &self.xattr {
             xattr.flush()?;
+            meta_written = true;
         }
         let fs = self.fs()?;
         let mut inner = self.inner.write();
-        inner.sync_data_pages(&fs)?;
-        inner.write_back_inode_desc_if_dirty(&fs, self.ino)
+        let data_written = inner.sync_data_pages_checked(&fs)?;
+        meta_written |= inner.write_back_inode_desc_if_dirty(&fs, self.ino)?;
+        Ok((data_written, meta_written))
     }
 
     /// Writes dirty data pages to the block device without updating or staging
@@ -39,6 +42,34 @@ impl Inode {
         let fs = self.fs()?;
         let inner = self.inner.read();
         inner.sync_data_pages(&fs)
+    }
+
+    /// Resolves the static physical block extents `(logical_start, len, phys_start)`
+    /// backing a pre-allocated internal journal inode so JBD2 commits can write
+    /// directly to the block device without populating or scanning a 128 MiB
+    /// page cache.
+    pub(in ext4) fn journal_physical_extents(
+        &self,
+        max_blocks: u32,
+    ) -> Result<Vec<(u32, u32, Ext4Bid)>> {
+        let inner = self.inner.read();
+        let block_manager = inner.block_manager()?;
+        let mut ranges = block_manager.iter_io_ranges(0..max_blocks)?;
+        let mut extents = Vec::new();
+        while let Some(range) = ranges.next()? {
+            let phys_start = match range.backing {
+                Backing::Hole => return Err(errno!(EIO, "ext4 journal contains a hole")),
+                Backing::Unwritten { physical_start } | Backing::Written { physical_start } => {
+                    physical_start
+                }
+            };
+            let len = range.logical.end.saturating_sub(range.logical.start);
+            if len == 0 {
+                continue;
+            }
+            extents.push((range.logical.start, len, phys_start));
+        }
+        Ok(extents)
     }
 
     /// Writes dirty file data and mapping nodes, then stages the inode descriptor.
@@ -56,16 +87,16 @@ impl Inode {
     /// POSIX `fdatasync` fast path: flushes dirty file data pages and only
     /// stages inode/mapping metadata when size or block mapping changed.
     ///
-    /// Returns `true` if metadata was staged and requires group/journal commit.
-    pub(in ext4) fn sync_data_fast(&self) -> Result<bool> {
+    /// Returns `(data_written, meta_written)`.
+    pub(in ext4) fn sync_data_fast(&self) -> Result<(bool, bool)> {
         let fs = self.fs()?;
         let mut inner = self.inner.write();
-        inner.sync_data_pages(&fs)?;
+        let data_written = inner.sync_data_pages_checked(&fs)?;
         if inner.has_data_metadata_changes() {
             inner.write_back_inode_desc(&fs, self.ino)?;
-            Ok(true)
+            Ok((data_written, true))
         } else {
-            Ok(false)
+            Ok((data_written, false))
         }
     }
 
@@ -143,9 +174,14 @@ impl InodeInner {
     }
 
     fn sync_data_pages(&self, fs: &Ext4) -> Result<()> {
+        let _ = self.sync_data_pages_checked(fs)?;
+        Ok(())
+    }
+
+    fn sync_data_pages_checked(&self, fs: &Ext4) -> Result<bool> {
         let file_size = self.file_size();
         if file_size == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         // Flush dirty data pages in [0, file_size) and wait for completion.
@@ -162,13 +198,14 @@ impl InodeInner {
                     // so `fsync()` does not re-journal every cached directory on
                     // the filesystem.
                     if !self.is_dirty() && !block_manager.has_dirty_metadata() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let num_blocks = file_size.div_ceil(BLOCK_SIZE);
                     let end = u32::try_from(num_blocks)
                         .map_err(|_| errno!(EIO, "directory block index overflow"))?;
                     let mut ranges = block_manager.iter_io_ranges(0..end)?;
                     let mut payload = vec![0u8; BLOCK_SIZE];
+                    let mut staged = false;
                     while let Some(range) = ranges.next()? {
                         let physical_start = match range.backing {
                             Backing::Hole => continue,
@@ -178,13 +215,14 @@ impl InodeInner {
                         for (idx, logical) in range.logical.enumerate() {
                             page_cache.read_bytes(logical as usize * BLOCK_SIZE, &mut payload)?;
                             fs.stage_metadata_block(physical_start + idx as u32, &payload);
+                            staged = true;
                         }
                     }
-                    return Ok(());
+                    return Ok(staged);
                 }
-                page_cache.flush_range(0..file_size)
+                page_cache.flush_range_checked(0..file_size)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 

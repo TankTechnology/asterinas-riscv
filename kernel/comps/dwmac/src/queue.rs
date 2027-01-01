@@ -6,17 +6,19 @@ extern crate alloc;
 
 use alloc::{sync::Arc, vec::Vec};
 
-use aster_bigtcp::packet::{LinkLayer, RxBuffer, RxPacket, TxPacket};
-use dma_pool::{DmaPool, DmaSegment};
+use aster_bigtcp::packet::{
+    ApplicationLayer, FreshTxPacket, Layer, LinkLayer, RxBuffer, RxPacket, TxBuffer, TxPacket,
+};
+use dma_pool::DmaPool;
 use ostd::mm::{
-    HasDaddr, HasPaddr, PAGE_SIZE, VmIo, VmIoOnce,
+    HasDaddr, HasPaddr, PAGE_SIZE, VmIo, VmIoOnce, VmWriter,
     dma::{DmaCoherent, FromDevice, ToDevice},
 };
 use spin::Once;
 
 use crate::{
     arch::{dma_read_barrier, dma_write_barrier},
-    descriptor::{Descriptor, DescriptorError, DmaAddress},
+    descriptor::{Descriptor, DescriptorError, DmaAddress, TxChecksumControl},
 };
 
 pub const QUEUE_SIZE: usize = 256;
@@ -27,11 +29,59 @@ const RX_RING_OFFSET: usize = QUEUE_SIZE * size_of::<Descriptor>();
 const RING_BYTES: usize = RX_RING_OFFSET + QUEUE_SIZE * size_of::<Descriptor>();
 const RING_PAGES: usize = RING_BYTES.div_ceil(PAGE_SIZE);
 const MAX_FRAME_SIZE: usize = 1514;
-const POOL_INIT_PAGES: usize = 128;
-const POOL_HIGH_WATERMARK: usize = 256;
+const POOL_INIT_PAGES: usize = 256;
+const POOL_HIGH_WATERMARK: usize = 512;
 
 static RX_POOL: Once<Arc<DmaPool<FromDevice>>> = Once::new();
 static TX_POOL: Once<Arc<DmaPool<ToDevice>>> = Once::new();
+
+/// Allocates a TX packet directly from the pre-mapped DMA pool when the payload
+/// fits inside a pooled buffer, eliminating per-packet page allocation and copy.
+pub(super) fn alloc_tx_buffer(payload_len: usize) -> Result<FreshTxPacket, ostd::Error> {
+    if payload_len + ApplicationLayer::HEAD_ROOM_SIZE <= BUFFER_SIZE
+        && let Some(pool) = TX_POOL.get()
+        && let Ok(packet) = FreshTxPacket::alloc_from_pool(pool)
+    {
+        return Ok(packet);
+    }
+    FreshTxPacket::alloc(payload_len)
+}
+
+fn tx_checksum_for_frame(packet: &TxPacket<LinkLayer>) -> TxChecksumControl {
+    let mut header = [0u8; 24];
+    let mut reader = packet.reader();
+    let probe_len = reader.remain().min(header.len());
+    if probe_len < 14 {
+        return TxChecksumControl::Disabled;
+    }
+    reader.limit(probe_len);
+    let copied = reader.read(&mut VmWriter::from(&mut header[..probe_len]));
+    if copied < 14 {
+        return TxChecksumControl::Disabled;
+    }
+    let ethertype = u16::from_be_bytes([header[12], header[13]]);
+    match ethertype {
+        0x0800 if copied >= 24 => {
+            // IPv4: protocol byte is at Ethernet(14) + 9 = 23.
+            let proto = header[23];
+            if proto == 6 || proto == 17 {
+                TxChecksumControl::Full
+            } else {
+                TxChecksumControl::IpHeaderOnly
+            }
+        }
+        0x86dd if copied >= 21 => {
+            // IPv6: next-header byte is at Ethernet(14) + 6 = 20.
+            let next_hdr = header[20];
+            if next_hdr == 6 || next_hdr == 17 {
+                TxChecksumControl::Full
+            } else {
+                TxChecksumControl::Disabled
+            }
+        }
+        _ => TxChecksumControl::Disabled,
+    }
+}
 
 /// A bounded queue-state failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,11 +204,11 @@ pub(super) struct QueueProgress {
     pub rx_tail: usize,
 }
 
-/// One fresh 64-entry receive/transmit queue pair.
+/// One fresh 256-entry receive/transmit queue pair.
 pub(super) struct DmaQueue {
     ring: DmaCoherent,
     rx_buffers: Vec<Option<RxBuffer>>,
-    tx_buffers: Vec<Option<DmaSegment<ToDevice>>>,
+    tx_buffers: Vec<Option<TxBuffer>>,
     rx_head: usize,
     rx_resume_tail: usize,
     rx_tail_to_write: Option<usize>,
@@ -227,28 +277,39 @@ impl DmaQueue {
             .is_ok_and(|descriptor| !descriptor.is_owned_by_dma())
     }
 
-    pub(super) fn send(&mut self, packet: &TxPacket<LinkLayer>) -> Result<usize, QueueError> {
+    pub(super) fn send(
+        &mut self,
+        packet: TxPacket<LinkLayer>,
+        tx_coe: bool,
+    ) -> Result<usize, QueueError> {
         let packet_len = packet.len();
         if packet_len == 0 || packet_len > MAX_FRAME_SIZE {
             return Err(QueueError::InvalidFrame);
         }
-        self.reclaim_tx(POLL_BUDGET)?;
-        let tx_pool = TX_POOL.get().ok_or(QueueError::Allocation)?;
-        let buffer = tx_pool
-            .alloc_segment()
-            .map_err(|_| QueueError::Allocation)?;
-        let mut writer = buffer.writer().map_err(|_| QueueError::DmaAccess)?;
-        let copied = packet.reader().read(&mut writer);
-        debug_assert_eq!(copied, packet_len);
-        buffer
-            .sync_to_device(0..packet_len)
+        // Amortize uncached descriptor reads: only reclaim proactively once the
+        // ring is half full instead of polling the ring on every single packet.
+        if self.tx.used() >= QUEUE_SIZE / 2 {
+            self.reclaim_tx(POLL_BUDGET)?;
+        }
+        let checksum = if tx_coe {
+            tx_checksum_for_frame(&packet)
+        } else {
+            TxChecksumControl::Disabled
+        };
+        let device_pkt = packet.pack(0);
+        let buffer = device_pkt
+            .map_dma(false)
             .map_err(|_| QueueError::DmaAccess)?;
         let slot = self.tx.reserve()?;
         if self.tx_buffers[slot].is_some() {
             return Err(QueueError::Full);
         }
         let mut descriptor = Descriptor::zeroed();
-        descriptor.publish_tx(DmaAddress::new(buffer.daddr() as u64), packet_len)?;
+        descriptor.publish_tx_with_checksum(
+            DmaAddress::new(buffer.daddr() as u64),
+            packet_len,
+            checksum,
+        )?;
         self.write_descriptor(true, slot, &descriptor)?;
         self.tx_buffers[slot] = Some(buffer);
         self.tx_submitted = self.tx_submitted.saturating_add(1);
@@ -256,10 +317,10 @@ impl DmaQueue {
         Ok(self.addresses().tx_ring + next * size_of::<Descriptor>())
     }
 
-    pub(super) fn receive(&mut self) -> Result<RxPacket<LinkLayer>, QueueError> {
+    pub(super) fn receive(&mut self, rx_coe: bool) -> Result<RxPacket<LinkLayer>, QueueError> {
         let slot = self.rx_head;
         let mut descriptor = self.read_descriptor(false, slot)?;
-        let length = match descriptor.take_completed_rx(BUFFER_SIZE) {
+        let length = match descriptor.take_completed_rx_checked(BUFFER_SIZE, rx_coe) {
             Ok(Some(length)) => length,
             Ok(None) => return Err(QueueError::NotReady),
             Err(error) => {

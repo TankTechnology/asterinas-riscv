@@ -280,7 +280,7 @@ impl Inode for Ext4Inode {
             return Ok(());
         }
         if fs.has_journal() {
-            let meta_written = match mode {
+            let (data_written, meta_written) = match mode {
                 SyncMode::Data => self.sync_data_fast()?,
                 SyncMode::Full => self.sync_all_if_dirty()?,
             };
@@ -295,14 +295,18 @@ impl Inode for Ext4Inode {
                 if fs.sync_allocation_metadata_flushed()? {
                     return Ok(());
                 }
+                return fs.flush_device();
             }
-            return fs.flush_device();
+            if data_written {
+                return fs.flush_device();
+            }
+            return Ok(());
         }
-        let meta_written = match mode {
+        let (data_written, meta_written) = match mode {
             SyncMode::Data => self.sync_data_fast()?,
             SyncMode::Full => {
                 self.sync_all()?;
-                true
+                (true, true)
             }
         };
         if meta_written {
@@ -310,7 +314,7 @@ impl Inode for Ext4Inode {
             block_group.sync_inode_slot(self.ino())?;
             fs.sync_allocation_metadata()?;
         }
-        if fs.block_device().sync()? != BioStatus::Complete {
+        if (data_written || meta_written) && fs.block_device().sync()? != BioStatus::Complete {
             return Err(errno!(EIO, "failed to flush block device"));
         }
         Ok(())

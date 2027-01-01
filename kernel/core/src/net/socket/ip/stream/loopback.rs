@@ -15,11 +15,12 @@ use aster_bigtcp::{
     iface::InterfaceType,
     wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
+use ostd::mm::io::util::HasVmReaderWriter;
 
 use super::copy::CopyCursor;
 use crate::{
     events::IoEvents,
-    fs::file::FileLike,
+    fs::file::{FileLike, InodeHandle},
     net::{
         iface::TcpConnection,
         net_ns::NetNamespace,
@@ -28,6 +29,7 @@ use crate::{
     prelude::*,
     process::signal::Pollee,
     util::{MultiRead, MultiWrite},
+    vm::page_cache::CachePage,
 };
 
 const CHUNK_CAP: usize = 72 * 1024;
@@ -55,8 +57,17 @@ fn recycle_chunk_buf(buf: Vec<u8>) {
     }
 }
 
+enum ChunkData {
+    Owned(Vec<u8>),
+    /// Zero-copy page-cache frames (used by loopback `sendfile` for files > 4 KiB).
+    ZeroCopy {
+        pages: Vec<CachePage>,
+        base_offset: usize,
+    },
+}
+
 struct Chunk {
-    buf: Vec<u8>,
+    data: ChunkData,
     read_pos: usize,
     write_pos: usize,
 }
@@ -64,9 +75,17 @@ struct Chunk {
 impl Chunk {
     fn new(buf: Vec<u8>, write_pos: usize) -> Self {
         Self {
-            buf,
+            data: ChunkData::Owned(buf),
             read_pos: 0,
             write_pos,
+        }
+    }
+
+    fn new_zero_copy(pages: Vec<CachePage>, base_offset: usize, len: usize) -> Self {
+        Self {
+            data: ChunkData::ZeroCopy { pages, base_offset },
+            read_pos: 0,
+            write_pos: len,
         }
     }
 
@@ -75,14 +94,67 @@ impl Chunk {
     }
 
     fn tail_space(&self) -> usize {
-        self.buf.len() - self.write_pos
+        match &self.data {
+            ChunkData::Owned(buf) => buf.len() - self.write_pos,
+            ChunkData::ZeroCopy { .. } => 0,
+        }
+    }
+
+    fn owned_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match &mut self.data {
+            ChunkData::Owned(buf) => Some(buf),
+            ChunkData::ZeroCopy { .. } => None,
+        }
+    }
+
+    /// Copies up to `max_len` bytes starting at `offset` (relative to `read_pos`)
+    /// directly into `writer` via `cursor`.
+    fn copy_out_at(
+        &self,
+        rel_offset: usize,
+        max_len: usize,
+        writer: &mut dyn MultiWrite,
+        cursor: &mut CopyCursor,
+    ) -> Result<usize, (ostd::Error, usize)> {
+        let start = self.read_pos + rel_offset;
+        let avail = self.write_pos.saturating_sub(start).min(max_len);
+        if avail == 0 {
+            return Ok(0);
+        }
+        match &self.data {
+            ChunkData::Owned(buf) => cursor.recv(writer, &buf[start..start + avail]),
+            ChunkData::ZeroCopy { pages, base_offset } => {
+                let mut copied = 0usize;
+                while copied < avail {
+                    let abs = base_offset + start + copied;
+                    let page_idx = abs / PAGE_SIZE;
+                    let in_page = abs % PAGE_SIZE;
+                    let step = (avail - copied).min(PAGE_SIZE - in_page);
+                    let mut reader = pages[page_idx].reader();
+                    reader.skip(in_page);
+                    reader.limit(step);
+                    match cursor.recv_reader(writer, &mut reader) {
+                        Ok(n) => {
+                            copied += n;
+                            if n < step {
+                                break;
+                            }
+                        }
+                        Err((err, n)) => return Err((err, copied + n)),
+                    }
+                }
+                Ok(copied)
+            }
+        }
     }
 }
 
 impl Drop for Chunk {
     fn drop(&mut self) {
-        let buf = core::mem::take(&mut self.buf);
-        recycle_chunk_buf(buf);
+        if let ChunkData::Owned(buf) = &mut self.data {
+            let owned = core::mem::take(buf);
+            recycle_chunk_buf(owned);
+        }
     }
 }
 
@@ -457,7 +529,8 @@ impl LoopbackTxHandle {
                     && back.tail_space() >= read_len
                 {
                     let wp = back.write_pos;
-                    back.buf[wp..wp + read_len].copy_from_slice(&stack_buf[..read_len]);
+                    back.owned_buf_mut().unwrap()[wp..wp + read_len]
+                        .copy_from_slice(&stack_buf[..read_len]);
                     back.write_pos += read_len;
                     ring.len += read_len;
                 } else {
@@ -473,6 +546,44 @@ impl LoopbackTxHandle {
                 self.channel.notify_peer(self.side, IoEvents::IN);
             }
             return Ok(read_len);
+        }
+
+        // True zero-copy page-cache fast path (for files > 4 KiB, e.g. Nginx
+        // 64 KiB `sendfile`): attaches refcounted `CachePage` frames directly
+        // into the loopback ring without copying payload bytes in `sendfile`.
+        if let Some(off) = offset
+            && let Some(inode_handle) = in_file.downcast_ref::<InodeHandle>()
+        {
+            let inode = inode_handle.path().inode();
+            if let Some(vmo) = inode.page_cache() {
+                let file_size = inode.size();
+                let avail = file_size.saturating_sub(off).min(max_copy);
+                if avail == 0 {
+                    return Ok(0);
+                }
+                let start_page = off / PAGE_SIZE;
+                let end_page = (off + avail).div_ceil(PAGE_SIZE);
+                let num_pages = end_page - start_page;
+                let pages = vmo.collect_pages_for_zero_copy(start_page, num_pages)?;
+                let was_empty = {
+                    let mut ring = self.channel.tx_ring(self.side).lock();
+                    if ring.rst {
+                        return Err(errno!(ECONNRESET, "the connection is reset"));
+                    }
+                    if ring.writer_closed || ring.reader_closed {
+                        return Err(errno!(EPIPE, "the connection is closed"));
+                    }
+                    let was_empty = ring.is_empty();
+                    ring.chunks
+                        .push_back(Chunk::new_zero_copy(pages, off % PAGE_SIZE, avail));
+                    ring.len += avail;
+                    was_empty
+                };
+                if was_empty {
+                    self.channel.notify_peer(self.side, IoEvents::IN);
+                }
+                return Ok(avail);
+            }
         }
 
         let mut buf = alloc_chunk_buf();
@@ -638,7 +749,9 @@ impl LoopbackEnd {
                 && back.tail_space() >= to_copy
             {
                 let wp = back.write_pos;
-                let n = match cursor.send(reader, &mut back.buf[wp..wp + to_copy]) {
+                let n = match cursor
+                    .send(reader, &mut back.owned_buf_mut().unwrap()[wp..wp + to_copy])
+                {
                     Ok(n) => n,
                     Err((err, _)) => return Err(err.into()),
                 };
@@ -756,8 +869,7 @@ impl LoopbackEnd {
 
                 let chunk = rx_front.as_mut().unwrap();
                 let take = rem.min(chunk.len());
-                let rp = chunk.read_pos;
-                match cursor.recv(writer, &chunk.buf[rp..rp + take]) {
+                match chunk.copy_out_at(0, take, writer, cursor) {
                     Ok(n) => {
                         chunk.read_pos += n;
                         total += n;
@@ -829,9 +941,8 @@ impl LoopbackEnd {
             } else if peek {
                 let mut rem = want;
                 if let Some(front) = rx_front.as_ref() {
-                    let slice = &front.buf[front.read_pos..front.write_pos];
-                    let take = rem.min(slice.len());
-                    match cursor.recv(writer, &slice[..take]) {
+                    let take = rem.min(front.len());
+                    match front.copy_out_at(0, take, writer, cursor) {
                         Ok(n) => {
                             total += n;
                             rem -= n;
@@ -843,9 +954,8 @@ impl LoopbackEnd {
                     if rem == 0 {
                         break;
                     }
-                    let slice = &chunk.buf[chunk.read_pos..chunk.write_pos];
-                    let take = rem.min(slice.len());
-                    match cursor.recv(writer, &slice[..take]) {
+                    let take = rem.min(chunk.len());
+                    match chunk.copy_out_at(0, take, writer, cursor) {
                         Ok(n) => {
                             total += n;
                             rem -= n;
@@ -862,7 +972,7 @@ impl LoopbackEnd {
                 let (n, empty_after) = {
                     let front = ring.chunks.front_mut().unwrap();
                     let take = want.min(front.len());
-                    match cursor.recv(writer, &front.buf[front.read_pos..front.read_pos + take]) {
+                    match front.copy_out_at(0, take, writer, cursor) {
                         Ok(n) => {
                             front.read_pos += n;
                             (n, front.len() == 0)

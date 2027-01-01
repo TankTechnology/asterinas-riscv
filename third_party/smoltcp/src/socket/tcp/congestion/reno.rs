@@ -9,15 +9,19 @@ pub struct Reno {
     min_cwnd: usize,
     ssthresh: usize,
     rwnd: usize,
+    last_loss_at: Option<Instant>,
 }
 
 impl Reno {
     pub fn new() -> Self {
+        // RFC 6928 IW10 (~14.6 KiB) avoids sluggish slow-start ramp while
+        // preventing line-rate queue overflow bursts on bottleneck links.
         Reno {
-            cwnd: 1024 * 2,
+            cwnd: 1460 * 10,
             min_cwnd: 1024 * 2,
             ssthresh: usize::MAX,
             rwnd: 64 * 1024,
+            last_loss_at: None,
         }
     }
 }
@@ -28,27 +32,41 @@ impl Controller for Reno {
     }
 
     fn on_ack(&mut self, _now: Instant, len: usize, _rtt: &RttEstimator) {
-        let len = if self.cwnd < self.ssthresh {
+        let inc = if self.cwnd < self.ssthresh {
             // Slow start.
             len
         } else {
-            self.ssthresh = self.cwnd;
-            self.min_cwnd
+            // RFC 5681 linear congestion avoidance: grow by ~1 MSS per RTT
+            // instead of 1 MSS per ACK (which behaves like slow start and
+            // repeatedly overflows bottleneck queues).
+            (((self.min_cwnd as u64) * (len as u64)) / (self.cwnd.max(1) as u64)).max(1) as usize
         };
 
         self.cwnd = self
             .cwnd
-            .saturating_add(len)
+            .saturating_add(inc)
             .min(self.rwnd)
             .max(self.min_cwnd);
     }
 
     fn on_duplicate_ack(&mut self, _now: Instant) {
-        self.ssthresh = (self.cwnd >> 1).max(self.min_cwnd);
+        // Wait for fast-retransmit (`on_retransmit`) so a single recovery
+        // episode reduces the window once rather than on every dup ACK.
     }
 
-    fn on_retransmit(&mut self, _now: Instant) {
-        self.cwnd = (self.cwnd >> 1).max(self.min_cwnd);
+    fn on_retransmit(&mut self, now: Instant) {
+        // Coalesce multiple packet losses within one recovery window (50 ms)
+        // and apply a gentle CUBIC-style 0.7x multiplicative decrease so
+        // bursty links recover quickly without collapsing cwnd.
+        if let Some(last) = self.last_loss_at {
+            if now.total_millis().saturating_sub(last.total_millis()) < 50 {
+                return;
+            }
+        }
+        self.last_loss_at = Some(now);
+        let reduced = ((self.cwnd as u64 * 7) / 10) as usize;
+        self.ssthresh = reduced.max(self.min_cwnd * 4);
+        self.cwnd = self.ssthresh;
     }
 
     fn set_mss(&mut self, mss: usize) {

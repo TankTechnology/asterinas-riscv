@@ -33,9 +33,10 @@ use crate::{
         DMA_CHANNEL0_TX_CONTROL, DMA_CHANNEL0_TX_DESCRIPTOR_LIST,
         DMA_CHANNEL0_TX_DESCRIPTOR_LIST_HIGH, DMA_CHANNEL0_TX_RING_LENGTH,
         DMA_CHANNEL0_TX_TAIL_POINTER, DMA_DEBUG_STATUS0, DMA_MODE, DMA_SYSTEM_BUS_MODE,
-        MAC_ADDRESS0_HIGH, MAC_ADDRESS0_LOW, MAC_CONFIGURATION, MAC_DEBUG, MAC_HW_FEATURE1,
-        MAC_INTERRUPT_ENABLE, MAC_PACKET_FILTER, MAC_QUEUE0_TX_FLOW_CONTROL, MAC_RX_FLOW_CONTROL,
-        MAC_RX_QUEUE_CONTROL0, MTL_QUEUE0_INTERRUPT_CONTROL_STATUS, MTL_RX_QUEUE0_DEBUG,
+        MAC_ADDRESS0_HIGH, MAC_ADDRESS0_LOW, MAC_CONFIGURATION, MAC_DEBUG, MAC_HW_FEATURE0,
+        MAC_HW_FEATURE0_RXCOE, MAC_HW_FEATURE0_TXCOESEL, MAC_HW_FEATURE1, MAC_INTERRUPT_ENABLE,
+        MAC_PACKET_FILTER, MAC_QUEUE0_TX_FLOW_CONTROL, MAC_RX_FLOW_CONTROL, MAC_RX_QUEUE_CONTROL0,
+        MTL_QUEUE0_INTERRUPT_CONTROL_STATUS, MTL_RX_QUEUE0_DEBUG,
         MTL_RX_QUEUE0_MISSED_PACKET_OVERFLOW_COUNTER, MTL_RX_QUEUE0_OPERATION_MODE,
         MTL_TX_QUEUE0_OPERATION_MODE, configure_flow_control, configure_queue_zero,
         decode_flow_control_debug, decode_mtl_rx_loss, dma_interrupt_enable,
@@ -53,6 +54,7 @@ const DMA_RX_PBL_32: u32 = 32 << 16;
 const DMA_RX_START: u32 = 1;
 const DMA_STATUS_FATAL_BUS: u32 = 1 << 12;
 const DMA_STATUS_KNOWN: u32 = 0x003f_fdc7;
+const MAC_CONFIG_IPC: u32 = 1 << 27;
 const MAC_CONFIG_DUPLEX: u32 = 1 << 13;
 const MAC_CONFIG_FAST_ETHERNET: u32 = 1 << 14;
 const MAC_CONFIG_PORT_SELECT: u32 = 1 << 15;
@@ -89,7 +91,8 @@ pub(super) fn register(mut platform: MegrezPlatform) -> Result<(), DeviceError> 
     let queue = DmaQueue::new()?;
     stop_both_controllers(&platform)?;
     reset_dma(&platform, selected.alias_index)?;
-    configure_selected(&platform, selected, queue.addresses())?;
+    let (tx_coe, rx_coe, mac_feature0) =
+        configure_selected(&platform, selected, queue.addresses())?;
 
     let irq_line = IrqLine::alloc().map_err(|_| DeviceError::Irq)?;
     let irq_chip = IRQ_CHIP.get().ok_or(DeviceError::Irq)?;
@@ -112,17 +115,22 @@ pub(super) fn register(mut platform: MegrezPlatform) -> Result<(), DeviceError> 
         mtl_rx_loss: MtlRxLossDiagnostics::default(),
         tx_diagnostics: TxDiagnostics::default(),
         tx_stall: TxStallWatch::new(),
+        tx_coe,
+        rx_coe,
         fatal: false,
-        capabilities: ethernet_capabilities(),
+        capabilities: ethernet_capabilities(tx_coe, rx_coe),
     };
     device.log_hardware_state("started");
     let interrupt_enable = dma_interrupt_enable(selected.version);
     device.write(DMA_CHANNEL0_INTERRUPT_ENABLE.offset(), interrupt_enable)?;
     ostd::info!(
-        "ASTERINAS_GMAC_SELECTED key={} alias={} version={:#04x} interrupt_enable={:#010x} speed={}Mbps duplex={} mac={:02x?}",
+        "ASTERINAS_GMAC_SELECTED key={} alias={} version={:#04x} feature0={:#010x} tx_coe={} rx_coe={} interrupt_enable={:#010x} speed={}Mbps duplex={} mac={:02x?}",
         DEVICE_NAME,
         selected.alias_index,
         selected.version,
+        mac_feature0,
+        tx_coe,
+        rx_coe,
         interrupt_enable,
         selected.link_state.speed_mbps(),
         selected.link_state.is_full_duplex(),
@@ -189,13 +197,16 @@ fn configure_selected(
     platform: &MegrezPlatform,
     selected: SelectedPortInfo,
     addresses: QueueAddresses,
-) -> Result<(), DeviceError> {
+) -> Result<(bool, bool, u32), DeviceError> {
     let alias = selected.alias_index;
     let read = |offset: u32| platform.read_gmac(alias, offset as usize);
     let write = |offset: u32, value| platform.write_gmac(alias, offset as usize, value);
     let split = |address: usize| (address as u32, (address as u64 >> 32) as u32);
     let (tx_low, tx_high) = split(addresses.tx_ring);
     let (rx_low, rx_high) = split(addresses.rx_ring);
+    let mac_feature0 = read(MAC_HW_FEATURE0.offset())?;
+    let tx_coe = mac_feature0 & MAC_HW_FEATURE0_TXCOESEL != 0;
+    let rx_coe = mac_feature0 & MAC_HW_FEATURE0_RXCOE != 0;
     let mac_feature1 = read(MAC_HW_FEATURE1.offset())?;
     let queue_zero = configure_queue_zero(
         mac_feature1,
@@ -327,11 +338,13 @@ fn configure_selected(
         DMA_CHANNEL0_RX_CONTROL.offset(),
         DMA_RX_PBL_32 | rx_buffer | DMA_RX_START,
     )?;
+    let ipc_bit = if rx_coe { MAC_CONFIG_IPC } else { 0 };
     write(
         MAC_CONFIGURATION.offset(),
-        mac_configuration(selected) | MAC_CONFIG_TX_ENABLE | MAC_CONFIG_RX_ENABLE,
+        mac_configuration(selected) | ipc_bit | MAC_CONFIG_TX_ENABLE | MAC_CONFIG_RX_ENABLE,
     )
-    .map_err(DeviceError::Platform)
+    .map_err(DeviceError::Platform)?;
+    Ok((tx_coe, rx_coe, mac_feature0))
 }
 
 fn wait_for_tx_flow_control_idle(platform: &MegrezPlatform, alias: u8) -> Result<(), DeviceError> {
@@ -365,15 +378,21 @@ fn mac_configuration(selected: SelectedPortInfo) -> u32 {
     duplex | speed
 }
 
-fn ethernet_capabilities() -> DeviceCapabilities {
+fn ethernet_capabilities(tx_coe: bool, rx_coe: bool) -> DeviceCapabilities {
     let mut capabilities = DeviceCapabilities::default();
     capabilities.medium = Medium::Ethernet;
     capabilities.max_transmission_unit = 1514;
     capabilities.max_burst_size = None;
-    capabilities.checksum.ipv4 = Checksum::Both;
+    let offload_mode = match (tx_coe, rx_coe) {
+        (true, true) => Checksum::None,
+        (true, false) => Checksum::Rx,
+        (false, true) => Checksum::Tx,
+        (false, false) => Checksum::Both,
+    };
+    capabilities.checksum.ipv4 = offload_mode;
     capabilities.checksum.icmpv4 = Checksum::Both;
-    capabilities.checksum.tcp = Checksum::Both;
-    capabilities.checksum.udp = Checksum::Both;
+    capabilities.checksum.tcp = offload_mode;
+    capabilities.checksum.udp = offload_mode;
     capabilities
 }
 
@@ -424,6 +443,8 @@ struct DwmacDevice {
     mtl_rx_loss: MtlRxLossDiagnostics,
     tx_diagnostics: TxDiagnostics,
     tx_stall: TxStallWatch,
+    tx_coe: bool,
+    rx_coe: bool,
     fatal: bool,
     capabilities: DeviceCapabilities,
 }
@@ -608,7 +629,7 @@ impl AnyNetworkDevice for DwmacDevice {
     }
 
     fn receive(&mut self) -> Result<RxPacket<LinkLayer>, NetError> {
-        let packet = self.queue.receive();
+        let packet = self.queue.receive(self.rx_coe);
         if let Some(tail) = self.queue.take_rx_tail() {
             dma_write_barrier();
             if self
@@ -638,12 +659,6 @@ impl AnyNetworkDevice for DwmacDevice {
     }
 
     fn send(&mut self, packet: TxPacket<LinkLayer>) -> Result<(), NetError> {
-        let tail = match self.queue.send(&packet) {
-            Ok(tail) => tail,
-            Err(QueueError::Allocation) => return Err(NetError::NoMemory),
-            Err(QueueError::Full) => return Err(NetError::Busy),
-            Err(_) => return Err(NetError::NotReady),
-        };
         if ostd::log::max_level() >= ostd::log::LevelFilter::Debug {
             let mut prefix = [0u8; RX_DIAGNOSTIC_PREFIX_LEN];
             let mut payload = packet.reader();
@@ -654,13 +669,19 @@ impl AnyNetworkDevice for DwmacDevice {
                 ostd::debug!("ASTERINAS_GMAC_TX stage=tcp-data-submitted");
             }
         }
+        let tail = match self.queue.send(packet, self.tx_coe) {
+            Ok(tail) => tail,
+            Err(QueueError::Allocation) => return Err(NetError::NoMemory),
+            Err(QueueError::Full) => return Err(NetError::Busy),
+            Err(_) => return Err(NetError::NotReady),
+        };
         dma_write_barrier();
         self.write(DMA_CHANNEL0_TX_TAIL_POINTER.offset(), tail as u32)
             .map_err(|_| NetError::NotReady)
     }
 
     fn alloc_tx_buffer(payload_len: usize) -> Result<FreshTxPacket, ostd::Error> {
-        FreshTxPacket::alloc(payload_len)
+        crate::queue::alloc_tx_buffer(payload_len)
     }
 
     fn free_processed_tx_buffers(&mut self) {

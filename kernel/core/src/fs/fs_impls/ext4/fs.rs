@@ -6,6 +6,7 @@
 //! and metadata synchronization. [`BlockGroup`] provides group-local allocation
 //! and inode-table access.
 
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use aster_block::bio::BioCompleteFn;
@@ -84,6 +85,70 @@ pub(super) enum MountFlavor {
     Ext4,
 }
 
+#[derive(Debug)]
+struct LazyJournalState {
+    loaded: bool,
+    journal_sb_block: Vec<u8>,
+    /// Static `(logical_start, len, phys_start)` extents of the journal inode
+    /// so lazy commits bypass inode #8's 128 MiB page cache completely.
+    journal_extents: Vec<(u32, u32, Ext4Bid)>,
+    first: u32,
+    max_length: u32,
+    uuid: [u8; 16],
+    next_sequence: u32,
+    head_start: u32,
+    write_pos: u32,
+    used_blocks: u32,
+    uncheckpointed_home: BTreeMap<Ext4Bid, Vec<u8>>,
+}
+
+impl LazyJournalState {
+    fn new() -> Self {
+        Self {
+            loaded: false,
+            journal_sb_block: Vec::new(),
+            journal_extents: Vec::new(),
+            first: 0,
+            max_length: 0,
+            uuid: [0; 16],
+            next_sequence: 0,
+            head_start: 0,
+            write_pos: 0,
+            used_blocks: 0,
+            uncheckpointed_home: BTreeMap::new(),
+        }
+    }
+
+    /// Maps a contiguous logical range `[logical_start, logical_start + count)`
+    /// inside the journal inode into `(phys_start, run_blocks)` slices.
+    fn resolve_journal_runs(
+        &self,
+        mut logical: u32,
+        mut remaining: u32,
+    ) -> Result<Vec<(Ext4Bid, u32)>> {
+        let mut runs = Vec::with_capacity(2);
+        while remaining > 0 {
+            let idx = self
+                .journal_extents
+                .partition_point(|&(start, len, _)| start.saturating_add(len) <= logical);
+            let &(ext_start, ext_len, phys_start) = self
+                .journal_extents
+                .get(idx)
+                .ok_or_else(|| errno!(EIO, "ext4 journal block outside mapped extents"))?;
+            if logical < ext_start {
+                return Err(errno!(EIO, "ext4 journal block hits unmapped gap"));
+            }
+            let offset_in_ext = logical - ext_start;
+            let avail = ext_len - offset_in_ext;
+            let take = remaining.min(avail);
+            runs.push((phys_start + offset_in_ext, take));
+            logical += take;
+            remaining -= take;
+        }
+        Ok(runs)
+    }
+}
+
 /// Top-level handle for a mounted EXT2/EXT4 filesystem.
 ///
 /// Provides inode access and coordinates allocation accounting and metadata sync.
@@ -134,6 +199,8 @@ pub(super) struct Ext4 {
     journal_blocks: AtomicU32,
     /// Serializes journal publication, home writes, and checkpointing.
     journal_write_lock: Mutex<()>,
+    /// Deferred JBD2 checkpoint ring state (protected by `journal_write_lock`).
+    lazy_journal: Mutex<LazyJournalState>,
     /// Serializes inode-table block read/modify snapshots for journal staging.
     inode_table_write_lock: Mutex<()>,
     /// Serializes journaled metadata collection and transaction submission.
@@ -305,6 +372,7 @@ impl Ext4 {
             next_generation: AtomicU32::new(utils::duration_to_ext2_secs(utils::now())),
             journal_blocks: AtomicU32::new(0),
             journal_write_lock: Mutex::new(()),
+            lazy_journal: Mutex::new(LazyJournalState::new()),
             inode_table_write_lock: Mutex::new(()),
             metadata_sync_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
@@ -577,50 +645,18 @@ impl Ext4 {
             .retain(|(bid, _)| *bid < start || *bid >= end);
     }
 
-    fn write_metadata_blocks(&self, blocks: &[(Ext4Bid, &[u8])]) -> Result<()> {
-        if self.fs_flags().contains(FsFlags::RDONLY) {
-            return Err(errno!(EROFS, "read-only filesystem metadata write"));
-        }
-        if blocks.is_empty() {
-            return Err(errno!(EINVAL, "empty filesystem metadata transaction"));
-        }
-        let total_blocks = self.super_block.total_blocks();
-        for (index, &(bid, payload)) in blocks.iter().enumerate() {
-            if payload.len() != BLOCK_SIZE || bid >= total_blocks {
-                return Err(errno!(EINVAL, "invalid filesystem metadata block"));
-            }
-            if blocks[..index].iter().any(|&(previous, _)| previous == bid) {
-                return Err(errno!(EEXIST, "duplicate filesystem metadata block"));
-            }
-        }
-        let _guard = self.journal_write_lock.lock();
-        // Fast path for single-block metadata updates (e.g., in-place overwrite
-        // `mtime` sync with no bitmap/superblock/extent changes): a single 4 KiB
-        // block write + device flush is already atomic without a 4-barrier JBD2
-        // journal+checkpoint roundtrip.
-        if blocks.len() == 1 && JOURNAL_FAULT_STAGE.load(Ordering::Relaxed) == 0 {
-            let (bid, payload) = blocks[0];
-            self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
-            return self.flush_device();
-        }
-        let transaction = match self.begin_journal_transaction() {
-            Ok(transaction) => Some(transaction),
-            Err(err) if err.error() == Errno::EOPNOTSUPP => None,
-            Err(err) => return Err(err),
+    fn flush_lazy_if_overlapping(&self, start: Ext4Bid, count: u32) {
+        let end = start.saturating_add(count);
+        let overlaps_lazy = {
+            let lazy = self.lazy_journal.lock();
+            lazy.uncheckpointed_home.range(start..end).next().is_some()
         };
-        let Some(mut transaction) = transaction else {
-            for &(bid, payload) in blocks {
-                self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
-            }
-            return Ok(());
-        };
-        for &(bid, payload) in blocks {
-            transaction.add_block(bid, payload)?;
+        if overlaps_lazy {
+            let _ = self.flush_lazy_checkpoint();
         }
-        let sequence = transaction.sequence();
-        self.write_journal_transaction(transaction)?;
-        // Sort and coalesce contiguous home metadata blocks into multi-block
-        // device writes to minimize per-block SDMA command overhead.
+    }
+
+    fn write_sorted_home_blocks(&self, blocks: &[(Ext4Bid, &[u8])]) -> Result<()> {
         let mut sorted_blocks: Vec<(Ext4Bid, &[u8])> = blocks.to_vec();
         sorted_blocks.sort_unstable_by_key(|&(bid, _)| bid);
         let mut idx = 0;
@@ -646,6 +682,216 @@ impl Ext4 {
             }
             idx = end;
         }
+        Ok(())
+    }
+
+    /// Flushes all uncheckpointed lazy JBD2 metadata blocks to their home
+    /// locations and advances the on-disk journal superblock (`j_start = 0`).
+    pub(super) fn flush_lazy_checkpoint(&self) -> Result<()> {
+        if !self.has_journal() || self.fs_flags().contains(FsFlags::RDONLY) {
+            return Ok(());
+        }
+        let _guard = self.journal_write_lock.lock();
+        let mut lazy = self.lazy_journal.lock();
+        self.flush_lazy_checkpoint_locked(&mut lazy)
+    }
+
+    fn write_journal_direct(
+        &self,
+        lazy: &LazyJournalState,
+        logical_start: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        debug_assert_eq!(data.len() % BLOCK_SIZE, 0);
+        let count = (data.len() / BLOCK_SIZE) as u32;
+        let runs = lazy.resolve_journal_runs(logical_start, count)?;
+        let mut byte_off = 0usize;
+        for (phys_start, run_blocks) in runs {
+            let byte_len = run_blocks as usize * BLOCK_SIZE;
+            self.write_device_bytes(
+                Bid::new(phys_start as u64).to_offset(),
+                &data[byte_off..byte_off + byte_len],
+            )?;
+            byte_off += byte_len;
+        }
+        Ok(())
+    }
+
+    fn flush_lazy_checkpoint_locked(&self, lazy: &mut LazyJournalState) -> Result<()> {
+        if lazy.uncheckpointed_home.is_empty() && lazy.head_start == 0 {
+            return Ok(());
+        }
+        if !lazy.uncheckpointed_home.is_empty() {
+            let pairs: Vec<(Ext4Bid, &[u8])> = lazy
+                .uncheckpointed_home
+                .iter()
+                .map(|(&bid, payload)| (bid, payload.as_slice()))
+                .collect();
+            self.write_sorted_home_blocks(&pairs)?;
+            self.flush_device()?;
+        }
+        let journal_ino = self.super_block.journal_inode();
+        if journal_ino != 0 && lazy.loaded {
+            lazy.journal_sb_block[JBD2_SEQUENCE_OFFSET..JBD2_SEQUENCE_OFFSET + 4]
+                .copy_from_slice(&lazy.next_sequence.to_be_bytes());
+            lazy.journal_sb_block[JBD2_START_OFFSET..JBD2_START_OFFSET + 4].fill(0);
+            self.write_journal_direct(lazy, 0, &lazy.journal_sb_block)?;
+            self.flush_device()?;
+        }
+        lazy.uncheckpointed_home.clear();
+        lazy.head_start = 0;
+        lazy.write_pos = lazy.first;
+        lazy.used_blocks = 0;
+        Ok(())
+    }
+
+    fn write_metadata_blocks_lazy(&self, blocks: &[(Ext4Bid, &[u8])]) -> Result<()> {
+        let journal_ino = self.super_block.journal_inode();
+        let journal_dev = self.super_block.journal_device();
+        if journal_ino == 0 || journal_dev != 0 {
+            self.write_sorted_home_blocks(blocks)?;
+            return self.flush_device();
+        }
+        let mut lazy = self.lazy_journal.lock();
+        if !lazy.loaded {
+            let inode = self.read_inode(journal_ino)?;
+            let sb_block = self.read_journal_block(&inode, 0)?;
+            let journal = JournalSuperBlock::parse(&sb_block)?;
+            self.validate_journal_uuid(journal)?;
+            if journal.needs_recovery() {
+                return Err(errno!(EBUSY, "ext4 journal has an outstanding transaction"));
+            }
+            let extents = inode.journal_physical_extents(journal.max_length)?;
+            lazy.journal_sb_block = sb_block;
+            lazy.journal_extents = extents;
+            lazy.first = journal.first;
+            lazy.max_length = journal.max_length;
+            lazy.uuid = journal.uuid;
+            lazy.next_sequence = journal.sequence;
+            lazy.head_start = 0;
+            lazy.write_pos = journal.first;
+            lazy.used_blocks = 0;
+            lazy.loaded = true;
+        }
+
+        let mut transaction = JournalTransaction::new(lazy.next_sequence, lazy.uuid)?;
+        for &(bid, payload) in blocks {
+            transaction.add_block(bid, payload)?;
+        }
+        let encoded = transaction.encode()?;
+        let need_blocks = encoded.len() as u32 + 1; // +1 for trailing zero sentinel
+        let max_usable = lazy.max_length.saturating_sub(lazy.first);
+        let checkpoint_limit = max_usable.min(2048);
+        // Checkpoint when the ring cannot fit this transaction contiguously
+        // before wrap or once 2048 blocks (~8 MiB) of metadata have accumulated.
+        let fits_contiguously = lazy.write_pos.saturating_add(need_blocks) <= lazy.max_length;
+        if !fits_contiguously
+            || lazy.used_blocks.saturating_add(need_blocks) > max_usable
+            || lazy.used_blocks >= checkpoint_limit
+        {
+            self.flush_lazy_checkpoint_locked(&mut lazy)?;
+            // Re-encode with the post-checkpoint sequence number.
+            let mut tx2 = JournalTransaction::new(lazy.next_sequence, lazy.uuid)?;
+            for &(bid, payload) in blocks {
+                tx2.add_block(bid, payload)?;
+            }
+            let encoded2 = tx2.encode()?;
+            return self.commit_lazy_encoded(&mut lazy, blocks, &encoded2);
+        }
+        self.commit_lazy_encoded(&mut lazy, blocks, &encoded)
+    }
+
+    fn commit_lazy_encoded(
+        &self,
+        lazy: &mut LazyJournalState,
+        blocks: &[(Ext4Bid, &[u8])],
+        encoded: &[Vec<u8>],
+    ) -> Result<()> {
+        let start_pos = lazy.write_pos;
+        let encoded_len = encoded.len() as u32;
+        // Write descriptor + data + commit + 1 trailing zero sentinel block
+        // directly to the journal's physical blocks in one contiguous SDMA write,
+        // bypassing inode #8's 128 MiB page cache completely.
+        let mut contig = Vec::with_capacity((encoded.len() + 1) * BLOCK_SIZE);
+        for block in encoded {
+            contig.extend_from_slice(block);
+        }
+        contig.resize((encoded.len() + 1) * BLOCK_SIZE, 0);
+        self.write_journal_direct(lazy, start_pos, &contig)?;
+
+        if lazy.head_start == 0 {
+            // Publish journal superblock only on the first transaction of a batch.
+            lazy.journal_sb_block[JBD2_SEQUENCE_OFFSET..JBD2_SEQUENCE_OFFSET + 4]
+                .copy_from_slice(&lazy.next_sequence.to_be_bytes());
+            lazy.journal_sb_block[JBD2_START_OFFSET..JBD2_START_OFFSET + 4]
+                .copy_from_slice(&start_pos.to_be_bytes());
+            self.write_journal_direct(lazy, 0, &lazy.journal_sb_block)?;
+            lazy.head_start = start_pos;
+        }
+
+        // Single durability barrier per transaction (matching Linux JBD2).
+        self.flush_device()?;
+
+        for &(bid, payload) in blocks {
+            lazy.uncheckpointed_home.insert(bid, payload.to_vec());
+        }
+        lazy.write_pos = start_pos.saturating_add(encoded_len);
+        lazy.used_blocks = lazy.used_blocks.saturating_add(encoded_len);
+        lazy.next_sequence = lazy.next_sequence.wrapping_add(1);
+        Ok(())
+    }
+
+    fn write_metadata_blocks(&self, blocks: &[(Ext4Bid, &[u8])]) -> Result<()> {
+        if self.fs_flags().contains(FsFlags::RDONLY) {
+            return Err(errno!(EROFS, "read-only filesystem metadata write"));
+        }
+        if blocks.is_empty() {
+            return Err(errno!(EINVAL, "empty filesystem metadata transaction"));
+        }
+        let total_blocks = self.super_block.total_blocks();
+        for (index, &(bid, payload)) in blocks.iter().enumerate() {
+            if payload.len() != BLOCK_SIZE || bid >= total_blocks {
+                return Err(errno!(EINVAL, "invalid filesystem metadata block"));
+            }
+            if blocks[..index].iter().any(|&(previous, _)| previous == bid) {
+                return Err(errno!(EEXIST, "duplicate filesystem metadata block"));
+            }
+        }
+        let _guard = self.journal_write_lock.lock();
+        if JOURNAL_FAULT_STAGE.load(Ordering::Relaxed) == 0 {
+            if blocks.len() == 1 {
+                let (bid, payload) = blocks[0];
+                // Keep lazy checkpoint table coherent so a later checkpoint
+                // cannot overwrite this newer single-block update with stale data.
+                {
+                    let mut lazy = self.lazy_journal.lock();
+                    lazy.uncheckpointed_home.remove(&bid);
+                }
+                self.write_device_bytes(Bid::new(bid as u64).to_offset(), payload)?;
+                return self.flush_device();
+            }
+            return self.write_metadata_blocks_lazy(blocks);
+        }
+        {
+            let mut lazy = self.lazy_journal.lock();
+            self.flush_lazy_checkpoint_locked(&mut lazy)?;
+            lazy.loaded = false;
+        }
+        let transaction = match self.begin_journal_transaction() {
+            Ok(transaction) => Some(transaction),
+            Err(err) if err.error() == Errno::EOPNOTSUPP => None,
+            Err(err) => return Err(err),
+        };
+        let Some(mut transaction) = transaction else {
+            self.write_sorted_home_blocks(blocks)?;
+            return Ok(());
+        };
+        for &(bid, payload) in blocks {
+            transaction.add_block(bid, payload)?;
+        }
+        let sequence = transaction.sequence();
+        self.write_journal_transaction(transaction)?;
+        self.write_sorted_home_blocks(blocks)?;
         inject_journal_fault(FAULT_BEFORE_HOME_FLUSH);
         self.flush_device()?;
         inject_journal_fault(FAULT_BEFORE_CHECKPOINT);
@@ -832,6 +1078,7 @@ impl Ext4 {
         }
         if !old_flags.contains(FsFlags::RDONLY) && flags.contains(FsFlags::RDONLY) {
             self.sync_all()?;
+            self.flush_lazy_checkpoint()?;
             self.flush_device()?;
             self.flags.store(flags, Ordering::Relaxed);
             if self.has_journal() {
@@ -1058,6 +1305,9 @@ impl Ext4 {
             return Ok(());
         }
 
+        if self.has_journal() {
+            self.flush_lazy_if_overlapping(start, count);
+        }
         let _operation = self.allocator.operation();
         let sb = &self.super_block;
         let mut state = sb.write_state();

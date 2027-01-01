@@ -2,7 +2,7 @@
 
 //! Fallible TCP copies under the stream, interface and socket spin locks.
 
-use ostd::{Error as OstdError, task::Task};
+use ostd::{Error as OstdError, mm::Infallible, task::Task};
 
 use crate::{
     prelude::*,
@@ -26,23 +26,32 @@ impl CopyCursor {
         data: &[u8],
     ) -> Result<usize, (OstdError, usize)> {
         let mut src = VmReader::from(data);
+        self.recv_reader(writer, &mut src)
+    }
+
+    pub(super) fn recv_reader(
+        &mut self,
+        writer: &mut dyn MultiWrite,
+        src: &mut VmReader<'_, Infallible>,
+    ) -> Result<usize, (OstdError, usize)> {
+        let total = src.remain();
         while src.has_remain() {
             let Some(mut dst) = writer.writer_at(self.index) else {
                 break;
             };
             dst.skip(self.offset);
             let before = dst.avail();
-            if let Err((err, _)) = dst.write_fallible(&mut src) {
+            if let Err((err, _)) = dst.write_fallible(src) {
                 self.fault = Some((
                     dst.cursor() as Vaddr,
                     dst.avail().min(src.remain()),
                     VmPerms::WRITE,
                 ));
-                return Err((err, data.len() - src.remain()));
+                return Err((err, total - src.remain()));
             }
             self.advance(dst.has_avail(), before - dst.avail());
         }
-        Ok(data.len() - src.remain())
+        Ok(total - src.remain())
     }
 
     pub(super) fn send(

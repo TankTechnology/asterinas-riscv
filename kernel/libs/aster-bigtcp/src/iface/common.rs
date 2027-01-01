@@ -478,7 +478,14 @@ impl<E: Ext> IfaceCommon<E> {
             return Err(crate::errors::udp::SendError::TooLarge);
         }
 
-        let is_unicast_local = interface.context_mut().is_unicast_local(ip_repr.dst_addr());
+        let is_unicast_local = {
+            let cx = interface.context_mut();
+            cx.is_unicast_local(ip_repr.dst_addr())
+                || match ip_repr.dst_addr() {
+                    IpAddress::Ipv4(v4) => v4.is_loopback(),
+                    IpAddress::Ipv6(v6) => v6.is_loopback(),
+                }
+        };
         let checksum_caps = if !is_unicast_local {
             interface.context_mut().checksum_caps()
         } else {
@@ -563,7 +570,15 @@ impl<E: Ext> IfaceCommon<E> {
         dst_addr: IpAddress,
         payload_len: usize,
     ) -> Result<FreshTxPacket, ostd::Error> {
-        let is_unicast_local = self.interface().context_mut().is_unicast_local(dst_addr);
+        let is_unicast_local = {
+            let mut interface = self.interface();
+            let cx = interface.context_mut();
+            cx.is_unicast_local(dst_addr)
+                || match dst_addr {
+                    IpAddress::Ipv4(v4) => v4.is_loopback(),
+                    IpAddress::Ipv6(v6) => v6.is_loopback(),
+                }
+        };
         if is_unicast_local {
             FreshTxPacket::alloc(payload_len)
         } else {

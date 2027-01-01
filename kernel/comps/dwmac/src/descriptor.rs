@@ -6,13 +6,36 @@ const DESCRIPTOR_OWN: u32 = 1 << 31;
 const PACKET_SIZE_MASK: u32 = 0x7fff;
 const RX_BUFFER1_VALID: u32 = 1 << 24;
 const RX_ERROR_SUMMARY: u32 = 1 << 15;
+const RX_RDES1_VALID: u32 = 1 << 25;
+const RX_RDES1_IP_HEADER_ERROR: u32 = 1 << 3;
+const RX_RDES1_IP_PAYLOAD_ERROR: u32 = 1 << 7;
 const RX_FIRST_DESCRIPTOR: u32 = 1 << 29;
 const RX_INTERRUPT_ON_COMPLETION: u32 = 1 << 30;
 const RX_LAST_DESCRIPTOR: u32 = 1 << 28;
 const TX_BUFFER1_SIZE_MASK: u32 = 0x3fff;
+const TX_CIC_IP_HEADER_ONLY: u32 = 1 << 16;
+const TX_CIC_FULL: u32 = 3 << 16;
 const TX_ERROR_SUMMARY: u32 = 1 << 15;
 const TX_FIRST_DESCRIPTOR: u32 = 1 << 29;
 const TX_LAST_DESCRIPTOR: u32 = 1 << 28;
+
+/// Hardware TX checksum insertion mode encoded in DWMAC4/5 `TDES3[17:16]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxChecksumControl {
+    Disabled,
+    IpHeaderOnly,
+    Full,
+}
+
+impl TxChecksumControl {
+    const fn bits(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::IpHeaderOnly => TX_CIC_IP_HEADER_ONLY,
+            Self::Full => TX_CIC_FULL,
+        }
+    }
+}
 
 /// A DMA-visible address stored in a normal DWMAC descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,18 +122,43 @@ impl Descriptor {
         address: DmaAddress,
         length: usize,
     ) -> Result<(), DescriptorError> {
+        self.publish_tx_with_checksum(address, length, TxChecksumControl::Disabled)
+    }
+
+    /// Publishes one complete frame to the DMA engine with explicit hardware
+    /// checksum insertion control (`TDES3[17:16]`).
+    pub fn publish_tx_with_checksum(
+        &mut self,
+        address: DmaAddress,
+        length: usize,
+        checksum: TxChecksumControl,
+    ) -> Result<(), DescriptorError> {
         self.ensure_cpu_owned()?;
         validate_buffer(address, length)?;
 
         self.write_address(address);
         let packet_length = length as u32;
         self.words[2] = packet_length;
-        self.words[3] = DESCRIPTOR_OWN | TX_FIRST_DESCRIPTOR | TX_LAST_DESCRIPTOR | packet_length;
+        self.words[3] = DESCRIPTOR_OWN
+            | TX_FIRST_DESCRIPTOR
+            | TX_LAST_DESCRIPTOR
+            | checksum.bits()
+            | packet_length;
         Ok(())
     }
 
     /// Takes one completed single-descriptor receive frame.
     pub fn take_completed_rx(&mut self, capacity: usize) -> Result<Option<usize>, DescriptorError> {
+        self.take_completed_rx_checked(capacity, false)
+    }
+
+    /// Takes one completed single-descriptor receive frame, optionally checking
+    /// DWMAC4/5 hardware RX checksum offload error flags in `RDES1`.
+    pub fn take_completed_rx_checked(
+        &mut self,
+        capacity: usize,
+        rx_coe: bool,
+    ) -> Result<Option<usize>, DescriptorError> {
         if self.is_owned_by_dma() {
             return Ok(None);
         }
@@ -122,6 +170,12 @@ impl Descriptor {
             return Err(DescriptorError::FragmentedFrame);
         }
         if status & RX_ERROR_SUMMARY != 0 {
+            return Err(DescriptorError::ReceiveError);
+        }
+        if rx_coe
+            && status & RX_RDES1_VALID != 0
+            && self.words[1] & (RX_RDES1_IP_HEADER_ERROR | RX_RDES1_IP_PAYLOAD_ERROR) != 0
+        {
             return Err(DescriptorError::ReceiveError);
         }
         let frame_length = (status & PACKET_SIZE_MASK) as usize;

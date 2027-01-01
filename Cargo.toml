@@ -279,6 +279,7 @@ smoltcp = { path = "third_party/smoltcp", default-features = false, features = [
     "proto-ipv6",
     "socket-udp",
     "socket-tcp",
+    "socket-tcp-reno",
 ] }
 takeable = "0.2.2"
 time = { version = "0.3", default-features = false, features = ["alloc"] }

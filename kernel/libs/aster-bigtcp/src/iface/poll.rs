@@ -162,7 +162,12 @@ impl<E: Ext> PollContext<'_, E> {
         let can_process = {
             let cx = self.iface.context();
             let dst_addr = ip_repr.inner.dst_addr();
-            cx.is_broadcast(&dst_addr) || cx.is_unicast_local(dst_addr)
+            cx.is_broadcast(&dst_addr)
+                || cx.is_unicast_local(dst_addr)
+                || match dst_addr {
+                    IpAddress::Ipv4(v4) => v4.is_loopback(),
+                    IpAddress::Ipv6(v6) => v6.is_loopback(),
+                }
         };
 
         if IPV4_FORWARD_ENABLED.load(Ordering::Relaxed)

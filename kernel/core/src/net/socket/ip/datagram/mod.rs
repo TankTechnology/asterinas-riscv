@@ -96,7 +96,9 @@ impl DatagramSocket {
 
             bound_datagram
                 .try_recv(writer, flags)
-                .map(|(output, remote_endpoint)| (output, self.family.socket_addr(remote_endpoint)))?
+                .map(|(output, remote_endpoint)| {
+                    (output, self.family.socket_addr(remote_endpoint))
+                })?
         };
         self.pollee.invalidate();
 
@@ -207,9 +209,49 @@ impl Socket for DatagramSocket {
             ));
         }
 
-        crate::net::route::lookup_iface(&self.net_ns, endpoint.addr)?;
-        if let Inner::Bound(bound) = &*inner {
+        let target_iface = crate::net::route::lookup_iface(&self.net_ns, endpoint.addr)?;
+        let need_rebind = if let Inner::Bound(bound) = &*inner {
             bound.check_destination(&endpoint)?;
+            if bound.bound_port().addr().is_unspecified()
+                && !Arc::ptr_eq(&target_iface, bound.iface())
+            {
+                Some(bound.bound_port().port())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(saved_port) = need_rebind {
+            // POSIX/Linux: if a UDP socket was bound to INADDR_ANY (0.0.0.0 / ::)
+            // before `connect(127.0.0.1)` (e.g. `netperf -t UDP_RR`), re-bind
+            // onto the routed output interface (`lo`) so datagrams are routed
+            // over loopback instead of the default NIC.
+            let can_reuse = self.options.read().socket.reuse_addr();
+            let mut ep = super::common::get_ephemeral_endpoint(&self.net_ns, &endpoint)?;
+            *inner = Inner::Unbound(UnboundDatagram::new(self.net_ns.clone()));
+            ep.port = saved_port;
+            if inner
+                .bind(
+                    &ep,
+                    &self.pollee,
+                    BindOptions {
+                        can_reuse,
+                        dual_stack: false,
+                    },
+                )
+                .is_err()
+            {
+                ep.port = 0;
+                inner.bind(
+                    &ep,
+                    &self.pollee,
+                    BindOptions {
+                        can_reuse,
+                        dual_stack: false,
+                    },
+                )?;
+            }
         }
         inner.connect(&endpoint, &self.pollee)
     }

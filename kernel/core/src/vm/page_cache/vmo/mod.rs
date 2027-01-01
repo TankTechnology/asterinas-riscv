@@ -332,6 +332,41 @@ impl Vmo {
         self.commit_on_internal(page_idx, CommitMode::Read)
     }
 
+    /// Collects `count` consecutive committed [`CachePage`]s starting at `start_idx`
+    /// for zero-copy consumers (e.g. loopback `sendfile`), grabbing resident pages
+    /// under a single XArray read guard and committing any missing pages on demand.
+    pub(crate) fn collect_pages_for_zero_copy(
+        self: &Arc<Self>,
+        start_idx: usize,
+        count: usize,
+    ) -> Result<Vec<CachePage>> {
+        let mut out = Vec::with_capacity(count);
+        let mut idx = start_idx;
+        let end = start_idx.saturating_add(count);
+        while idx < end {
+            {
+                let guard = disable_preempt();
+                let mut cursor = self.pages.cursor(&guard, idx as u64);
+                while idx < end {
+                    let Some(page) = cursor.load() else {
+                        break;
+                    };
+                    if page.state().is_uninit() {
+                        break;
+                    }
+                    out.push(page.clone());
+                    idx += 1;
+                    cursor.next();
+                }
+            }
+            if idx < end {
+                out.push(self.commit_page(idx)?);
+                idx += 1;
+            }
+        }
+        Ok(out)
+    }
+
     fn commit_on_internal(
         self: &Arc<Self>,
         page_idx: usize,
@@ -714,22 +749,27 @@ impl Vmo {
         if start_idx == end_idx {
             let hit = {
                 let guard = disable_preempt();
-                self.pages.cursor(&guard, start_idx as u64).load().and_then(|page| {
-                    let state = page.state();
-                    if (state.is_up_to_date() || state.is_dirty())
-                        && !(readahead.is_some() && page.has_readahead_marker())
-                    {
-                        if self.has_backend() {
-                            page.metadata().mark_referenced();
+                self.pages
+                    .cursor(&guard, start_idx as u64)
+                    .load()
+                    .and_then(|page| {
+                        let state = page.state();
+                        if (state.is_up_to_date() || state.is_dirty())
+                            && !(readahead.is_some() && page.has_readahead_marker())
+                        {
+                            if self.has_backend() {
+                                page.metadata().mark_referenced();
+                            }
+                            Some(page.clone())
+                        } else {
+                            None
                         }
-                        Some(page.clone())
-                    } else {
-                        None
-                    }
-                })
+                    })
             };
             if let Some(page) = hit {
-                page.reader().skip(offset % PAGE_SIZE).read_fallible(writer)?;
+                page.reader()
+                    .skip(offset % PAGE_SIZE)
+                    .read_fallible(writer)?;
                 return Ok(());
             }
         }
@@ -817,14 +857,17 @@ impl Vmo {
         if start_idx == end_idx && self.has_backend() {
             let hit = {
                 let guard = disable_preempt();
-                self.pages.cursor(&guard, start_idx as u64).load().and_then(|page| {
-                    let state = page.state();
-                    if state.is_dirty() || state.is_up_to_date() {
-                        Some(page.clone())
-                    } else {
-                        None
-                    }
-                })
+                self.pages
+                    .cursor(&guard, start_idx as u64)
+                    .load()
+                    .and_then(|page| {
+                        let state = page.state();
+                        if state.is_dirty() || state.is_up_to_date() {
+                            Some(page.clone())
+                        } else {
+                            None
+                        }
+                    })
             };
             if let Some(page) = hit {
                 let locked_page = page.lock();
@@ -1248,10 +1291,11 @@ impl<'a> BackedVmo<'a> {
         Ok(())
     }
 
-    /// Writes back dirty pages in the specified byte range to the backend storage.
-    pub(super) fn flush_dirty_pages(&self, range: &Range<usize>) -> Result<()> {
+    /// Writes back dirty pages in the specified byte range to the backend storage,
+    /// returning `true` if any dirty or in-flight writeback pages were flushed.
+    pub(super) fn flush_dirty_pages(&self, range: &Range<usize>) -> Result<bool> {
         if range.start >= self.size() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut locked_rmap = self.rmap.lock();
@@ -1259,7 +1303,7 @@ impl<'a> BackedVmo<'a> {
         let page_idx_range = get_page_idx_range(range);
         let pages_to_flush = self.collect_pages_if(&page_idx_range, PageSelection::Flush);
         if pages_to_flush.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         // We must lock and mark all pages as up-to-date before freezing them in the page table. A
@@ -1315,6 +1359,7 @@ impl<'a> BackedVmo<'a> {
             Ok(())
         })();
 
+        let flushed_any = !locked_dirty_pages.is_empty() || !maybe_writing_back_pages.is_empty();
         // Restore and unlock every unsubmitted page, including later runs,
         // before waiting. Accepted requests retain their completion callbacks.
         drop(locked_dirty_pages);
@@ -1327,7 +1372,8 @@ impl<'a> BackedVmo<'a> {
 
         // TODO: Retain submission errors once backend rejection semantics are unified.
         // Currently, rejected pages stay dirty and only BIO completion errors are retained.
-        submission_result.and(completion_result)
+        submission_result.and(completion_result)?;
+        Ok(flushed_any)
     }
 
     /// Removes up-to-date (clean) pages in the specified byte range from the page cache.

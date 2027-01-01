@@ -131,8 +131,8 @@ pub(crate) use cache_page::{CachePage, CachePageExt, CachePageMeta, LockedCacheP
 pub(crate) use error_record::{ErrorObserver, ErrorRecord};
 pub use readahead::Readahead;
 pub(super) use reclaim::init_in_first_kthread;
-pub use vmo::{Vmo, VmoHandle};
 pub(crate) use vmo::{TmpfsPagePool, VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
+pub use vmo::{Vmo, VmoHandle};
 
 /// The page cache for a file-like object.
 ///
@@ -332,8 +332,15 @@ impl PageCache {
     /// Reports errors from this flush. Callers must check historical errors
     /// separately after synchronization, even if the cache is empty.
     pub(crate) fn flush_range(&self, range: Range<usize>) -> Result<()> {
+        let _ = self.flush_range_checked(range)?;
+        Ok(())
+    }
+
+    /// Flushes dirty pages in the specified range, returning `true` if any
+    /// dirty or in-flight writeback pages were actually flushed.
+    pub(crate) fn flush_range_checked(&self, range: Range<usize>) -> Result<bool> {
         let Some(vmo) = self.0.as_backed_vmo() else {
-            return Ok(());
+            return Ok(false);
         };
 
         vmo.flush_dirty_pages(&range)
@@ -374,7 +381,7 @@ impl PageCache {
             return Ok(());
         };
 
-        vmo.flush_dirty_pages(&range)?;
+        let _ = vmo.flush_dirty_pages(&range)?;
         vmo.evict_up_to_date_pages(&range)
     }
 

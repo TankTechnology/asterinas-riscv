@@ -4,7 +4,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
     ops::Range,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use aster_block::{
@@ -81,6 +81,7 @@ struct MmcBlockState {
     host: MmioHost,
     card: Card,
     cache: Option<CacheState>,
+    flushed_gen: u64,
     pio_buffer: Vec<u8>,
     chunks: Vec<(usize, usize, usize)>,
 }
@@ -96,9 +97,11 @@ pub(super) fn register(host: MmioHost, card: Card) -> Result<(), ()> {
             host,
             card,
             cache: None,
+            flushed_gen: 0,
             pio_buffer: Vec::new(),
             chunks: Vec::with_capacity(32),
         }),
+        write_gen: AtomicU64::new(0),
         id,
         stats: aster_block::IoStats::default(),
         partition_manager: PartitionManager::new(),
@@ -124,6 +127,7 @@ pub(super) fn register(host: MmioHost, card: Card) -> Result<(), ()> {
 
 struct MegrezMmcBlock {
     state: Mutex<MmcBlockState>,
+    write_gen: AtomicU64,
     id: DeviceId,
     stats: aster_block::IoStats,
     partition_manager: PartitionManager,
@@ -214,14 +218,29 @@ impl MegrezMmcBlock {
     }
 
     fn flush_bio(&self) -> BioStatus {
+        let target_gen = self.write_gen.load(Ordering::Acquire);
         let mut state = self.state.lock();
+        if state.flushed_gen >= target_gen {
+            return BioStatus::Complete;
+        }
+        // Snapshot the latest completed write generation before flushing so
+        // concurrent waiters whose writes are covered by this CMD49 flush can
+        // return immediately without issuing redundant hardware flushes.
+        let flush_target = self.write_gen.load(Ordering::Acquire);
         let MmcBlockState {
-            host, card, cache, ..
+            host,
+            card,
+            cache,
+            flushed_gen,
+            ..
         } = &mut *state;
         let result =
             Self::cache_state(host, *card, cache).and_then(|cache| card.flush_cache(host, cache));
         match result {
-            Ok(()) => BioStatus::Complete,
+            Ok(()) => {
+                *flushed_gen = flush_target;
+                BioStatus::Complete
+            }
             Err(error) => {
                 ostd::error!("[mmc] SD cache flush failed: {:?}", error);
                 BioStatus::IoError
@@ -305,6 +324,7 @@ impl MegrezMmcBlock {
                 return BioStatus::IoError;
             }
         }
+        self.write_gen.fetch_add(1, Ordering::Release);
         BioStatus::Complete
     }
 
@@ -438,6 +458,7 @@ impl MegrezMmcBlock {
             cache,
             pio_buffer,
             chunks,
+            ..
         } = &mut *state;
         if let Err(error) = Self::cache_state(host, *card, cache) {
             ostd::error!("[mmc] refusing SD write without cache state: {:?}", error);
@@ -501,6 +522,7 @@ impl MegrezMmcBlock {
                 return BioStatus::IoError;
             }
         }
+        self.write_gen.fetch_add(1, Ordering::Release);
         BioStatus::Complete
     }
 

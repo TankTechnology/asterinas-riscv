@@ -27,6 +27,7 @@ impl FileSystem for Ext4 {
             return Ok(());
         }
         self.sync_all()?;
+        self.flush_lazy_checkpoint()?;
         if self.block_device().sync()? != BioStatus::Complete {
             return Err(errno!(EIO, "failed to flush block device"));
         }
@@ -37,6 +38,7 @@ impl FileSystem for Ext4 {
         if self.fs_flags().contains(FsFlags::RDONLY) {
             return Ok(());
         }
+        let _ = self.flush_lazy_checkpoint();
         let mut flags = self.fs_flags();
         flags.insert(FsFlags::RDONLY);
         self.set_fs_flags(flags)
