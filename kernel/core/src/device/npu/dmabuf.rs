@@ -185,12 +185,14 @@ const O_SYNC_MASK: u32 = 0x0010_1000;
 /// runtime L3 flushes, while keeping `SYS_CACHE_MODE_CACHED` buffers
 /// `CachePolicy::Writeback` so CPU-heavy loops (e.g. logits argmax) run at
 /// full L1/L2 cache speed.
-pub(super) struct NpuDmaBuf {
+pub(in crate::device) struct NpuDmaBuf {
     segment: USegment,
     size: usize,
     mmz_slot: Option<(usize, usize)>,
     uncached_io: Option<IoMem>,
 }
+
+pub(in crate::device) type DmaHeapBuf = NpuDmaBuf;
 
 impl Drop for NpuDmaBuf {
     fn drop(&mut self) {
@@ -255,15 +257,19 @@ impl NpuDmaBuf {
         }))
     }
 
-    pub(super) fn paddr(&self) -> usize {
+    pub(in crate::device) fn paddr(&self) -> usize {
         self.segment.paddr()
     }
 
-    pub(super) fn size(&self) -> usize {
+    pub(in crate::device) fn size(&self) -> usize {
         self.size
     }
 
-    pub(super) fn flush_cache(&self) {
+    pub(in crate::device) fn segment(&self) -> &USegment {
+        &self.segment
+    }
+
+    pub(in crate::device) fn flush_cache(&self) {
         if self.uncached_io.is_some() {
             return;
         }
@@ -789,25 +795,35 @@ impl Device for MmzVbDevice {
     }
 }
 
+/// Extracts the underlying contiguous [`DmaHeapBuf`] from a DMA-BUF file
+/// allocated via `/dev/dma_heap/{system,mmz_nid_0_part_0,mmz_nid_0_part_1}`.
+pub(in crate::device) fn lookup_dmabuf_file(file: &dyn FileLike) -> Option<Arc<NpuDmaBuf>> {
+    file.downcast_ref::<NpuDmaBufFile>().map(|f| f.dmabuf())
+}
+
+static DMA_HEAPS_REGISTERED: Once<()> = Once::new();
+
 pub(super) fn register_dma_heaps() {
-    MMZ_POOL.call_once(|| Mutex::new(MmzPool::init_boot_pool()));
-    let heaps: &[(u32, &'static str)] = &[
-        (0, "dma_heap/system"),
-        (1, "dma_heap/mmz_nid_0_part_0"),
-        (2, "dma_heap/mmz_nid_0_part_1"),
-    ];
-    for &(minor, node_name) in heaps {
-        let dev = Arc::new(DmaHeapDevice {
-            id: DeviceId::new(MajorId::new(DMA_HEAP_MAJOR), MinorId::new(minor)),
-            node_name,
+    DMA_HEAPS_REGISTERED.call_once(|| {
+        MMZ_POOL.call_once(|| Mutex::new(MmzPool::init_boot_pool()));
+        let heaps: &[(u32, &'static str)] = &[
+            (0, "dma_heap/system"),
+            (1, "dma_heap/mmz_nid_0_part_0"),
+            (2, "dma_heap/mmz_nid_0_part_1"),
+        ];
+        for &(minor, node_name) in heaps {
+            let dev = Arc::new(DmaHeapDevice {
+                id: DeviceId::new(MajorId::new(DMA_HEAP_MAJOR), MinorId::new(minor)),
+                node_name,
+            });
+            let _ = char::register(dev);
+        }
+        let mmz_dev = Arc::new(MmzVbDevice {
+            id: DeviceId::new(MajorId::new(DMA_HEAP_MAJOR), MinorId::new(3)),
         });
-        let _ = char::register(dev);
-    }
-    let mmz_dev = Arc::new(MmzVbDevice {
-        id: DeviceId::new(MajorId::new(DMA_HEAP_MAJOR), MinorId::new(3)),
+        let _ = char::register(mmz_dev);
+        aster_logger::println!(
+            "ASTERINAS_NPU_DMA_HEAP status=registered nodes=/dev/dma_heap/{{system,mmz_nid_0_part_0,mmz_nid_0_part_1}},/dev/mmz_vb"
+        );
     });
-    let _ = char::register(mmz_dev);
-    aster_logger::println!(
-        "ASTERINAS_NPU_DMA_HEAP status=registered nodes=/dev/dma_heap/{{system,mmz_nid_0_part_0,mmz_nid_0_part_1}},/dev/mmz_vb"
-    );
 }

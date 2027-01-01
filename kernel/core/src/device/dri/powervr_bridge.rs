@@ -1542,6 +1542,7 @@ impl PvrBridgeState {
         enum ImportedBacking {
             PvrPmr(Arc<PvrPmr>),
             Card0Object(u32),
+            DmaHeapBuf(Arc<crate::device::npu::DmaHeapBuf>),
         }
         let backing = {
             let Some(current_task) = Task::current() else {
@@ -1566,6 +1567,8 @@ impl PvrBridgeState {
                 ImportedBacking::PvrPmr(Arc::clone(&pvr_dmabuf.pmr))
             } else if let Some(dma_buf) = (**file).downcast_ref::<super::prime::DmaBufFile>() {
                 ImportedBacking::Card0Object(dma_buf.object_id())
+            } else if let Some(heap_buf) = crate::device::npu::lookup_dmabuf_file(&**file) {
+                ImportedBacking::DmaHeapBuf(heap_buf)
             } else {
                 write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
                 return Ok(());
@@ -1591,6 +1594,34 @@ impl PvrBridgeState {
                 // PowerVR GPU renders into the imported scanout DMA-BUF.
                 pmr.flush_cache();
                 pmr
+            }
+            ImportedBacking::DmaHeapBuf(heap_buf) => {
+                // Zero-copy import of a contiguous VPU/NPU DMA-Heap buffer into
+                // PowerVR GPU address space (e.g. VC8000D NV12 output -> EGLImage).
+                heap_buf.flush_cache();
+                let seg = heap_buf.segment();
+                let size = heap_buf.size();
+                let npages = size / PAGE_SIZE;
+                let mut frames = Vec::with_capacity(npages);
+                let mut paddrs = Vec::with_capacity(npages);
+                for page_idx in 0..npages {
+                    let frame = seg.slice(&(page_idx * PAGE_SIZE..(page_idx + 1) * PAGE_SIZE));
+                    let paddr = frame.paddr();
+                    paddrs.push(paddr);
+                    // Extract single-page UFrame from the USegment slice.
+                    if let Some(uframe) = frame.into_iter().next() {
+                        frames.push(uframe);
+                    }
+                }
+                Arc::new(PvrPmr {
+                    size,
+                    frames,
+                    paddrs,
+                    flags: ui_flags,
+                    allow_uncached_alias: true,
+                    cpu_mapped: AtomicBool::new(false),
+                    cpu_mapped_uncached_alias: AtomicBool::new(false),
+                })
             }
         };
         let size = pmr.size;
