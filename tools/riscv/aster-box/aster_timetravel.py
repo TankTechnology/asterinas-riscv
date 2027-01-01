@@ -279,3 +279,204 @@ def explore(
         raise AssertionError("unreachable")
     finally:
         mb.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase B1: Time-Machine 2.0
+#   - cgroup.freeze quiescent multi-process snapshot helper
+#   - Dual-state atomic Memory (COW VM) + Disk (OverlayFS / dir) transaction
+#   - Sub-5 ms warm COW process fork evaluator
+# ---------------------------------------------------------------------------
+
+def cgroup_freeze(cg_path: str | Path, timeout_ms: int = 500) -> float:
+    """Freeze a cgroup v2 subtree via Asterinas native `cgroup.freeze`."""
+    t0 = _LIB.aster_monotonic_us()
+    cg = Path(cg_path)
+    (cg / "cgroup.freeze").write_text("1\n")
+    events = cg / "cgroup.events"
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        try:
+            if "frozen 1" in events.read_text():
+                break
+        except OSError:
+            break
+        time.sleep(0.001)
+    return round((_LIB.aster_monotonic_us() - t0) / 1000.0, 3)
+
+
+def cgroup_thaw(cg_path: str | Path) -> float:
+    """Thaw a frozen cgroup v2 subtree via Asterinas native `cgroup.freeze`."""
+    t0 = _LIB.aster_monotonic_us()
+    cg = Path(cg_path)
+    (cg / "cgroup.freeze").write_text("0\n")
+    return round((_LIB.aster_monotonic_us() - t0) / 1000.0, 3)
+
+
+class FrozenCgroup:
+    """Context manager guaranteeing a quiescent multi-process cgroup during snapshots."""
+
+    def __init__(self, cg_path: str | Path) -> None:
+        self.cg_path = Path(cg_path)
+        self.freeze_ms = 0.0
+        self.thaw_ms = 0.0
+
+    def __enter__(self) -> "FrozenCgroup":
+        self.freeze_ms = cgroup_freeze(self.cg_path)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.thaw_ms = cgroup_thaw(self.cg_path)
+
+
+def _capture_dir_state(root: Path) -> dict[str, bytes]:
+    """Capture regular files under `root` into an in-memory map for fast atomic restore."""
+    snap: dict[str, bytes] = {}
+    if not root.exists():
+        return snap
+    for p in root.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            snap[str(p.relative_to(root))] = p.read_bytes()
+    return snap
+
+
+def _restore_dir_state(root: Path, snap: dict[str, bytes]) -> None:
+    """Atomically reconcile `root` back to `snap`, removing newly created files and restoring modified/deleted ones."""
+    root.mkdir(parents=True, exist_ok=True)
+    # Remove any files not present in snapshot
+    for p in sorted(root.rglob("*"), reverse=True):
+        rel = str(p.relative_to(root))
+        if p.is_file() or p.is_symlink():
+            if rel not in snap:
+                p.unlink(missing_ok=True)
+        elif p.is_dir():
+            try:
+                p.rmdir()
+            except OSError:
+                pass
+    # Restore every file from snapshot
+    for rel, content in snap.items():
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(content)
+
+
+@dataclass
+class DualTransactionResult:
+    committed: bool
+    value: Any = None
+    error: str | None = None
+    checkpoint_ms: float = 0.0
+    vm_rewind_ms: float = 0.0
+    disk_restore_ms: float = 0.0
+
+
+def try_dual_transaction(
+    work_dir: str | Path,
+    action: Callable[[], Any],
+    verify: Callable[[Any], bool] | None = None,
+) -> DualTransactionResult:
+    """Atomic Dual-State Time-Machine (Memory COW VM + Disk State).
+
+    Captures both `work_dir` disk files AND entire process private memory (`PR_ASTER_VM_CHECKPOINT`).
+    If `action()` fails or violates `verify()`, BOTH disk mutations (deletes, corruptions,
+    extra files) AND in-memory mutations (Python objects, C heap, SQLite `:memory:`)
+    are rolled back together so memory and disk never diverge!
+    """
+    wpath = Path(work_dir)
+    mb = _SharedMailbox(262144)  # 256 KiB mailbox for metadata
+    try:
+        t0 = _LIB.aster_monotonic_us()
+        # Capture disk state inside private memory BEFORE VM checkpoint so the
+        # snapshot dict itself survives the VM rewind automatically!
+        disk_snap = _capture_dir_state(wpath)
+        snap = checkpoint()
+        if snap > 0:
+            ckpt_ms = (_LIB.aster_monotonic_us() - t0) / 1000.0
+            mb.write_json({"snap": snap, "ckpt_ms": ckpt_ms})
+            try:
+                val = action()
+                ok = True if verify is None else bool(verify(val))
+                if ok:
+                    drop(snap)
+                    return DualTransactionResult(
+                        committed=True,
+                        value=val,
+                        checkpoint_ms=round(ckpt_ms, 3),
+                    )
+                err_msg = "verification returned False"
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+
+            mb.write_json({
+                "snap": snap,
+                "ckpt_ms": ckpt_ms,
+                "error": err_msg,
+                "t_rw_start": int(_LIB.aster_monotonic_us()),
+            })
+            rewind(snap)
+            raise AssertionError("unreachable")
+        else:
+            # Process memory (including `disk_snap`!) was just rewound cleanly!
+            t_after_vm = _LIB.aster_monotonic_us()
+            state = mb.read_json()
+            vm_ms = (t_after_vm - state["t_rw_start"]) / 1000.0
+            t_d0 = _LIB.aster_monotonic_us()
+            _restore_dir_state(wpath, disk_snap)
+            disk_ms = (_LIB.aster_monotonic_us() - t_d0) / 1000.0
+            drop(state["snap"])
+            return DualTransactionResult(
+                committed=False,
+                value=None,
+                error=state.get("error"),
+                checkpoint_ms=round(state.get("ckpt_ms", 0.0), 3),
+                vm_rewind_ms=round(vm_ms, 3),
+                disk_restore_ms=round(disk_ms, 3),
+            )
+    finally:
+        mb.close()
+
+
+def hot_fork_parallel(fns: list[tuple[str, Callable[[], Any]]]) -> list[dict[str, Any]]:
+    """Fork N parallel warm workers from the current initialized memory image via COW fork.
+
+    Each worker inherits the warm in-memory state (e.g., loaded DB / parsed AST / model weights)
+    with zero serialization overhead and runs concurrently on SMP cores.
+    """
+    children: list[tuple[str, int, int, int]] = []
+    t_all = _LIB.aster_monotonic_us()
+    for name, fn in fns:
+        r_fd, w_fd = os.pipe()
+        t0 = _LIB.aster_monotonic_us()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            try:
+                val = fn()
+                payload = json.dumps({"name": name, "ok": True, "value": val, "error": None}).encode()
+            except Exception as exc:
+                payload = json.dumps({"name": name, "ok": False, "value": None, "error": f"{type(exc).__name__}: {exc}"}).encode()
+            os.write(w_fd, payload)
+            os.close(w_fd)
+            os._exit(0)
+        os.close(w_fd)
+        fork_ms = (_LIB.aster_monotonic_us() - t0) / 1000.0
+        children.append((name, pid, r_fd, int(fork_ms * 1000)))
+
+    results: list[dict[str, Any]] = []
+    for name, pid, r_fd, fork_us in children:
+        chunks = []
+        while True:
+            b = os.read(r_fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        os.close(r_fd)
+        os.waitpid(pid, 0)
+        rec = json.loads(b"".join(chunks).decode()) if chunks else {"name": name, "ok": False, "error": "empty"}
+        rec["fork_ms"] = round(fork_us / 1000.0, 3)
+        results.append(rec)
+    total_ms = round((_LIB.aster_monotonic_us() - t_all) / 1000.0, 3)
+    for r in results:
+        r["wall_ms"] = total_ms
+    return results

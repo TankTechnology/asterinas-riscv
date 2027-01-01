@@ -198,6 +198,8 @@ def create_box(
     cpu_pct: int = 0,
     seccomp: bool = True,
     proxy_url: str | None = None,
+    policy_path: str | None = None,
+    toml_path: str | None = None,
 ) -> dict:
     t0 = now_ms()
     ensure_init()
@@ -211,6 +213,26 @@ def create_box(
     merged = bdir / "merged"
     bdir.mkdir(parents=True, exist_ok=True)
     fs_backend = mount_overlay(lowers, upper, work, merged)
+
+    compiled_policy = ""
+    policy_meta: dict = {}
+    if toml_path:
+        import importlib.util
+        mod_path = Path(__file__).resolve().parent / "aster_policy_dns.py"
+        if not mod_path.exists():
+            mod_path = Path("/usr/local/lib/aster_policy_dns.py")
+        spec = importlib.util.spec_from_file_location("aster_policy_dns", str(mod_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        manifest, policy_meta = mod.compile_manifest(Path(toml_path))
+        pfile = bdir / "agent.policy"
+        pfile.write_text(manifest)
+        compiled_policy = str(pfile)
+    elif policy_path:
+        pfile = bdir / "agent.policy"
+        pfile.write_text(Path(policy_path).read_text())
+        compiled_policy = str(pfile)
 
     # Configure cgroup v2 limits
     cg = cg_dir(name)
@@ -240,6 +262,8 @@ def create_box(
         "cpu_pct": cpu_pct,
         "seccomp": seccomp,
         "proxy_url": proxy_url or "",
+        "policy_file": compiled_policy,
+        "policy_meta": policy_meta,
         "create_ms": now_ms() - t0,
     }
     (bdir / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -384,6 +408,8 @@ def exec_box(
     ]
     if meta.get("seccomp", True):
         exec_cmd.append("--seccomp")
+    if meta.get("policy_file") and Path(meta["policy_file"]).exists():
+        exec_cmd.extend(["--policy", meta["policy_file"]])
     if bind_dsh:
         exec_cmd.append("--bind-dsh")
     exec_cmd.append("--")
@@ -537,6 +563,8 @@ def main() -> int:
     p_new.add_argument("--cpu", type=int, default=100, help="CPU quota percent")
     p_new.add_argument("--no-seccomp", action="store_true")
     p_new.add_argument("--proxy", default="", help="Host API proxy URL (e.g. http://127.0.0.1:18080)")
+    p_new.add_argument("--policy", default="", help="Raw Agent-LSM policy manifest path")
+    p_new.add_argument("--toml", default="", help="Declarative aster-box.toml zero-trust policy path")
 
     p_exec = sub.add_parser("exec")
     p_exec.add_argument("name")
@@ -584,6 +612,8 @@ def main() -> int:
             cpu_pct=args.cpu,
             seccomp=not args.no_seccomp,
             proxy_url=args.proxy or None,
+            policy_path=args.policy or None,
+            toml_path=args.toml or None,
         )
         print(json.dumps(meta))
         return 0
