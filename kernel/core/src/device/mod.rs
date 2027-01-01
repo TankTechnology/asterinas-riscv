@@ -79,6 +79,7 @@ pub(crate) fn init_in_first_kthread() {
     crate::perf::init_in_first_kthread();
     crate::trace::init();
     ramdisk::init_in_first_kthread();
+    #[cfg(target_arch = "riscv64")]
     aster_usb::init_pci_xhci();
     registry::init_in_first_kthread();
     loopback::init();

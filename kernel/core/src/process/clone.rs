@@ -29,7 +29,7 @@ use crate::{
     process::{
         NsProxy, UserNamespace,
         pid_file::PidFile,
-        posix_thread::{PID_MAX, PosixThread},
+        posix_thread::{PID_MAX, PosixThread, ThreadLocal},
         stats::PROCESS_CREATION_COUNTER,
     },
     thread::{AsThread, Tid},

@@ -618,13 +618,25 @@ def main() -> int:
         print(json.dumps(meta))
         return 0
     if args.cmd == "exec":
-        cmd = args.command
-        if cmd and cmd[0] == "--":
-            cmd = cmd[1:]
+        cmd = list(args.command)
+        workdir = args.workdir
+        bind_dsh = args.bind_dsh
+        while cmd:
+            if cmd[0] == "--":
+                cmd = cmd[1:]
+                break
+            elif cmd[0] == "--workdir" and len(cmd) >= 2:
+                workdir = cmd[1]
+                cmd = cmd[2:]
+            elif cmd[0] == "--bind-dsh":
+                bind_dsh = True
+                cmd = cmd[1:]
+            else:
+                break
         if not cmd:
             print("No command specified", file=sys.stderr)
             return 2
-        res = exec_box(args.name, cmd, workdir=args.workdir, bind_dsh=args.bind_dsh)
+        res = exec_box(args.name, cmd, workdir=workdir, bind_dsh=bind_dsh)
         return res.returncode
     if args.cmd == "snapshot":
         res = snapshot_box(args.name, args.snap_name)

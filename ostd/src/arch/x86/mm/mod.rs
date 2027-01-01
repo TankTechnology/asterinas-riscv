@@ -122,7 +122,7 @@ pub(crate) fn can_sync_dma() -> bool {
 ///  - the virtual address range and DMA direction correspond correctly to a
 ///    DMA region;
 ///  - `can_sync_dma()` is `true`.
-pub(crate) unsafe fn sync_dma_range(_range: Range<Vaddr>, _is_from_device: bool) {
+pub(crate) unsafe fn sync_dma_range<D: crate::mm::dma::DmaDirection>(_range: Range<Vaddr>) {
     // The streaming DMA mapping in x86_64 is cache coherent, and does not
     // require synchronization.
     // Reference: <https://lwn.net/Articles/855328/>, <https://lwn.net/Articles/2265/>.
