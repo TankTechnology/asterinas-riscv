@@ -339,6 +339,10 @@ def main() -> int:
     sub.add_parser("bench")
     sub.add_parser("down")
 
+    p_c = sub.add_parser("cockpit", help="Launch or connect to the Personal Agentic OS Cockpit")
+    p_c.add_argument("--port", type=int, default=7700)
+    p_c.add_argument("--host", default="127.0.0.1")
+
     p_e = sub.add_parser("exec")
     p_e.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -377,6 +381,15 @@ def main() -> int:
     if args.cmd == "down":
         vm_down()
         return 0
+    if args.cmd == "cockpit":
+        cockpit_script = REPO_ROOT / "tools/riscv/aster-cockpit/aster_cockpit.py"
+        if not cockpit_script.exists():
+            print(f"Cockpit script not found: {cockpit_script}", file=sys.stderr)
+            return 1
+        os.execv(
+            sys.executable,
+            [sys.executable, str(cockpit_script), "--host", args.host, "--port", str(args.port)],
+        )
     return 1
 
 
