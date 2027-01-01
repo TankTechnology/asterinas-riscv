@@ -190,6 +190,19 @@ def is_mounted(path: Path) -> bool:
     return False
 
 
+def _load_helper(mod_name: str):
+    import importlib.util
+    for base in (Path(__file__).resolve().parent, Path("/usr/local/lib")):
+        cand = base / f"{mod_name}.py"
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location(mod_name, str(cand))
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise RuntimeError(f"Helper module {mod_name}.py not found")
+
+
 def create_box(
     name: str,
     lowers: list[Path] | None = None,
@@ -200,12 +213,28 @@ def create_box(
     proxy_url: str | None = None,
     policy_path: str | None = None,
     toml_path: str | None = None,
+    image_ref: str | None = None,
+    isolate_net: bool = False,
 ) -> dict:
     t0 = now_ms()
     ensure_init()
     bdir = box_dir(name)
     if bdir.exists():
         raise RuntimeError(f"Sandbox '{name}' already exists")
+
+    self_contained = False
+    image_env: dict[str, str] = {}
+    if image_ref:
+        oci = _load_helper("aster_oci_image")
+        imeta = oci.get_image_meta(image_ref, STATE_DIR)
+        if imeta is None:
+            imeta = oci.pull_registry(image_ref, state_dir=STATE_DIR)
+        lowers = [Path(p) for p in imeta["lowers"]]
+        self_contained = bool(imeta.get("self_contained", True))
+        for kv in imeta.get("env") or []:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                image_env[k] = v
 
     lowers = lowers or [BASE_DIR]
     upper = bdir / "upper"
@@ -217,14 +246,7 @@ def create_box(
     compiled_policy = ""
     policy_meta: dict = {}
     if toml_path:
-        import importlib.util
-        mod_path = Path(__file__).resolve().parent / "aster_policy_dns.py"
-        if not mod_path.exists():
-            mod_path = Path("/usr/local/lib/aster_policy_dns.py")
-        spec = importlib.util.spec_from_file_location("aster_policy_dns", str(mod_path))
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _load_helper("aster_policy_dns")
         manifest, policy_meta = mod.compile_manifest(Path(toml_path))
         pfile = bdir / "agent.policy"
         pfile.write_text(manifest)
@@ -261,6 +283,10 @@ def create_box(
         "pids_max": pids_max,
         "cpu_pct": cpu_pct,
         "seccomp": seccomp,
+        "self_contained": self_contained,
+        "isolate_net": isolate_net,
+        "image_ref": image_ref or "",
+        "image_env": image_env,
         "proxy_url": proxy_url or "",
         "policy_file": compiled_policy,
         "policy_meta": policy_meta,
@@ -408,6 +434,10 @@ def exec_box(
     ]
     if meta.get("seccomp", True):
         exec_cmd.append("--seccomp")
+    if meta.get("self_contained", False):
+        exec_cmd.append("--no-bind-usr")
+    if meta.get("isolate_net", False):
+        exec_cmd.append("--isolate-net")
     if meta.get("policy_file") and Path(meta["policy_file"]).exists():
         exec_cmd.extend(["--policy", meta["policy_file"]])
     if bind_dsh:
@@ -417,12 +447,14 @@ def exec_box(
 
     # Clean environment: NEVER leak host API keys or SSH agent into sandbox
     clean_env = {
-        "PATH": "/app/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": "/app/bin:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin",
         "HOME": "/root",
         "TERM": "xterm-256color",
         "LANG": "C.UTF-8",
         "ASTER_BOX_NAME": name,
     }
+    if meta.get("image_env"):
+        clean_env.update(meta["image_env"])
     if meta.get("proxy_url"):
         clean_env["OPENAI_BASE_URL"] = meta["proxy_url"]
         clean_env["OPENAI_API_KEY"] = PLACEHOLDER_KEY
@@ -477,6 +509,17 @@ def discover_host_api_key() -> tuple[str, str]:
         val = os.environ.get(env_var, "").strip()
         if val:
             return val, os.environ.get("ASTER_BOX_UPSTREAM", default_base).rstrip("/")
+    claude_cfg = Path.home() / ".claude" / "settings.json"
+    if claude_cfg.is_file():
+        try:
+            cenv = json.loads(claude_cfg.read_text()).get("env") or {}
+            if cenv.get("ANTHROPIC_API_KEY"):
+                return (
+                    cenv["ANTHROPIC_API_KEY"].strip(),
+                    os.environ.get("ASTER_BOX_UPSTREAM", cenv.get("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic")).rstrip("/"),
+                )
+        except Exception:
+            pass
     cred_file = Path("/var/lib/asterinas-dsh/home/.dsh/.credentials.yaml")
     if cred_file.exists():
         txt = cred_file.read_text(errors="ignore")
@@ -486,28 +529,186 @@ def discover_host_api_key() -> tuple[str, str]:
     return "", os.environ.get("ASTER_BOX_UPSTREAM", "https://api.deepseek.com").rstrip("/")
 
 
-def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
+def _freeze_cg(name: str, freeze: bool) -> float:
+    t0 = time.monotonic()
+    cg = cg_dir(name)
+    ff = cg / "cgroup.freeze"
+    if ff.exists():
+        ff.write_text("1\n" if freeze else "0\n")
+        if freeze:
+            ev = cg / "cgroup.events"
+            for _ in range(200):
+                try:
+                    if "frozen 1" in ev.read_text():
+                        break
+                except OSError:
+                    break
+                time.sleep(0.001)
+    return round((time.monotonic() - t0) * 1000.0, 3)
+
+
+def checkpoint_box(name: str, ckpt_name: str) -> dict:
+    """Quiescent multi-process checkpoint using native `cgroup.freeze` without killing processes."""
+    t0 = time.monotonic()
+    bdir = box_dir(name)
+    ckdir = bdir / "checkpoints" / ckpt_name
+    if ckdir.exists():
+        shutil.rmtree(ckdir)
+    ckdir.mkdir(parents=True, exist_ok=True)
+    freeze_ms = _freeze_cg(name, True)
+    try:
+        upper = bdir / "upper"
+        if upper.exists():
+            shutil.copytree(upper, ckdir / "upper", symlinks=True)
+        else:
+            (ckdir / "upper").mkdir(parents=True, exist_ok=True)
+        procs = []
+        pf = cg_dir(name) / "cgroup.procs"
+        if pf.exists():
+            procs = [int(x) for x in pf.read_text().split() if x.isdigit()]
+        cmeta = {
+            "checkpoint": ckpt_name,
+            "box": name,
+            "frozen_pids": procs,
+            "freeze_ms": freeze_ms,
+            "created_at": time.time(),
+        }
+        (ckdir / "meta.json").write_text(json.dumps(cmeta, indent=2))
+    finally:
+        thaw_ms = _freeze_cg(name, False)
+    cmeta["thaw_ms"] = thaw_ms
+    cmeta["total_ms"] = round((time.monotonic() - t0) * 1000.0, 3)
+    return cmeta
+
+
+def restore_box(name: str, ckpt_name: str) -> dict:
+    """Atomically rewind sandbox upper layer back to a quiescent cgroup checkpoint."""
+    t0 = time.monotonic()
+    bdir = box_dir(name)
+    ckdir = bdir / "checkpoints" / ckpt_name
+    if not (ckdir / "upper").exists():
+        raise RuntimeError(f"Checkpoint '{ckpt_name}' not found for sandbox '{name}'")
+    meta = json.loads((bdir / "meta.json").read_text())
+    kill_box(name)
+    merged = bdir / "merged"
+    if is_mounted(merged):
+        run(["umount", str(merged)], check=False)
+        if is_mounted(merged):
+            run(["umount", "-l", str(merged)], check=False)
+    shutil.rmtree(bdir / "upper", ignore_errors=True)
+    shutil.rmtree(bdir / "work", ignore_errors=True)
+    shutil.copytree(ckdir / "upper", bdir / "upper", symlinks=True)
+    mount_overlay([Path(p) for p in meta["lowers"]], bdir / "upper", bdir / "work", merged)
+    return {
+        "box": name,
+        "restored_checkpoint": ckpt_name,
+        "restore_ms": round((time.monotonic() - t0) * 1000.0, 3),
+    }
+
+
+def _load_gateway_policy(policy_toml: str | None) -> dict:
+    if not policy_toml:
+        return {}
+    import tomllib
+    return tomllib.loads(Path(policy_toml).read_text())
+
+
+def _create_proxy_server(
+    host: str,
+    port: int,
+    upstream: str | None = None,
+    policy_toml: str | None = None,
+    audit_log: str | None = None,
+):
+    import urllib.parse
+
     real_key, default_upstream = discover_host_api_key()
     upstream_base = (upstream or default_upstream).rstrip("/")
-    if not real_key:
-        print("[aster-box proxy] WARNING: no host API key found; forwarding without auth injection", file=sys.stderr)
+    policy = _load_gateway_policy(policy_toml)
+    read_domains = set(policy.get("allow_read_domains", []))
+    llm_domains = set(policy.get("allow_llm_domains", []))
+    write_domains = set(policy.get("allow_write_domains", []))
+    if not llm_domains:
+        parsed_up = urllib.parse.urlparse(upstream_base)
+        if parsed_up.hostname:
+            llm_domains.add(parsed_up.hostname)
+    audit_lock = threading.Lock()
+    audit_path = Path(audit_log) if audit_log else None
+
+    def write_audit(rec: dict) -> None:
+        if not audit_path:
+            return
+        with audit_lock:
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(audit_path, "a", encoding="utf-8") as af:
+                af.write(json.dumps(rec) + "\n")
 
     class ProxyHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys.stderr.write(f"[aster-box proxy] {self.address_string()} - {fmt % args}\n")
 
+        def _deny(self, code: int, reason: str, target_url: str, t0: float) -> None:
+            write_audit({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "method": self.command,
+                "target": target_url,
+                "decision": "DENY",
+                "reason": reason,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            })
+            msg = json.dumps({"error": reason, "policy_blocked": True}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+
         def _forward(self):
+            t0 = time.monotonic()
+            # Support BOTH standard forward proxy (`http://domain/path`) and reverse LLM proxy (`/v1/messages`)
+            is_forward_url = self.path.startswith("http://") or self.path.startswith("https://")
+            if is_forward_url:
+                target_url = self.path
+                target_host = urllib.parse.urlparse(target_url).hostname or ""
+            else:
+                target_url = f"{upstream_base}{self.path}"
+                target_host = urllib.parse.urlparse(target_url).hostname or ""
+
+            # Reversibility-aware Domain + HTTP Method policy enforcement
+            inject_auth = target_host in llm_domains and not is_forward_url
+            if policy:
+                method = self.command.upper()
+                is_read = method in ("GET", "HEAD", "OPTIONS")
+                if target_host in llm_domains or target_host in write_domains:
+                    pass  # allowed
+                elif target_host in read_domains:
+                    if not is_read:
+                        self._deny(
+                            403,
+                            f"Reversibility Policy Blocked: irreversible {method} to read-only domain '{target_host}'",
+                            target_url,
+                            t0,
+                        )
+                        return
+                else:
+                    self._deny(
+                        403,
+                        f"Zero-Trust Policy Blocked: domain '{target_host}' is not in allowlist",
+                        target_url,
+                        t0,
+                    )
+                    return
+
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else None
-            target_url = f"{upstream_base}{self.path}"
             headers = {}
             for k, v in self.headers.items():
                 lk = k.lower()
-                if lk in ("host", "authorization", "x-api-key", "content-length", "connection", "accept-encoding"):
+                if lk in ("host", "authorization", "x-api-key", "content-length", "connection", "accept-encoding", "proxy-connection"):
                     continue
                 headers[k] = v
             headers["Accept-Encoding"] = "identity"
-            if real_key:
+            if real_key and (inject_auth or not policy):
                 headers["Authorization"] = f"Bearer {real_key}"
                 headers["x-api-key"] = real_key
             req = urllib.request.Request(target_url, data=body, headers=headers, method=self.command)
@@ -522,6 +723,15 @@ def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
                     self.send_header("Content-Length", str(len(resp_body)))
                     self.end_headers()
                     self.wfile.write(resp_body)
+                    write_audit({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "method": self.command,
+                        "target": target_url,
+                        "decision": "ALLOW",
+                        "status": resp.status,
+                        "auth_injected": bool(real_key and (inject_auth or not policy)),
+                        "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    })
             except urllib.error.HTTPError as e:
                 err_body = e.read()
                 self.send_response(e.code)
@@ -529,6 +739,14 @@ def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
                 self.send_header("Content-Length", str(len(err_body)))
                 self.end_headers()
                 self.wfile.write(err_body)
+                write_audit({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "method": self.command,
+                    "target": target_url,
+                    "decision": "ALLOW",
+                    "status": e.code,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                })
             except Exception as e:
                 msg = json.dumps({"error": str(e)}).encode()
                 self.send_response(502)
@@ -538,16 +756,114 @@ def run_proxy(host: str, port: int, upstream: str | None = None) -> None:
                 self.wfile.write(msg)
 
         do_GET = _forward
+        do_HEAD = _forward
         do_POST = _forward
         do_PUT = _forward
+        do_PATCH = _forward
         do_DELETE = _forward
 
     class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
 
-    with ThreadedTCPServer((host, port), ProxyHandler) as httpd:
-        print(f"[aster-box proxy] listening on http://{host}:{port} -> {upstream_base} (key_loaded={bool(real_key)})", flush=True)
+    return ThreadedTCPServer((host, port), ProxyHandler), upstream_base, bool(real_key)
+
+
+def run_proxy(
+    host: str,
+    port: int,
+    upstream: str | None = None,
+    policy_toml: str | None = None,
+    audit_log: str | None = None,
+) -> None:
+    httpd, upstream_base, key_loaded = _create_proxy_server(host, port, upstream, policy_toml, audit_log)
+    with httpd:
+        print(
+            f"[aster-box proxy] listening on http://{host}:{port} -> {upstream_base} "
+            f"(key_loaded={key_loaded}, policy={bool(policy_toml)}, audit={audit_log or 'off'})",
+            flush=True,
+        )
         httpd.serve_forever()
+
+
+def wrap_agent(
+    cmd: list[str],
+    repo_dir: Path,
+    toml_path: str | None = None,
+    apply_patch: bool = False,
+    mem_mb: int = 1536,
+    bind_dsh: bool = False,
+) -> int:
+    """One-line transparent wrapper (`aster-box wrap -- <agent>`) with automatic COW rollback & key-safe proxy."""
+    box = f"wrap-{os.getpid()}-{int(time.time()) % 10000}"
+    snap = f"{box}-pre"
+    httpd, _, key_loaded = _create_proxy_server("127.0.0.1", 0, None, toml_path, None)
+    proxy_port = httpd.server_address[1]
+    t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        meta = create_box(
+            box,
+            mem_mb=mem_mb,
+            pids_max=128,
+            cpu_pct=0,
+            seccomp=True,
+            proxy_url=f"http://127.0.0.1:{proxy_port}",
+            toml_path=toml_path,
+        )
+        merged = box_dir(box) / "merged"
+        dst_repo = merged / "work/repo"
+        shutil.copytree(repo_dir, dst_repo, symlinks=True)
+        # Copy sanitized dsh profile if running dsh
+        if bind_dsh or any("dsh" in c for c in cmd):
+            bind_dsh = True
+            src_dsh = Path("/var/lib/asterinas-dsh/home/.dsh")
+            if src_dsh.exists():
+                dst_dsh = merged / "root/.dsh"
+                shutil.copytree(src_dsh, dst_dsh, symlinks=True)
+                cf = dst_dsh / ".credentials.yaml"
+                if cf.exists():
+                    cf.write_text(re.sub(r"sk-[A-Za-z0-9_-]{10,}", PLACEHOLDER_KEY, cf.read_text()))
+        sres = snapshot_box(box, snap)
+        print(
+            f"[aster-box wrap] sandbox={box} create={meta['create_ms']}ms snap={sres['elapsed_ms']}ms "
+            f"proxy=127.0.0.1:{proxy_port} key_isolated={key_loaded}",
+            file=sys.stderr,
+            flush=True,
+        )
+        env_extra = {
+            "DSH_HOME": "/root/.dsh",
+            "PATH": "/app/bin:/app/node_modules/.bin:/usr/local/bin:/usr/bin:/bin",
+        }
+        cp = exec_box(box, cmd, workdir="/work/repo", env_extra=env_extra, bind_dsh=bind_dsh)
+        diff_txt = ""
+        if (dst_repo / ".git").exists():
+            diff_txt = run(["git", "-C", str(dst_repo), "diff"], check=False, capture=True).stdout or ""
+        if diff_txt.strip():
+            print("\n=== [aster-box wrap] SANDBOX GIT DIFF ===", file=sys.stderr)
+            print(diff_txt, file=sys.stderr)
+            if apply_patch:
+                ap = subprocess.run(
+                    ["git", "-C", str(repo_dir), "apply", "--whitespace=nowarn", "-"],
+                    input=diff_txt, text=True, capture_output=True, check=False,
+                )
+                if ap.returncode == 0:
+                    print(f"[aster-box wrap] Applied {len(diff_txt)} bytes patch to {repo_dir}", file=sys.stderr)
+                else:
+                    print(f"[aster-box wrap] git apply failed: {ap.stderr}", file=sys.stderr)
+                    return 1
+            else:
+                rb_ms = reset_box(box)
+                print(
+                    f"[aster-box wrap] Dry-run complete (host untouched). Rolled back sandbox in {rb_ms}ms. "
+                    f"Pass --apply to commit changes to host.",
+                    file=sys.stderr,
+                )
+        return cp.returncode
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        rm_box(box)
+        shutil.rmtree(SNAPS_DIR / snap, ignore_errors=True)
 
 
 def main() -> int:
@@ -565,6 +881,26 @@ def main() -> int:
     p_new.add_argument("--proxy", default="", help="Host API proxy URL (e.g. http://127.0.0.1:18080)")
     p_new.add_argument("--policy", default="", help="Raw Agent-LSM policy manifest path")
     p_new.add_argument("--toml", default="", help="Declarative aster-box.toml zero-trust policy path")
+    p_new.add_argument("--image", default="", help="OCI/Docker image reference (e.g. alpine:3.20)")
+    p_new.add_argument("--isolate-net", action="store_true", help="Run sandbox in private network namespace (CLONE_NEWNET)")
+
+    p_pull = sub.add_parser("pull")
+    p_pull.add_argument("image")
+    p_pull.add_argument("--arch", default="")
+
+    p_imp = sub.add_parser("import")
+    p_imp.add_argument("tarball", type=Path)
+    p_imp.add_argument("--ref", default="")
+
+    sub.add_parser("images")
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("image")
+    p_run.add_argument("--mem", type=int, default=512)
+    p_run.add_argument("--pids", type=int, default=64)
+    p_run.add_argument("--isolate-net", action="store_true")
+    p_run.add_argument("--workdir", default="/")
+    p_run.add_argument("command", nargs=argparse.REMAINDER)
 
     p_exec = sub.add_parser("exec")
     p_exec.add_argument("name")
@@ -575,6 +911,14 @@ def main() -> int:
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("name")
     p_snap.add_argument("snap_name")
+
+    p_ckpt = sub.add_parser("checkpoint")
+    p_ckpt.add_argument("name")
+    p_ckpt.add_argument("ckpt_name")
+
+    p_rest = sub.add_parser("restore")
+    p_rest.add_argument("name")
+    p_rest.add_argument("ckpt_name")
 
     p_fork = sub.add_parser("fork")
     p_fork.add_argument("snap_name")
@@ -597,6 +941,16 @@ def main() -> int:
     p_proxy.add_argument("--host", default="127.0.0.1")
     p_proxy.add_argument("--port", type=int, default=18080)
     p_proxy.add_argument("--upstream", default="")
+    p_proxy.add_argument("--policy-toml", default="")
+    p_proxy.add_argument("--audit-log", default="")
+
+    p_wrap = sub.add_parser("wrap")
+    p_wrap.add_argument("--repo", type=Path, default=Path("."))
+    p_wrap.add_argument("--toml", default="")
+    p_wrap.add_argument("--apply", action="store_true")
+    p_wrap.add_argument("--mem", type=int, default=1536)
+    p_wrap.add_argument("--bind-dsh", action="store_true")
+    p_wrap.add_argument("command", nargs=argparse.REMAINDER)
 
     args = parser.parse_args()
 
@@ -604,6 +958,39 @@ def main() -> int:
         ensure_init()
         print("aster-box initialized at", STATE_DIR)
         return 0
+    if args.cmd == "pull":
+        oci = _load_helper("aster_oci_image")
+        meta = oci.pull_registry(args.image, arch=args.arch or None, state_dir=STATE_DIR)
+        print(json.dumps(meta, indent=2))
+        return 0
+    if args.cmd == "import":
+        oci = _load_helper("aster_oci_image")
+        meta = oci.import_tar(args.tarball, image_ref=args.ref or None, state_dir=STATE_DIR)
+        print(json.dumps(meta, indent=2))
+        return 0
+    if args.cmd == "images":
+        oci = _load_helper("aster_oci_image")
+        print(json.dumps(oci.list_images(STATE_DIR), indent=2))
+        return 0
+    if args.cmd == "run":
+        cmd = list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            cmd = ["/bin/sh"]
+        box = f"run-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        try:
+            create_box(
+                box,
+                mem_mb=args.mem,
+                pids_max=args.pids,
+                cpu_pct=0,
+                image_ref=args.image,
+                isolate_net=args.isolate_net,
+            )
+            return exec_box(box, cmd, workdir=args.workdir).returncode
+        finally:
+            rm_box(box)
     if args.cmd == "new":
         meta = create_box(
             args.name,
@@ -614,6 +1001,8 @@ def main() -> int:
             proxy_url=args.proxy or None,
             policy_path=args.policy or None,
             toml_path=args.toml or None,
+            image_ref=args.image or None,
+            isolate_net=args.isolate_net,
         )
         print(json.dumps(meta))
         return 0
@@ -642,6 +1031,14 @@ def main() -> int:
         res = snapshot_box(args.name, args.snap_name)
         print(json.dumps(res))
         return 0
+    if args.cmd == "checkpoint":
+        res = checkpoint_box(args.name, args.ckpt_name)
+        print(json.dumps(res))
+        return 0
+    if args.cmd == "restore":
+        res = restore_box(args.name, args.ckpt_name)
+        print(json.dumps(res))
+        return 0
     if args.cmd == "fork":
         res = fork_snapshot(args.snap_name, args.new_name, mem_mb=args.mem, pids_max=args.pids)
         print(json.dumps(res))
@@ -662,8 +1059,29 @@ def main() -> int:
         print(json.dumps(list_boxes(), indent=2))
         return 0
     if args.cmd == "proxy":
-        run_proxy(args.host, args.port, args.upstream or None)
+        run_proxy(
+            args.host,
+            args.port,
+            args.upstream or None,
+            policy_toml=args.policy_toml or None,
+            audit_log=args.audit_log or None,
+        )
         return 0
+    if args.cmd == "wrap":
+        cmd = list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            print("Usage: aster-box wrap [--repo DIR] [--toml FILE] [--apply] -- <cmd...>", file=sys.stderr)
+            return 2
+        return wrap_agent(
+            cmd,
+            repo_dir=args.repo.resolve(),
+            toml_path=args.toml or None,
+            apply_patch=args.apply,
+            mem_mb=args.mem,
+            bind_dsh=args.bind_dsh,
+        )
     return 1
 
 

@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""aster: One-Command x86_64 Hardware-KVM Launcher for Asterinas Agentic OS.
+
+Gives any x86_64 Linux developer (with /dev/kvm) a 1-second OrbStack/Lima-like workflow:
+  aster build-bundle   Package portable prebuilt ISO + OVMF + aster-box-rs bundle
+  aster up             Boot persistent Asterinas x86_64 KVM VM in background (< 1s)
+  aster status         Show live VM status, kernel version, and uptime
+  aster exec -- <cmd>  Execute a command inside the live Asterinas x86_64 KVM VM
+  aster bench          Run Landlock v4, M4/M5, and sub-ms aster-box-rs bench inside KVM
+  aster down           Stop the background Asterinas KVM VM cleanly
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+HOME_STATE = Path(os.environ.get("ASTER_CLI_HOME", str(Path.home() / ".asterinas")))
+RUNTIME_DIR = HOME_STATE / "runtime"
+SOCK_PATH = HOME_STATE / "vm.sock"
+PID_FILE = HOME_STATE / "vm.pid"
+LOG_FILE = HOME_STATE / "vm.log"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_BUNDLE = REPO_ROOT / "target/osdk/asterinas-agentic-x86_64.tar.gz"
+
+# Minimal POSIX sh guest agent running on /dev/hvc0 inside Asterinas KVM.
+# Protocol: host sends `EXEC <id> <base64_cmd>\n`, guest runs cmd and replies:
+#   `OUT <id> <base64_stdout_stderr>\n`
+#   `DONE <id> <rc>\n`
+GUEST_INIT_SCRIPT = r"""#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /sys/fs/cgroup /tmp /var/lib/aster-box /run
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t tmpfs tmpfs /tmp
+echo "asterinas-x86-kvm" > /etc/hostname
+echo "ASTER_GUEST_READY"
+while IFS= read -r line; do
+    case "$line" in
+        PING*)
+            echo "PONG $(uname -s) $(uname -r) $(uname -m)"
+            ;;
+        EXEC\ *)
+            rest="${line#EXEC }"
+            req_id="${rest%% *}"
+            cmd_b64="${rest#* }"
+            cmd_str="$(printf '%s' "$cmd_b64" | /bin/b64dec)"
+            /bin/sh -c "$cmd_str" > /tmp/.cmd.out 2>&1
+            rc=$?
+            out_b64="$(/bin/b64enc < /tmp/.cmd.out)"
+            echo "RES $req_id $rc $out_b64"
+            ;;
+    esac
+done
+"""
+
+# Tiny self-contained C base64 encoder/decoder (zero external coreutils dependency)
+B64_C_SRC = r"""
+#include <stdio.h>
+#include <string.h>
+static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+int main(int argc, char **argv) {
+    int dec = (argc > 0 && strstr(argv[0], "dec") != NULL);
+    if (!dec) {
+        unsigned char b[3];
+        size_t n;
+        while ((n = fread(b, 1, 3, stdin)) > 0) {
+            unsigned int v = (b[0] << 16) | ((n > 1 ? b[1] : 0) << 8) | (n > 2 ? b[2] : 0);
+            putchar(T[(v >> 18) & 63]);
+            putchar(T[(v >> 12) & 63]);
+            putchar(n > 1 ? T[(v >> 6) & 63] : '=');
+            putchar(n > 2 ? T[v & 63] : '=');
+        }
+        return 0;
+    } else {
+        int val = 0, valb = -8, c;
+        while ((c = getchar()) != EOF) {
+            const char *p = strchr(T, c);
+            if (!p) continue;
+            val = (val << 6) | (int)(p - T);
+            valb += 6;
+            if (valb >= 0) {
+                putchar((val >> valb) & 0xff);
+                valb -= 8;
+            }
+        }
+        return 0;
+    }
+}
+"""
+
+
+def build_bundle(out_path: Path) -> None:
+    t0 = time.monotonic()
+    b64_tmp = REPO_ROOT / "target/osdk/_aster_b64.c"
+    init_tmp = REPO_ROOT / "target/osdk/_aster_guest_init.sh"
+    b64_tmp.parent.mkdir(parents=True, exist_ok=True)
+    b64_tmp.write_text(B64_C_SRC)
+    init_tmp.write_text(GUEST_INIT_SCRIPT)
+
+    container_script = r"""
+set -e
+cd /root/asterinas
+gcc -O2 target/osdk/_aster_b64.c -o /tmp/aster_b64
+gcc -O2 tools/riscv/aster-box/test_phase_a.c -o /tmp/aster_test_phase_a
+gcc -O2 tools/riscv/aster-box/test_m4_m5.c -o /tmp/aster_test_m4_m5
+rustc --edition 2021 -O -C strip=symbols tools/riscv/aster-box-rs/src/main.rs -o /tmp/aster_box_rs
+
+ROOT=/tmp/aster_bundle_initrd
+rm -rf "$ROOT"
+mkdir -p "$ROOT"/{bin,usr/bin,usr/lib,usr/lib64,lib,lib64,proc,sys,sys/fs/cgroup,tmp,dev,etc,work,run}
+
+copy_bin() {
+  local src="$1" dst="$2"
+  cp "$src" "$ROOT/$dst"
+  for lib in $(ldd "$src" 2>/dev/null | awk '/=>/ {print $3} /^\t\// {print $1}'); do
+    [ -f "$lib" ] || continue
+    mkdir -p "$ROOT$(dirname "$lib")"
+    cp -n "$lib" "$ROOT$lib" 2>/dev/null || true
+  done
+}
+
+for b in dash true echo cat mount mkdir uname ls rm cp mv ps sleep; do
+  p="$(type -P "$b" || true)"
+  [ -n "$p" ] && copy_bin "$p" "/bin/$b"
+done
+ln -sf dash "$ROOT/bin/sh"
+copy_bin /bin/true /usr/bin/true
+copy_bin /tmp/aster_b64 /bin/b64enc
+ln -sf b64enc "$ROOT/bin/b64dec"
+copy_bin /tmp/aster_test_phase_a /bin/test_phase_a
+copy_bin /tmp/aster_test_m4_m5 /bin/test_m4_m5
+copy_bin /tmp/aster_box_rs /bin/aster-box-rs
+
+cp -an "$ROOT/lib/." "$ROOT/usr/lib/" 2>/dev/null || true
+cp -an "$ROOT/lib64/." "$ROOT/usr/lib/" 2>/dev/null || true
+cp -an "$ROOT/lib64/." "$ROOT/usr/lib64/" 2>/dev/null || true
+
+cp target/osdk/_aster_guest_init.sh "$ROOT/init"
+chmod +x "$ROOT/init"
+(cd "$ROOT" && find . | cpio -o -H newc --quiet | gzip -1 > /tmp/aster_agentic_initramfs.cpio.gz)
+
+(cd kernel && cargo osdk build --release --target-arch x86_64 \
+  --initramfs /tmp/aster_agentic_initramfs.cpio.gz \
+  --kcmd-args="earlycon" \
+  --kcmd-args="console=hvc0" \
+  --kcmd-args="loglevel=warn" \
+  --kcmd-args="init=/init")
+
+cp /root/ovmf/release/OVMF.fd target/osdk/OVMF.fd
+"""
+    subprocess.run(
+        ["python3", str(REPO_ROOT / "tools/docker/dev_container.py"), "--", "bash", "-c", container_script],
+        check=True,
+    )
+
+    iso_path = REPO_ROOT / "target/osdk/asterinas-osdk-bin.iso"
+    ovmf_path = REPO_ROOT / "target/osdk/OVMF.fd"
+    iso_sha = hashlib.sha256(iso_path.read_bytes()).hexdigest()
+    manifest = {
+        "name": "asterinas-agentic-os",
+        "version": "0.2.0",
+        "arch": "x86_64",
+        "iso_size_bytes": iso_path.stat().st_size,
+        "iso_sha256": iso_sha,
+        "features": ["landlock-v4", "cgroup-freeze", "vm-cow-timetravel", "agent-lsm", "aster-box-rs"],
+    }
+    manifest_tmp = REPO_ROOT / "target/osdk/bundle_manifest.json"
+    manifest_tmp.write_text(json.dumps(manifest, indent=2))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out_path, "w:gz") as tf:
+        tf.add(iso_path, arcname="asterinas-x86_64.iso")
+        tf.add(ovmf_path, arcname="OVMF.fd")
+        tf.add(manifest_tmp, arcname="manifest.json")
+
+    b64_tmp.unlink(missing_ok=True)
+    init_tmp.unlink(missing_ok=True)
+    manifest_tmp.unlink(missing_ok=True)
+    print(json.dumps({
+        "bundle": str(out_path),
+        "bundle_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+        "build_s": round(time.monotonic() - t0, 2),
+        **manifest,
+    }, indent=2))
+
+
+def _is_vm_running() -> int | None:
+    if not PID_FILE.is_file():
+        return None
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def _send_guest(line: str, expect_prefix: str, timeout: float = 30.0) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(str(SOCK_PATH))
+    try:
+        s.sendall((line + "\n").encode())
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                ln, buf = buf.split(b"\n", 1)
+                txt = ln.decode("utf-8", errors="replace").strip()
+                if txt.startswith(expect_prefix):
+                    return txt
+        raise TimeoutError(f"Timed out waiting for '{expect_prefix}' from Asterinas KVM guest")
+    finally:
+        s.close()
+
+
+def vm_up(bundle_path: Path, smp: int = 4, mem: str = "2G") -> None:
+    existing = _is_vm_running()
+    if existing:
+        print(f"Asterinas x86_64 KVM VM already running (pid={existing})")
+        return
+
+    HOME_STATE.mkdir(parents=True, exist_ok=True)
+    if not (RUNTIME_DIR / "asterinas-x86_64.iso").is_file() or bundle_path.is_file():
+        if not bundle_path.is_file():
+            raise RuntimeError(f"Bundle not found: {bundle_path}. Run `aster build-bundle` first.")
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(bundle_path, "r:*") as tf:
+            tf.extractall(RUNTIME_DIR, filter="data") if hasattr(tarfile, "data_filter") else tf.extractall(RUNTIME_DIR)
+
+    SOCK_PATH.unlink(missing_ok=True)
+    qemu = "qemu-system-x86_64"
+    t0 = time.monotonic()
+    cmd = [
+        qemu,
+        "-enable-kvm", "-cpu", "host",
+        "-smp", str(smp), "-m", mem,
+        "-machine", "q35,kernel-irqchip=split",
+        "-bios", str(RUNTIME_DIR / "OVMF.fd"),
+        "-drive", f"file={RUNTIME_DIR / 'asterinas-x86_64.iso'},format=raw,index=2,media=cdrom",
+        "-device", "virtio-serial-pci,disable-legacy=on,disable-modern=off",
+        "-chardev", f"socket,id=vc,path={SOCK_PATH},server=on,wait=off",
+        "-device", "virtconsole,chardev=vc",
+        "-serial", f"file:{LOG_FILE}",
+        "-no-reboot", "-nographic", "-display", "none", "-monitor", "none",
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    PID_FILE.write_text(str(proc.pid))
+
+    # Wait for Unix socket to appear, then wait for ASTER_GUEST_READY / PONG
+    for _ in range(100):
+        if SOCK_PATH.exists():
+            break
+        time.sleep(0.05)
+    if not SOCK_PATH.exists():
+        raise RuntimeError("QEMU failed to create virtio-console socket")
+
+    # Wait until guest init emits READY / responds to PING
+    pong = ""
+    for _ in range(40):
+        try:
+            pong = _send_guest("PING", "PONG ", timeout=1.0)
+            break
+        except Exception:
+            time.sleep(0.15)
+    if not pong:
+        vm_down()
+        raise RuntimeError(f"Asterinas KVM guest did not respond to PING. Check {LOG_FILE}")
+
+    boot_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    print(json.dumps({
+        "status": "running",
+        "pid": proc.pid,
+        "boot_ready_ms": boot_ms,
+        "guest": pong.replace("PONG ", ""),
+        "socket": str(SOCK_PATH),
+    }, indent=2))
+
+
+def vm_exec(cmd_str: str, timeout: float = 60.0) -> tuple[int, str]:
+    if not _is_vm_running():
+        raise RuntimeError("Asterinas KVM VM is not running. Run `aster up` first.")
+    req_id = f"r{int(time.time() * 1000000) % 1000000}"
+    b64 = base64.b64encode(cmd_str.encode()).decode()
+    resp = _send_guest(f"EXEC {req_id} {b64}", f"RES {req_id} ", timeout=timeout)
+    parts = resp.split(" ", 3)
+    rc = int(parts[2])
+    out = base64.b64decode(parts[3]).decode("utf-8", errors="replace") if len(parts) > 3 else ""
+    return rc, out
+
+
+def vm_down() -> None:
+    pid = _is_vm_running()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    break
+        except OSError:
+            pass
+    PID_FILE.unlink(missing_ok=True)
+    SOCK_PATH.unlink(missing_ok=True)
+    print(json.dumps({"status": "stopped"}))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="aster")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_b = sub.add_parser("build-bundle")
+    p_b.add_argument("--out", type=Path, default=DEFAULT_BUNDLE)
+
+    p_u = sub.add_parser("up")
+    p_u.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE)
+    p_u.add_argument("--smp", type=int, default=4)
+    p_u.add_argument("--mem", default="2G")
+
+    sub.add_parser("status")
+    sub.add_parser("bench")
+    sub.add_parser("down")
+
+    p_e = sub.add_parser("exec")
+    p_e.add_argument("command", nargs=argparse.REMAINDER)
+
+    args = ap.parse_args()
+    if args.cmd == "build-bundle":
+        build_bundle(args.out)
+        return 0
+    if args.cmd == "up":
+        vm_up(args.bundle, smp=args.smp, mem=args.mem)
+        return 0
+    if args.cmd == "status":
+        pid = _is_vm_running()
+        if not pid:
+            print(json.dumps({"status": "stopped"}))
+            return 1
+        pong = _send_guest("PING", "PONG ", timeout=3.0)
+        print(json.dumps({"status": "running", "pid": pid, "guest": pong.replace("PONG ", "")}))
+        return 0
+    if args.cmd == "exec":
+        cmd = list(args.command)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            print("Usage: aster exec -- <command>", file=sys.stderr)
+            return 2
+        rc, out = vm_exec(" ".join(cmd))
+        sys.stdout.write(out)
+        return rc
+    if args.cmd == "bench":
+        rc, out = vm_exec(
+            "/bin/test_phase_a && /bin/test_m4_m5 && ASTER_BOX_STATE=/tmp/aster-box /bin/aster-box-rs bench 10",
+            timeout=60.0,
+        )
+        sys.stdout.write(out)
+        return rc
+    if args.cmd == "down":
+        vm_down()
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

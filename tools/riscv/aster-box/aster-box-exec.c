@@ -9,6 +9,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <net/if.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
@@ -16,8 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -116,6 +119,19 @@ static void bind_ro(const char *src, const char *dst) {
     mount(NULL, dst, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
 }
 
+static void bring_up_loopback(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+        ioctl(fd, SIOCSIFFLAGS, &ifr);
+    }
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     const char *rootfs = NULL;
     const char *cgroup = NULL;
@@ -125,6 +141,8 @@ int main(int argc, char **argv) {
     const char *policy_file = NULL;
     int enable_seccomp = 0;
     int bind_dsh = 0;
+    int bind_usr = 1;
+    int isolate_net = 0;
     int cmd_idx = -1;
 
     for (int i = 1; i < argc; i++) {
@@ -144,6 +162,10 @@ int main(int argc, char **argv) {
             enable_seccomp = 1;
         } else if (strcmp(argv[i], "--bind-dsh") == 0) {
             bind_dsh = 1;
+        } else if (strcmp(argv[i], "--no-bind-usr") == 0) {
+            bind_usr = 0;
+        } else if (strcmp(argv[i], "--isolate-net") == 0) {
+            isolate_net = 1;
         } else if (strcmp(argv[i], "--") == 0) {
             cmd_idx = i + 1;
             break;
@@ -182,6 +204,9 @@ int main(int argc, char **argv) {
     }
 
     int flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC;
+    if (isolate_net && !netns_path) {
+        flags |= CLONE_NEWNET;
+    }
     if (unshare(flags) != 0) die("unshare");
 
     pid_t pid = fork();
@@ -189,6 +214,9 @@ int main(int argc, char **argv) {
 
     if (pid == 0) {
         // Inside isolated PID 1
+        if (isolate_net && !netns_path) {
+            bring_up_loopback();
+        }
         if (sethostname(hostname, strlen(hostname)) != 0) {
             perror("sethostname");
         }
@@ -196,8 +224,10 @@ int main(int argc, char **argv) {
         mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 
         char dst[512];
-        snprintf(dst, sizeof(dst), "%s/usr", rootfs);
-        bind_ro("/usr", dst);
+        if (bind_usr) {
+            snprintf(dst, sizeof(dst), "%s/usr", rootfs);
+            bind_ro("/usr", dst);
+        }
 
         if (bind_dsh) {
             struct stat st;
