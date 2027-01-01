@@ -94,6 +94,8 @@ def ensure_init() -> None:
             shutil.copy2("/etc/resolv.conf", BASE_DIR / "etc/resolv.conf", follow_symlinks=True)
         if Path("/etc/ssl/certs/ca-certificates.crt").exists():
             shutil.copy2("/etc/ssl/certs/ca-certificates.crt", BASE_DIR / "etc/ssl/certs/ca-certificates.crt")
+        if Path("/etc/alternatives").exists() and not (BASE_DIR / "etc/alternatives").exists():
+            shutil.copytree("/etc/alternatives", BASE_DIR / "etc/alternatives", symlinks=True)
         for dev, minor in (("null", 3), ("zero", 5), ("urandom", 9), ("random", 8)):
             dp = BASE_DIR / "dev" / dev
             if not dp.exists():
