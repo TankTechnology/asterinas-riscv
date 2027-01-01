@@ -16,8 +16,6 @@ use crate::prelude::*;
 
 const I2S0_REG_START: usize = 0x5020_0000;
 const I2S0_REG_SIZE: usize = 0x10000;
-const HDMI_REG_START: usize = 0x502a_0000;
-const HDMI_REG_SIZE: usize = 0x20000;
 
 // Synopsys DesignWare APB I2S register offsets (32-bit registers).
 const I2S_IER: usize = 0x000;
@@ -69,7 +67,7 @@ static EIC7700_I2S_BACKEND: Once<Option<Arc<Eic7700I2sAudio>>> = Once::new();
 /// Native EIC7700 DesignWare I2S0 → DW-HDMI audio playback backend.
 pub(crate) struct Eic7700I2sAudio {
     i2s: Mutex<IoMem>,
-    hdmi: Option<Mutex<IoMem>>,
+    hdmi: Option<&'static Mutex<IoMem>>,
 }
 
 impl Eic7700I2sAudio {
@@ -134,9 +132,7 @@ impl Eic7700I2sAudio {
         );
 
         let hdmi = if found_hdmi {
-            IoMem::acquire(HDMI_REG_START..HDMI_REG_START + HDMI_REG_SIZE)
-                .ok()
-                .map(Mutex::new)
+            crate::device::dri::eic7700_hdmi::shared_hdmi_regs()
         } else {
             None
         };

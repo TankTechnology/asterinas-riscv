@@ -41,6 +41,7 @@ use super::{
     eic7700_contract::{
         checked_scanout_span, damage_columns, encode_dc_cursor_registers, is_wide_damage,
     },
+    eic7700_hdmi,
 };
 use crate::{prelude::*, vm::page_cache::Vmo};
 
@@ -90,8 +91,11 @@ pub(super) fn native_scanout_requested() -> bool {
         .any(|word| word == "asterinas.dc_native_scanout=1")
 }
 
-pub(super) fn native_backend(framebuffer: &FrameBuffer) -> Result<Arc<Eic7700Scanout>> {
-    let backend = Arc::new(Eic7700Scanout::new(framebuffer)?);
+pub(super) fn native_backend(
+    framebuffer: &FrameBuffer,
+    initial_scanout_paddr: usize,
+) -> Result<Arc<Eic7700Scanout>> {
+    let backend = Arc::new(Eic7700Scanout::new(framebuffer, initial_scanout_paddr)?);
     NATIVE_BACKEND.call_once(|| Arc::clone(&backend));
     Ok(backend)
 }
@@ -168,7 +172,7 @@ pub(super) struct Eic7700Scanout {
 }
 
 impl Eic7700Scanout {
-    pub(super) fn new(framebuffer: &FrameBuffer) -> Result<Self> {
+    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_paddr: usize) -> Result<Self> {
         if !native_scanout_requested() {
             return Err(errno!(EOPNOTSUPP, "native scanout was not requested"));
         }
@@ -218,20 +222,35 @@ impl Eic7700Scanout {
         registers
             .write_once(CURSOR_CONFIG, &0u32)
             .map_err(|_| errno!(EIO, "DC cursor reset failed"))?;
+
+        // Probe the monitor's EDID over DW-HDMI DDC I2C and automatically
+        // upgrade to its native 2K mode (e.g. 2560x1440@60Hz) when supported.
+        let mut active_width = width;
+        let mut active_height = height;
+        let mut active_stride = stride;
+        if let Ok(scanout_u32) = u32::try_from(initial_scanout_paddr)
+            && let Some(upgraded) =
+                eic7700_hdmi::try_upgrade_edid_mode(&registers, width, height, scanout_u32)
+        {
+            active_width = upgraded.width;
+            active_height = upgraded.height;
+            active_stride = (upgraded.width as usize) * 4;
+        }
+
         ostd::info!(
             "ASTERINAS_DC_NATIVE ready firmware_addr={:#x} mode={}x{} pitch={} config={:#x} hw_cursor=64x64",
             firmware_address,
-            width,
-            height,
-            stride,
+            active_width,
+            active_height,
+            active_stride,
             config,
         );
         Ok(Self {
             registers,
             firmware_address,
-            mode_width: width,
-            mode_height: height,
-            mode_pitch: stride,
+            mode_width: active_width,
+            mode_height: active_height,
+            mode_pitch: active_stride,
             state: Mutex::new(NativeState {
                 displayed: None,
                 full_count: 0,
@@ -340,7 +359,7 @@ impl Eic7700Scanout {
                 let max_rows = if exact && is_wide_damage(x2 - x1, self.mode_width) {
                     (DMA_CLEAN_CHUNK_BYTES / self.mode_pitch).max(1) as u32
                 } else {
-                    DMA_CLEAN_RECT_MAX_ROWS
+                    self.mode_height.max(DMA_CLEAN_RECT_MAX_ROWS)
                 };
                 let mut y = y1;
                 while y < y2 {
@@ -409,8 +428,10 @@ impl Eic7700Scanout {
             .as_ref()
             .is_some_and(|previous| previous.paddr().ok() == Some(address as u64));
         let (is_dirty, cleaned_bytes) = if buffer.is_gpu_rendered() {
-            // PowerVR renders directly into Die-0 DRAM; initial CPU-zeroed lines
-            // were already flushed on DMA-BUF import, so DC scanout needs no CPU clean.
+            // Ensure any in-flight asynchronous PowerVR compositor render has
+            // finished writing into this scanout buffer before flipping DC8000.
+            // PowerVR renders directly into Die-0 DRAM, so no CPU L3 clean is needed.
+            super::powervr_bridge::drain_all_pending_ccbs();
             (false, 0)
         } else if was_displayed {
             match damage {

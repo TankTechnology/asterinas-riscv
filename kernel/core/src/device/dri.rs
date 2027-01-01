@@ -27,6 +27,8 @@ mod cursor;
 #[cfg(target_arch = "riscv64")]
 mod eic7700;
 #[cfg(target_arch = "riscv64")]
+pub(crate) mod eic7700_hdmi;
+#[cfg(target_arch = "riscv64")]
 mod eic7700_contract;
 #[expect(dead_code)]
 mod fence;
@@ -517,10 +519,8 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
             let (scanout, cursor): (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>) = {
                 #[cfg(target_arch = "riscv64")]
                 if eic7700::native_scanout_requested() {
-                    let native = eic7700::native_backend(&framebuffer).and_then(|native| {
-                        prepare_native_pool()?;
-                        Ok(native)
-                    });
+                    let native = prepare_native_pool()
+                        .and_then(|pool_addr| eic7700::native_backend(&framebuffer, pool_addr));
                     match native {
                         Ok(native) => {
                             if ostd::boot::boot_info()
@@ -565,7 +565,7 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
 /// selecting native scanout. A failed bounded allocation leaves the default
 /// firmware presenter available instead of failing Xorg's first mode set.
 #[cfg(target_arch = "riscv64")]
-fn prepare_native_pool() -> Result<()> {
+fn prepare_native_pool() -> Result<usize> {
     const DC_DMA_LIMIT: usize = 1usize << 32;
 
     // Display selection precedes DRM-node registration, so no client can have
@@ -583,7 +583,7 @@ fn prepare_native_pool() -> Result<()> {
         address,
         DUMB_POOL_SIZE,
     );
-    Ok(())
+    Ok(address)
 }
 
 /// Per-open-file DRM state.

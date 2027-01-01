@@ -489,6 +489,8 @@ struct PvrRenderFile {
     inner: Mutex<PvrRenderInner>,
     bridge: Mutex<PvrBridgeState>,
     sw_timeline: Arc<PvrSwSyncTimeline>,
+    last_sync_flush_irq: AtomicU64,
+    event_last_irq: SpinLock<BTreeMap<u64, u64>>,
 }
 
 impl PvrRenderFile {
@@ -497,6 +499,8 @@ impl PvrRenderFile {
             inner: Mutex::new(PvrRenderInner::new()),
             bridge: Mutex::new(PvrBridgeState::new()),
             sw_timeline: Arc::new(PvrSwSyncTimeline::new()),
+            last_sync_flush_irq: AtomicU64::new(0),
+            event_last_irq: SpinLock::new(BTreeMap::new()),
         }
     }
 
@@ -732,28 +736,63 @@ impl PerOpenFileOps for PvrRenderFile {
             DRM_IOCTL_PVR_SRVKM_CMD => {
                 let pkg: DrmPvrSrvkmCmd = current_userspace!().read_val(raw_ioctl.arg())?;
                 // Sleep outside `self.bridge` lock for EventObjectWait/Timeout so
-                // background PowerVR threads (e.g. `TQM free mem`) wait on real
-                // GPU IRQs instead of busy-spinning 100% CPU or blocking Renderer.
+                // background PowerVR threads (e.g. `TQM free mem`) wait cleanly
+                // without stealing GPU IRQ wakeups from the active `Renderer`.
                 if pkg.bridge_id == BRIDGE_SRVCORE
                     && (pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT
                         || pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT)
                 {
-                    let mut wait_us = 10_000u64;
-                    if pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT
-                        && pkg.in_data_size >= 16
-                        && pkg.in_data_ptr != 0
-                    {
+                    let mut h_event = 0u64;
+                    let mut req_us = 0u64;
+                    if pkg.in_data_ptr != 0 && pkg.in_data_size >= 8 {
                         let mut raw = [0u8; 16];
+                        let n = (pkg.in_data_size as usize).min(16);
                         if current_userspace!()
-                            .read_bytes(pkg.in_data_ptr as usize, &mut raw)
+                            .read_bytes(pkg.in_data_ptr as usize, &mut raw[..n])
                             .is_ok()
                         {
-                            let req_us = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-                            wait_us = req_us.clamp(1_000, 16_000);
+                            h_event = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                            if pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT && n >= 16 {
+                                req_us = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                            }
                         }
                     }
-                    let seq = irq_count();
-                    wait_for_gpu_event_since(seq, core::time::Duration::from_micros(wait_us));
+
+                    let cur_seq = irq_count();
+                    let prev_event_seq = self
+                        .event_last_irq
+                        .lock()
+                        .get(&h_event)
+                        .copied()
+                        .unwrap_or(0);
+                    if cur_seq == prev_event_seq {
+                        let wait_us = if pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT
+                            && req_us > 0
+                        {
+                            req_us.clamp(1_000, 16_000)
+                        } else {
+                            10_000
+                        };
+                        wait_for_gpu_event_since(
+                            cur_seq,
+                            core::time::Duration::from_micros(wait_us),
+                        );
+                    }
+
+                    let after_seq = irq_count();
+                    self.event_last_irq.lock().insert(h_event, after_seq);
+                    if self.last_sync_flush_irq.load(Ordering::Acquire) != after_seq {
+                        let bridge = self.bridge.lock();
+                        bridge.flush_sync_blocks();
+                        self.last_sync_flush_irq.store(after_seq, Ordering::Release);
+                    }
+                    // Write `PVRSRV_OK` (0) directly to out_buf without acquiring
+                    // `self.bridge` lock on the hot wait path!
+                    if pkg.out_data_ptr != 0 && pkg.out_data_size >= 4 {
+                        current_userspace!()
+                            .write_val(pkg.out_data_ptr as usize, &0u32)?;
+                    }
+                    return Ok(0);
                 }
                 self.bridge.lock().dispatch(&pkg)?;
                 Ok(0)

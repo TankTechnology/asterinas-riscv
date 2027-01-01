@@ -20,6 +20,111 @@ use ostd::{
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static TIMEOUT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Tracks active GPU Client CCBs `(ctl_gpu_vaddr, target_woff)` submitted
+/// asynchronously so cross-context handoffs (e.g. Firefox -> Weston),
+/// DC8000 scanout flips, TDM transfers, and context teardown drain cleanly
+/// outside the global `POWERVR_RUNTIME` lock.
+static PENDING_CCBS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+fn record_pending_ccb(ctl_gpu_vaddr: usize, target_woff: u32) {
+    let mut pending = PENDING_CCBS.lock();
+    if let Some(entry) = pending.iter_mut().find(|(ctl, _)| *ctl == ctl_gpu_vaddr) {
+        entry.1 = target_woff;
+    } else {
+        pending.push((ctl_gpu_vaddr, target_woff));
+    }
+}
+
+#[inline]
+fn ccb_reached(roff: u32, target: u32) -> bool {
+    // Modular half-ring comparison: returns true when `roff == target` OR when
+    // concurrent pipelined submissions on the same CCB have already advanced
+    // `roff` past `target` (preventing false 250 ms timeouts!).
+    (roff.wrapping_sub(target) & CLIENT_CCB_WRAP_MASK) < (CLIENT_CCB_SIZE as u32 / 2)
+}
+
+fn wait_ccb_target_unlocked(ctl_gpu_vaddr: usize, target: u32, timeout_ms: u64) -> u32 {
+    let start = aster_time::read_monotonic_time();
+    let deadline = start + core::time::Duration::from_millis(timeout_ms);
+    let spin_until = start + core::time::Duration::from_micros(120);
+    let mut roff = 0u32;
+    loop {
+        let irq_seq = irq_count();
+        let mut ctl = [0u8; 8];
+        let read_ok = with_runtime(|rt| rt.read_fw_bytes(ctl_gpu_vaddr, &mut ctl)).is_ok();
+        if read_ok {
+            roff = u32::from_le_bytes(ctl[4..8].try_into().unwrap());
+            if ccb_reached(roff, target) {
+                return roff;
+            }
+        } else {
+            return target;
+        }
+        let now = aster_time::read_monotonic_time();
+        if now >= deadline {
+            break;
+        }
+        if now < spin_until {
+            core::hint::spin_loop();
+        } else {
+            wait_for_gpu_event_since(irq_seq, core::time::Duration::from_millis(2));
+        }
+    }
+    roff
+}
+
+fn wait_ccb_space_unlocked(ctl_gpu_vaddr: usize, write_offset: u32, min_free: u32, timeout_ms: u64) {
+    let start = aster_time::read_monotonic_time();
+    let deadline = start + core::time::Duration::from_millis(timeout_ms);
+    loop {
+        let irq_seq = irq_count();
+        let mut ctl = [0u8; 8];
+        if with_runtime(|rt| rt.read_fw_bytes(ctl_gpu_vaddr, &mut ctl)).is_err() {
+            return;
+        }
+        let roff = u32::from_le_bytes(ctl[4..8].try_into().unwrap());
+        let used = write_offset.wrapping_sub(roff) & CLIENT_CCB_WRAP_MASK;
+        let free = (CLIENT_CCB_SIZE as u32).saturating_sub(used);
+        if free >= min_free {
+            return;
+        }
+        if aster_time::read_monotonic_time() >= deadline {
+            return;
+        }
+        wait_for_gpu_event_since(irq_seq, core::time::Duration::from_millis(2));
+    }
+}
+
+fn drain_pending_ccbs_except(skip_a: Option<usize>, skip_b: Option<usize>) {
+    let to_drain: Vec<(usize, u32)> = {
+        let mut pending = PENDING_CCBS.lock();
+        if pending.is_empty() {
+            return;
+        }
+        let mut drained = Vec::new();
+        let mut keep = Vec::new();
+        for &(ctl, target) in pending.iter() {
+            if Some(ctl) == skip_a || Some(ctl) == skip_b {
+                keep.push((ctl, target));
+            } else {
+                drained.push((ctl, target));
+            }
+        }
+        *pending = keep;
+        drained
+    };
+    for (ctl, target) in to_drain {
+        let _ = wait_ccb_target_unlocked(ctl, target, 250);
+    }
+}
+
+/// Drains all in-flight asynchronous PowerVR GPU Client CCBs outside the
+/// global firmware runtime lock. Called before DC8000 scans out a GPU-rendered
+/// buffer, before cross-process DMA-BUF CPU sync, or before tearing down
+/// GPU contexts.
+pub(super) fn drain_all_pending_ccbs() {
+    drain_pending_ccbs_except(None, None);
+}
 
 use super::powervr_probe::{
     dma::FwObject,
@@ -217,11 +322,12 @@ const VOLCANIC_HEAPS: [HeapDef; 14] = [
     },
 ];
 
-/// Minimum PMR size (`256 KiB`) eligible for EIC7700 hardware uncached DRAM
-/// alias mapping (`0xc0_0000_0000`). Large render targets, texture atlases,
-/// and staging buffers bypass L3 `FLUSH64` sweeps, while smaller buffers stay
-/// on cacheable DRAM so `vm_space.iomems` remains compact and atomics succeed.
-const UNCACHED_ALIAS_MIN_BYTES: usize = 256 * 1024;
+/// Minimum PMR size (`16 KiB`) eligible for EIC7700 hardware uncached DRAM
+/// alias mapping (`0xc0_0000_0000`). Render targets, texture atlases, VBOs,
+/// shaders, and staging buffers bypass L3 `FLUSH64` sweeps, while small
+/// 4-8 KiB control/sync buffers stay on cacheable DRAM so RISC-V atomics
+/// succeed and `vm_space.iomems` remains compact.
+const UNCACHED_ALIAS_MIN_BYTES: usize = 16 * 1024;
 
 pub(super) struct PvrPmr {
     pub(super) size: usize,
@@ -625,6 +731,14 @@ pub(super) struct PvrBridgeState {
     compute_ctxs: BTreeMap<u64, ComputeContext>,
 }
 
+impl Drop for PvrBridgeState {
+    fn drop(&mut self) {
+        if !self.render_ctxs.is_empty() || !self.transfer_ctxs.is_empty() {
+            drain_all_pending_ccbs();
+        }
+    }
+}
+
 impl PvrBridgeState {
     pub(super) fn new() -> Self {
         Self {
@@ -672,7 +786,7 @@ impl PvrBridgeState {
         self.gem_pmrs.remove(&gem_handle);
     }
 
-    fn flush_sync_blocks(&self) {
+    pub(super) fn flush_sync_blocks(&self) {
         for sb in self.sync_blocks.values() {
             if let Some(pmr) = self.pmrs.get(&sb.pmr_handle) {
                 pmr.flush_cache();
@@ -711,13 +825,8 @@ impl PvrBridgeState {
             }
             (BRIDGE_SRVCORE, 5) | (BRIDGE_SRVCORE, 13) => {
                 // EVENTOBJECTWAIT / EVENTOBJECTWAITTIMEOUT
-                // Flush only SyncPrim blocks (4 KiB each) so userspace sees fresh
-                // GPU-written SyncPrim values without flushing multi-MB textures.
-                for sb in self.sync_blocks.values() {
-                    if let Some(pmr) = self.pmrs.get(&sb.pmr_handle) {
-                        pmr.flush_cache();
-                    }
-                }
+                // SyncPrim flushing is handled conditionally in `PvrRenderFile`
+                // only when a GPU IRQ has occurred since the last flush.
                 write_u32(&mut out_buf, 0, PVRSRV_OK);
             }
             (BRIDGE_SRVCORE, 6) => write_u32(&mut out_buf, 0, PVRSRV_OK), // EVENTOBJECTCLOSE
@@ -1814,6 +1923,30 @@ impl PvrBridgeState {
             }
         }
 
+        let (ta_ctl_vaddr, r3d_ctl_vaddr, ta_prev_woff, r3d_prev_woff) = {
+            let Some(rc) = self.render_ctxs.get(&h_rc) else {
+                write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
+                return Ok(());
+            };
+            (
+                rc.ta_ccb.ctl.gpu_vaddr,
+                rc.r3d_ccb.ctl.gpu_vaddr,
+                rc.ta_ccb.write_offset,
+                rc.r3d_ccb.write_offset,
+            )
+        };
+
+        // Drain any pending GPU work from *other* render contexts (e.g. Firefox
+        // -> Weston DMA-BUF handoff) before submitting, while keeping repeated
+        // passes on this context 100% pipelined with the CPU.
+        drain_pending_ccbs_except(Some(ta_ctl_vaddr), Some(r3d_ctl_vaddr));
+        if kick_ta {
+            wait_ccb_space_unlocked(ta_ctl_vaddr, ta_prev_woff, 16 * 1024, 250);
+        }
+        if kick_3d {
+            wait_ccb_space_unlocked(r3d_ctl_vaddr, r3d_prev_woff, 16 * 1024, 250);
+        }
+
         let Some(rc) = self.render_ctxs.get_mut(&h_rc) else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return Ok(());
@@ -1823,6 +1956,8 @@ impl PvrBridgeState {
         let ta_fw_ctx = rc.fw_render_ctx.fw_addr;
         let r3d_fw_ctx = rc.fw_render_ctx.fw_addr + 232;
 
+        let mut submitted_ta: Option<u32> = None;
+        let mut submitted_r3d: Option<u32> = None;
         let res = with_runtime(|rt| {
             let mut ta_woff = 0u32;
             let mut r3d_woff = 0u32;
@@ -1855,6 +1990,7 @@ impl PvrBridgeState {
                     )?;
                 }
                 ta_woff = rc.ta_ccb.commit_woff(rt)?;
+                submitted_ta = Some(ta_woff);
             }
             if kick_3d {
                 if kick_pr {
@@ -1901,6 +2037,7 @@ impl PvrBridgeState {
                     )?;
                 }
                 r3d_woff = rc.r3d_ccb.commit_woff(rt)?;
+                submitted_r3d = Some(r3d_woff);
             }
 
             if kick_ta && kick_3d {
@@ -1917,15 +2054,7 @@ impl PvrBridgeState {
                     &payload,
                     250,
                 )?;
-                let (ta_roff, r3d_roff) = if r == w {
-                    (
-                        rc.ta_ccb.wait_drained(rt, ta_woff, 250),
-                        rc.r3d_ccb.wait_drained(rt, r3d_woff, 250),
-                    )
-                } else {
-                    (0, 0)
-                };
-                let timed_out = r != w || ta_roff != ta_woff || r3d_roff != r3d_woff;
+                let timed_out = r != w;
                 if (timed_out && TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12)
                     || KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6
                 {
@@ -1933,12 +2062,10 @@ impl PvrBridgeState {
                     let (f1, fpm) = rt.read_mmu_faults();
                     let hwr = rt.hwr_first_record();
                     ostd::warn!(
-                        "ASTERINAS_POWERVR_KICK type=TA3D timeout={} ta_w={} ta_r={} r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?} irq={}",
+                        "ASTERINAS_POWERVR_KICK type=TA3D_ASYNC timeout={} ta_w={} r3d_w={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?} irq={}",
                         timed_out,
                         ta_woff,
-                        ta_roff,
                         r3d_woff,
-                        r3d_roff,
                         w,
                         r,
                         rtn,
@@ -1956,12 +2083,10 @@ impl PvrBridgeState {
                 payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
                 let (w, r, rtn) =
                     rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_GEOM, &payload, 500)?;
-                let ta_roff = rc.ta_ccb.wait_drained(rt, ta_woff, 250);
                 if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                     ostd::warn!(
-                        "ASTERINAS_POWERVR_KICK type=TA ta_w={} ta_r={} kccb_w={} kccb_r={} rtn={:#x}",
+                        "ASTERINAS_POWERVR_KICK type=TA_ASYNC ta_w={} kccb_w={} kccb_r={} rtn={:#x}",
                         ta_woff,
-                        ta_roff,
                         w,
                         r,
                         rtn
@@ -1974,12 +2099,10 @@ impl PvrBridgeState {
                 payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
                 let (w, r, rtn) =
                     rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_3D, &payload, 500)?;
-                let r3d_roff = rc.r3d_ccb.wait_drained(rt, r3d_woff, 250);
                 if KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
                     ostd::warn!(
-                        "ASTERINAS_POWERVR_KICK type=3D r3d_w={} r3d_r={} kccb_w={} kccb_r={} rtn={:#x}",
+                        "ASTERINAS_POWERVR_KICK type=3D_ASYNC r3d_w={} kccb_w={} kccb_r={} rtn={:#x}",
                         r3d_woff,
-                        r3d_roff,
                         w,
                         r,
                         rtn
@@ -1989,17 +2112,12 @@ impl PvrBridgeState {
             Ok(())
         });
 
-        self.flush_sync_blocks();
-        // Invalidate small uncached CPU-mapped PMRs after TA/3D completes.
-        if let Some(rc) = self.render_ctxs.get(&h_rc)
-            && let Some(ctx) = self.mem_ctxs.get(&rc.ctx_handle)
-        {
-            for &pmr_h in &ctx.mapped_pmrs {
-                if let Some(pmr) = self.pmrs.get(&pmr_h)
-                    && pmr.size <= 256 * 1024
-                {
-                    pmr.flush_if_uncached_cpu_mapped();
-                }
+        if res.is_ok() {
+            if let Some(w) = submitted_ta {
+                record_pending_ccb(ta_ctl_vaddr, w);
+            }
+            if let Some(w) = submitted_r3d {
+                record_pending_ccb(r3d_ctl_vaddr, w);
             }
         }
 
@@ -2320,16 +2438,15 @@ impl PvrBridgeState {
             cnt_upd,
         )?;
 
+        drain_all_pending_ccbs();
         self.flush_sync_blocks();
-        let mapped_ids: Vec<u64> = self
-            .transfer_ctxs
-            .get(&h_tc)
-            .and_then(|tc| self.mem_ctxs.get(&tc.ctx_handle))
-            .map(|ctx| ctx.mapped_pmrs.clone())
-            .unwrap_or_default();
-        for &pmr_h in &mapped_ids {
-            if let Some(pmr) = self.pmrs.get(&pmr_h) {
-                pmr.flush_if_uncached_cpu_mapped();
+        if let Some(tc) = self.transfer_ctxs.get(&h_tc)
+            && let Some(ctx) = self.mem_ctxs.get(&tc.ctx_handle)
+        {
+            for &pmr_h in &ctx.mapped_pmrs {
+                if let Some(pmr) = self.pmrs.get(&pmr_h) {
+                    pmr.flush_if_uncached_cpu_mapped();
+                }
             }
         }
 
@@ -2340,7 +2457,10 @@ impl PvrBridgeState {
         let int_ref = tc.int_job_ref;
         tc.int_job_ref = tc.int_job_ref.wrapping_add(1);
         let tdm_fw_ctx = tc.fw_tdm_ctx.fw_addr;
+        let tdm_ctl_vaddr = tc.tdm_ccb.ctl.gpu_vaddr;
 
+        let mut tdm_woff = 0u32;
+        let mut kccb_ok = false;
         let res = with_runtime(|rt| {
             if !cmd.is_empty() {
                 tc.tdm_ccb.append_cmd(
@@ -2360,30 +2480,24 @@ impl PvrBridgeState {
                     int_ref,
                 )?;
             }
-            let woff = tc.tdm_ccb.commit_woff(rt)?;
+            tdm_woff = tc.tdm_ccb.commit_woff(rt)?;
             let mut payload = [0u8; 28];
             payload[0..4].copy_from_slice(&tdm_fw_ctx.to_le_bytes());
-            payload[4..8].copy_from_slice(&woff.to_le_bytes());
+            payload[4..8].copy_from_slice(&tdm_woff.to_le_bytes());
             payload[8..12].copy_from_slice(&CLIENT_CCB_WRAP_MASK.to_le_bytes());
             let (w, r, rtn) =
                 rt.submit_kccb_and_wait(RGXFWIF_KCCB_CMD_KICK, RGXFWIF_DM_TDM, &payload, 250)?;
-            let tdm_roff = if r == w {
-                tc.tdm_ccb.wait_drained(rt, woff, 250)
-            } else {
-                0
-            };
-            let timed_out = r != w || tdm_roff != woff;
-            if (timed_out && TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12)
+            kccb_ok = r == w;
+            if (!kccb_ok && TIMEOUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12)
                 || KICK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6
             {
                 let st = rt.firmware_status_summary().unwrap_or((0, 0, 0, 0));
                 let (f1, fpm) = rt.read_mmu_faults();
                 let hwr = rt.hwr_first_record();
                 ostd::warn!(
-                    "ASTERINAS_POWERVR_KICK type=TDM timeout={} w={} r={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?}",
-                    timed_out,
-                    woff,
-                    tdm_roff,
+                    "ASTERINAS_POWERVR_KICK type=TDM kccb_ok={} w={} kccb_w={} kccb_r={} rtn={:#x} st={:?} f1={:#x} fpm={:#x} hwr={:#x?}",
+                    kccb_ok,
+                    tdm_woff,
                     w,
                     r,
                     rtn,
@@ -2396,14 +2510,22 @@ impl PvrBridgeState {
             Ok(())
         });
 
+        if res.is_ok() && kccb_ok {
+            let _ = wait_ccb_target_unlocked(tdm_ctl_vaddr, tdm_woff, 250);
+        }
+
         self.flush_sync_blocks();
         // Invalidate small CPU-mapped PMRs (e.g. glReadPixels staging buffers)
         // after TDM completes without re-flushing multi-MB display textures.
-        for &pmr_h in &mapped_ids {
-            if let Some(pmr) = self.pmrs.get(&pmr_h)
-                && pmr.size <= 256 * 1024
-            {
-                pmr.flush_if_cpu_mapped();
+        if let Some(tc) = self.transfer_ctxs.get(&h_tc)
+            && let Some(ctx) = self.mem_ctxs.get(&tc.ctx_handle)
+        {
+            for &pmr_h in &ctx.mapped_pmrs {
+                if let Some(pmr) = self.pmrs.get(&pmr_h)
+                    && pmr.size <= 256 * 1024
+                {
+                    pmr.flush_if_cpu_mapped();
+                }
             }
         }
 
@@ -2584,6 +2706,7 @@ impl FileLike for PvrPmrDmaBufFile {
 
     fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
         if raw_ioctl.cmd() == DMA_BUF_IOCTL_SYNC {
+            drain_all_pending_ccbs();
             self.pmr.flush_cache();
             return Ok(0);
         }
