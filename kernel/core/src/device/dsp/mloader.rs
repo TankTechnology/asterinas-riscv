@@ -619,9 +619,6 @@ impl ParsedOperatorLib {
 
 fn find_section(placed: &[PlacedSection], addr: u32, sep: u32) -> Option<PlacedSection> {
     for &sec in placed {
-        if sec.dsp_iova == 0 {
-            continue;
-        }
         if addr.saturating_add(sep) >= sec.src_offs
             && addr < sec.src_offs.saturating_add(sec.size).saturating_add(sep)
         {
