@@ -16,6 +16,7 @@ aster-dmabuf.workspace = true
 aster-framebuffer.workspace = true
 aster-fuse.workspace = true
 aster-input.workspace = true
+aster-iommu.workspace = true
 aster-logger.workspace = true
 aster-network.workspace = true
 aster-nvme.workspace = true

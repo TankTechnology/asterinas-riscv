@@ -42,6 +42,7 @@ members = [
     "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
     "kernel/core/comps/input",
+    "kernel/core/comps/iommu",
     "kernel/core/comps/logger",
     "kernel/core/comps/mlsdisk",
     "kernel/core/comps/network",
@@ -104,6 +105,7 @@ default-members = [
     "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
     "kernel/core/comps/input",
+    "kernel/core/comps/iommu",
     "kernel/core/comps/logger",
     "kernel/core/comps/mlsdisk",
     "kernel/core/comps/network",
@@ -199,6 +201,7 @@ aster-device = { path = "kernel/core/comps/device" }
 aster-dmabuf = { path = "kernel/core/comps/dmabuf" }
 aster-framebuffer = { path = "kernel/core/comps/framebuffer" }
 aster-input = { path = "kernel/core/comps/input" }
+aster-iommu = { path = "kernel/core/comps/iommu" }
 aster-logger = { path = "kernel/core/comps/logger" }
 aster-network = { path = "kernel/core/comps/network" }
 aster-nvme = { path = "kernel/core/comps/nvme" }

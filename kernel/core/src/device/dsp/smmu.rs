@@ -946,6 +946,94 @@ impl SmmuDomain {
     }
 }
 
+/// [`aster_iommu::DmaDomain`] adapter exposing an EIC7700X ARM SMMUv3
+/// Stage-1 domain through the hardware-agnostic multi-domain DMA contract.
+#[expect(dead_code)]
+pub(crate) struct SmmuV3DomainAdapter {
+    id: aster_iommu::DomainId,
+    name: &'static str,
+    inner: Mutex<SmmuDomain>,
+}
+
+impl Debug for SmmuV3DomainAdapter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SmmuV3DomainAdapter")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+#[expect(dead_code)]
+impl SmmuV3DomainAdapter {
+    /// Wraps an initialized [`SmmuDomain`] as a unified [`aster_iommu::DmaDomain`].
+    pub(crate) fn new(sid: u32, name: &'static str, domain: SmmuDomain) -> Self {
+        Self {
+            id: aster_iommu::DomainId(sid),
+            name,
+            inner: Mutex::new(domain),
+        }
+    }
+}
+
+impl aster_iommu::DmaDomain for SmmuV3DomainAdapter {
+    fn id(&self) -> aster_iommu::DomainId {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn capabilities(&self) -> aster_iommu::DomainCapabilities {
+        aster_iommu::DomainCapabilities {
+            requires_contiguous: false,
+            min_device_addr: 0,
+            max_device_addr: u32::MAX as u64,
+            is_cache_coherent: false,
+            supports_scatter_gather: true,
+        }
+    }
+
+    fn map_frames(
+        &self,
+        _buf_id: u64,
+        frames: &[ostd::mm::UFrame],
+        _access: aster_dmabuf::DmaAccess,
+    ) -> core::result::Result<aster_iommu::DeviceAddrRange, aster_iommu::DmaDomainError> {
+        let len = frames.len() * PAGE_SIZE;
+        let size_u32 = u32::try_from(len).map_err(|_| aster_iommu::DmaDomainError::OutOfIova)?;
+        let mut domain = self.inner.lock();
+        let iova = domain
+            .iova_alloc
+            .alloc(size_u32, PAGE_SIZE as u32)
+            .map_err(|_| aster_iommu::DmaDomainError::OutOfIova)?;
+        for (idx, frame) in frames.iter().enumerate() {
+            let page_iova = iova + (idx * PAGE_SIZE) as u32;
+            if domain
+                .map_fixed(page_iova, frame.paddr(), PAGE_SIZE, SmmuMemAttr::NormalNc)
+                .is_err()
+            {
+                if idx > 0 {
+                    let _ = domain.unmap_range(iova, idx * PAGE_SIZE);
+                }
+                domain.iova_alloc.free(iova, size_u32);
+                return Err(aster_iommu::DmaDomainError::MappingFailed);
+            }
+        }
+        Ok(aster_iommu::DeviceAddrRange {
+            iova: iova as u64,
+            len,
+        })
+    }
+
+    fn unmap_and_invalidate(&self, range: aster_iommu::DeviceAddrRange) {
+        if let Ok(iova) = u32::try_from(range.iova) {
+            self.inner.lock().unmap_dynamic(iova, range.len);
+        }
+    }
+}
+
 #[cfg(ktest)]
 mod tests {
     use ostd::prelude::ktest;

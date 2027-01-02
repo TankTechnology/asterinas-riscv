@@ -94,6 +94,7 @@ pub fn dmabuf_error_to_errno(err: DmaBufError) -> Error {
         DmaBufError::OutOfBounds => errno!(EFAULT, "dma-buf access out of bounds"),
         DmaBufError::IoFault => errno!(EFAULT, "dma-buf I/O fault"),
         DmaBufError::Unsupported => errno!(EOPNOTSUPP, "unsupported dma-buf operation"),
+        DmaBufError::AliasConflict => errno!(EBUSY, "dma-buf cacheability alias conflict"),
     }
 }
 
@@ -518,6 +519,36 @@ pub fn register_dma_heap_device(
 }
 
 static SYSTEM_HEAP_REGISTERED: Once<()> = Once::new();
+static DEFAULT_SYSTEM_DOMAIN: Once<Arc<dyn aster_iommu::DmaDomain>> = Once::new();
+
+/// Returns the platform's default direct-addressing [`aster_iommu::DmaDomain`].
+///
+/// Platforms that register a preferred DRAM window (such as EIC7700X Die-0
+/// `0x8000_0000..0x1_0000_0000`) receive a bounded non-coherent
+/// [`aster_iommu::WindowDomain`]; cache-coherent platforms (such as `x86_64`)
+/// receive a full-64-bit [`aster_iommu::IdentityDomain`].
+pub fn default_system_domain() -> Arc<dyn aster_iommu::DmaDomain> {
+    Arc::clone(DEFAULT_SYSTEM_DOMAIN.call_once(|| {
+        if let Some(range) =
+            aster_dmabuf::platform_dma_ops().and_then(|ops| ops.preferred_dram_range())
+            && range.start < range.end
+        {
+            Arc::new(aster_iommu::WindowDomain::new(
+                aster_iommu::DomainId(0),
+                "platform-dram-window",
+                range.start as u64,
+                (range.end - 1) as u64,
+                false,
+            ))
+        } else {
+            Arc::new(aster_iommu::IdentityDomain::new(
+                aster_iommu::DomainId(0),
+                "system-identity",
+                cfg!(target_arch = "x86_64"),
+            ))
+        }
+    }))
+}
 
 /// Ensures the default hardware-agnostic `/dev/dma_heap/system` node exists.
 ///

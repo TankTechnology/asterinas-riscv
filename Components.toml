@@ -11,6 +11,7 @@ dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
 i8042 = { name = "aster-i8042" }
 input = { name = "aster-input" }
+iommu = { name = "aster-iommu" }
 logger = { name = "aster-logger" }
 mlsdisk = { name = "aster-mlsdisk" }
 mmc = { name = "aster-mmc" }

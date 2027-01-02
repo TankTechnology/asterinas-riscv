@@ -17,6 +17,8 @@ use ostd::{
     sync::Mutex,
 };
 
+use crate::{CoherencyAction, CoherencyStats, CoherencyTracker, DmaAccess};
+
 static NEXT_DMABUF_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by hardware-agnostic DMA-BUF operations.
@@ -27,6 +29,8 @@ pub enum DmaBufError {
     OutOfBounds,
     IoFault,
     Unsupported,
+    /// Rejected attempt to mix cacheable and uncached CPU views on the same buffer (F3).
+    AliasConflict,
 }
 
 /// Direction of a DMA cache maintenance pass.
@@ -118,7 +122,7 @@ pub trait DmaBufBacking: Any + Send + Sync + fmt::Debug + 'static {
     /// Builds a userspace `mmap` plan for `[offset .. offset + max_len]`.
     fn mmap_plan(&self, offset: usize, max_len: usize) -> Result<DmaBufMmapPlan, DmaBufError> {
         let total = self.size();
-        if offset >= total || (offset % PAGE_SIZE) != 0 {
+        if offset >= total || !offset.is_multiple_of(PAGE_SIZE) {
             return Err(DmaBufError::InvalidArgument);
         }
         let map_len = (total - offset).min(max_len);
@@ -181,6 +185,7 @@ pub struct DmaBuf {
     backing: Arc<dyn DmaBufBacking>,
     name: Mutex<Option<String>>,
     resv: DmaResv,
+    coherency: CoherencyTracker,
 }
 
 impl fmt::Debug for DmaBuf {
@@ -197,11 +202,13 @@ impl fmt::Debug for DmaBuf {
 impl DmaBuf {
     /// Wraps any [`DmaBufBacking`] in a unified [`DmaBuf`] with a fresh [`DmaResv`].
     pub fn new(backing: Arc<dyn DmaBufBacking>) -> Arc<Self> {
+        let coherency = CoherencyTracker::new(backing.cache_policy());
         Arc::new(Self {
             id: NEXT_DMABUF_ID.fetch_add(1, Ordering::Relaxed),
             backing,
             name: Mutex::new(None),
             resv: DmaResv::new(),
+            coherency,
         })
     }
 
@@ -271,8 +278,74 @@ impl DmaBuf {
     }
 
     /// Builds a userspace `mmap` plan for `[offset .. offset + max_len]`.
+    ///
+    /// Enforces strict cacheability alias exclusivity (F3): an `Uncached`
+    /// backing cannot produce a cacheable `Frames` CPU mapping, and a `Cached`
+    /// backing cannot produce an uncached `IoMemRuns` alias mapping.
     pub fn mmap_plan(&self, offset: usize, max_len: usize) -> Result<DmaBufMmapPlan, DmaBufError> {
-        self.backing.mmap_plan(offset, max_len)
+        let plan = self.backing.mmap_plan(offset, max_len)?;
+        match &plan {
+            DmaBufMmapPlan::IoMemRuns(_) => self.coherency.check_cpu_mapping_policy(true)?,
+            DmaBufMmapPlan::Frames(_) => self.coherency.check_cpu_mapping_policy(false)?,
+            DmaBufMmapPlan::Delegated => {}
+        }
+        Ok(plan)
+    }
+
+    /// Returns a snapshot of this buffer's cache-coherency state and flush telemetry.
+    pub fn coherency_stats(&self) -> CoherencyStats {
+        self.coherency.stats()
+    }
+
+    /// Enforces strict F3 alias exclusivity for an explicit CPU view request.
+    pub fn check_cpu_mapping_policy(&self, mapping_is_uncached: bool) -> Result<(), DmaBufError> {
+        self.coherency.check_cpu_mapping_policy(mapping_is_uncached)
+    }
+
+    /// Transitions ownership to the CPU and runs cache maintenance only if required.
+    pub fn begin_cpu_access(&self, access: DmaAccess) -> CoherencyAction {
+        let action = self.coherency.begin_cpu_access(access);
+        self.apply_coherency_action(action);
+        action
+    }
+
+    /// Finishes an explicit CPU access bracket (e.g. `DMA_BUF_SYNC_END`).
+    pub fn end_cpu_access(&self, access: DmaAccess, eager_clean: bool) -> CoherencyAction {
+        let action = self.coherency.end_cpu_access(access, eager_clean);
+        self.apply_coherency_action(action);
+        action
+    }
+
+    /// Transitions ownership to a device domain before submitting DMA work.
+    ///
+    /// Elides CPU cache flushes on coherent domains, `UncachedExclusive`
+    /// buffers, and pure device-to-device zero-copy handoffs (`DeviceDirty -> DeviceDirty`).
+    pub fn prepare_for_device(
+        &self,
+        domain_id: u32,
+        access: DmaAccess,
+        is_domain_coherent: bool,
+    ) -> CoherencyAction {
+        let action = self
+            .coherency
+            .prepare_for_device(domain_id, access, is_domain_coherent);
+        self.apply_coherency_action(action);
+        action
+    }
+
+    fn apply_coherency_action(&self, action: CoherencyAction) {
+        match action {
+            CoherencyAction::None => {}
+            CoherencyAction::SyncToDevice => {
+                self.backing.sync_for_device(DmaDirection::ToDevice, None);
+            }
+            CoherencyAction::SyncToCpu => {
+                self.backing.sync_for_cpu(DmaDirection::FromDevice, None);
+            }
+            CoherencyAction::SyncBidirectional => {
+                self.backing.sync_for_cpu(DmaDirection::Bidirectional, None);
+            }
+        }
     }
 
     /// Performs cache maintenance for device access.

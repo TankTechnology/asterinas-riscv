@@ -20,12 +20,14 @@
 extern crate alloc;
 
 mod backing;
+mod coherency;
 mod heap;
 
 pub use self::{
     backing::{
         CachePolicy, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection, PhysSegment,
     },
+    coherency::{CoherencyAction, CoherencyState, CoherencyStats, CoherencyTracker, DmaAccess},
     heap::{
         ContiguousBacking, DmaHeap, PlatformDmaOps, SystemContiguousHeap, alloc_contiguous,
         alloc_contiguous_with_cache, find_heap, map_platform_uncached_alias, platform_dma_ops,

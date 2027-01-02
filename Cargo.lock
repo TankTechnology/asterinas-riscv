@@ -178,6 +178,7 @@ dependencies = [
  "aster-framebuffer",
  "aster-fuse",
  "aster-input",
+ "aster-iommu",
  "aster-logger",
  "aster-network",
  "aster-nvme",
@@ -342,6 +343,16 @@ dependencies = [
  "ostd-pod",
  "spin 0.9.9",
  "zerocopy",
+]
+
+[[package]]
+name = "aster-iommu"
+version = "0.1.0"
+dependencies = [
+ "aster-dmabuf",
+ "aster-sync",
+ "ostd",
+ "spin 0.9.9",
 ]
 
 [[package]]
