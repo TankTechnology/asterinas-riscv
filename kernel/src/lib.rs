@@ -12,12 +12,16 @@
 // Each high-level component crate must have an explicit `extern crate` declaration
 // to ensure that its component registration and initialization code are linked into
 // the kernel, because the assembler does not otherwise reference symbols from that crate.
+#[cfg(all(target_arch = "riscv64", feature = "display_eic7700"))]
+extern crate aster_display_eic7700 as _;
 #[cfg(not(target_arch = "riscv64"))]
 extern crate aster_drm as _;
 #[cfg(all(target_arch = "riscv64", feature = "dsp_eic7700"))]
 extern crate aster_dsp_eic7700 as _;
 #[cfg(all(target_arch = "riscv64", feature = "eic7700_dwmac"))]
 extern crate aster_dwmac as _;
+#[cfg(all(target_arch = "riscv64", feature = "gpu_powervr"))]
+extern crate aster_gpu_powervr as _;
 #[cfg(target_arch = "x86_64")]
 extern crate aster_i8042 as _;
 #[cfg(all(target_arch = "riscv64", feature = "eic7700_mmc"))]

@@ -335,3 +335,27 @@ macro_rules! current_thread {
 }
 
 pub(crate) use current_thread;
+
+/// Checks whether the current POSIX thread has `CAP_SYS_RAWIO` (and passes LSM
+/// capability hooks) in the initial user namespace.
+///
+/// Exposed for privileged Layer 2 hardware control devices.
+pub fn check_current_sys_rawio() -> Result<()> {
+    use crate::{
+        process::{
+            UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
+        },
+        security::lsm::hooks as lsm_hooks,
+    };
+
+    let thread = current_thread!();
+    let posix_thread = thread
+        .as_posix_thread()
+        .ok_or_else(|| errno!(EPERM, "not a posix thread"))?;
+    let initial_user_ns = UserNamespace::get_init_singleton();
+    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
+        initial_user_ns.as_ref(),
+        posix_thread,
+        CapSet::SYS_RAWIO,
+    ))
+}

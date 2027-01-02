@@ -50,7 +50,7 @@ const MAX_PHASE_SAMPLES_PER_PRESENT: u64 = 4;
 static PHASE_PROFILE: AtomicBool = AtomicBool::new(false);
 aster_cmdline::define_flag_param!("asterinas.drm_phase_profile", PHASE_PROFILE);
 
-pub(super) fn phase_profile_enabled() -> bool {
+pub fn phase_profile_enabled() -> bool {
     PHASE_PROFILE.load(Ordering::Relaxed)
 }
 
@@ -66,7 +66,7 @@ aster_cmdline::define_flag_param!("asterinas.drm_direct_copy", DIRECT_COPY);
 /// The `Vmo` is the device-wide dumb-buffer pool and `source_offset_bytes` is
 /// the object's offset within it, so the two together name one GEM object's
 /// pixels without copying them.
-pub(super) struct ScanoutBuffer {
+pub struct ScanoutBuffer {
     source: VmoHandle,
     source_offset_bytes: usize,
     pitch_bytes: usize,
@@ -77,7 +77,7 @@ pub(super) struct ScanoutBuffer {
 }
 
 impl ScanoutBuffer {
-    pub(super) fn new(
+    pub fn new(
         source: VmoHandle,
         source_offset_bytes: usize,
         pitch_bytes: usize,
@@ -96,16 +96,16 @@ impl ScanoutBuffer {
         }
     }
 
-    pub(super) fn with_gpu_rendered(mut self, gpu_rendered: bool) -> Self {
+    pub fn with_gpu_rendered(mut self, gpu_rendered: bool) -> Self {
         self.gpu_rendered = gpu_rendered;
         self
     }
 
-    pub(super) fn is_gpu_rendered(&self) -> bool {
+    pub fn is_gpu_rendered(&self) -> bool {
         self.gpu_rendered
     }
 
-    pub(super) fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
@@ -114,7 +114,7 @@ impl ScanoutBuffer {
     /// Only meaningful for a backend that hands the address to something else;
     /// the pool is allocated contiguous, so a failure here means the pool was
     /// not set up as this module assumes.
-    pub(super) fn paddr(&self) -> Result<u64> {
+    pub fn paddr(&self) -> Result<u64> {
         self.source
             .paddr()
             .and_then(|base| base.checked_add(self.source_offset_bytes))
@@ -122,25 +122,25 @@ impl ScanoutBuffer {
             .ok_or_else(|| errno!(ENOMEM, "scanout backing is not contiguous"))
     }
 
-    pub(super) fn source_segment(&self) -> Option<&USegment> {
+    pub fn source_segment(&self) -> Option<&USegment> {
         self.source.contiguous_segment()
     }
 
-    pub(super) fn source_offset_bytes(&self) -> usize {
+    pub fn source_offset_bytes(&self) -> usize {
         self.source_offset_bytes
     }
 
-    pub(super) fn pitch_bytes(&self) -> usize {
+    pub fn pitch_bytes(&self) -> usize {
         self.pitch_bytes
     }
 
-    pub(super) fn size_bytes(&self) -> usize {
+    pub fn size_bytes(&self) -> usize {
         self.size_bytes as usize
     }
 }
 
 /// A cursor image and position ready for presentation.
-pub(super) struct CursorScanoutBuffer {
+pub struct CursorScanoutBuffer {
     source: VmoHandle,
     source_offset_bytes: usize,
     size_bytes: u32,
@@ -154,15 +154,15 @@ pub(super) struct CursorScanoutBuffer {
 
 /// The image geometry of one cursor update, without its backing store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct CursorGeometry {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) hot_x: u32,
-    pub(super) hot_y: u32,
+pub struct CursorGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
 }
 
 impl CursorScanoutBuffer {
-    pub(super) fn new(
+    pub fn new(
         source: VmoHandle,
         source_offset_bytes: usize,
         size_bytes: u32,
@@ -182,15 +182,15 @@ impl CursorScanoutBuffer {
         }
     }
 
-    pub(super) fn source_segment(&self) -> Option<&USegment> {
+    pub fn source_segment(&self) -> Option<&USegment> {
         self.source.contiguous_segment()
     }
 
-    pub(super) fn source_offset_bytes(&self) -> usize {
+    pub fn source_offset_bytes(&self) -> usize {
         self.source_offset_bytes
     }
 
-    pub(super) fn paddr(&self) -> Result<u64> {
+    pub fn paddr(&self) -> Result<u64> {
         self.source
             .paddr()
             .and_then(|base| base.checked_add(self.source_offset_bytes))
@@ -198,22 +198,22 @@ impl CursorScanoutBuffer {
             .ok_or_else(|| errno!(ENOMEM, "cursor backing is not contiguous"))
     }
 
-    pub(super) fn size_bytes(&self) -> usize {
+    pub fn size_bytes(&self) -> usize {
         self.size_bytes as usize
     }
 
-    pub(super) fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    pub(super) fn position(&self) -> (i32, i32) {
+    pub fn position(&self) -> (i32, i32) {
         (self.x, self.y)
     }
 }
 
 /// A rectangle of a framebuffer that changed, in pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DamageRect {
+pub struct DamageRect {
     x1: u32,
     y1: u32,
     x2: u32,
@@ -222,14 +222,14 @@ pub(super) struct DamageRect {
 
 impl DamageRect {
     /// Validates a half-open rectangle against the scanout it addresses.
-    pub(super) fn new(x1: u32, y1: u32, x2: u32, y2: u32, width: u32, height: u32) -> Result<Self> {
+    pub fn new(x1: u32, y1: u32, x2: u32, y2: u32, width: u32, height: u32) -> Result<Self> {
         if x1 >= x2 || y1 >= y2 || x2 > width || y2 > height {
             return Err(errno!(EINVAL, "damage is outside the scanout"));
         }
         Ok(Self { x1, y1, x2, y2 })
     }
 
-    pub(super) fn bounds(&self) -> (u32, u32, u32, u32) {
+    pub fn bounds(&self) -> (u32, u32, u32, u32) {
         (self.x1, self.y1, self.x2, self.y2)
     }
 }
@@ -239,7 +239,7 @@ impl DamageRect {
 /// Rectangles are split into bands at clip edges. Within each band, merge
 /// horizontal spans so overlapping clips cannot copy the same pixels twice.
 /// Working storage grows with the clip count, independent of the mode.
-pub(super) fn visit_damage_union(
+pub fn visit_damage_union(
     damage: &[DamageRect],
     mut visit: impl FnMut(DamageRect) -> Result<()>,
 ) -> Result<()> {
@@ -439,7 +439,7 @@ impl FirmwarePresentStats {
 /// caller. It is the first method to add when blanking is implemented, and
 /// [`FirmwareFramebufferBackend`] is the backend that would most obviously
 /// want it.
-pub(super) trait ScanoutBackend: Send + Sync {
+pub trait ScanoutBackend: Send + Sync {
     /// Returns the active scanout dimensions in pixels.
     fn dimensions(&self) -> (u32, u32);
 
@@ -476,7 +476,7 @@ pub(super) trait ScanoutBackend: Send + Sync {
 /// because not every backend can have one: [`FirmwareFramebufferBackend`] owns
 /// no display hardware, so it cannot place a cursor at all. A backend that
 /// cannot cursor must not be forced to pretend it can.
-pub(super) trait CursorBackend: Send + Sync {
+pub trait CursorBackend: Send + Sync {
     /// Returns the maximum hardware-cursor dimensions.
     fn dimensions(&self) -> (u32, u32);
 
@@ -517,7 +517,7 @@ pub(super) trait CursorBackend: Send + Sync {
 ///
 /// Until then, this is enough for a KMS client to put a picture on a physical
 /// board — which is the whole of the claim it makes.
-pub(super) struct FirmwareFramebufferBackend {
+pub struct FirmwareFramebufferBackend {
     framebuffer: Arc<FrameBuffer>,
     width: u32,
     height: u32,
@@ -561,12 +561,12 @@ impl FirmwareFramebufferBackend {
     /// without paying for the backend — it decides whether to expose a DRM node
     /// at all — and both read the same check, so the answer cannot differ from
     /// what construction would do.
-    pub(super) fn accepts(framebuffer: &FrameBuffer) -> bool {
+    pub fn accepts(framebuffer: &FrameBuffer) -> bool {
         firmware_layout(framebuffer).is_ok()
     }
 
     /// Wraps the registered framebuffer, refusing a layout it cannot copy into.
-    pub(super) fn new(framebuffer: Arc<FrameBuffer>) -> Result<Self> {
+    pub fn new(framebuffer: Arc<FrameBuffer>) -> Result<Self> {
         let (width, height, row_bytes) = firmware_layout(&framebuffer)?;
 
         Ok(Self {

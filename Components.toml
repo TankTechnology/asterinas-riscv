@@ -5,11 +5,13 @@ cmdline = { name = "aster-cmdline" }
 console = { name = "aster-console" }
 core = { name = "aster-core" }
 device = { name = "aster-device" }
+display-eic7700 = { name = "aster-display-eic7700" }
 dmabuf = { name = "aster-dmabuf" }
 drm = { name = "aster-drm" }
 dsp-eic7700 = { name = "aster-dsp-eic7700" }
 dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
+gpu-powervr = { name = "aster-gpu-powervr" }
 i2c = { name = "aster-i2c" }
 i8042 = { name = "aster-i8042" }
 input = { name = "aster-input" }

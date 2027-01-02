@@ -5,16 +5,16 @@
 use alloc::{vec, vec::Vec};
 
 use ostd::mm::{
+    HasDaddr, HasPaddr, HasSize, PAGE_SIZE,
     dma::DmaCoherent,
     io::{VmIo, VmIoOnce},
-    HasDaddr, HasPaddr, HasSize, PAGE_SIZE,
 };
 
 use super::{
     fwif::{
-        meta_fwif_address, ALIGN_CHECKS_KM, HWPERF_RUNTIME_DMA_OFFSET, OS_OBJECTS,
-        RUNTIME_HCS_DEADLINE_MS, RUNTIME_POW_UNITS_MASK, RUNTIME_RAC_UNITS_MASK,
-        RUNTIME_WATCHDOG_PERIOD_US, SYSINIT_HEAP_BASES, SYSTEM_OBJECTS,
+        ALIGN_CHECKS_KM, HWPERF_RUNTIME_DMA_OFFSET, OS_OBJECTS, RUNTIME_HCS_DEADLINE_MS,
+        RUNTIME_POW_UNITS_MASK, RUNTIME_RAC_UNITS_MASK, RUNTIME_WATCHDOG_PERIOD_US,
+        SYSINIT_HEAP_BASES, SYSTEM_OBJECTS, meta_fwif_address,
     },
     mmu::GpuMmu4,
 };
@@ -142,7 +142,7 @@ impl FirmwareStatus {
             self.build_options,
             self.connection_fw_state,
         ];
-        for (word, chunk) in words.into_iter().zip(bytes[4..].chunks_exact_mut(4)) {
+        for (word, chunk) in words.into_iter().zip(bytes[4..].as_chunks_mut::<4>().0) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         bytes
@@ -168,11 +168,13 @@ impl FirmwareStatus {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(in crate::device::dri) struct FwObject {
-    pub(in crate::device::dri) gpu_vaddr: usize,
-    pub(in crate::device::dri) fw_addr: u32,
-    pub(in crate::device::dri) paddr: usize,
-    pub(in crate::device::dri) size: usize,
+pub(crate) struct FwObject {
+    pub(crate) gpu_vaddr: usize,
+    pub(crate) fw_addr: u32,
+    #[expect(dead_code)]
+    pub(crate) paddr: usize,
+    #[expect(dead_code)]
+    pub(crate) size: usize,
 }
 
 #[derive(Default)]
@@ -363,7 +365,7 @@ impl GpuFirmwareStage {
             }
             let fault = GpuDmaAllocation::new(1)?;
             let mut fault_pattern = vec![0; PAGE_SIZE];
-            for word in fault_pattern.chunks_exact_mut(size_of::<u32>()) {
+            for word in fault_pattern.as_chunks_mut::<{ size_of::<u32>() }>().0 {
                 word.copy_from_slice(&0xdead_beefu32.to_le_bytes());
             }
             fault
@@ -432,6 +434,7 @@ impl GpuFirmwareStage {
         Ok(staged)
     }
 
+    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(super) fn mapped_firmware_vaddrs(&self) -> Option<[usize; 4]> {
         self.mmu_vaddrs
     }
@@ -455,7 +458,7 @@ impl GpuFirmwareStage {
     /// Writes an arbitrary 64-byte Volcanic `RGXFWIF_KCCB_CMD` into the next
     /// KCCB slot (`eCmdType` at +0, `ui32KCCBFlags` at +4, `uCmdData` at +8..+64)
     /// and advances `write_offset`. Caller must ring `RGX_CR_MTS_SCHEDULE`.
-    pub(in crate::device::dri) fn submit_kccb_cmd(
+    pub(crate) fn submit_kccb_cmd(
         &mut self,
         cmd_type: u32,
         _dm: u32,
@@ -503,7 +506,7 @@ impl GpuFirmwareStage {
         Ok(vaddr)
     }
 
-    pub(in crate::device::dri) fn alloc_fw_object(
+    pub(crate) fn alloc_fw_object(
         &mut self,
         bytes: usize,
         firmware_cached: bool,
@@ -528,7 +531,7 @@ impl GpuFirmwareStage {
 
     /// Maps externally-owned physical pages (e.g. a user-mappable SyncPrim PMR)
     /// into the firmware heap so both CPU userspace and META firmware share it.
-    pub(in crate::device::dri) fn map_fw_external_pages(
+    pub(crate) fn map_fw_external_pages(
         &mut self,
         paddrs: &[usize],
         firmware_cached: bool,
@@ -548,7 +551,7 @@ impl GpuFirmwareStage {
         })
     }
 
-    pub(in crate::device::dri) fn write_fw_bytes(
+    pub(crate) fn write_fw_bytes(
         &self,
         gpu_vaddr: usize,
         src: &[u8],
@@ -557,7 +560,7 @@ impl GpuFirmwareStage {
         mmu.write_mapped_bytes(gpu_vaddr, src)
     }
 
-    pub(in crate::device::dri) fn read_fw_bytes(
+    pub(crate) fn read_fw_bytes(
         &self,
         gpu_vaddr: usize,
         dst: &mut [u8],
@@ -631,12 +634,8 @@ impl GpuFirmwareStage {
             expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         let config = vaddrs[0] + META_BOOT_CONFIG_OFFSET;
-        for (word, bytes) in expected.chunks_exact(4).enumerate() {
-            let expected_word = u32::from_le_bytes(
-                bytes
-                    .try_into()
-                    .map_err(|_| "gpu_meta_boot_config_size_mismatch")?,
-            );
+        for (word, bytes) in expected.as_chunks::<4>().0.iter().enumerate() {
+            let expected_word = u32::from_le_bytes(*bytes);
             if mmu.read_mapped_u32(config + word * 4)? != expected_word {
                 return Err("gpu_meta_boot_config_mismatch");
             }
@@ -695,6 +694,7 @@ impl GpuFirmwareStage {
         Ok(())
     }
 
+    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(super) fn mapped_fw_config_vaddrs(&self) -> Option<[usize; 3]> {
         self.mmu.as_ref().map(|_| {
             [
@@ -705,6 +705,7 @@ impl GpuFirmwareStage {
         })
     }
 
+    #[cfg_attr(not(ktest), expect(dead_code))]
     pub(super) fn mapped_fw_config_fwaddrs(&self) -> Result<[u32; 3], &'static str> {
         let [connection, osinit, sysinit] = self
             .mapped_fw_config_vaddrs()
@@ -735,12 +736,12 @@ fn validate_dma_range(paddr: usize, daddr: usize, size: usize) -> Result<(), &'s
     Ok(())
 }
 
-pub(in crate::device::dri) struct GpuDmaAllocation {
+pub(crate) struct GpuDmaAllocation {
     memory: DmaCoherent,
 }
 
 impl GpuDmaAllocation {
-    pub(in crate::device::dri) fn new(pages: usize) -> Result<Self, &'static str> {
+    pub(crate) fn new(pages: usize) -> Result<Self, &'static str> {
         if pages == 0 || pages > MAX_PROBE_PAGES {
             return Err("gpu_dma_page_limit");
         }
@@ -806,13 +807,13 @@ impl GpuDmaAllocation {
             .map_err(|_| "gpu_dma_table_write_failed")
     }
 
-    pub(in crate::device::dri) fn read_u64(&self, offset: usize) -> Result<u64, &'static str> {
+    pub(crate) fn read_u64(&self, offset: usize) -> Result<u64, &'static str> {
         self.memory
             .read_once(offset)
             .map_err(|_| "gpu_dma_table_read_failed")
     }
 
-    pub(in crate::device::dri) fn read_bytes(
+    pub(crate) fn read_bytes(
         &self,
         offset: usize,
         dst: &mut [u8],
@@ -822,7 +823,7 @@ impl GpuDmaAllocation {
             .map_err(|_| "gpu_dma_bytes_read_failed")
     }
 
-    pub(in crate::device::dri) fn write_bytes(
+    pub(crate) fn write_bytes(
         &self,
         offset: usize,
         src: &[u8],
@@ -842,8 +843,8 @@ mod tests {
     use ostd::prelude::ktest;
 
     use super::{
-        parse_stage_frame, validate_dma_range, GpuFirmwareStage, GpuMmu4, PAGE_SIZE,
-        STAGE_SEGMENT_SIZES,
+        GpuFirmwareStage, GpuMmu4, PAGE_SIZE, STAGE_SEGMENT_SIZES, parse_stage_frame,
+        validate_dma_range,
     };
 
     #[ktest]

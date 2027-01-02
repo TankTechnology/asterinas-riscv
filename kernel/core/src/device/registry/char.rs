@@ -111,7 +111,7 @@ pub(crate) fn acquire_device_id(
 ///
 /// Only majors with no reserved minors are eligible.
 /// The entire major remains reserved until the returned owner is dropped.
-pub(crate) fn allocate_major(name: &str) -> Result<MajorIdOwner> {
+pub fn allocate_major(name: &str) -> Result<MajorIdOwner> {
     let mut regions = REGIONS.lock();
 
     for id in DYNAMIC_MAJOR_ID_RANGES
@@ -176,7 +176,7 @@ pub struct MajorIdOwner(MajorId);
 
 impl MajorIdOwner {
     /// Returns the reserved major ID.
-    pub(crate) fn get(&self) -> MajorId {
+    pub fn get(&self) -> MajorId {
         self.0
     }
 }

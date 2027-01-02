@@ -62,6 +62,14 @@ pub fn enable_lsp_clk_en1(mask: u32) -> bool {
     clk::enable_lsp_clk_en1(mask)
 }
 
+/// Returns the shared Synopsys DW-HDMI (`0x502a_0000`) MMIO register window
+/// when enabled in the device tree. Shared safely between `aster-soc-eic7700`'s
+/// I2S0 HDMI audio backend and `aster-display-eic7700`'s DW-HDMI modesetter.
+#[cfg(target_arch = "riscv64")]
+pub fn shared_hdmi_regs() -> Option<&'static ostd::sync::Mutex<ostd::io::IoMem>> {
+    platform::shared_hdmi_regs()
+}
+
 /// Returns `true` when running on an EIC7700 / Win2030 SoC according to the
 /// boot device tree. On QEMU or non-EIC7700 boards this returns `false` so no
 /// SoC memory pools, sensors, I2C buses, or device nodes are created.

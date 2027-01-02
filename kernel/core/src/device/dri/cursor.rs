@@ -13,7 +13,7 @@ pub(super) const MODE_CURSOR_MOVE: u32 = 0x02;
 /// [`validate_cursor`] refuses anything larger than. The two are the same
 /// number because the check exists to enforce the device's limit, so they are
 /// written once and read twice rather than repeated.
-pub(super) const MAX_CURSOR_SIZE: u32 = 64;
+pub const MAX_CURSOR_SIZE: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]

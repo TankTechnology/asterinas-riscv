@@ -13,49 +13,42 @@ use core::{
 };
 
 use align_ext::AlignExt;
-use aster_device::common::DevNum;
 use aster_dmabuf::{DmaBuf, DmaBufBacking, DmaBufError};
 use aster_sync::FenceTimeline;
-use device_id::{DeviceId, MajorId, MinorId};
-use ostd::{
-    mm::{FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, io::util::HasVmReaderWriter},
-    task::Task,
+use ostd::mm::{
+    FrameAllocOptions, HasPaddr, PAGE_SIZE, Paddr, UFrame, VmReader, VmWriter,
+    io::util::HasVmReaderWriter,
 };
 
-use super::{
-    powervr_bridge::{
-        BRIDGE_SRVCORE, BRIDGE_SRVCORE_EVENT_WAIT, BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT,
-        DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
-        DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrBacking,
-        new_pmr_dmabuf_file,
-    },
-    powervr_probe::power::{irq_count, wait_for_gpu_event_since},
-};
-use crate::{
-    context::current_userspace,
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::{any::Any, fmt::Debug};
+
+use aster_core::{
+    context::{read_user_bytes, read_user_val, write_user_bytes, write_user_val},
     device::{
-        Device, DeviceType, DevtmpfsNodeMeta,
-        dmabuf::{export_fd as export_dmabuf_fd, import_fd as import_dmabuf_fd},
-        registry::char,
-        sync_file::export_fd as export_sync_fd,
+        dmabuf::{export_fd_rw, import_fd as import_dmabuf_fd},
+        sync_file::export_sync_fd,
     },
     events::IoEvents,
     fs::{
-        file::{
-            AccessMode, Mappable, MappableObject, MappedObject, PerOpenFileOps, StatusFlags,
-            file_table::{FdFlags, FileTableInsert},
-            mkmod,
-        },
-        vfs::inode::FileOps,
+        file::{Mappable, MappableObject, MappedObject, PerOpenFileOps, StatusFlags},
+        vfs::{inode::FileOps, path::Path},
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
     util::ioctl::RawIoctl,
     vm::vmar::{FileMmapRequest, MapHandle},
 };
+use ostd::sync::{Mutex, SpinLock};
 
-const DRM_MAJOR: u16 = 226;
-const POWERVR_RENDER_MINOR: u32 = 129;
+use crate::{
+    bridge::{
+        BRIDGE_SRVCORE, BRIDGE_SRVCORE_EVENT_WAIT, BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT,
+        DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
+        DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrBacking,
+    },
+    probe::power::{irq_count, wait_for_gpu_event_since},
+};
 
 /// Real hardware BVNC read from EIC7700X (`30.3.408.101`).
 const POWERVR_BVNC: u64 = 0x001e_0003_0198_0065;
@@ -230,6 +223,7 @@ struct PvrBo {
     frames: Vec<UFrame>,
 }
 
+#[expect(dead_code)]
 struct PvrVmMapping {
     bo_handle: u32,
     size: u64,
@@ -338,9 +332,9 @@ impl PvrRenderFile {
     fn write_version_str(user_ptr: usize, cap: usize, value: &[u8]) -> Result<usize> {
         if user_ptr != 0 && cap > 0 {
             let n = cap.min(value.len());
-            current_userspace!().write_bytes(user_ptr, &value[..n])?;
+            write_user_bytes(user_ptr, &value[..n])?;
             if cap > n {
-                current_userspace!().write_bytes(user_ptr + n, &[0u8])?;
+                write_user_bytes(user_ptr + n, &[0u8])?;
             }
         }
         Ok(value.len())
@@ -361,7 +355,7 @@ impl PvrRenderFile {
                     if (req.size as usize) < size_of::<DrmPvrDevQueryGpuInfo>() {
                         return Err(errno!(EINVAL, "gpu_info buffer too small"));
                     }
-                    current_userspace!().write_val(req.pointer as usize, &info)?;
+                    write_user_val(req.pointer as usize, &info)?;
                     out.size = size_of::<DrmPvrDevQueryGpuInfo>() as u32;
                 }
             }
@@ -380,7 +374,7 @@ impl PvrRenderFile {
                     if (req.size as usize) < size_of::<DrmPvrDevQueryRuntimeInfo>() {
                         return Err(errno!(EINVAL, "runtime_info buffer too small"));
                     }
-                    current_userspace!().write_val(req.pointer as usize, &info)?;
+                    write_user_val(req.pointer as usize, &info)?;
                     out.size = size_of::<DrmPvrDevQueryRuntimeInfo>() as u32;
                 }
             }
@@ -436,7 +430,7 @@ impl PvrRenderFile {
         let mut inner = self.inner.lock();
         for i in 0..(req.count as usize) {
             let job: PvrHeadlessJob =
-                current_userspace!().read_val(req.jobs_ptr as usize + i * stride)?;
+                read_user_val(req.jobs_ptr as usize + i * stride)?;
             if job.job_type == PVR_JOB_TYPE_HEADLESS_CLEAR {
                 let bo = inner
                     .bos
@@ -547,10 +541,10 @@ impl PerOpenFileOps for PvrRenderFile {
         Ok(MappableObject::Device(self))
     }
 
-    fn ioctl(&self, _path: &crate::fs::vfs::path::Path, raw_ioctl: RawIoctl) -> Result<i32> {
+    fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
         match raw_ioctl.cmd() {
             DRM_IOCTL_VERSION => {
-                let mut v: DrmVersion = current_userspace!().read_val(raw_ioctl.arg())?;
+                let mut v: DrmVersion = read_user_val(raw_ioctl.arg())?;
                 v.version_major = 24;
                 v.version_minor = 2;
                 v.version_patchlevel = 6_643_903;
@@ -561,11 +555,11 @@ impl PerOpenFileOps for PvrRenderFile {
                     v.desc_len,
                     b"Imagination Technologies PVR DRM",
                 )?;
-                current_userspace!().write_val(raw_ioctl.arg(), &v)?;
+                write_user_val(raw_ioctl.arg(), &v)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_SRVKM_CMD => {
-                let pkg: DrmPvrSrvkmCmd = current_userspace!().read_val(raw_ioctl.arg())?;
+                let pkg: DrmPvrSrvkmCmd = read_user_val(raw_ioctl.arg())?;
                 // Sleep outside `self.bridge` lock for EventObjectWait/Timeout so
                 // background PowerVR threads (e.g. `TQM free mem`) wait cleanly
                 // without stealing GPU IRQ wakeups from the active `Renderer`.
@@ -578,10 +572,7 @@ impl PerOpenFileOps for PvrRenderFile {
                     if pkg.in_data_ptr != 0 && pkg.in_data_size >= 8 {
                         let mut raw = [0u8; 16];
                         let n = (pkg.in_data_size as usize).min(16);
-                        if current_userspace!()
-                            .read_bytes(pkg.in_data_ptr as usize, &mut raw[..n])
-                            .is_ok()
-                        {
+                        if read_user_bytes(pkg.in_data_ptr as usize, &mut raw[..n]).is_ok() {
                             h_event = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                             if pkg.bridge_func_id == BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT && n >= 16 {
                                 req_us = u64::from_le_bytes(raw[8..16].try_into().unwrap());
@@ -620,7 +611,7 @@ impl PerOpenFileOps for PvrRenderFile {
                     // Write `PVRSRV_OK` (0) directly to out_buf without acquiring
                     // `self.bridge` lock on the hot wait path!
                     if pkg.out_data_ptr != 0 && pkg.out_data_size >= 4 {
-                        current_userspace!().write_val(pkg.out_data_ptr as usize, &0u32)?;
+                        write_user_val(pkg.out_data_ptr as usize, &0u32)?;
                     }
                     return Ok(0);
                 }
@@ -632,32 +623,32 @@ impl PerOpenFileOps for PvrRenderFile {
             | DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD => Ok(0),
             DRM_IOCTL_PVR_SW_SYNC_CREATE_FENCE_CMD => {
                 let mut req: PvrSwSyncCreateFenceData =
-                    current_userspace!().read_val(raw_ioctl.arg())?;
+                    read_user_val(raw_ioctl.arg())?;
                 let (pt, fence) = self.sw_timeline.alloc_fence();
-                let fd = export_sync_fd(fence, FdFlags::CLOEXEC)?;
+                let fd = export_sync_fd(fence, true)?;
                 req.fence = fd;
                 req.sync_pt_idx = pt;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_SW_SYNC_INC_CMD => {
                 let mut req: PvrSwTimelineAdvanceData =
-                    current_userspace!().read_val(raw_ioctl.arg())?;
+                    read_user_val(raw_ioctl.arg())?;
                 req.sync_pt_idx = self.sw_timeline.advance();
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD | DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD => {
                 let mut req: PvrSwSyncCreateFenceData =
-                    current_userspace!().read_val(raw_ioctl.arg())?;
-                let fd = export_sync_fd(self.sw_timeline.signalled_fence(), FdFlags::CLOEXEC)?;
+                    read_user_val(raw_ioctl.arg())?;
+                let fd = export_sync_fd(self.sw_timeline.signalled_fence(), true)?;
                 req.fence = fd;
                 req.sync_pt_idx = 0;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_GET_CAP => {
-                let mut cap: DrmGetCap = current_userspace!().read_val(raw_ioctl.arg())?;
+                let mut cap: DrmGetCap = read_user_val(raw_ioctl.arg())?;
                 cap.value = match cap.capability {
                     1 => 1,    // DUMB_BUFFER
                     5 => 0x3,  // PRIME (IMPORT | EXPORT)
@@ -665,31 +656,21 @@ impl PerOpenFileOps for PvrRenderFile {
                     0x13 => 1, // SYNCOBJ
                     _ => 0,
                 };
-                current_userspace!().write_val(raw_ioctl.arg(), &cap)?;
+                write_user_val(raw_ioctl.arg(), &cap)?;
                 Ok(0)
             }
             DRM_IOCTL_GEM_CLOSE => {
-                let req: DrmGemClose = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmGemClose = read_user_val(raw_ioctl.arg())?;
                 self.inner.lock().bos.remove(&req.handle);
                 self.bridge.lock().remove_gem_pmr(req.handle);
                 Ok(0)
             }
             DRM_IOCTL_PRIME_HANDLE_TO_FD => {
-                let mut req: DrmPrimeHandle = current_userspace!().read_val(raw_ioctl.arg())?;
-                let fd_flags = if (req.flags & 0o2000000) != 0 {
-                    FdFlags::CLOEXEC
-                } else {
-                    FdFlags::empty()
-                };
+                let mut req: DrmPrimeHandle = read_user_val(raw_ioctl.arg())?;
+                let cloexec = (req.flags & 0o2000000) != 0;
                 let fd = if let Some(pmr) = self.bridge.lock().lookup_gem_pmr(req.handle) {
-                    let current_task =
-                        Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                    let thread_local = current_task
-                        .as_thread_local()
-                        .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                    let file_table = thread_local.borrow_file_table();
-                    let raw_fd = file_table.lock_and_insert(new_pmr_dmabuf_file(pmr), fd_flags)?;
-                    raw_fd.into()
+                    let dmabuf = DmaBuf::new(Arc::new(PvrPmrBacking::new(pmr)));
+                    export_fd_rw(dmabuf, cloexec)?
                 } else {
                     let bo = self
                         .inner
@@ -699,18 +680,18 @@ impl PerOpenFileOps for PvrRenderFile {
                         .cloned()
                         .ok_or_else(|| errno!(ENOENT, "unknown PowerVR BO handle"))?;
                     let dmabuf = DmaBuf::new(Arc::new(PvrBoBacking { bo }));
-                    export_dmabuf_fd(dmabuf, AccessMode::O_RDWR, fd_flags)?
+                    export_fd_rw(dmabuf, cloexec)?
                 };
                 req.fd = fd;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE => {
-                let mut req: DrmPrimeHandle = current_userspace!().read_val(raw_ioctl.arg())?;
+                let mut req: DrmPrimeHandle = read_user_val(raw_ioctl.arg())?;
                 let dmabuf = import_dmabuf_fd(req.fd)?;
                 if let Some(pvr_pmr_backing) = dmabuf.downcast_backing::<PvrPmrBacking>() {
                     req.handle = self.bridge.lock().insert_gem_pmr(pvr_pmr_backing.pmr());
-                    current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                    write_user_val(raw_ioctl.arg(), &req)?;
                     return Ok(0);
                 }
                 if let Some(bo_backing) = dmabuf.downcast_backing::<PvrBoBacking>() {
@@ -719,7 +700,7 @@ impl PerOpenFileOps for PvrRenderFile {
                     inner.next_handle += 1;
                     inner.bos.insert(handle, Arc::clone(&bo_backing.bo));
                     req.handle = handle;
-                    current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                    write_user_val(raw_ioctl.arg(), &req)?;
                     return Ok(0);
                 }
                 // Universal import of any external DMA-BUF (e.g. VPU/NPU/card0)
@@ -740,24 +721,24 @@ impl PerOpenFileOps for PvrRenderFile {
                     }),
                 );
                 req.handle = handle;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_DEV_QUERY => {
-                let req: DrmPvrDevQueryArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrDevQueryArgs = read_user_val(raw_ioctl.arg())?;
                 let out = self.handle_dev_query(req)?;
-                current_userspace!().write_val(raw_ioctl.arg(), &out)?;
+                write_user_val(raw_ioctl.arg(), &out)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_CREATE_BO => {
-                let req: DrmPvrCreateBoArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrCreateBoArgs = read_user_val(raw_ioctl.arg())?;
                 let out = self.handle_create_bo(req)?;
-                current_userspace!().write_val(raw_ioctl.arg(), &out)?;
+                write_user_val(raw_ioctl.arg(), &out)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_GET_BO_MMAP_OFFSET => {
                 let mut req: DrmPvrGetBoMmapOffsetArgs =
-                    current_userspace!().read_val(raw_ioctl.arg())?;
+                    read_user_val(raw_ioctl.arg())?;
                 let bo = self
                     .inner
                     .lock()
@@ -766,26 +747,26 @@ impl PerOpenFileOps for PvrRenderFile {
                     .cloned()
                     .ok_or_else(|| errno!(ENOENT, "unknown PowerVR BO"))?;
                 req.offset = bo.mmap_offset as u64;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_CREATE_VM_CONTEXT => {
-                let mut req: DrmPvrHandleArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let mut req: DrmPvrHandleArgs = read_user_val(raw_ioctl.arg())?;
                 let mut inner = self.inner.lock();
                 let h = inner.next_handle;
                 inner.next_handle += 1;
                 inner.vm_contexts.insert(h, BTreeMap::new());
                 req.handle = h;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_DESTROY_VM_CONTEXT => {
-                let req: DrmPvrHandleArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrHandleArgs = read_user_val(raw_ioctl.arg())?;
                 self.inner.lock().vm_contexts.remove(&req.handle);
                 Ok(0)
             }
             DRM_IOCTL_PVR_VM_MAP => {
-                let req: DrmPvrVmMapArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrVmMapArgs = read_user_val(raw_ioctl.arg())?;
                 let mut inner = self.inner.lock();
                 if !inner.bos.contains_key(&req.handle) {
                     return Err(errno!(ENOENT, "unknown BO for VM_MAP"));
@@ -804,7 +785,7 @@ impl PerOpenFileOps for PvrRenderFile {
                 Ok(0)
             }
             DRM_IOCTL_PVR_VM_UNMAP => {
-                let req: DrmPvrVmUnmapArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrVmUnmapArgs = read_user_val(raw_ioctl.arg())?;
                 let mut inner = self.inner.lock();
                 if let Some(vm) = inner.vm_contexts.get_mut(&req.vm_context_handle) {
                     vm.remove(&req.device_addr);
@@ -812,70 +793,26 @@ impl PerOpenFileOps for PvrRenderFile {
                 Ok(0)
             }
             DRM_IOCTL_PVR_CREATE_CONTEXT => {
-                let mut req: DrmPvrHandleArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let mut req: DrmPvrHandleArgs = read_user_val(raw_ioctl.arg())?;
                 let mut inner = self.inner.lock();
                 let h = inner.next_handle;
                 inner.next_handle += 1;
                 inner.contexts.insert(h, 0);
                 req.handle = h;
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_DESTROY_CONTEXT => {
-                let req: DrmPvrHandleArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrHandleArgs = read_user_val(raw_ioctl.arg())?;
                 self.inner.lock().contexts.remove(&req.handle);
                 Ok(0)
             }
             DRM_IOCTL_PVR_SUBMIT_JOBS => {
-                let req: DrmPvrSubmitJobsArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let req: DrmPvrSubmitJobsArgs = read_user_val(raw_ioctl.arg())?;
                 self.handle_submit_jobs(req)?;
                 Ok(0)
             }
             _ => Err(errno!(ENOTTY, "unsupported PowerVR render ioctl")),
         }
     }
-}
-
-#[derive(Debug)]
-struct PowerVrRenderDevice {
-    id: DeviceId,
-}
-
-impl Device for PowerVrRenderDevice {
-    fn type_(&self) -> DeviceType {
-        DeviceType::Char
-    }
-
-    fn id(&self) -> DeviceId {
-        self.id
-    }
-
-    fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::with_mode("dri/renderD129", mkmod!(a+rw)).ok()
-    }
-
-    fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
-        Ok(Box::new(PvrRenderFile::new()))
-    }
-}
-
-/// Registers `/dev/dri/renderD129` as an independent PowerVR DRM render node.
-pub(super) fn register_render_node() {
-    let dev = Arc::new(PowerVrRenderDevice {
-        id: DeviceId::new(MajorId::new(DRM_MAJOR), MinorId::new(POWERVR_RENDER_MINOR)),
-    });
-    match char::register(dev) {
-        Ok(()) => {
-            aster_logger::println!(
-                "ASTERINAS_POWERVR_RENDER node=/dev/dri/renderD129 bvnc=30.3.408.101 status=ready"
-            );
-        }
-        Err(err) => {
-            ostd::warn!("Failed to register /dev/dri/renderD129: {:?}", err);
-        }
-    }
-    let _ = DevNum::char(DeviceId::new(
-        MajorId::new(DRM_MAJOR),
-        MinorId::new(POWERVR_RENDER_MINOR),
-    ));
 }

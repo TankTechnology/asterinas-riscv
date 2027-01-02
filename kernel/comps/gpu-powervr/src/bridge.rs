@@ -19,7 +19,7 @@ use aster_dmabuf::{
     map_platform_uncached_frames,
 };
 use ostd::mm::{
-    FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, VmIoOnce,
+    FrameAllocOptions, HasPaddr, PAGE_SIZE, Paddr, UFrame, VmIo, VmIoOnce,
     dma::{UncachedView, sync_frame_slice_to_device, sync_frames_to_device},
 };
 
@@ -81,7 +81,7 @@ fn wait_ccb_target_unlocked(tag: &str, ctl_gpu_vaddr: usize, target: u32, timeou
     let start = aster_time::read_monotonic_time();
     let deadline = start + core::time::Duration::from_millis(timeout_ms);
     let spin_until = start + core::time::Duration::from_micros(120);
-    let mut roff = 0u32;
+    let mut roff;
     loop {
         let irq_seq = irq_count();
         let mut ctl = [0u8; 8];
@@ -166,17 +166,21 @@ pub(super) fn drain_all_pending_ccbs() {
     drain_pending_ccbs_except(None, None);
 }
 
-use super::powervr_probe::{
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::{any::Any, fmt::Debug};
+
+use aster_core::{
+    context::{read_user_bytes, write_user_bytes},
+    device::dmabuf::{export_fd_rw, import_fd},
+    prelude::*,
+    vm::vmar::MapHandle,
+};
+use ostd::sync::Mutex;
+
+use crate::probe::{
     dma::FwObject,
     mmu::GpuMmu4,
     power::{PowerVrRuntime, get_tq_shaders, irq_count, wait_for_gpu_event_since, with_runtime},
-};
-use crate::{
-    context::current_userspace,
-    device::dmabuf::{DmaBufFile, export_fd, import_fd, new_file},
-    fs::file::{AccessMode, file_table::FdFlags},
-    prelude::*,
-    vm::vmar::MapHandle,
 };
 
 const PVRSRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK: u64 = 7 << 11;
@@ -841,7 +845,7 @@ impl PvrBridgeState {
 
         let mut in_buf = vec![0u8; in_len];
         if in_len > 0 && pkg.in_data_ptr != 0 {
-            current_userspace!().read_bytes(pkg.in_data_ptr as usize, &mut in_buf)?;
+            read_user_bytes(pkg.in_data_ptr as usize, &mut in_buf)?;
         }
 
         let mut out_buf = vec![0u8; out_len];
@@ -996,7 +1000,7 @@ impl PvrBridgeState {
         }
 
         if out_len > 0 && pkg.out_data_ptr != 0 {
-            current_userspace!().write_bytes(pkg.out_data_ptr as usize, &out_buf)?;
+            write_user_bytes(pkg.out_data_ptr as usize, &out_buf)?;
         }
         Ok(())
     }
@@ -1456,7 +1460,7 @@ impl PvrBridgeState {
             stat[20..24].copy_from_slice(&1u32.to_le_bytes());
             stat[24..32].copy_from_slice(&1u64.to_le_bytes());
             for i in 0..count {
-                current_userspace!().write_bytes(stats_ptr + i * 32, &stat)?;
+                write_user_bytes(stats_ptr + i * 32, &stat)?;
             }
         }
         write_u64(out_buf, 0, stats_ptr as u64);
@@ -1477,7 +1481,7 @@ impl PvrBridgeState {
             let mut name_bytes = def.name.as_bytes().to_vec();
             name_bytes.push(0);
             let copy_len = name_bytes.len().min(name_buf_sz);
-            current_userspace!().write_bytes(name_ptr, &name_bytes[..copy_len])?;
+            write_user_bytes(name_ptr, &name_bytes[..copy_len])?;
         }
         // out (44 B): sDevVAddrBase (0, u64), uiHeapLength (8, u64), uiReservedRegionLength (16, u64),
         //             puiHeapNameOut (24, u64), eError (32, u32), ui32Log2DataPageSizeOut (36, u32), ui32Log2ImportAlignmentOut (40, u32)
@@ -1557,7 +1561,7 @@ impl PvrBridgeState {
             return Ok(());
         };
         let dmabuf = DmaBuf::new(Arc::new(PvrPmrBacking::new(pmr)));
-        let fd_num = export_fd(dmabuf, AccessMode::O_RDWR, FdFlags::CLOEXEC)?;
+        let fd_num = export_fd_rw(dmabuf, true)?;
         write_u32(out_buf, 0, PVRSRV_OK);
         write_u32(out_buf, 4, fd_num as u32);
         Ok(())
@@ -1587,17 +1591,11 @@ impl PvrBridgeState {
         let num_ops = (read_u32(in_buf, 40) as usize).min(256);
         if pmr_arr_ptr != 0 && num_ops > 0 {
             let mut handles_raw = vec![0u8; num_ops * 8];
-            current_userspace!().read_bytes(pmr_arr_ptr, &mut handles_raw)?;
+            read_user_bytes(pmr_arr_ptr, &mut handles_raw)?;
             let mut offs_raw = vec![0u8; num_ops * 8];
-            let has_offs = off_arr_ptr != 0
-                && current_userspace!()
-                    .read_bytes(off_arr_ptr, &mut offs_raw)
-                    .is_ok();
+            let has_offs = off_arr_ptr != 0 && read_user_bytes(off_arr_ptr, &mut offs_raw).is_ok();
             let mut szs_raw = vec![0u8; num_ops * 8];
-            let has_szs = sz_arr_ptr != 0
-                && current_userspace!()
-                    .read_bytes(sz_arr_ptr, &mut szs_raw)
-                    .is_ok();
+            let has_szs = sz_arr_ptr != 0 && read_user_bytes(sz_arr_ptr, &mut szs_raw).is_ok();
             for i in 0..num_ops {
                 let h = u64::from_le_bytes(handles_raw[i * 8..i * 8 + 8].try_into().unwrap());
                 if let Some(pmr) = self.pmrs.get(&h) {
@@ -1644,7 +1642,7 @@ impl PvrBridgeState {
         //            ui32GrowParamThreshold (28, u32), ui32InitFLPages (32, u32),
         //            ui32MaxFLPages (36, u32), bbFreeListCheck (40, u8)
         let res_handle = read_u64(in_buf, 0);
-        let grow_pages = read_u32(in_buf, 24);
+        let _grow_pages = read_u32(in_buf, 24);
         let grow_threshold = read_u32(in_buf, 28);
         let init_pages = read_u32(in_buf, 32).max(1);
         let max_pages = read_u32(in_buf, 36).max(init_pages);
@@ -1779,12 +1777,12 @@ impl PvrBridgeState {
         // so both HWRTData slots share asTailPtrsDevVAddr[0].
         let mut tail_raw = [0u8; 8];
         if tail_ptrs_ptr != 0 {
-            let _ = current_userspace!().read_bytes(tail_ptrs_ptr, &mut tail_raw);
+            let _ = read_user_bytes(tail_ptrs_ptr, &mut tail_raw);
         }
         let tail_va = u64::from_le_bytes(tail_raw);
         let mut fl_raw = [0u8; 16];
         if fl_ptrs_ptr != 0 {
-            let _ = current_userspace!().read_bytes(fl_ptrs_ptr, &mut fl_raw);
+            let _ = read_user_bytes(fl_ptrs_ptr, &mut fl_raw);
         }
         let fl0_h = u64::from_le_bytes(fl_raw[0..8].try_into().unwrap());
         let fl1_h = u64::from_le_bytes(fl_raw[8..16].try_into().unwrap());
@@ -1793,7 +1791,7 @@ impl PvrBridgeState {
 
         let pm_state_pmr = self.pmrs.get(&pm_state_pmr_h).cloned();
         let mut rt_handles = [0u64; 2];
-        for i in 0..2 {
+        for (i, rt_slot) in rt_handles.iter_mut().enumerate() {
             let slot_pm_state_va = pm_state_va.saturating_add(pm_state_stride * i as u64);
             let slot_pm_sec_va = pm_sec_va.saturating_add(pm_sec_stride * i as u64);
             let slot_mlist_va = mlists_va.saturating_add(mlists_stride * i as u64);
@@ -1833,7 +1831,7 @@ impl PvrBridgeState {
             };
             let h = self.alloc_handle();
             self.hw_rt_datas.insert(h, HwRtDataObj { fw_obj });
-            rt_handles[i] = h;
+            *rt_slot = h;
         }
         if let Some(ref pmr) = pm_state_pmr {
             pmr.flush_cache();
@@ -1843,7 +1841,7 @@ impl PvrBridgeState {
             let mut out_h_bytes = [0u8; 16];
             out_h_bytes[0..8].copy_from_slice(&rt_handles[0].to_le_bytes());
             out_h_bytes[8..16].copy_from_slice(&rt_handles[1].to_le_bytes());
-            current_userspace!().write_bytes(out_handles_ptr, &out_h_bytes)?;
+            write_user_bytes(out_handles_ptr, &out_h_bytes)?;
         }
         // out (12 B): phKmHwRTDataSet (0, u64), eError (8, u32)
         write_u64(out_buf, 0, out_handles_ptr as u64);
@@ -1875,11 +1873,11 @@ impl PvrBridgeState {
 
         let mut rf_bytes = vec![0u8; rf_size];
         if rf_ptr != 0 && rf_size > 0 {
-            current_userspace!().read_bytes(rf_ptr, &mut rf_bytes)?;
+            read_user_bytes(rf_ptr, &mut rf_bytes)?;
         }
         let mut static_state = vec![0u8; static_state_size];
         if static_state_ptr != 0 && static_state_size > 0 {
-            current_userspace!().read_bytes(static_state_ptr, &mut static_state)?;
+            read_user_bytes(static_state_ptr, &mut static_state)?;
         }
 
         let created = with_runtime(|rt| {
@@ -2000,7 +1998,7 @@ impl PvrBridgeState {
 
         let mut ta_cmd = vec![0u8; sz_ta];
         if kick_ta && p_ta_cmd != 0 && sz_ta > 0 {
-            current_userspace!().read_bytes(p_ta_cmd, &mut ta_cmd)?;
+            read_user_bytes(p_ta_cmd, &mut ta_cmd)?;
             // Patch Volcanic CMDTA3D_SHARED.sHWRTData (+4) and zero asPRBuffer (+8..+16).
             if ta_cmd.len() >= 16 {
                 ta_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
@@ -2009,7 +2007,7 @@ impl PvrBridgeState {
         }
         let mut r3d_cmd = vec![0u8; sz_3d];
         if kick_3d && p_3d_cmd != 0 && sz_3d > 0 {
-            current_userspace!().read_bytes(p_3d_cmd, &mut r3d_cmd)?;
+            read_user_bytes(p_3d_cmd, &mut r3d_cmd)?;
             if r3d_cmd.len() >= 16 {
                 r3d_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
                 r3d_cmd[8..16].fill(0);
@@ -2017,7 +2015,7 @@ impl PvrBridgeState {
         }
         let mut r3dpr_cmd = vec![0u8; sz_3dpr];
         if kick_pr && p_3dpr_cmd != 0 && sz_3dpr > 0 {
-            current_userspace!().read_bytes(p_3dpr_cmd, &mut r3dpr_cmd)?;
+            read_user_bytes(p_3dpr_cmd, &mut r3dpr_cmd)?;
             if r3dpr_cmd.len() >= 16 {
                 r3dpr_cmd[4..8].copy_from_slice(&hw_rt_fw.to_le_bytes());
                 r3dpr_cmd[8..16].fill(0);
@@ -2284,11 +2282,11 @@ impl PvrBridgeState {
 
         let mut fw_cmd_bytes = vec![0u8; fw_cmd_sz];
         if fw_cmd_ptr != 0 && fw_cmd_sz > 0 {
-            current_userspace!().read_bytes(fw_cmd_ptr, &mut fw_cmd_bytes)?;
+            read_user_bytes(fw_cmd_ptr, &mut fw_cmd_bytes)?;
         }
         let mut static_state = vec![0u8; static_sz];
         if static_ptr != 0 && static_sz > 0 {
-            current_userspace!().read_bytes(static_ptr, &mut static_state)?;
+            read_user_bytes(static_ptr, &mut static_state)?;
         }
         let fw_mem_ctx_addr = self
             .mem_ctxs
@@ -2360,7 +2358,7 @@ impl PvrBridgeState {
 
         let mut cmd = vec![0u8; sz_cmd];
         if p_cmd != 0 && sz_cmd > 0 {
-            current_userspace!().read_bytes(p_cmd, &mut cmd)?;
+            read_user_bytes(p_cmd, &mut cmd)?;
         }
         let updates = self.read_ufo_list(
             read_u64(in_buf, 56) as usize,
@@ -2493,7 +2491,7 @@ impl PvrBridgeState {
         let fw_mem_ctx_addr = mem_ctx.fw_mem_ctx.fw_addr;
         let mut rf_bytes = vec![0u8; rf_size];
         if rf_ptr != 0 && rf_size > 0 {
-            current_userspace!().read_bytes(rf_ptr, &mut rf_bytes)?;
+            read_user_bytes(rf_ptr, &mut rf_bytes)?;
         }
 
         let created = with_runtime(|rt| {
@@ -2562,7 +2560,7 @@ impl PvrBridgeState {
 
         let mut cmd = vec![0u8; sz_cmd];
         if p_cmd != 0 && sz_cmd > 0 {
-            current_userspace!().read_bytes(p_cmd, &mut cmd)?;
+            read_user_bytes(p_cmd, &mut cmd)?;
         }
         let updates = self.read_ufo_list(
             read_u64(in_buf, 64) as usize,
@@ -2688,9 +2686,9 @@ impl PvrBridgeState {
         let mut blocks_raw = vec![0u8; count * 8];
         let mut offsets_raw = vec![0u8; count * 4];
         let mut values_raw = vec![0u8; count * 4];
-        current_userspace!().read_bytes(blocks_ptr, &mut blocks_raw)?;
-        current_userspace!().read_bytes(offsets_ptr, &mut offsets_raw)?;
-        current_userspace!().read_bytes(values_ptr, &mut values_raw)?;
+        read_user_bytes(blocks_ptr, &mut blocks_raw)?;
+        read_user_bytes(offsets_ptr, &mut offsets_raw)?;
+        read_user_bytes(values_ptr, &mut values_raw)?;
 
         // Each RGXFWIF_UFO is 8 bytes: { puiAddrInUFOAddressSpace: u32, ui32Value: u32 }
         let mut out = Vec::with_capacity(count * 8);
@@ -2708,7 +2706,7 @@ impl PvrBridgeState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn populate_common_ctx(
     dst: &mut [u8],
     ccb: &ClientCcb,
@@ -2771,7 +2769,7 @@ pub(super) struct PvrPmrBacking {
 }
 
 impl PvrPmrBacking {
-    fn new(pmr: Arc<PvrPmr>) -> Self {
+    pub(crate) fn new(pmr: Arc<PvrPmr>) -> Self {
         let uncached_views = if !pmr.is_cpu_cached()
             && pmr.allow_uncached_alias
             && pmr.size >= UNCACHED_ALIAS_MIN_BYTES
@@ -2790,14 +2788,6 @@ impl PvrPmrBacking {
     pub(super) fn pmr(&self) -> Arc<PvrPmr> {
         Arc::clone(&self.pmr)
     }
-}
-
-/// Wraps a PowerVR [`PvrPmr`] in a unified [`DmaBufFile`].
-pub(super) fn new_pmr_dmabuf_file(pmr: Arc<PvrPmr>) -> Arc<DmaBufFile> {
-    new_file(
-        DmaBuf::new(Arc::new(PvrPmrBacking::new(pmr))),
-        AccessMode::O_RDWR,
-    )
 }
 
 impl DmaBufBacking for PvrPmrBacking {

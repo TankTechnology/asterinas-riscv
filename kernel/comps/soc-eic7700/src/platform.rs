@@ -24,7 +24,7 @@
 use core::hint::spin_loop;
 
 use ostd::{
-    arch::{irq::InterruptSourceInFdt, read_tsc, tsc_freq},
+    arch::{boot::DEVICE_TREE, irq::InterruptSourceInFdt, read_tsc, tsc_freq},
     io::IoMem,
     mm::VmIoOnce,
     sync::Mutex,
@@ -310,4 +310,49 @@ pub(crate) fn fdt_irq_source(
         interrupt_parent,
         arguments: [pin],
     })
+}
+
+const HDMI_REG_START: usize = 0x502a_0000;
+const HDMI_REG_SIZE: usize = 0x20000;
+
+static SHARED_HDMI_MMIO: Once<Option<Mutex<IoMem>>> = Once::new();
+
+/// Returns the shared Synopsys DW-HDMI (`0x502a_0000`) register aperture if
+/// enabled in the device tree. Shared safely between `aster-soc-eic7700`'s
+/// I2S0 HDMI audio backend and `aster-display-eic7700`'s DW-HDMI modesetter.
+pub(crate) fn shared_hdmi_regs() -> Option<&'static Mutex<IoMem>> {
+    SHARED_HDMI_MMIO.call_once(probe_hdmi_mmio).as_ref()
+}
+
+fn probe_hdmi_mmio() -> Option<Mutex<IoMem>> {
+    let fdt = DEVICE_TREE.get()?;
+    let found = fdt.all_nodes().any(|node| {
+        if !node.name.starts_with("hdmi@") {
+            return false;
+        }
+        let is_dw_hdmi = node
+            .compatible()
+            .map(|c| c.all().any(|s| s.contains("dw-hdmi")))
+            .unwrap_or(false);
+        let enabled = node
+            .property("status")
+            .and_then(|p| p.as_str())
+            .map(|s| s != "disabled")
+            .unwrap_or(true);
+        is_dw_hdmi && enabled
+    });
+    if !found {
+        return None;
+    }
+    match IoMem::acquire(HDMI_REG_START..HDMI_REG_START + HDMI_REG_SIZE) {
+        Ok(io) => Some(Mutex::new(io)),
+        Err(err) => {
+            ostd::warn!(
+                "eic7700-hdmi: failed to acquire MMIO {:#x}: {:?}",
+                HDMI_REG_START,
+                err
+            );
+            None
+        }
+    }
 }

@@ -32,18 +32,28 @@ use ostd::{
 };
 use spin::Once;
 
-use super::{
-    backend::{
-        CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend, ScanoutBackend,
-        ScanoutBuffer, phase_profile_enabled, visit_damage_union,
+use alloc::{string::String, sync::Arc};
+
+use aster_core::{
+    device::dri::{
+        MAX_CURSOR_SIZE, NativePoolInfo,
+        backend::{
+            CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend,
+            ScanoutBackend, ScanoutBuffer, phase_profile_enabled, visit_damage_union,
+        },
+        drain_gpu_render_work,
     },
-    cursor::MAX_CURSOR_SIZE,
-    eic7700_contract::{
+    prelude::*,
+    time::wait::wait_until_or_timeout,
+};
+use ostd::sync::Mutex;
+
+use crate::{
+    contract::{
         checked_scanout_span, damage_columns, encode_dc_cursor_registers, is_wide_damage,
     },
-    eic7700_hdmi,
+    hdmi as eic7700_hdmi,
 };
-use crate::{prelude::*, vm::page_cache::Vmo};
 
 // Keep the existing wide-row policy until native timing and pixel checks pass.
 static EXACT_DAMAGE: AtomicBool = AtomicBool::new(false);
@@ -84,23 +94,23 @@ static FLIP_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
 /// The native display stage adopts firmware's mode and takes ownership of the
 /// primary plane address and hardware cursor registers when requested.
-pub(super) fn native_scanout_requested() -> bool {
+pub(crate) fn native_scanout_requested() -> bool {
     boot_info()
         .kernel_cmdline
         .split_whitespace()
         .any(|word| word == "asterinas.dc_native_scanout=1")
 }
 
-pub(super) fn native_backend(
+pub(crate) fn native_backend(
     framebuffer: &FrameBuffer,
-    initial_scanout_pool: &Vmo,
+    initial_scanout_pool: NativePoolInfo<'_>,
 ) -> Result<Arc<Eic7700Scanout>> {
     let backend = Arc::new(Eic7700Scanout::new(framebuffer, initial_scanout_pool)?);
     NATIVE_BACKEND.call_once(|| Arc::clone(&backend));
     Ok(backend)
 }
 
-pub(super) fn native_snapshot_line() -> Option<String> {
+pub(crate) fn native_snapshot_line() -> Option<String> {
     let backend = NATIVE_BACKEND.get()?;
     let underflow = u8::from(
         backend
@@ -172,7 +182,7 @@ pub(super) struct Eic7700Scanout {
 }
 
 impl Eic7700Scanout {
-    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_pool: &Vmo) -> Result<Self> {
+    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_pool: NativePoolInfo<'_>) -> Result<Self> {
         if !native_scanout_requested() {
             return Err(errno!(EOPNOTSUPP, "native scanout was not requested"));
         }
@@ -213,7 +223,7 @@ impl Eic7700Scanout {
             || width != display_h & 0xffff
             || height != display_v & 0xffff
             || width.checked_mul(4).map(|v| v as usize) != Some(stride)
-            || stride % DC_PITCH_ALIGNMENT != 0
+            || !stride.is_multiple_of(DC_PITCH_ALIGNMENT)
             || config & !DC_STATUS_BITS != MEGREZ_LINEAR_CONFIG
         {
             return Err(errno!(EINVAL, "firmware DC mode is not safe to adopt"));
@@ -228,7 +238,7 @@ impl Eic7700Scanout {
         let mut active_width = width;
         let mut active_height = height;
         let mut active_stride = stride;
-        if let Some(scanout_seg) = initial_scanout_pool.contiguous_segment()
+        if let Some(scanout_seg) = initial_scanout_pool.segment
             && let Some(upgraded) =
                 eic7700_hdmi::try_upgrade_edid_mode(&registers, width, height, scanout_seg)
         {
@@ -289,8 +299,11 @@ impl Eic7700Scanout {
             if now < spin_until {
                 spin_loop();
             } else {
-                let _ = FLIP_WAIT_QUEUE
-                    .wait_until_or_timeout(|| Option::<()>::None, &Duration::from_millis(1));
+                let _ = wait_until_or_timeout(
+                    &FLIP_WAIT_QUEUE,
+                    || Option::<()>::None,
+                    Duration::from_millis(1),
+                );
             }
         }
     }
@@ -302,12 +315,9 @@ impl Eic7700Scanout {
         self.registers
             .write_once(PRIMARY_CONFIG, &frozen)
             .map_err(|_| errno!(EIO, "DC shadow freeze failed"))?;
-        if let Err(err) = self.registers.write_once(PRIMARY_ADDRESS, &new_address) {
+        if self.registers.write_once(PRIMARY_ADDRESS, &new_address).is_err() {
             let _ = self.registers.write_once(PRIMARY_CONFIG, &armed);
-            return Err(errno!(EIO, "DC primary address write failed",)).map_err(|e| {
-                let _ = err;
-                e
-            });
+            return Err(errno!(EIO, "DC primary address write failed"));
         }
         let readback_ok =
             self.registers.read_once::<u32>(PRIMARY_ADDRESS).ok() == Some(new_address);
@@ -442,7 +452,7 @@ impl Eic7700Scanout {
             // Ensure any in-flight asynchronous PowerVR compositor render has
             // finished writing into this scanout buffer before flipping DC8000.
             // PowerVR renders directly into Die-0 DRAM, so no CPU L3 clean is needed.
-            super::powervr_bridge::drain_all_pending_ccbs();
+            drain_gpu_render_work();
             (false, 0)
         } else if was_displayed {
             match damage {
@@ -647,7 +657,7 @@ impl Drop for Eic7700Scanout {
     }
 }
 
-pub(super) fn log_handoff_probe(pool: &Vmo) {
+pub(crate) fn log_handoff_probe(pool: NativePoolInfo<'_>) {
     if !boot_info()
         .kernel_cmdline
         .split_whitespace()
@@ -688,7 +698,7 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
         return;
     };
 
-    let Some(pool_addr) = pool.paddr() else {
+    let Some(pool_addr) = pool.paddr else {
         ostd::warn!("ASTERINAS_DC_PROBE skipped=pool_not_physical");
         return;
     };
@@ -700,7 +710,7 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
         display_h,
         display_v,
         pool_addr,
-        pool.size(),
+        pool.size,
     );
 
     if !boot_info()
@@ -711,11 +721,11 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
         return;
     }
 
-    let Some(segment) = pool.contiguous_segment() else {
+    let Some(segment) = pool.segment else {
         ostd::warn!("ASTERINAS_DC_DMA_PROBE skipped=no_contiguous_segment");
         return;
     };
-    if FULL_HD_FRAME_BYTES > pool.size() {
+    if FULL_HD_FRAME_BYTES > pool.size {
         ostd::warn!("ASTERINAS_DC_DMA_PROBE skipped=pool_too_small");
         return;
     };

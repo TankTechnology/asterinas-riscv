@@ -17,8 +17,10 @@ aster-drm.workspace = true
 aster-simpledrm.workspace = true
 
 [target.riscv64imac-unknown-none-elf.dependencies]
+aster-display-eic7700 = { workspace = true, optional = true }
 aster-dsp-eic7700 = { workspace = true, optional = true }
 aster-dwmac = { workspace = true, optional = true }
+aster-gpu-powervr = { workspace = true, optional = true }
 aster-mmc = { workspace = true, optional = true }
 aster-npu-eic7700 = { workspace = true, optional = true }
 aster-soc-eic7700 = { workspace = true, optional = true }
@@ -31,9 +33,11 @@ aster-i8042.workspace = true
 default = ["cvm_guest", "megrez"]
 coverage = ["aster-core/coverage"]
 cvm_guest = ["aster-core/cvm_guest"]
+display_eic7700 = ["soc_eic7700", "dep:aster-display-eic7700"]
 dsp_eic7700 = ["dep:aster-dsp-eic7700"]
 eic7700_dwmac = ["dep:aster-dwmac"]
 eic7700_mmc = ["dep:aster-mmc"]
+gpu_powervr = ["dep:aster-gpu-powervr"]
 megrez = [
     "soc_eic7700",
     "eic7700_dwmac",
@@ -41,6 +45,8 @@ megrez = [
     "vpu_hantro",
     "dsp_eic7700",
     "npu_eic7700",
+    "display_eic7700",
+    "gpu_powervr",
 ]
 npu_eic7700 = ["dsp_eic7700", "dep:aster-npu-eic7700"]
 pvh_boot = ["aster-core/pvh_boot"]

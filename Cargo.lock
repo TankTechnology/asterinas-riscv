@@ -250,6 +250,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aster-display-eic7700"
+version = "0.1.0"
+dependencies = [
+ "aster-cmdline",
+ "aster-core",
+ "aster-framebuffer",
+ "aster-soc-eic7700",
+ "aster-time",
+ "component",
+ "ostd",
+ "spin 0.9.9",
+]
+
+[[package]]
 name = "aster-dmabuf"
 version = "0.1.0"
 dependencies = [
@@ -330,6 +344,24 @@ dependencies = [
  "int-to-c-enum",
  "ostd",
  "ostd-pod",
+ "zerocopy",
+]
+
+[[package]]
+name = "aster-gpu-powervr"
+version = "0.1.0"
+dependencies = [
+ "align_ext",
+ "aster-core",
+ "aster-dmabuf",
+ "aster-logger",
+ "aster-sync",
+ "aster-time",
+ "component",
+ "device-id",
+ "ostd",
+ "ostd-pod",
+ "spin 0.9.9",
  "zerocopy",
 ]
 
@@ -684,9 +716,11 @@ name = "asterinas"
 version = "0.1.0"
 dependencies = [
  "aster-core",
+ "aster-display-eic7700",
  "aster-drm",
  "aster-dsp-eic7700",
  "aster-dwmac",
+ "aster-gpu-powervr",
  "aster-i8042",
  "aster-mmc",
  "aster-npu-eic7700",

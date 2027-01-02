@@ -162,7 +162,7 @@ impl Eic7700I2sAudio {
         );
 
         let hdmi = if found_hdmi {
-            aster_core::device::shared_hdmi_regs()
+            crate::shared_hdmi_regs()
         } else {
             None
         };

@@ -116,7 +116,7 @@ pub(super) struct GpuMmuMapReceipt {
 
 /// Owns the DMA pages referenced by the GPU page tables. The root remains
 /// uninstalled unless the separate, opt-in catalogue preflight succeeds.
-pub(in crate::device::dri) struct GpuMmu4 {
+pub(crate) struct GpuMmu4 {
     root: GpuDmaAllocation,
     directories: Vec<PageDirectory>,
     mapped: Vec<OwnedMap>,
@@ -124,7 +124,7 @@ pub(in crate::device::dri) struct GpuMmu4 {
 }
 
 impl GpuMmu4 {
-    pub(in crate::device::dri) fn new() -> Result<Self, &'static str> {
+    pub(crate) fn new() -> Result<Self, &'static str> {
         Ok(Self {
             root: GpuDmaAllocation::new(1)?,
             directories: Vec::new(),
@@ -133,7 +133,7 @@ impl GpuMmu4 {
         })
     }
 
-    pub(in crate::device::dri) fn root_daddr(&self) -> usize {
+    pub(crate) fn root_daddr(&self) -> usize {
         self.root.daddr()
     }
 
@@ -196,7 +196,7 @@ impl GpuMmu4 {
         Ok(())
     }
 
-    pub(in crate::device::dri) fn read_mapped_bytes(
+    pub(crate) fn read_mapped_bytes(
         &self,
         virt: usize,
         dst: &mut [u8],
@@ -215,7 +215,7 @@ impl GpuMmu4 {
         mapping.allocation.read_bytes(virt - mapping.start, dst)
     }
 
-    pub(in crate::device::dri) fn write_mapped_bytes(
+    pub(crate) fn write_mapped_bytes(
         &self,
         virt: usize,
         src: &[u8],
@@ -237,7 +237,7 @@ impl GpuMmu4 {
     /// Maps externally-owned physical 4 KiB pages into this GPU page table.
     /// Used for user-space PMRs mapped into a client's device memory context
     /// and for shared SyncPrim blocks mapped into the firmware MMU.
-    pub(in crate::device::dri) fn map_external_pages(
+    pub(crate) fn map_external_pages(
         &mut self,
         virt: usize,
         paddrs: &[usize],
@@ -318,7 +318,8 @@ impl GpuMmu4 {
         Ok(())
     }
 
-    pub(in crate::device::dri) fn unmap_external_pages(
+    #[cfg_attr(not(ktest), expect(dead_code))]
+    pub(crate) fn unmap_external_pages(
         &mut self,
         virt: usize,
         pages: usize,
@@ -493,7 +494,7 @@ mod tests {
     use super::{
         GpuMmu4, encode_pc_entry, encode_pd_entry, encode_pt_entry, page_indices, validate_map,
     };
-    use crate::device::dri::powervr_probe::dma::GpuDmaAllocation;
+    use crate::probe::dma::GpuDmaAllocation;
 
     #[ktest]
     fn gpu_mmu4_maps_only_an_owned_dma_allocation_across_table_boundary() {

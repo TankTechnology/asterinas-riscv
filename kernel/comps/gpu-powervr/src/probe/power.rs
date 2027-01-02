@@ -16,40 +16,37 @@ use ostd::{
     },
     io::IoMem,
     irq::IrqLine,
-    mm::VmIoOnce,
+    mm::{FallibleVmRead, FallibleVmWrite, VmIoOnce, VmReader, VmWriter},
     sync::{Mutex, WaitQueue},
 };
 use spin::Once;
 
 use super::{
-    catalogue::{
-        clear_selected_catalogue, install_selected_catalogue, selected_catalogue_state,
-        validate_selected_catalogue, CatalogueIo,
-    },
-    dma::{FwObject, GpuDmaAllocation, GpuFirmwareStage, FIRMWARE_STATUS_SIZE},
+    CRG_BASE, CRG_GATE_BIT, CrgSnapshot, GPU_ACLK_OFFSET, GPU_CFG_OFFSET, GPU_GRAY_OFFSET,
+    GPU_REG_SIZE, GPU_REG_START, GPU_RESET_OFFSET,
+    catalogue::{CatalogueIo, clear_selected_catalogue, install_selected_catalogue, validate_selected_catalogue},
+    dma::{FIRMWARE_STATUS_SIZE, FwObject, GpuDmaAllocation, GpuFirmwareStage},
     inspect_gpu_crg_dt, print_gpu_crg_snapshot,
     start::{
-        prepare_selected_meta, release_selected_meta, wait_selected_firmware, FirmwareStartIo,
-        StartIo,
+        FirmwareStartIo, StartIo, prepare_selected_meta, release_selected_meta,
+        wait_selected_firmware,
     },
-    CrgSnapshot, CRG_BASE, CRG_GATE_BIT, GPU_ACLK_OFFSET, GPU_CFG_OFFSET, GPU_GRAY_OFFSET,
-    GPU_REG_SIZE, GPU_REG_START, GPU_RESET_OFFSET,
 };
-use crate::{
-    device::{registry::char, Device, DeviceType, DevtmpfsNodeMeta},
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use core::fmt::Debug;
+
+use aster_core::{
+    context::check_current_sys_rawio,
+    device::{Device, DeviceType, registry::char},
     events::IoEvents,
     fs::{
+        devtmpfs::DevtmpfsNodeMeta,
         file::{PerOpenFileOps, StatusFlags},
         vfs::inode::FileOps,
     },
     prelude::*,
-    process::{
-        credentials::capabilities::CapSet,
-        posix_thread::AsPosixThread,
-        signal::{PollHandle, Pollable},
-        UserNamespace,
-    },
-    security::lsm::hooks as lsm_hooks,
+    process::signal::{PollHandle, Pollable},
+    time::wait::wait_until_or_timeout,
 };
 
 const EXPECTED_INITIAL: CrgSnapshot = CrgSnapshot {
@@ -77,7 +74,7 @@ static CONTROL_MAJOR: Once<char::MajorIdOwner> = Once::new();
 static POWERVR_RUNTIME: Mutex<Option<PowerVrRuntime>> = Mutex::new(None);
 static TQ_SHADER_BLOB: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
 
-pub(in crate::device::dri) fn get_tq_shaders() -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn get_tq_shaders() -> Option<(Vec<u8>, Vec<u8>)> {
     TQ_SHADER_BLOB.lock().clone()
 }
 
@@ -92,12 +89,13 @@ static POWERVR_IRQ_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 static POWERVR_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static POWERVR_IRQ_LINE: Once<Option<MappedIrqLine>> = Once::new();
 
-pub(in crate::device::dri) fn irq_count() -> u64 {
+pub(crate) fn irq_count() -> u64 {
     POWERVR_IRQ_COUNT.load(Ordering::Relaxed)
 }
 
-pub(in crate::device::dri) fn wait_for_gpu_event_since(since_seq: u64, timeout: Duration) {
-    let _ = POWERVR_IRQ_WAIT_QUEUE.wait_until_or_timeout(
+pub(crate) fn wait_for_gpu_event_since(since_seq: u64, timeout: Duration) {
+    let _ = wait_until_or_timeout(
+        &POWERVR_IRQ_WAIT_QUEUE,
         || {
             if POWERVR_IRQ_COUNT.load(Ordering::Acquire) != since_seq {
                 Some(())
@@ -105,7 +103,7 @@ pub(in crate::device::dri) fn wait_for_gpu_event_since(since_seq: u64, timeout: 
                 None
             }
         },
-        &timeout,
+        timeout,
     );
 }
 
@@ -119,8 +117,14 @@ fn gpu_interrupt_source_from_fdt() -> Option<InterruptSourceInFdt> {
     let pin = u32::from_be_bytes(intr.value[0..4].try_into().ok()?);
     let parent = gpu
         .property("interrupt-parent")
-        .or_else(|| tree.find_node("/soc").and_then(|n| n.property("interrupt-parent")))
-        .or_else(|| tree.find_node("/").and_then(|n| n.property("interrupt-parent")))?;
+        .or_else(|| {
+            tree.find_node("/soc")
+                .and_then(|n| n.property("interrupt-parent"))
+        })
+        .or_else(|| {
+            tree.find_node("/")
+                .and_then(|n| n.property("interrupt-parent"))
+        })?;
     if parent.value.len() < 4 {
         return None;
     }
@@ -140,7 +144,9 @@ fn ensure_powervr_irq_registered() {
         let gpu_regs = owner.lock().gpu.clone();
         let mut mapped = irq_chip.map_fdt_pin_to(source, irq_line).ok()?;
         mapped.on_active(move |_| {
-            let os0 = gpu_regs.read_once::<u32>(RGX_CR_IRQ_OS0_EVENT_STATUS).unwrap_or(0);
+            let os0 = gpu_regs
+                .read_once::<u32>(RGX_CR_IRQ_OS0_EVENT_STATUS)
+                .unwrap_or(0);
             if os0 != 0 {
                 let _ = gpu_regs.write_once(RGX_CR_IRQ_OS0_EVENT_CLEAR, &os0);
                 let _ = gpu_regs.read_once::<u32>(RGX_CR_IRQ_OS0_EVENT_STATUS);
@@ -165,14 +171,15 @@ fn ensure_powervr_irq_registered() {
     });
 }
 
-pub(in crate::device::dri) struct PowerVrRuntime {
+pub(crate) struct PowerVrRuntime {
+    #[expect(dead_code)]
     initial: CrgSnapshot,
     stage: GpuFirmwareStage,
     next_freelist_id: u32,
 }
 
 impl PowerVrRuntime {
-    pub(in crate::device::dri) fn alloc_fw_object(
+    pub(crate) fn alloc_fw_object(
         &mut self,
         bytes: usize,
         firmware_cached: bool,
@@ -186,21 +193,21 @@ impl PowerVrRuntime {
         Ok(obj)
     }
 
-    pub(in crate::device::dri) fn map_fw_external_pages(
+    pub(crate) fn map_fw_external_pages(
         &mut self,
         paddrs: &[usize],
         firmware_cached: bool,
         gpu_cached: bool,
         gpu_read_only: bool,
     ) -> Result<FwObject, &'static str> {
-        let obj = self
-            .stage
-            .map_fw_external_pages(paddrs, firmware_cached, gpu_cached, gpu_read_only)?;
+        let obj =
+            self.stage
+                .map_fw_external_pages(paddrs, firmware_cached, gpu_cached, gpu_read_only)?;
         self.invalidate_mmu_cache(0)?;
         Ok(obj)
     }
 
-    pub(in crate::device::dri) fn write_fw_bytes(
+    pub(crate) fn write_fw_bytes(
         &self,
         gpu_vaddr: usize,
         src: &[u8],
@@ -208,7 +215,7 @@ impl PowerVrRuntime {
         self.stage.write_fw_bytes(gpu_vaddr, src)
     }
 
-    pub(in crate::device::dri) fn read_fw_bytes(
+    pub(crate) fn read_fw_bytes(
         &self,
         gpu_vaddr: usize,
         dst: &mut [u8],
@@ -216,12 +223,12 @@ impl PowerVrRuntime {
         self.stage.read_fw_bytes(gpu_vaddr, dst)
     }
 
-    pub(in crate::device::dri) fn next_freelist_id(&mut self) -> u32 {
+    pub(crate) fn next_freelist_id(&mut self) -> u32 {
         self.next_freelist_id = self.next_freelist_id.wrapping_add(1);
         self.next_freelist_id
     }
 
-    pub(in crate::device::dri) fn ring_mts_doorbell(&self) -> Result<(), &'static str> {
+    pub(crate) fn ring_mts_doorbell(&self) -> Result<(), &'static str> {
         let owner = hardware_power_io()?;
         let io = owner.lock();
         // Volcanic rgxfwutils.c:__MTSScheduleWrite always writes RGXFWIF_DM_GP (0)
@@ -233,7 +240,7 @@ impl PowerVrRuntime {
         Ok(())
     }
 
-    pub(in crate::device::dri) fn submit_kccb_and_wait(
+    pub(crate) fn submit_kccb_and_wait(
         &mut self,
         cmd_type: u32,
         _dm: u32,
@@ -246,8 +253,10 @@ impl PowerVrRuntime {
         let deadline = start
             .checked_add(Duration::from_millis(timeout_ms))
             .ok_or("gpu_kccb_deadline_overflow")?;
-        let spin_until = start.checked_add(Duration::from_micros(250)).unwrap_or(deadline);
-        let mut last = (new_write_off, 0u32, 0u32);
+        let spin_until = start
+            .checked_add(Duration::from_micros(250))
+            .unwrap_or(deadline);
+        let mut last;
         loop {
             let irq_seq = POWERVR_IRQ_COUNT.load(Ordering::Acquire);
             last = self.stage.read_kccb_progress(slot)?;
@@ -267,7 +276,7 @@ impl PowerVrRuntime {
         Ok(last)
     }
 
-    pub(in crate::device::dri) fn invalidate_mmu_cache(
+    pub(crate) fn invalidate_mmu_cache(
         &mut self,
         _fw_mem_ctx_addr: u32,
     ) -> Result<(), &'static str> {
@@ -282,7 +291,7 @@ impl PowerVrRuntime {
         Ok(())
     }
 
-    pub(in crate::device::dri) fn read_mmu_faults(&self) -> (u64, u64) {
+    pub(crate) fn read_mmu_faults(&self) -> (u64, u64) {
         let Ok(owner) = hardware_power_io() else {
             return (0, 0);
         };
@@ -292,20 +301,23 @@ impl PowerVrRuntime {
         (f1, fpm)
     }
 
-    pub(in crate::device::dri) fn firmware_status_summary(&self) -> Result<(u32, u32, u32, u32), &'static str> {
+    pub(crate) fn firmware_status_summary(
+        &self,
+    ) -> Result<(u32, u32, u32, u32), &'static str> {
         Ok(self.stage.firmware_status()?.fault_summary())
     }
 
-    pub(in crate::device::dri) fn hwr_first_record(&self) -> [u32; 8] {
+    pub(crate) fn hwr_first_record(&self) -> [u32; 8] {
         self.stage.read_hwr_first_record()
     }
 }
 
-pub(in crate::device::dri) fn is_runtime_active() -> bool {
+#[expect(dead_code)]
+pub(crate) fn is_runtime_active() -> bool {
     POWERVR_RUNTIME.lock().is_some()
 }
 
-pub(in crate::device::dri) fn with_runtime<R, F>(f: F) -> Result<R, &'static str>
+pub(crate) fn with_runtime<R, F>(f: F) -> Result<R, &'static str>
 where
     F: FnOnce(&mut PowerVrRuntime) -> Result<R, &'static str>,
 {
@@ -456,13 +468,13 @@ impl<'a, I: PowerIo> PowerSession<'a, I> {
 
 impl<I: PowerIo> Drop for PowerSession<'_, I> {
     fn drop(&mut self) {
-        if !self.restored {
-            if let Err(reason) = restore_crg(self.io, self.initial) {
-                aster_logger::println!(
-                    "ASTERINAS_GPU_POWERED_ID status=restore_failed reason={}",
-                    reason
-                );
-            }
+        if !self.restored
+            && let Err(reason) = restore_crg(self.io, self.initial)
+        {
+            aster_logger::println!(
+                "ASTERINAS_GPU_POWERED_ID status=restore_failed reason={}",
+                reason
+            );
         }
     }
 }
@@ -572,14 +584,7 @@ fn hardware_power_io() -> Result<&'static Mutex<HardwarePowerIo>, &'static str> 
 }
 
 fn check_control_access() -> Result<()> {
-    let thread = current_thread!();
-    let posix_thread = thread.as_posix_thread().unwrap();
-    let initial_user_ns = UserNamespace::get_init_singleton();
-    lsm_hooks::on_capable(lsm_hooks::CapableContext::new(
-        initial_user_ns.as_ref(),
-        posix_thread,
-        CapSet::SYS_RAWIO,
-    ))
+    check_current_sys_rawio()
 }
 
 #[derive(Debug)]
@@ -602,8 +607,7 @@ impl Device for PowerControlDevice {
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
         check_control_access()?;
-        let owner =
-            hardware_power_io().map_err(|_reason| Error::new(Errno::ENODEV))?;
+        let owner = hardware_power_io().map_err(|_reason| Error::new(Errno::ENODEV))?;
         let mut io = owner.lock();
         let initial = claim_power(&mut *io, &POWER_LEASE).map_err(|reason| {
             Error::new(if reason == "gpu_control_busy" {
@@ -631,10 +635,8 @@ impl Device for PowerControlDevice {
             .split_whitespace()
             .any(|word| word == "asterinas.powervr_dma_probe=1")
         {
-            let dma = GpuDmaAllocation::new(1)
-                .map_err(|reason| Error::new(Errno::EIO))?;
-            dma.cpu_probe()
-                .map_err(|reason| Error::new(Errno::EIO))?;
+            let dma = GpuDmaAllocation::new(1).map_err(|_reason| Error::new(Errno::EIO))?;
+            dma.cpu_probe().map_err(|_reason| Error::new(Errno::EIO))?;
             aster_logger::println!(
                 "ASTERINAS_POWERVR_DMA status=cpu_alias_ready paddr={:#x} daddr={:#x} alias={:#x?} pages=1 gpu_visibility=unverified",
                 dma.paddr(),
@@ -778,18 +780,13 @@ impl PowerControlFile {
         };
         staging
             .validate_meta_boot_config()
-            .map_err(|reason| Error::new(Errno::EINVAL))?;
+            .map_err(|_reason| Error::new(Errno::EINVAL))?;
 
-        let owner =
-            hardware_power_io().map_err(|reason| Error::new(Errno::EIO))?;
+        let owner = hardware_power_io().map_err(|_reason| Error::new(Errno::EIO))?;
         let mut io = owner.lock();
-        selected_powered_core_clock_hz(
-            io.snapshot()
-                .map_err(|reason| Error::new(Errno::EIO))?,
-        )
-        .map_err(|reason| Error::new(Errno::EIO))?;
-        prepare_selected_meta(&mut *io)
-            .map_err(|reason| Error::new(Errno::EIO))?;
+        selected_powered_core_clock_hz(io.snapshot().map_err(|_reason| Error::new(Errno::EIO))?)
+            .map_err(|_reason| Error::new(Errno::EIO))?;
+        prepare_selected_meta(&mut *io).map_err(|_reason| Error::new(Errno::EIO))?;
         if self.catalogue_touched.load(Ordering::Acquire) {
             // The optional MMU preflight may already have installed this
             // session's catalogue. Reuse it after a readback check instead
@@ -805,21 +802,20 @@ impl PowerControlFile {
                 // catalogue before freeing the page-table DMA.
                 self.catalogue_touched.store(true, Ordering::Release);
             }
-            catalogue_result.map_err(|reason| Error::new(Errno::EIO))?;
+            catalogue_result.map_err(|_reason| Error::new(Errno::EIO))?;
         }
-        validate_selected_catalogue(&mut *io, root)
-            .map_err(|reason| Error::new(Errno::EIO))?;
+        validate_selected_catalogue(&mut *io, root).map_err(|_reason| Error::new(Errno::EIO))?;
         release_selected_meta(&mut *io, &self.meta_release_attempted)
-            .map_err(|reason| Error::new(Errno::EIO))?;
+            .map_err(|_reason| Error::new(Errno::EIO))?;
         drop(io);
 
         wait_selected_firmware(&mut FirmwareWait {
             staging: &mut staging,
         })
-        .map_err(|reason| Error::new(Errno::EIO))?;
+        .map_err(|_reason| Error::new(Errno::EIO))?;
         let status = staging
             .firmware_status()
-            .map_err(|reason| Error::new(Errno::EIO))?;
+            .map_err(|_reason| Error::new(Errno::EIO))?;
         let (started, compatibility, ddk_version, ddk_build) = status.startup_summary();
         aster_logger::println!(
             "ASTERINAS_POWERVR_META status=started started={} compatibility={} ddk={}.{} gpu_visibility=observed",
@@ -885,7 +881,7 @@ impl PowerControlFile {
         }
 
         let start = aster_time::read_monotonic_time();
-        let deadline = start + core::time::Duration::from_millis(200);
+        let deadline = start + Duration::from_millis(200);
         let mut last = (new_write_off, 0u32, 0u32);
         let mut irq_status = 0u32;
         while aster_time::read_monotonic_time() < deadline {
@@ -900,7 +896,7 @@ impl PowerControlFile {
             if last.1 == new_write_off || (last.2 & 1) != 0 {
                 break;
             }
-            core::hint::spin_loop();
+            spin_loop();
         }
         let status = staging
             .firmware_status()
@@ -936,7 +932,7 @@ impl FileOps for PowerControlFile {
         let bytes = staging
             .lock()
             .firmware_status()
-            .map_err(|reason| Error::new(Errno::EIO))?
+            .map_err(|_reason| Error::new(Errno::EIO))?
             .encode(self.meta_release_attempted.load(Ordering::Acquire));
         writer.write_fallible(&mut VmReader::from(bytes.as_slice()))?;
         Ok(bytes.len())
@@ -1023,12 +1019,9 @@ impl FileOps for PowerControlFile {
             );
             if let Some(root) = staged.mmu_code_root {
                 let clock_hz = {
-                    let owner = hardware_power_io()
-                        .map_err(|_reason| Error::new(Errno::EIO))?;
+                    let owner = hardware_power_io().map_err(|_reason| Error::new(Errno::EIO))?;
                     let mut io = owner.lock();
-                    let snapshot = io
-                        .snapshot()
-                        .map_err(|_reason| Error::new(Errno::EIO))?;
+                    let snapshot = io.snapshot().map_err(|_reason| Error::new(Errno::EIO))?;
                     selected_powered_core_clock_hz(snapshot)
                         .map_err(|_reason| Error::new(Errno::EIO))?
                 };
@@ -1056,13 +1049,13 @@ impl FileOps for PowerControlFile {
             }
             return Ok(len);
         }
-        return Err(Error::new(Errno::EINVAL));
+        Err(Error::new(Errno::EINVAL))
     }
 }
 
 impl PerOpenFileOps for PowerControlFile {
     fn check_seekable(&self) -> Result<()> {
-        return Err(Error::new(Errno::ESPIPE));
+        Err(Error::new(Errno::ESPIPE))
     }
 
     fn is_offset_aware(&self) -> bool {

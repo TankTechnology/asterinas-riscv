@@ -67,8 +67,8 @@ pub(super) fn checked_scanout_span(
     if width == 0
         || height == 0
         || (width, height) != (mode_width, mode_height)
-        || address % DC_ADDRESS_ALIGNMENT != 0
-        || pitch % DC_PITCH_ALIGNMENT != 0
+        || !address.is_multiple_of(DC_ADDRESS_ALIGNMENT)
+        || !pitch.is_multiple_of(DC_PITCH_ALIGNMENT)
         || pitch != (width as usize).checked_mul(4)?
     {
         return None;

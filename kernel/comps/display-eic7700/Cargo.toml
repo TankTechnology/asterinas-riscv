@@ -1,0 +1,21 @@
+[package]
+name = "aster-display-eic7700"
+version = "0.1.0"
+edition.workspace = true
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+component.workspace = true
+
+[target.riscv64imac-unknown-none-elf.dependencies]
+aster-cmdline.workspace = true
+aster-core.workspace = true
+aster-framebuffer.workspace = true
+aster-soc-eic7700.workspace = true
+aster-time.workspace = true
+ostd.workspace = true
+spin.workspace = true
+
+[lints]
+workspace = true

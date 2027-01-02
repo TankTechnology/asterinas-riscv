@@ -22,23 +22,13 @@
 //! virtio-gpu's `RESOURCE_ATTACH_BACKING` accepts.
 
 mod atomic;
-mod backend;
+pub mod backend;
 mod cursor;
-#[cfg(target_arch = "riscv64")]
-mod eic7700;
-#[cfg(target_arch = "riscv64")]
-mod eic7700_contract;
-#[cfg(target_arch = "riscv64")]
-pub(crate) mod eic7700_hdmi;
 #[expect(dead_code)]
 mod fence;
-#[cfg(target_arch = "riscv64")]
-mod powervr_bridge;
-#[cfg(target_arch = "riscv64")]
-mod powervr_probe;
-#[cfg(target_arch = "riscv64")]
-mod powervr_render;
 mod prime;
+
+pub use cursor::MAX_CURSOR_SIZE;
 
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -496,9 +486,97 @@ pub(super) fn driver_name() -> &'static str {
     display_source().map_or(FIRMWARE_DRIVER_NAME, |source| source.driver_name())
 }
 
+/// Physical-memory metadata of the contiguous DRM GEM dumb-buffer pool passed
+/// to a Layer 2 [`NativeDisplayProvider`] during native scanout bring-up.
+pub struct NativePoolInfo<'a> {
+    pub paddr: Option<usize>,
+    pub size: usize,
+    pub segment: Option<&'a ostd::mm::USegment>,
+}
+
+/// Hardware-agnostic native display controller provider registered by a Layer 2
+/// display crate (e.g., `aster-display-eic7700` for VeriSilicon DC8000 + DW-HDMI)
+/// during `#[init_component(kthread)]`.
+pub trait NativeDisplayProvider: Send + Sync + 'static {
+    /// Returns `true` if native display scanout should be preferred over the
+    /// boot firmware framebuffer.
+    fn native_scanout_requested(&self) -> bool;
+
+    /// Constructs the native scanout and optional hardware cursor backends.
+    fn native_backend(
+        &self,
+        framebuffer: &Arc<FrameBuffer>,
+        pool: NativePoolInfo<'_>,
+    ) -> Result<(Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>)>;
+
+    /// Returns a diagnostic snapshot line for `/proc/asterinas_drm_scanout`.
+    fn native_snapshot_line(&self) -> Option<String>;
+
+    /// Logs optional handoff probe diagnostics once the GEM pool is allocated.
+    fn log_handoff_probe(&self, pool: NativePoolInfo<'_>);
+
+    /// Optional DRM driver name override (e.g., `"es_drm"` when paired with a
+    /// discrete GPU render node).
+    fn driver_name_override(&self, has_gpu_render: bool) -> Option<&'static str>;
+}
+
+/// Hardware-agnostic GPU render node provider registered by a Layer 2 GPU crate
+/// (e.g., `aster-gpu-powervr` for PowerVR AXM-8-256 `/dev/dri/renderD129`)
+/// during `#[init_component(kthread)]`.
+pub trait GpuRenderProvider: Send + Sync + 'static {
+    /// Runs optional hardware discovery/bring-up during DRM initialization.
+    fn probe_on_request(&self);
+
+    /// Returns `true` if the GPU render node (`/dev/dri/renderD129`) should be
+    /// exposed to userspace.
+    fn is_enabled(&self) -> bool;
+
+    /// Sysfs platform bus device name (e.g., `"powervr-gpu"`).
+    fn bus_device_name(&self) -> &'static str;
+
+    /// Log line emitted once `/dev/dri/renderD129` is registered.
+    fn register_log_line(&self) -> &'static str;
+
+    /// Opens a new per-file session on `/dev/dri/renderD129`.
+    fn open_render_file(&self) -> Box<dyn PerOpenFileOps>;
+
+    /// Drains any in-flight GPU work before display scanout or CPU readback.
+    fn drain_pending_work(&self);
+}
+
+static NATIVE_DISPLAY_PROVIDER: Mutex<Option<Arc<dyn NativeDisplayProvider>>> = Mutex::new(None);
+static GPU_RENDER_PROVIDER: Mutex<Option<Arc<dyn GpuRenderProvider>>> = Mutex::new(None);
+
+/// Registers the platform's [`NativeDisplayProvider`].
+pub fn register_native_display_provider(provider: Arc<dyn NativeDisplayProvider>) {
+    *NATIVE_DISPLAY_PROVIDER.lock() = Some(provider);
+}
+
+/// Registers the platform's [`GpuRenderProvider`].
+pub fn register_gpu_render_provider(provider: Arc<dyn GpuRenderProvider>) {
+    *GPU_RENDER_PROVIDER.lock() = Some(provider);
+}
+
+/// Drains pending asynchronous GPU render work via the registered
+/// [`GpuRenderProvider`], if any.
+pub fn drain_gpu_render_work() {
+    if let Some(provider) = GPU_RENDER_PROVIDER.lock().clone() {
+        provider.drain_pending_work();
+    }
+}
+
+fn native_display_provider() -> Option<Arc<dyn NativeDisplayProvider>> {
+    NATIVE_DISPLAY_PROVIDER.lock().clone()
+}
+
+fn gpu_render_provider() -> Option<Arc<dyn GpuRenderProvider>> {
+    GPU_RENDER_PROVIDER.lock().clone()
+}
+
 pub(super) fn firmware_snapshot_line() -> Option<String> {
-    #[cfg(target_arch = "riscv64")]
-    if let Some(line) = eic7700::native_snapshot_line() {
+    if let Some(provider) = native_display_provider()
+        && let Some(line) = provider.native_snapshot_line()
+    {
         return Some(line);
     }
     backend::firmware_snapshot_line()
@@ -517,26 +595,27 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
         DisplaySource::Firmware(framebuffer) => {
             let mut name = name;
             let (scanout, cursor): (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>) = {
-                #[cfg(target_arch = "riscv64")]
-                if eic7700::native_scanout_requested() {
-                    let native = prepare_native_pool()
-                        .and_then(|pool| eic7700::native_backend(&framebuffer, &pool));
+                if let Some(provider) = native_display_provider()
+                    && provider.native_scanout_requested()
+                {
+                    let native = prepare_native_pool().and_then(|pool| {
+                        let seg = pool.contiguous_segment();
+                        let info = NativePoolInfo {
+                            paddr: pool.paddr(),
+                            size: pool.size(),
+                            segment: seg,
+                        };
+                        provider.native_backend(&framebuffer, info)
+                    });
                     match native {
-                        Ok(native) => {
-                            if ostd::boot::boot_info()
-                                .kernel_cmdline
-                                .split_whitespace()
-                                .any(|word| word == "asterinas.powervr=1")
-                            {
-                                // RockOS `libpvr_dri_support.so` (`dbm_es_drm.c`) pairs
-                                // `/dev/dri/card0` with `/dev/dri/renderD129` (`pvr`)
-                                // when the display DRM driver reports `"es_drm"`.
-                                name = "es_drm";
+                        Ok((scanout, cursor)) => {
+                            let has_gpu = gpu_render_provider()
+                                .map(|gpu| gpu.is_enabled())
+                                .unwrap_or(false);
+                            if let Some(override_name) = provider.driver_name_override(has_gpu) {
+                                name = override_name;
                             }
-                            (
-                                Arc::clone(&native) as Arc<dyn ScanoutBackend>,
-                                Some(native as Arc<dyn CursorBackend>),
-                            )
+                            (scanout, cursor)
                         }
                         Err(error) => {
                             ostd::warn!("ASTERINAS_DC_NATIVE fallback=firmware error={error:?}");
@@ -544,10 +623,6 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
                         }
                     }
                 } else {
-                    (firmware_backend(framebuffer)?, None)
-                }
-                #[cfg(not(target_arch = "riscv64"))]
-                {
                     (firmware_backend(framebuffer)?, None)
                 }
             };
@@ -1499,9 +1574,10 @@ fn is_render_allowed(raw_ioctl: RawIoctl) -> bool {
 
 impl Dri {
     fn open_handle(&self) -> Result<Box<dyn PerOpenFileOps>> {
-        #[cfg(target_arch = "riscv64")]
         if self.node == DriNode::PowerVrRender {
-            return Ok(powervr_render::open_render_file());
+            return gpu_render_provider()
+                .map(|gpu| gpu.open_render_file())
+                .ok_or_else(|| errno!(ENODEV, "no GPU render provider registered"));
         }
 
         let (current_width, current_height) = self.display.scanout.dimensions();
@@ -1675,8 +1751,14 @@ fn ensure_pool(objects: &mut GemObjects) -> Result<VmoHandle> {
     let pool = VmoOptions::new(DUMB_POOL_SIZE)
         .flags(VmoFlags::CONTIGUOUS)
         .alloc()?;
-    #[cfg(target_arch = "riscv64")]
-    eic7700::log_handoff_probe(&pool);
+    if let Some(provider) = native_display_provider() {
+        let seg = pool.contiguous_segment();
+        provider.log_handoff_probe(NativePoolInfo {
+            paddr: pool.paddr(),
+            size: pool.size(),
+            segment: seg,
+        });
+    }
     objects.pool = Some(pool.clone_handle());
     Ok(pool)
 }
@@ -2972,7 +3054,7 @@ impl PerOpenFileOps for DriHandle {
                     DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
                     DRM_CAP_TIMESTAMP_MONOTONIC => 1,
                     DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => {
-                        u64::from(cursor::MAX_CURSOR_SIZE)
+                        u64::from(MAX_CURSOR_SIZE)
                     }
                     DRM_CAP_ADDFB2_MODIFIERS => 1,
                     DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
@@ -3524,15 +3606,10 @@ pub(super) fn init_in_first_kthread() {
     aster_device::add_device(&render).expect("failed to register DRM renderD128 device");
     char::register(render).expect("failed to register DRM renderD128 char device");
 
-    #[cfg(target_arch = "riscv64")]
-    {
-        powervr_probe::probe_on_request();
-        if ostd::boot::boot_info()
-            .kernel_cmdline
-            .split_whitespace()
-            .any(|word| word == "asterinas.powervr=1")
-        {
-            let pvr_parent = BusDevice::builder(&platform_bus, "powervr-gpu", ()).build();
+    if let Some(gpu) = gpu_render_provider() {
+        gpu.probe_on_request();
+        if gpu.is_enabled() {
+            let pvr_parent = BusDevice::builder(&platform_bus, gpu.bus_device_name(), ()).build();
             let _ = aster_device::add_device(&pvr_parent);
             let pvr_render = DrmClassDevice::builder(
                 &drm_class,
@@ -3550,9 +3627,7 @@ pub(super) fn init_in_first_kthread() {
             .build();
             let _ = aster_device::add_device(&pvr_render);
             if char::register(pvr_render).is_ok() {
-                aster_logger::println!(
-                    "ASTERINAS_POWERVR_RENDER status=registered node=/dev/dri/renderD129 sysfs=/sys/class/drm/renderD129 bvnc=30.3.408.101"
-                );
+                aster_logger::println!("{}", gpu.register_log_line());
             }
         }
     }

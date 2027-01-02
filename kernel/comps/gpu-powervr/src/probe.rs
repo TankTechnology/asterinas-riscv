@@ -205,7 +205,7 @@ fn print_gpu_crg_snapshot(snapshot: CrgSnapshot) {
     );
 }
 
-pub(super) fn probe_on_request() {
+pub(crate) fn probe_on_request() {
     let requested = |name| {
         boot_info()
             .kernel_cmdline

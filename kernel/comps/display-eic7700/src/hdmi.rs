@@ -12,20 +12,14 @@
 //! using 100% safe Rust `ostd::io::IoMem` accesses. Any failure during EDID
 //! read or PHY PLL lock automatically restores the firmware 1080p registers.
 
+use alloc::vec::Vec;
 use core::{hint::spin_loop, time::Duration};
 
 use ostd::{
-    arch::boot::DEVICE_TREE,
     boot::boot_info,
     io::IoMem,
     mm::{HasPaddr, HasSize, USegment, VmIoOnce},
 };
-use spin::Once;
-
-use crate::prelude::*;
-
-const HDMI_REG_START: usize = 0x502a_0000;
-const HDMI_REG_SIZE: usize = 0x20000;
 
 const SYSCRG_VO_PIXEL_CTRL_ADDR: usize = 0x5182_81b8;
 const VPLL_FOUT1_HZ: u64 = 1_188_000_000;
@@ -53,7 +47,7 @@ const DC_PRIMARY_ENABLE_BIT: u32 = 1 << 0;
 
 // Synopsys DW-HDMI v2.14a registers (`reg-io-width = 4` -> byte offset = idx * 4).
 const HDMI_DESIGN_ID: usize = 0x0000;
-const HDMI_REVISION_ID: usize = 0x0001 * 4;
+const HDMI_REVISION_ID: usize = 0x0004;
 const HDMI_CONFIG2_ID: usize = 0x0006 * 4;
 
 const HDMI_IH_I2CM_STAT0: usize = 0x0105 * 4;
@@ -255,47 +249,7 @@ pub(super) struct HdmiTiming {
     pub(super) sink_is_hdmi: bool,
 }
 
-static SHARED_HDMI_MMIO: Once<Option<Mutex<IoMem>>> = Once::new();
-
-/// Returns the shared Synopsys DW-HDMI (`0x502a_0000`) register aperture if
-/// enabled in the device tree. Shared safely between display modesetting and
-/// `eic7700_i2s` HDMI audio.
-pub(crate) fn shared_hdmi_regs() -> Option<&'static Mutex<IoMem>> {
-    SHARED_HDMI_MMIO.call_once(probe_hdmi_mmio).as_ref()
-}
-
-fn probe_hdmi_mmio() -> Option<Mutex<IoMem>> {
-    let fdt = DEVICE_TREE.get()?;
-    let found = fdt.all_nodes().any(|node| {
-        if !node.name.starts_with("hdmi@") {
-            return false;
-        }
-        let is_dw_hdmi = node
-            .compatible()
-            .map(|c| c.all().any(|s| s.contains("dw-hdmi")))
-            .unwrap_or(false);
-        let enabled = node
-            .property("status")
-            .and_then(|p| p.as_str())
-            .map(|s| s != "disabled")
-            .unwrap_or(true);
-        is_dw_hdmi && enabled
-    });
-    if !found {
-        return None;
-    }
-    match IoMem::acquire(HDMI_REG_START..HDMI_REG_START + HDMI_REG_SIZE) {
-        Ok(io) => Some(Mutex::new(io)),
-        Err(err) => {
-            ostd::warn!(
-                "eic7700-hdmi: failed to acquire MMIO {:#x}: {:?}",
-                HDMI_REG_START,
-                err
-            );
-            None
-        }
-    }
-}
+use aster_soc_eic7700::shared_hdmi_regs;
 
 fn delay_us(us: u64) {
     let target = aster_time::read_monotonic_time().saturating_add(Duration::from_micros(us));
@@ -387,9 +341,9 @@ fn read_edid(hdmi: &IoMem) -> Option<([u8; 256], usize)> {
 
     let mut edid = [0u8; 256];
     let mut ok = true;
-    for i in 0..128usize {
+    for (i, slot) in edid[..128].iter_mut().enumerate() {
         match read_byte(i as u8) {
-            Some(b) => edid[i] = b,
+            Some(b) => *slot = b,
             None => {
                 ok = false;
                 break;
@@ -405,9 +359,9 @@ fn read_edid(hdmi: &IoMem) -> Option<([u8; 256], usize)> {
             total_len = 128;
             if edid[126] >= 1 {
                 let mut ext_ok = true;
-                for i in 128..256usize {
-                    match read_byte(i as u8) {
-                        Some(b) => edid[i] = b,
+                for (i, slot) in edid[128..256].iter_mut().enumerate() {
+                    match read_byte((128 + i) as u8) {
+                        Some(b) => *slot = b,
                         None => {
                             ext_ok = false;
                             break;
@@ -445,7 +399,7 @@ fn edid_has_hdmi_vsdb(edid: &[u8], len: usize) -> bool {
         return true; // Default to HDMI mode (matches firmware 0x78)
     }
     let dtd_start = usize::from(edid[130]);
-    if dtd_start < 4 || dtd_start > 127 {
+    if !(4..=127).contains(&dtd_start) {
         return true;
     }
     let mut pos = 132usize;

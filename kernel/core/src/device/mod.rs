@@ -3,7 +3,7 @@
 mod cpu_sysfs;
 pub mod dmabuf;
 #[cfg(target_arch = "riscv64")]
-mod dri;
+pub mod dri;
 mod evdev;
 mod fb;
 pub(crate) mod kmsg;
@@ -81,14 +81,6 @@ pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
     {
         None
     }
-}
-
-/// Temporary Phase 3 bridge exposing the shared DW-HDMI MMIO window to
-/// `aster-soc-eic7700`'s I2S0 audio driver until `eic7700_hdmi` moves into
-/// `aster-display-eic7700` in Phase 4.
-#[cfg(target_arch = "riscv64")]
-pub fn shared_hdmi_regs() -> Option<&'static ostd::sync::Mutex<ostd::io::IoMem>> {
-    dri::eic7700_hdmi::shared_hdmi_regs()
 }
 
 pub(crate) fn init_in_first_kthread() {
