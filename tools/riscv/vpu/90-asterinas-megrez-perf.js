@@ -2,6 +2,9 @@
 // Asterinas Milk-V Megrez (4-core SiFive P550 @ 1.8 GHz + PowerVR AXM-8-256 800MHz + VC8000D VPU Zero-Copy)
 // Verified daily desktop & Bilibili smoothness profile.
 
+// === Unified 2K (2560x1600) HiDPI Scaling ===
+pref("layout.css.devPixelsPerPx", "1.25");
+
 // === JS & WASM JIT ===
 pref("javascript.options.baselinejit", true);
 pref("javascript.options.ion", true);

@@ -169,7 +169,14 @@ class AsterXpuDaemon:
             "completed": 0,
             "failed": 0,
             "spilled": 0,
+            "fg_throttled": 0,
         }
+        self._fg_lock = threading.Lock()
+        self._fg_last_ts = 0.0
+        self._fg_last_dc = 0
+        self._fg_last_vpu = 0
+        self._fg_active = False
+        self._fg_reason = "idle"
         self._warm_status: Dict[str, str] = {}
 
         # Separate priority queues per physical accelerator domain so VPU, DSP,
@@ -215,6 +222,37 @@ class AsterXpuDaemon:
             else ("ready(/dev/npu0)" if "npu0" in snap.engines else "unavailable")
         )
 
+    def _check_foreground_activity(self, snap: xpu.XpuSystemSnapshot) -> Tuple[bool, str]:
+        now = time.monotonic()
+        dc_c = snap.engines.get("dc0").completed if "dc0" in snap.engines else 0
+        vpu_c = snap.engines.get("vpu0").completed if "vpu0" in snap.engines else 0
+        gpu_inf = snap.engines.get("gpu0").in_flight if "gpu0" in snap.engines else 0
+        vpu_inf = snap.engines.get("vpu0").in_flight if "vpu0" in snap.engines else 0
+        with self._fg_lock:
+            dt = now - self._fg_last_ts
+            if self._fg_last_ts > 0.0 and dt >= 0.25:
+                dc_rate = (dc_c - self._fg_last_dc) / dt
+                vpu_rate = (vpu_c - self._fg_last_vpu) / dt
+                if vpu_inf > 0 or vpu_rate >= 5.0:
+                    self._fg_active = True
+                    self._fg_reason = f"vpu0 active ({vpu_rate:.1f} fps)"
+                elif gpu_inf > 0 or dc_rate >= 15.0:
+                    self._fg_active = True
+                    self._fg_reason = f"dc0/gpu0 active (dc={dc_rate:.1f} Hz, gpu_in_flight={gpu_inf})"
+                else:
+                    self._fg_active = False
+                    self._fg_reason = "idle"
+                self._fg_last_ts = now
+                self._fg_last_dc = dc_c
+                self._fg_last_vpu = vpu_c
+            elif self._fg_last_ts == 0.0:
+                self._fg_last_ts = now
+                self._fg_last_dc = dc_c
+                self._fg_last_vpu = vpu_c
+                self._fg_active = (vpu_inf > 0 or gpu_inf > 0)
+                self._fg_reason = "init"
+            return self._fg_active, self._fg_reason
+
     def _route_request(
         self, req: Dict[str, Any], snap: xpu.XpuSystemSnapshot
     ) -> Tuple[str, xpu.DispatchDecision]:
@@ -225,6 +263,7 @@ class AsterXpuDaemon:
         buf_bytes = int(req.get("buf_bytes", 4 * 1024 * 1024))
         power_budget_mw = req.get("power_budget_mw")
         temp_budget_c = req.get("temp_budget_c")
+        fg_active, fg_reason = self._check_foreground_activity(snap)
 
         over_power = (
             power_budget_mw is not None and snap.npu_vdd_mw > float(power_budget_mw)
@@ -245,17 +284,36 @@ class AsterXpuDaemon:
                 temp_budget_c=float(temp_budget_c) if temp_budget_c is not None else None,
             )
             dec = self.base_sched.route(task, snap)
-            # Also check daemon-level queue pressure for batch GPU spillover
+            # Foreground Interactive Guard (M3): when display/VPU/GPU are actively
+            # serving desktop composition or playback, spill background `batch` GPU
+            # compute to CPU so Weston 2K frame submission keeps dc0 underflow=0.
             if (
                 op == "gpu_fill"
                 and dec.target_engines == ["gpu0"]
                 and priority == "batch"
-                and self.pools["gpu"].queue_depth >= 2
+                and policy != "gpu"
+                and (fg_active or self.pools["gpu"].queue_depth >= 1)
             ):
+                with self._history_lock:
+                    self._totals["fg_throttled"] += 1
                 dec = xpu.DispatchDecision(
                     ["cpu"],
-                    f"daemon SLA spillover: gpu queue_depth={self.pools['gpu'].queue_depth} -> protect foreground",
+                    f"foreground guard spillover ({fg_reason}, q={self.pools['gpu'].queue_depth}) -> protect dc0/weston",
                     spilled=True,
+                )
+            elif (
+                op == "rms_norm_f16s8"
+                and priority == "batch"
+                and fg_active
+                and len(dec.target_engines) > 2
+            ):
+                # Cap background batch DSP width to 2 cores during active foreground media
+                with self._history_lock:
+                    self._totals["fg_throttled"] += 1
+                dec = xpu.DispatchDecision(
+                    dec.target_engines[:2],
+                    f"foreground guard DSP width cap 2/4 ({fg_reason}) -> preserve realtime headroom",
+                    spilled=False,
                 )
             if dec.target_engines == ["cpu"]:
                 pool_key = "cpu"
@@ -563,6 +621,7 @@ class AsterXpuDaemon:
 
     def status_dict(self) -> Dict[str, Any]:
         snap = xpu.read_snapshot()
+        fg_active, fg_reason = self._check_foreground_activity(snap)
         with self._history_lock:
             totals = dict(self._totals)
         return {
@@ -570,6 +629,11 @@ class AsterXpuDaemon:
                 "pid": os.getpid(),
                 "uptime_s": round(time.monotonic() - self.started_at, 1),
                 "warm_backends": dict(self._warm_status),
+                "foreground_guard": {
+                    "active": fg_active,
+                    "reason": fg_reason,
+                    "throttled_batch": totals.get("fg_throttled", 0),
+                },
                 "queues": {
                     k: {"depth": p.queue_depth, "in_flight": p.in_flight}
                     for k, p in self.pools.items()

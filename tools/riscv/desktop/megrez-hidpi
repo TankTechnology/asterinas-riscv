@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+#
+# Unified 2K (2560x1600) HiDPI scale manager for Milk-V Megrez.
+# Syncs GDK/Qt env, GTK3 font size, Firefox devPixelsPerPx, and weston-terminal.
+set -eu
+
+ENV_FILE="/etc/megrez-desktop.env"
+WESTON_INI="/etc/weston/weston.ini"
+FF_PERF_JS="/etc/firefox/90-asterinas-megrez-perf.js"
+GTK_INI="/home/asterinas/.config/gtk-3.0/settings.ini"
+
+show_status() {
+    scale="1.25"
+    if [ -f "$ENV_FILE" ]; then
+        scale="$(awk -F= '/^MEGREZ_HIDPI_SCALE=/{print $2}' "$ENV_FILE" 2>/dev/null || echo 1.25)"
+    fi
+    echo "scale=${scale:-1.25}"
+}
+
+apply_scale() {
+    scale="$1"
+    case "$scale" in
+        1|1.0)  scale="1.0";  term_sz=14; gtk_pt=10; gdk_scale=1; gdk_dpi="1.0" ;;
+        1.25)   scale="1.25"; term_sz=16; gtk_pt=12; gdk_scale=1; gdk_dpi="1.25" ;;
+        1.5)    scale="1.5";  term_sz=18; gtk_pt=14; gdk_scale=1; gdk_dpi="1.5" ;;
+        2|2.0)  scale="2.0";  term_sz=20; gtk_pt=16; gdk_scale=2; gdk_dpi="1.0" ;;
+        *)
+            echo "Usage: $0 [status|1.0|1.25|1.5|2.0]" >&2
+            exit 2
+            ;;
+    esac
+
+    cat >"$ENV_FILE" <<EOF
+# Managed by megrez-hidpi
+MEGREZ_HIDPI_SCALE=$scale
+GDK_SCALE=$gdk_scale
+GDK_DPI_SCALE=$gdk_dpi
+QT_SCALE_FACTOR=$scale
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+EOF
+    chmod 644 "$ENV_FILE"
+
+    if [ -f "$WESTON_INI" ]; then
+        sed -i "s/^font-size=.*/font-size=$term_sz/" "$WESTON_INI" || true
+    fi
+
+    if [ -f "$GTK_INI" ]; then
+        if grep -q '^gtk-font-name=' "$GTK_INI"; then
+            sed -i "s/^gtk-font-name=.*/gtk-font-name=WenQuanYi Micro Hei $gtk_pt/" "$GTK_INI"
+        else
+            echo "gtk-font-name=WenQuanYi Micro Hei $gtk_pt" >>"$GTK_INI"
+        fi
+        chown asterinas:asterinas "$GTK_INI" 2>/dev/null || true
+    fi
+
+    if [ -f "$FF_PERF_JS" ]; then
+        if grep -q 'layout.css.devPixelsPerPx' "$FF_PERF_JS"; then
+            sed -i "s|pref(\"layout.css.devPixelsPerPx\", \".*\");|pref(\"layout.css.devPixelsPerPx\", \"$scale\");|" "$FF_PERF_JS"
+        else
+            printf '\n// === Unified 2K HiDPI Scaling ===\npref("layout.css.devPixelsPerPx", "%s");\n' "$scale" >>"$FF_PERF_JS"
+        fi
+        /usr/local/bin/sync-asterinas-firefox-profile.sh >/dev/null 2>&1 || true
+    fi
+
+    echo "HIDPI_APPLIED scale=$scale term_font_size=$term_sz gtk_pt=$gtk_pt"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    status) show_status ;;
+    *) apply_scale "$cmd" ;;
+esac

@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+#
+# One-click HDMI / 3.5mm Headphone audio switcher & volume CLI for Milk-V Megrez.
+set -eu
+
+cmd="${1:-status}"
+
+show_status() {
+    amixer contents 2>/dev/null | awk '
+        /Master Playback Volume/{in_vol=1; next}
+        /Master Playback Switch/{in_msw=1; next}
+        /HDMI Playback Switch/{in_hdmi=1; next}
+        /Headphone Playback Switch/{in_hp=1; next}
+        in_vol && /: values=/{gsub(/^.*values=/,""); split($0,a,","); vol=a[1]; in_vol=0}
+        in_msw && /: values=/{gsub(/^.*values=/,""); msw=$0; in_msw=0}
+        in_hdmi && /: values=/{gsub(/^.*values=/,""); hdmi=$0; in_hdmi=0}
+        in_hp && /: values=/{gsub(/^.*values=/,""); hp=$0; in_hp=0}
+        END {
+            mode = (hdmi=="on" && hp=="on") ? "both" : (hdmi=="on" ? "hdmi" : (hp=="on" ? "headphone" : "off"))
+            printf "mode=%s volume=%s%% master=%s hdmi=%s headphone=%s\n", mode, vol, msw, hdmi, hp
+        }'
+}
+
+play_test_tone() {
+    wav="/tmp/megrez-audio-test.wav"
+    python3 - "$wav" <<'PY'
+import math, struct, sys, wave
+wav = sys.argv[1]
+sr = 48000
+n = sr // 3
+with wave.open(wav, "wb") as w:
+    w.setnchannels(2)
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    buf = bytearray()
+    for i in range(n):
+        env = min(1.0, i / 480.0, (n - i) / 480.0)
+        s = int(10000 * env * math.sin(2.0 * math.pi * 523.25 * i / sr))
+        buf += struct.pack("<hh", s, s)
+    w.writeframes(buf)
+PY
+    aplay -q "$wav"
+}
+
+case "$cmd" in
+    status)
+        show_status
+        ;;
+    hdmi)
+        amixer -q sset Master unmute
+        amixer -q sset HDMI on
+        amixer -q sset Headphone off
+        show_status
+        ;;
+    headphone|hp|3.5mm)
+        amixer -q sset Master unmute
+        amixer -q sset HDMI off
+        amixer -q sset Headphone on
+        show_status
+        ;;
+    both)
+        amixer -q sset Master unmute
+        amixer -q sset HDMI on
+        amixer -q sset Headphone on
+        show_status
+        ;;
+    vol|volume)
+        val="${2:?volume 0-100 required}"
+        amixer -q sset Master "${val}%"
+        show_status
+        ;;
+    mute)
+        amixer -q sset Master mute
+        show_status
+        ;;
+    unmute)
+        amixer -q sset Master unmute
+        show_status
+        ;;
+    test)
+        play_test_tone
+        echo "AUDIO_TEST_TONE_OK"
+        show_status
+        ;;
+    *)
+        echo "Usage: $0 [status|hdmi|headphone|both|vol <0-100>|mute|unmute|test]" >&2
+        exit 2
+        ;;
+esac

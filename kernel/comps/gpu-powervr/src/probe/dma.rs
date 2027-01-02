@@ -173,7 +173,6 @@ pub(crate) struct FwObject {
     pub(crate) fw_addr: u32,
     #[expect(dead_code)]
     pub(crate) paddr: usize,
-    #[expect(dead_code)]
     pub(crate) size: usize,
 }
 
@@ -184,6 +183,7 @@ pub(super) struct GpuFirmwareStage {
     mmu: Option<GpuMmu4>,
     mmu_vaddrs: Option<[usize; 4]>,
     fw_heap_cursor: usize,
+    fw_heap_free: Vec<(usize, usize)>,
     runtime_cfg_vaddr: Option<usize>,
     sysdata_vaddr: Option<usize>,
     hwr_info_vaddr: Option<usize>,
@@ -494,16 +494,71 @@ impl GpuFirmwareStage {
             self.fw_heap_cursor = FW_DYNAMIC_HEAP_START;
         }
         let aligned_size = size.next_multiple_of(PAGE_SIZE);
-        let vaddr = self.fw_heap_cursor;
-        let next = vaddr
-            .checked_add(aligned_size)
-            .and_then(|end| end.checked_add(PAGE_SIZE))
+        let span = aligned_size
+            .checked_add(PAGE_SIZE)
             .ok_or("gpu_fw_heap_overflow")?;
+        if let Some(idx) = self
+            .fw_heap_free
+            .iter()
+            .position(|&(start, end)| end.saturating_sub(start) >= span)
+        {
+            let (start, end) = self.fw_heap_free[idx];
+            let new_start = start + span;
+            if new_start == end {
+                self.fw_heap_free.remove(idx);
+            } else {
+                self.fw_heap_free[idx].0 = new_start;
+            }
+            return Ok(start);
+        }
+        let vaddr = self.fw_heap_cursor;
+        let next = vaddr.checked_add(span).ok_or("gpu_fw_heap_overflow")?;
         if next > FW_CONFIG_START {
             return Err("gpu_fw_heap_overflow");
         }
         self.fw_heap_cursor = next;
         Ok(vaddr)
+    }
+
+    pub(crate) fn free_fw_object(&mut self, obj: FwObject) {
+        if obj.gpu_vaddr < FW_DYNAMIC_HEAP_START || obj.gpu_vaddr >= FW_CONFIG_START {
+            return;
+        }
+        if let Some(mmu) = self.mmu.as_mut() {
+            let _ = mmu.unmap_owned(obj.gpu_vaddr, obj.size);
+        }
+        let aligned_size = obj.size.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
+        let Some(end) = obj
+            .gpu_vaddr
+            .checked_add(aligned_size)
+            .and_then(|e| e.checked_add(PAGE_SIZE))
+        else {
+            return;
+        };
+        if end > FW_CONFIG_START {
+            return;
+        }
+        self.fw_heap_free.push((obj.gpu_vaddr, end));
+        self.fw_heap_free.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.fw_heap_free.len());
+        for (s, e) in self.fw_heap_free.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        self.fw_heap_free = merged;
+        while let Some(&(s, e)) = self.fw_heap_free.last() {
+            if e == self.fw_heap_cursor {
+                self.fw_heap_cursor = s;
+                self.fw_heap_free.pop();
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) fn alloc_fw_object(

@@ -1,0 +1,12 @@
+[Unit]
+Description=Asterinas Megrez Foreground Interactive QoS (cgroup v2 + Weston SCHED_RR)
+After=asterinas-weston-desktop.service aster-xpud.service
+Wants=aster-xpud.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/megrez-qos apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

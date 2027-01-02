@@ -136,25 +136,32 @@ fn wait_ccb_space_unlocked(
 }
 
 fn drain_pending_ccbs_except(skip_a: Option<usize>, skip_b: Option<usize>) {
+    // Snapshot entries WITHOUT removing them first: if another thread (e.g.
+    // `PvrBridgeState::drop` tearing down a context) concurrently calls
+    // `drain_all_pending_ccbs()`, it must also wait until the GPU actually
+    // reaches `target` instead of seeing an empty `PENDING_CCBS` and freeing
+    // live `HwRtData`/page tables under an in-flight kick.
     let to_drain: Vec<(usize, u32)> = {
-        let mut pending = PENDING_CCBS.lock();
+        let pending = PENDING_CCBS.lock();
         if pending.is_empty() {
             return;
         }
-        let mut drained = Vec::new();
-        let mut keep = Vec::new();
-        for &(ctl, target) in pending.iter() {
-            if Some(ctl) == skip_a || Some(ctl) == skip_b {
-                keep.push((ctl, target));
-            } else {
-                drained.push((ctl, target));
-            }
-        }
-        *pending = keep;
-        drained
+        pending
+            .iter()
+            .copied()
+            .filter(|&(ctl, _)| Some(ctl) != skip_a && Some(ctl) != skip_b)
+            .collect()
     };
+    let mut completed = Vec::new();
     for (ctl, target) in to_drain {
-        let _ = wait_ccb_target_unlocked("DRAIN", ctl, target, 250);
+        let roff = wait_ccb_target_unlocked("DRAIN", ctl, target, 250);
+        if ccb_reached(roff, target) {
+            completed.push((ctl, target));
+        }
+    }
+    if !completed.is_empty() {
+        let mut pending = PENDING_CCBS.lock();
+        pending.retain(|entry| !completed.contains(entry));
     }
 }
 
@@ -604,6 +611,7 @@ struct Reservation {
     dev_vaddr: u64,
     size: u64,
     pmr_handle: u64,
+    mapped_pages: usize,
     log2_page_size: u32,
 }
 
@@ -806,7 +814,57 @@ impl Drop for PvrBridgeState {
             for fl in self.freelists.values() {
                 send_cleanup(RGXFWIF_CLEANUP_FREELIST, fl.fw_obj.fw_addr);
             }
-            if !self.mem_ctxs.is_empty() {
+            // Reclaim all firmware heap VAs and backing DMA allocations owned
+            // by this closing client so long-running desktops never exhaust
+            // the fixed META firmware dynamic heap (`FW_DYNAMIC_HEAP_START..FW_CONFIG_START`).
+            let mut freed_any = false;
+            let mut free_obj = |rt: &mut PowerVrRuntime, obj: FwObject| {
+                rt.free_fw_object(obj);
+                freed_any = true;
+            };
+            for rc in self.render_ctxs.values() {
+                free_obj(rt, rc.fw_render_ctx);
+                free_obj(rt, rc.ta_ccb.ctl);
+                free_obj(rt, rc.ta_ccb.buf);
+                free_obj(rt, rc.r3d_ccb.ctl);
+                free_obj(rt, rc.r3d_ccb.buf);
+                free_obj(rt, rc._ta_state);
+                free_obj(rt, rc._r3d_state);
+                if let Some(rf) = rc._rf_cmd {
+                    free_obj(rt, rf);
+                }
+            }
+            for tc in self.transfer_ctxs.values() {
+                free_obj(rt, tc.fw_tdm_ctx);
+                free_obj(rt, tc.tdm_ccb.ctl);
+                free_obj(rt, tc.tdm_ccb.buf);
+                free_obj(rt, tc._tdm_state);
+                if let Some(rf) = tc._rf_cmd {
+                    free_obj(rt, rf);
+                }
+            }
+            for cc in self.compute_ctxs.values() {
+                free_obj(rt, cc.fw_cdm_ctx);
+                free_obj(rt, cc.cdm_ccb.ctl);
+                free_obj(rt, cc.cdm_ccb.buf);
+                free_obj(rt, cc._cdm_state);
+                if let Some(rf) = cc._rf_cmd {
+                    free_obj(rt, rf);
+                }
+            }
+            for hw_rt in self.hw_rt_datas.values() {
+                free_obj(rt, hw_rt.fw_obj);
+            }
+            for fl in self.freelists.values() {
+                free_obj(rt, fl.fw_obj);
+            }
+            for sb in self.sync_blocks.values() {
+                free_obj(rt, sb.fw_obj);
+            }
+            for ctx in self.mem_ctxs.values() {
+                free_obj(rt, ctx.fw_mem_ctx);
+            }
+            if freed_any || !self.mem_ctxs.is_empty() {
                 let _ = rt.invalidate_mmu_cache(0);
             }
             Ok(())
@@ -932,12 +990,13 @@ impl PvrBridgeState {
             (BRIDGE_MM, 6) => self.mm_local_import_pmr(&in_buf, &mut out_buf),
             (BRIDGE_MM, 8) => self.mm_new_ram_backed_pmr(&in_buf, &mut out_buf)?,
             (BRIDGE_MM, 9) => self.mm_devmem_ctx_create(&mut out_buf),
-            (BRIDGE_MM, 10) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTCTXDESTROY
+            (BRIDGE_MM, 10) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTCTXDESTROY: cleaned up in PvrBridgeState::drop after FW CLEANUP
             (BRIDGE_MM, 11) => self.mm_devmem_heap_create(&in_buf, &mut out_buf),
-            (BRIDGE_MM, 12) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMINTHEAPDESTROY
+            (BRIDGE_MM, 12) => self.mm_devmem_heap_destroy(&in_buf, &mut out_buf),
             (BRIDGE_MM, 13) => self.mm_devmem_map_pmr(&in_buf, &mut out_buf),
-            (BRIDGE_MM, 14) | (BRIDGE_MM, 17) | (BRIDGE_MM, 25) => {
-                write_u32(&mut out_buf, 0, PVRSRV_OK)
+            (BRIDGE_MM, 14) => self.mm_devmem_unmap_pmr(&in_buf, &mut out_buf, false),
+            (BRIDGE_MM, 17) | (BRIDGE_MM, 25) => {
+                self.mm_devmem_unmap_pmr(&in_buf, &mut out_buf, true)
             }
             (BRIDGE_MM, 15) => self.mm_devmem_reserve_range(&in_buf, &mut out_buf),
             (BRIDGE_MM, 16) => self.mm_reserve_and_map_pmr(&in_buf, &mut out_buf),
@@ -954,8 +1013,9 @@ impl PvrBridgeState {
                 write_u32(&mut out_buf, 4, 0);
             }
             (BRIDGE_MM, 30) => self.mm_devmemx_reserve_range(&in_buf, &mut out_buf),
-            (BRIDGE_MM, 31) | (BRIDGE_MM, 33) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMXINTUNRESERVERANGE / UNMAPPAGES
+            (BRIDGE_MM, 31) => self.mm_devmem_unmap_pmr(&in_buf, &mut out_buf, true),
             (BRIDGE_MM, 32) => self.mm_devmemx_map_pages(&in_buf, &mut out_buf),
+            (BRIDGE_MM, 33) => write_u32(&mut out_buf, 0, PVRSRV_OK), // DEVMEMXINTUNMAPPAGES: remapped by 32 / released on 31
             (BRIDGE_MM, 35) => self.mm_phys_heap_get_mem_info2(&in_buf, &mut out_buf)?,
 
             // ===== Bridge 11: dmabuf =====
@@ -1180,11 +1240,30 @@ impl PvrBridgeState {
         write_u32(out_buf, 24, PVRSRV_OK);
     }
 
+    fn release_pmr_if_unused(&mut self, h: u64) {
+        if h == 0 || self.info_page_pmr == Some(h) || self.tdm_shared_pmr == Some(h) {
+            return;
+        }
+        if self.pmr_refs.contains_key(&h) {
+            return;
+        }
+        if self.sync_blocks.values().any(|sb| sb.pmr_handle == h) {
+            return;
+        }
+        let still_gpu_mapped = self
+            .mem_ctxs
+            .values()
+            .any(|ctx| ctx.mapped_pmrs.contains(&h));
+        if !still_gpu_mapped {
+            self.pmrs.remove(&h);
+        }
+    }
+
     fn mm_unref_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
         // in: { hPMR: u64 (0) }, out: { eError: u32 (0) }
         let h = read_u64(in_buf, 0);
         if self.info_page_pmr != Some(h) && self.tdm_shared_pmr != Some(h) {
-            let should_remove = match self.pmr_refs.get_mut(&h) {
+            let drop_ref = match self.pmr_refs.get_mut(&h) {
                 Some(rc) if *rc > 1 => {
                     *rc -= 1;
                     false
@@ -1192,16 +1271,64 @@ impl PvrBridgeState {
                 Some(_) => true,
                 None => false,
             };
-            // Never drop physical frames while any GPU MMU context still has
-            // their physical addresses mapped; `GpuMmu4` retains those PTEs
-            // until the context or render FD is destroyed.
-            let still_gpu_mapped = self
-                .mem_ctxs
-                .values()
-                .any(|ctx| ctx.mapped_pmrs.contains(&h));
-            if should_remove && !still_gpu_mapped {
+            if drop_ref {
                 self.pmr_refs.remove(&h);
-                self.pmrs.remove(&h);
+            }
+            self.release_pmr_if_unused(h);
+        }
+        write_u32(out_buf, 0, PVRSRV_OK);
+    }
+
+    fn mm_devmem_heap_destroy(&mut self, in_buf: &[u8], out_buf: &mut [u8]) {
+        let h_heap = read_u64(in_buf, 0);
+        self.heaps.remove(&h_heap);
+        write_u32(out_buf, 0, PVRSRV_OK);
+    }
+
+    fn mm_devmem_unmap_pmr(&mut self, in_buf: &[u8], out_buf: &mut [u8], remove_reservation: bool) {
+        let h_res = read_u64(in_buf, 0);
+        let unmap_info = if remove_reservation {
+            self.reservations
+                .remove(&h_res)
+                .map(|r| (r.ctx_handle, r.dev_vaddr, r.pmr_handle, r.mapped_pages))
+        } else {
+            self.reservations.get_mut(&h_res).map(|r| {
+                let info = (r.ctx_handle, r.dev_vaddr, r.pmr_handle, r.mapped_pages);
+                r.pmr_handle = 0;
+                r.mapped_pages = 0;
+                info
+            })
+        };
+
+        if let Some((ctx_handle, dev_vaddr, h_pmr, mapped_pages)) = unmap_info {
+            if h_pmr != 0 {
+                // Drain in-flight asynchronous GPU CCBs before tearing down
+                // GPU PTEs or dropping the underlying PMR physical frames.
+                // Subsequent maps always invalidate the GPU MMU cache before use.
+                drain_all_pending_ccbs();
+                let still_reserved_in_ctx = self
+                    .reservations
+                    .values()
+                    .any(|r| r.ctx_handle == ctx_handle && r.pmr_handle == h_pmr);
+                let end_vaddr = dev_vaddr.saturating_add((mapped_pages as u64) * PAGE_SIZE as u64);
+                let va_overlapped = self.reservations.values().any(|r| {
+                    if r.ctx_handle != ctx_handle || r.pmr_handle == 0 || r.mapped_pages == 0 {
+                        return false;
+                    }
+                    let r_end = r
+                        .dev_vaddr
+                        .saturating_add((r.mapped_pages as u64) * PAGE_SIZE as u64);
+                    r.dev_vaddr < end_vaddr && dev_vaddr < r_end
+                });
+                if let Some(ctx) = self.mem_ctxs.get_mut(&ctx_handle) {
+                    if mapped_pages > 0 && !va_overlapped {
+                        let _ = ctx.mmu.unmap_fixed_pages(dev_vaddr as usize, mapped_pages);
+                    }
+                    if !still_reserved_in_ctx {
+                        ctx.mapped_pmrs.retain(|&p| p != h_pmr);
+                    }
+                }
+                self.release_pmr_if_unused(h_pmr);
             }
         }
         write_u32(out_buf, 0, PVRSRV_OK);
@@ -1320,6 +1447,7 @@ impl PvrBridgeState {
                 dev_vaddr,
                 size,
                 pmr_handle: 0,
+                mapped_pages: 0,
                 log2_page_size,
             },
         );
@@ -1332,14 +1460,15 @@ impl PvrBridgeState {
         // OUT (4 B): eError (0, u32)
         let h_pmr = read_u64(in_buf, 0);
         let h_res = read_u64(in_buf, 8);
-        let Some((ctx_handle, dev_vaddr)) = self.reservations.get_mut(&h_res).map(|r| {
-            r.pmr_handle = h_pmr;
-            (r.ctx_handle, r.dev_vaddr)
-        }) else {
+        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
-        let Some(pmr) = self.pmrs.get(&h_pmr).cloned() else {
+        let Some((ctx_handle, dev_vaddr)) = self.reservations.get_mut(&h_res).map(|r| {
+            r.pmr_handle = h_pmr;
+            r.mapped_pages = pmr.frames.len();
+            (r.ctx_handle, r.dev_vaddr)
+        }) else {
             write_u32(out_buf, 0, PVRSRV_ERROR_HANDLE_NOT_FOUND);
             return;
         };
@@ -1410,6 +1539,7 @@ impl PvrBridgeState {
                 dev_vaddr,
                 size: length,
                 pmr_handle,
+                mapped_pages: pmr.frames.len(),
                 log2_page_size,
             },
         );
@@ -1439,6 +1569,7 @@ impl PvrBridgeState {
                 dev_vaddr,
                 size,
                 pmr_handle: 0,
+                mapped_pages: (size as usize).div_ceil(PAGE_SIZE),
                 log2_page_size,
             },
         );

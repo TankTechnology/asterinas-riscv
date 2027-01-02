@@ -420,6 +420,14 @@ impl PowerVrMmuDomain {
             .lock()
             .map_frames(virt, frames, read_only, pm_meta_protect)
     }
+
+    /// Unmaps externally-owned 4 KiB pages at a client-chosen GPU virtual address.
+    pub(crate) fn unmap_fixed_pages(&self, virt: usize, pages: usize) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        self.mmu.lock().unmap_external_pages(virt, pages)
+    }
 }
 
 impl DmaDomain for PowerVrMmuDomain {
@@ -495,6 +503,15 @@ impl GpuMmu4 {
             return Ok(0);
         };
         table.page.read_u64(pt_index * 8)
+    }
+
+    pub(super) fn unmap_owned(&mut self, virt: usize, size: usize) -> Result<(), &'static str> {
+        let pages = size.div_ceil(PAGE_SIZE);
+        if pages > 0 {
+            self.unmap_external_pages(virt, pages)?;
+        }
+        self.mapped.retain(|entry| entry.start != virt);
+        Ok(())
     }
 
     pub(super) fn map_owned(

@@ -1,0 +1,110 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+#
+# M3 Foreground Interactive QoS Manager for Milk-V Megrez (Asterinas).
+# Configures cgroup v2 CPU weights (interactive.slice=1000 vs batch.slice=50),
+# elevates the Weston 2K compositor to SCHED_RR priority 20, and lowers nice
+# for interactive desktop/audio/media/XPU control processes.
+set -eu
+
+CG_ROOT="/sys/fs/cgroup"
+INTER_SLICE="$CG_ROOT/interactive.slice"
+BATCH_SLICE="$CG_ROOT/batch.slice"
+
+ensure_slices() {
+    if [ -f "$CG_ROOT/cgroup.subtree_control" ]; then
+        if ! grep -q '\bcpu\b' "$CG_ROOT/cgroup.subtree_control" 2>/dev/null; then
+            echo "+cpu" >"$CG_ROOT/cgroup.subtree_control" 2>/dev/null || true
+        fi
+    fi
+    mkdir -p "$INTER_SLICE" "$BATCH_SLICE"
+    echo 1000 >"$INTER_SLICE/cpu.weight" 2>/dev/null || true
+    echo 50 >"$BATCH_SLICE/cpu.weight" 2>/dev/null || true
+}
+
+place_pid_interactive() {
+    pid="$1"
+    nice_val="${2:--5}"
+    [ -n "$pid" ] || return 0
+    echo "$pid" >"$INTER_SLICE/cgroup.procs" 2>/dev/null || true
+    renice -n "$nice_val" -p "$pid" >/dev/null 2>&1 || true
+}
+
+apply_qos() {
+    ensure_slices
+
+    # 1. Weston 2K compositor: real-time SCHED_RR priority 20 + interactive.slice
+    for pid in $(pgrep -x weston 2>/dev/null || true); do
+        echo "$pid" >"$INTER_SLICE/cgroup.procs" 2>/dev/null || true
+        chrt -r -p 20 "$pid" >/dev/null 2>&1 || renice -n -15 -p "$pid" >/dev/null 2>&1 || true
+    done
+
+    # 2. Interactive desktop shell, IME, audio/media players, browser, and XPU scheduler
+    for proc in weston-desktop-shell fcitx5 mpv aplay firefox-esr; do
+        for pid in $(pgrep -x "$proc" 2>/dev/null || true); do
+            place_pid_interactive "$pid" -5
+        done
+    done
+    for pid in $(pgrep -f "aster_xpud.py" 2>/dev/null || true); do
+        place_pid_interactive "$pid" -8
+    done
+
+    echo "QOS_APPLIED interactive_weight=$(cat "$INTER_SLICE/cpu.weight" 2>/dev/null || echo N/A) batch_weight=$(cat "$BATCH_SLICE/cpu.weight" 2>/dev/null || echo N/A)"
+}
+
+reset_qos() {
+    for pid in $(pgrep -x weston 2>/dev/null || true); do
+        chrt -o -p 0 "$pid" >/dev/null 2>&1 || true
+        renice -n 0 -p "$pid" >/dev/null 2>&1 || true
+        echo "$pid" >"$CG_ROOT/cgroup.procs" 2>/dev/null || true
+    done
+    for proc in weston-desktop-shell fcitx5 mpv aplay firefox-esr; do
+        for pid in $(pgrep -x "$proc" 2>/dev/null || true); do
+            renice -n 0 -p "$pid" >/dev/null 2>&1 || true
+            echo "$pid" >"$CG_ROOT/cgroup.procs" 2>/dev/null || true
+        done
+    done
+    for pid in $(pgrep -f "aster_xpud.py" 2>/dev/null || true); do
+        renice -n 0 -p "$pid" >/dev/null 2>&1 || true
+        echo "$pid" >"$CG_ROOT/cgroup.procs" 2>/dev/null || true
+    done
+    if [ -d "$INTER_SLICE" ]; then
+        echo 100 >"$INTER_SLICE/cpu.weight" 2>/dev/null || true
+    fi
+    if [ -d "$BATCH_SLICE" ]; then
+        echo 100 >"$BATCH_SLICE/cpu.weight" 2>/dev/null || true
+    fi
+    echo "QOS_RESET_OK"
+}
+
+show_status() {
+    iw=$(cat "$INTER_SLICE/cpu.weight" 2>/dev/null || echo "unset")
+    bw=$(cat "$BATCH_SLICE/cpu.weight" 2>/dev/null || echo "unset")
+    wpid=$(pgrep -x weston 2>/dev/null | head -n 1 || true)
+    wsched="not_running"
+    if [ -n "$wpid" ]; then
+        wsched=$(chrt -p "$wpid" 2>/dev/null | tr '\n' ' ')
+    fi
+    echo "interactive_weight=$iw batch_weight=$bw weston_pid=${wpid:-none} weston_sched=$wsched"
+}
+
+run_batch() {
+    ensure_slices
+    echo $$ >"$BATCH_SLICE/cgroup.procs" 2>/dev/null || true
+    exec nice -n 15 "$@"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    apply) apply_qos ;;
+    reset) reset_qos ;;
+    status) show_status ;;
+    run-batch)
+        shift
+        run_batch "$@"
+        ;;
+    *)
+        echo "Usage: $0 [apply|reset|status|run-batch <cmd...>]" >&2
+        exit 2
+        ;;
+esac

@@ -195,6 +195,10 @@ impl PowerVrRuntime {
         Ok(obj)
     }
 
+    pub(crate) fn free_fw_object(&mut self, obj: FwObject) {
+        self.stage.free_fw_object(obj);
+    }
+
     pub(crate) fn map_fw_external_pages(
         &mut self,
         paddrs: &[usize],
