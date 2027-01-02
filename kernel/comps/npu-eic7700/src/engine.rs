@@ -8,9 +8,11 @@
 //! (`emission_node_t::frame_desc`, `program_node_t::io_addr_list`), and
 //! `d0_mbox2` frame submission / `FRAME_DONE` completion.
 
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 
+use aster_core::{device::dmabuf::import_fd, prelude::*};
 use aster_dmabuf::{DmaBuf, alloc_contiguous};
+use aster_dsp_eic7700::{DspMode, dsp_mode};
 use aster_sync::{DmaResvUsage, FenceTimeline};
 use ostd::{io::IoMem, mm::VmIoOnce, sync::Mutex};
 use spin::Once;
@@ -20,13 +22,13 @@ use super::{
         CONV_DEV_HDR_SIZE, DLA_COMMON_OP_DESC_SIZE, DLA_EVENT_OP_COMPLETED, DLA_EVENT_OP_ENABLED,
         DLA_EVENT_OP_PROGRAMMED, DLA_KMD_OP_DSP_0, DLA_KMD_OP_DSP_1, DLA_KMD_OP_DSP_2,
         DLA_KMD_OP_DSP_3, DLA_MEM_CV, DLA_MEM_HW, DLA_OP_CONTAINER_SIZE, DLA_OP_CONV, DLA_OP_EDMA,
-        DLA_OP_EVENT_SINK, DLA_OP_EVENT_SOURCE, DLA_OP_SDP,
-        DLA_SURF_CONTAINER_SIZE, DSP_DEV_SIZE, DSP_EVAL_DONE, DataCube, EDMA_DEV_SIZE,
-        EMISSION_FRAME_DESC_OFF, EMISSION_HOST_BASE_ADDR_OFF, EVENT_DEV_SIZE, FRAME_DONE,
-        FRAME_READY, HETERO_IPC_FRAME_SIZE, IDX_CONV, IDX_EDMA, IDX_EVENT_SINK, IDX_EVENT_SOURCE,
-        IDX_KMD_DSP0, IDX_KMD_DSP1, IDX_KMD_DSP2, IDX_KMD_DSP3, IDX_PDP, IDX_RUBIK, IDX_SDP,
-        INVALID_OP_INDEX, INVALID_TENSOR_IDX, MAX_CONV_PROG_DATA_SIZE, MAX_DTIM_DEPCNT,
-        MAX_KMD_DEPCNT, MEM_FLAG_INPUT, MEM_FLAG_OUTPUT, NOTIFY_EVENT_SINK_DONE, NPU_DEP_INFO_SIZE,
+        DLA_OP_EVENT_SINK, DLA_OP_EVENT_SOURCE, DLA_OP_SDP, DLA_SURF_CONTAINER_SIZE, DSP_DEV_SIZE,
+        DSP_EVAL_DONE, DataCube, EDMA_DEV_SIZE, EMISSION_FRAME_DESC_OFF,
+        EMISSION_HOST_BASE_ADDR_OFF, EVENT_DEV_SIZE, FRAME_DONE, FRAME_READY,
+        HETERO_IPC_FRAME_SIZE, IDX_CONV, IDX_EDMA, IDX_EVENT_SINK, IDX_EVENT_SOURCE, IDX_KMD_DSP0,
+        IDX_KMD_DSP1, IDX_KMD_DSP2, IDX_KMD_DSP3, IDX_PDP, IDX_RUBIK, IDX_SDP, INVALID_OP_INDEX,
+        INVALID_TENSOR_IDX, MAX_CONV_PROG_DATA_SIZE, MAX_DTIM_DEPCNT, MAX_KMD_DEPCNT,
+        MEM_FLAG_INPUT, MEM_FLAG_OUTPUT, NOTIFY_EVENT_SINK_DONE, NPU_DEP_INFO_SIZE,
         NPU_IO_TENSOR_SIZE, NPU_SPRAM_PHYS_BASE, NUM_OP_TYPE, NetworkDesc,
         PROGRAM_IO_ADDR_LIST_OFF, RDMA_DEV_COM_INF_SIZE, SDP_DEV_SIZE, consumer_info,
         dep_info_add_completion, dep_info_set_current_op, dep_info_set_depcnt,
@@ -42,10 +44,6 @@ use super::{
     ops_edma::prepare_edma_op,
     ops_sdp::prepare_sdp_op,
 };
-use alloc::{sync::Arc, vec, vec::Vec};
-
-use aster_core::{device::dmabuf::import_fd, prelude::*};
-use aster_dsp_eic7700::{DspMode, dsp_mode};
 
 const NPU_EDMA_S_BASE: usize = 0x51d1_0000;
 const NPU_RDMA_WRAPPER_S_BASE: usize = 0x51d2_8000;

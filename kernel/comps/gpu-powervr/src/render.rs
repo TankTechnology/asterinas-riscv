@@ -7,22 +7,15 @@
 //! EIC7700 display controller (`card0` / `renderD128`) so display scanout is
 //! never disturbed.
 
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::{
+    any::Any,
     fmt,
+    fmt::Debug,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use align_ext::AlignExt;
-use aster_dmabuf::{DmaBuf, DmaBufBacking, DmaBufError};
-use aster_sync::FenceTimeline;
-use ostd::mm::{
-    FrameAllocOptions, HasPaddr, PAGE_SIZE, Paddr, UFrame, VmReader, VmWriter,
-    io::util::HasVmReaderWriter,
-};
-
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec, vec::Vec};
-use core::{any::Any, fmt::Debug};
-
 use aster_core::{
     context::{read_user_bytes, read_user_val, write_user_bytes, write_user_val},
     device::{
@@ -39,7 +32,15 @@ use aster_core::{
     util::ioctl::RawIoctl,
     vm::vmar::{FileMmapRequest, MapHandle},
 };
-use ostd::sync::{Mutex, SpinLock};
+use aster_dmabuf::{DmaBuf, DmaBufBacking, DmaBufError};
+use aster_sync::FenceTimeline;
+use ostd::{
+    mm::{
+        FrameAllocOptions, HasPaddr, PAGE_SIZE, Paddr, UFrame, VmReader, VmWriter,
+        io::util::HasVmReaderWriter,
+    },
+    sync::{Mutex, SpinLock},
+};
 
 use crate::{
     bridge::{
@@ -429,8 +430,7 @@ impl PvrRenderFile {
         let stride = (req.stride as usize).max(size_of::<PvrHeadlessJob>());
         let mut inner = self.inner.lock();
         for i in 0..(req.count as usize) {
-            let job: PvrHeadlessJob =
-                read_user_val(req.jobs_ptr as usize + i * stride)?;
+            let job: PvrHeadlessJob = read_user_val(req.jobs_ptr as usize + i * stride)?;
             if job.job_type == PVR_JOB_TYPE_HEADLESS_CLEAR {
                 let bo = inner
                     .bos
@@ -622,8 +622,7 @@ impl PerOpenFileOps for PvrRenderFile {
             | DRM_IOCTL_PVR_SYNC_RENAME_CMD
             | DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD => Ok(0),
             DRM_IOCTL_PVR_SW_SYNC_CREATE_FENCE_CMD => {
-                let mut req: PvrSwSyncCreateFenceData =
-                    read_user_val(raw_ioctl.arg())?;
+                let mut req: PvrSwSyncCreateFenceData = read_user_val(raw_ioctl.arg())?;
                 let (pt, fence) = self.sw_timeline.alloc_fence();
                 let fd = export_sync_fd(fence, true)?;
                 req.fence = fd;
@@ -632,15 +631,13 @@ impl PerOpenFileOps for PvrRenderFile {
                 Ok(0)
             }
             DRM_IOCTL_PVR_SW_SYNC_INC_CMD => {
-                let mut req: PvrSwTimelineAdvanceData =
-                    read_user_val(raw_ioctl.arg())?;
+                let mut req: PvrSwTimelineAdvanceData = read_user_val(raw_ioctl.arg())?;
                 req.sync_pt_idx = self.sw_timeline.advance();
                 write_user_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD | DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD => {
-                let mut req: PvrSwSyncCreateFenceData =
-                    read_user_val(raw_ioctl.arg())?;
+                let mut req: PvrSwSyncCreateFenceData = read_user_val(raw_ioctl.arg())?;
                 let fd = export_sync_fd(self.sw_timeline.signalled_fence(), true)?;
                 req.fence = fd;
                 req.sync_pt_idx = 0;
@@ -737,8 +734,7 @@ impl PerOpenFileOps for PvrRenderFile {
                 Ok(0)
             }
             DRM_IOCTL_PVR_GET_BO_MMAP_OFFSET => {
-                let mut req: DrmPvrGetBoMmapOffsetArgs =
-                    read_user_val(raw_ioctl.arg())?;
+                let mut req: DrmPvrGetBoMmapOffsetArgs = read_user_val(raw_ioctl.arg())?;
                 let bo = self
                     .inner
                     .lock()

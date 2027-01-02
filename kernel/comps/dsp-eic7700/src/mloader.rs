@@ -8,10 +8,11 @@
 //! (`core-const16w.inc`), and `.symtab` `prepare`/`eval` resolver from ESWIN's
 //! `drivers/soc/eswin/ai_driver/dsp/mloader/`.
 
-use super::abi::{DSP_2M_SIZE, DSP_IDDR_IOVA, OperatorFuncs, rd_i32, rd_u16, rd_u32};
 use alloc::{vec, vec::Vec};
 
 use aster_core::fs::read_vfs_file;
+
+use super::abi::{DSP_2M_SIZE, DSP_IDDR_IOVA, OperatorFuncs, rd_i32, rd_u16, rd_u32};
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -155,18 +156,13 @@ fn align_addr(base: u32, align: u32, paddr: u32) -> u32 {
 }
 
 /// Reads an operator package file (`<dir>/es_<name>.pkg.lib`) from VFS.
-pub(crate) fn read_operator_file(
-    op_dir: &str,
-    op_name: &str,
-) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn read_operator_file(op_dir: &str, op_name: &str) -> Result<Vec<u8>, &'static str> {
     let path_str = alloc::format!("{}/es_{}.pkg.lib", op_dir, op_name);
     read_vfs_file(path_str.as_str(), 64, 16 * 1024 * 1024)
 }
 
 /// Parses and validates an Xtensa `.pkg.lib` ELF32 `ET_DYN` image.
-pub(crate) fn parse_operator_lib(
-    elf: Vec<u8>,
-) -> Result<ParsedOperatorLib, &'static str> {
+pub(crate) fn parse_operator_lib(elf: Vec<u8>) -> Result<ParsedOperatorLib, &'static str> {
     if elf.len() < 52 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS32 {
         return Err("mloader_bad_elf_magic");
     }
@@ -329,10 +325,7 @@ struct PlacedSection {
 impl ParsedOperatorLib {
     /// Copies code sections into a flat buffer anchored at `iova_base`, applies all
     /// Xtensa `DT_RELA` relocations, and resolves `prepare` & `eval` function IOVAs.
-    pub(crate) fn relocate_at(
-        &self,
-        iova_base: u32,
-    ) -> Result<RelocatedOperator, &'static str> {
+    pub(crate) fn relocate_at(&self, iova_base: u32) -> Result<RelocatedOperator, &'static str> {
         let mut code_image = vec![0u8; self.shared_seg_size];
         let mut placed = Vec::with_capacity(self.sections.len());
 
@@ -506,10 +499,7 @@ impl ParsedOperatorLib {
         Ok(RelocatedOperator { code_image, funcs })
     }
 
-    fn resolve_op_funcs(
-        &self,
-        placed: &[PlacedSection],
-    ) -> Result<OperatorFuncs, &'static str> {
+    fn resolve_op_funcs(&self, placed: &[PlacedSection]) -> Result<OperatorFuncs, &'static str> {
         let shoff = rd_u32(&self.elf, 32) as usize;
         let shentsize = rd_u16(&self.elf, 46) as usize;
         let shnum = rd_u16(&self.elf, 48) as usize;
@@ -603,11 +593,7 @@ fn find_section(placed: &[PlacedSection], addr: u32, sep: u32) -> Option<PlacedS
         .copied()
 }
 
-fn resolve_iova(
-    placed: &[PlacedSection],
-    addr: u32,
-    sep: u32,
-) -> Result<u32, &'static str> {
+fn resolve_iova(placed: &[PlacedSection], addr: u32, sep: u32) -> Result<u32, &'static str> {
     let sec = find_section(placed, addr, sep).ok_or("mloader_reloc_target_not_found")?;
     Ok(sec.dsp_iova.wrapping_add(addr.wrapping_sub(sec.src_offs)))
 }
@@ -621,11 +607,7 @@ fn read_unaligned_u32(buf: &[u8], off: usize) -> Result<u32, &'static str> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn write_unaligned_u32(
-    buf: &mut [u8],
-    off: usize,
-    val: u32,
-) -> Result<(), &'static str> {
+fn write_unaligned_u32(buf: &mut [u8], off: usize, val: u32) -> Result<(), &'static str> {
     let dst = buf.get_mut(off..off + 4).ok_or("mloader_patch_oob")?;
     dst.copy_from_slice(&val.to_le_bytes());
     Ok(())

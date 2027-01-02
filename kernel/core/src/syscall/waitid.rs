@@ -11,8 +11,8 @@ use crate::{
         signal::{
             c_types::siginfo_t,
             constants::{
-                CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, SIGCHLD,
-                SIGCONT,
+                CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED,
+                SIGCHLD, SIGCONT,
             },
         },
     },

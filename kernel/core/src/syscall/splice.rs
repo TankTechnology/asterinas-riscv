@@ -147,7 +147,8 @@ pub(super) fn sys_splice(
     }
     let mut buffer = vec![0u8; size].into_boxed_slice();
     let nonblocking = nonblocking
-        || ((in_is_pipe || in_is_socket) && in_file.status_flags().contains(StatusFlags::O_NONBLOCK))
+        || ((in_is_pipe || in_is_socket)
+            && in_file.status_flags().contains(StatusFlags::O_NONBLOCK))
         || ((out_is_pipe || out_is_socket) && out_flags.contains(StatusFlags::O_NONBLOCK));
 
     let mut transfer = || {
@@ -254,8 +255,12 @@ pub(super) fn sys_tee(
         return Err(errno!(EBADF, "tee endpoint access mode mismatch"));
     }
 
-    let input = in_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EINVAL))?;
-    let output = out_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EINVAL))?;
+    let input = in_file
+        .downcast_ref::<InodeHandle>()
+        .ok_or_else(|| errno!(EINVAL))?;
+    let output = out_file
+        .downcast_ref::<InodeHandle>()
+        .ok_or_else(|| errno!(EINVAL))?;
     let in_pipe = input
         .downcast_open_file::<PipeHandle>()?
         .ok_or_else(|| errno!(EINVAL, "tee input must be a pipe"))?;
@@ -276,10 +281,12 @@ pub(super) fn sys_tee(
         || out_file.status_flags().contains(StatusFlags::O_NONBLOCK);
     let out_flags = out_file.status_flags() | StatusFlags::O_NONBLOCK;
 
-    let mut transfer = || in_pipe.tee_to(&mut buffer, nonblocking, |bytes| {
-        let mut reader = VmReader::from(bytes).to_fallible();
-        out_pipe.write(&mut reader, out_flags)
-    });
+    let mut transfer = || {
+        in_pipe.tee_to(&mut buffer, nonblocking, |bytes| {
+            let mut reader = VmReader::from(bytes).to_fallible();
+            out_pipe.write(&mut reader, out_flags)
+        })
+    };
     let moved = if !nonblocking {
         out_pipe.wait_events(IoEvents::OUT, None, transfer)?
     } else {
@@ -315,7 +322,9 @@ pub(super) fn sys_vmsplice(
     if !out_file.access_mode().is_writable() {
         return Err(errno!(EBADF, "vmsplice fd is not open for writing"));
     }
-    let output = out_file.downcast_ref::<InodeHandle>().ok_or_else(|| errno!(EBADF))?;
+    let output = out_file
+        .downcast_ref::<InodeHandle>()
+        .ok_or_else(|| errno!(EBADF))?;
     let out_pipe = output
         .downcast_open_file::<PipeHandle>()?
         .ok_or_else(|| errno!(EBADF, "vmsplice target must be a pipe"))?;
@@ -327,7 +336,8 @@ pub(super) fn sys_vmsplice(
     }
 
     let user_space = ctx.user_space();
-    let mut reader_array = crate::util::VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    let mut reader_array =
+        crate::util::VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
     let mut write_flags = out_file.status_flags();
     if flags & SPLICE_F_NONBLOCK != 0 {
         write_flags.insert(StatusFlags::O_NONBLOCK);

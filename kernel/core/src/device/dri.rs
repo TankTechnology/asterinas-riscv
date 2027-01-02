@@ -28,8 +28,6 @@ mod cursor;
 mod fence;
 mod prime;
 
-pub use cursor::MAX_CURSOR_SIZE;
-
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -44,6 +42,7 @@ use aster_device::{
 };
 use aster_framebuffer::framebuffer::{FRAMEBUFFER, FrameBuffer};
 use aster_systree::SysObj;
+pub use cursor::MAX_CURSOR_SIZE;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
     mm::{HasPaddr, Paddr, VmIo},
@@ -3053,9 +3052,7 @@ impl PerOpenFileOps for DriHandle {
                     DRM_CAP_DUMB_PREFER_SHADOW => 0,
                     DRM_CAP_PRIME => DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT,
                     DRM_CAP_TIMESTAMP_MONOTONIC => 1,
-                    DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => {
-                        u64::from(MAX_CURSOR_SIZE)
-                    }
+                    DRM_CAP_CURSOR_WIDTH | DRM_CAP_CURSOR_HEIGHT => u64::from(MAX_CURSOR_SIZE),
                     DRM_CAP_ADDFB2_MODIFIERS => 1,
                     DRM_CAP_CRTC_IN_VBLANK_EVENT => 1,
                     _ => return Err(errno!(EINVAL, "unsupported DRM capability")),

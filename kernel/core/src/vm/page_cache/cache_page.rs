@@ -169,7 +169,11 @@ impl CachePageMeta {
 
     /// Records a cache access without taking the reclaim queue lock.
     pub(super) fn mark_referenced(&self) {
-        if !self.flags.load(Ordering::Relaxed).contains(PageFlags::REFERENCED) {
+        if !self
+            .flags
+            .load(Ordering::Relaxed)
+            .contains(PageFlags::REFERENCED)
+        {
             self.flags
                 .fetch_insert(PageFlags::REFERENCED, Ordering::Relaxed);
         }

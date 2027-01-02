@@ -41,7 +41,10 @@ impl Vmar {
             // ELF binary or shared library) to cut lock acquisitions ~3x.
             let mut copy_start = usize::MAX;
             let mut copy_end = 0usize;
-            let mut cached_rmap: Option<(&crate::vm::page_cache::VmoHandle, MutexGuard<'_, crate::vm::vmar::Rmap>)> = None;
+            let mut cached_rmap: Option<(
+                &crate::vm::page_cache::VmoHandle,
+                MutexGuard<'_, crate::vm::vmar::Rmap>,
+            )> = None;
             for vm_mapping in inner.vm_mappings.iter() {
                 let vmo = vm_mapping.vmo_for_rmap();
                 let same_vmo = match (vmo, &cached_rmap) {
@@ -203,9 +206,7 @@ fn cow_copy_pt(
                 // Fast path: reuse the previously matched `IoMem` instead of
                 // linearly scanning `src.iomems` on every 4 KiB page.
                 let (iomem, start_offset) = match cached_iomem.as_ref() {
-                    Some(prev)
-                        if paddr >= prev.paddr() && paddr < prev.paddr() + prev.size() =>
-                    {
+                    Some(prev) if paddr >= prev.paddr() && paddr < prev.paddr() + prev.size() => {
                         (prev.clone(), paddr - prev.paddr())
                     }
                     _ => {
@@ -224,9 +225,13 @@ fn cow_copy_pt(
                 while next_va < end_va && expected_paddr < iomem_end {
                     src.jump(next_va).unwrap();
                     match src.query().unwrap() {
-                        (_, Some(VmQueriedItem::MappedIoMem { paddr: np, prop: nprop }))
-                            if np == expected_paddr && nprop == prop =>
-                        {
+                        (
+                            _,
+                            Some(VmQueriedItem::MappedIoMem {
+                                paddr: np,
+                                prop: nprop,
+                            }),
+                        ) if np == expected_paddr && nprop == prop => {
                             run_len += PAGE_SIZE;
                             next_va += PAGE_SIZE;
                             expected_paddr += PAGE_SIZE;

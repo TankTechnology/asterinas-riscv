@@ -22,9 +22,7 @@ use aster_bigtcp::{
 };
 use aster_softirq::BottomHalfDisabled;
 
-use super::{
-    Iface, bridge, poll::spawn_poll_thread, sched::PollScheduler, veth::VethQueue,
-};
+use super::{Iface, bridge, poll::spawn_poll_thread, sched::PollScheduler, veth::VethQueue};
 use crate::{net::net_ns::NetNamespace, prelude::*, process::signal::Pollee};
 
 const TUN_MTU: usize = 1500;
@@ -223,7 +221,10 @@ pub(crate) fn create_or_attach(
         };
         if let Some(dev) = existing {
             if dev.mode != mode {
-                return Err(errno!(EINVAL, "TUN/TAP mode mismatch on existing interface"));
+                return Err(errno!(
+                    EINVAL,
+                    "TUN/TAP mode mismatch on existing interface"
+                ));
             }
             if dev
                 .attached

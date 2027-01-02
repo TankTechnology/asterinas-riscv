@@ -58,11 +58,7 @@ impl ProcFileOps for CardsFileOps {
         let mut printer = VmPrinter::new_skip(writer, offset);
         if has_sound_card() {
             let name = sound_card_name();
-            writeln!(
-                printer,
-                " 0 [{:<15}]: {} - Asterinas {}",
-                name, name, name
-            )?;
+            writeln!(printer, " 0 [{:<15}]: {} - Asterinas {}", name, name, name)?;
             writeln!(printer, "                      Asterinas {}", name)?;
         } else {
             writeln!(printer, "--- no soundcards ---")?;

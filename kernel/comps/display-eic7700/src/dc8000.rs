@@ -12,27 +12,13 @@
 //!   register aperture so pointer motion updates a single MMIO register without
 //!   touching framebuffer memory or L3 cache lines.
 
+use alloc::{string::String, sync::Arc};
 use core::{
     hint::spin_loop,
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-
-use aster_framebuffer::framebuffer::FrameBuffer;
-use ostd::{
-    arch::boot::DEVICE_TREE,
-    boot::boot_info,
-    io::IoMem,
-    mm::{
-        HasPaddr, USegment, VmIoOnce,
-        dma::{sync_segment_rect_to_device, sync_segment_to_device},
-    },
-    sync::WaitQueue,
-};
-use spin::Once;
-
-use alloc::{string::String, sync::Arc};
 
 use aster_core::{
     device::dri::{
@@ -46,12 +32,21 @@ use aster_core::{
     prelude::*,
     time::wait::wait_until_or_timeout,
 };
-use ostd::sync::Mutex;
+use aster_framebuffer::framebuffer::FrameBuffer;
+use ostd::{
+    arch::boot::DEVICE_TREE,
+    boot::boot_info,
+    io::IoMem,
+    mm::{
+        HasPaddr, USegment, VmIoOnce,
+        dma::{sync_segment_rect_to_device, sync_segment_to_device},
+    },
+    sync::{Mutex, WaitQueue},
+};
+use spin::Once;
 
 use crate::{
-    contract::{
-        checked_scanout_span, damage_columns, encode_dc_cursor_registers, is_wide_damage,
-    },
+    contract::{checked_scanout_span, damage_columns, encode_dc_cursor_registers, is_wide_damage},
     hdmi as eic7700_hdmi,
 };
 
@@ -182,7 +177,10 @@ pub(super) struct Eic7700Scanout {
 }
 
 impl Eic7700Scanout {
-    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_pool: NativePoolInfo<'_>) -> Result<Self> {
+    pub(super) fn new(
+        framebuffer: &FrameBuffer,
+        initial_scanout_pool: NativePoolInfo<'_>,
+    ) -> Result<Self> {
         if !native_scanout_requested() {
             return Err(errno!(EOPNOTSUPP, "native scanout was not requested"));
         }
@@ -315,7 +313,11 @@ impl Eic7700Scanout {
         self.registers
             .write_once(PRIMARY_CONFIG, &frozen)
             .map_err(|_| errno!(EIO, "DC shadow freeze failed"))?;
-        if self.registers.write_once(PRIMARY_ADDRESS, &new_address).is_err() {
+        if self
+            .registers
+            .write_once(PRIMARY_ADDRESS, &new_address)
+            .is_err()
+        {
             let _ = self.registers.write_once(PRIMARY_CONFIG, &armed);
             return Err(errno!(EIO, "DC primary address write failed"));
         }

@@ -290,10 +290,7 @@ pub(crate) fn win2030_dynm_sid_enable() -> Result<(), &'static str> {
 
 /// Powers up or down the dedicated SMMU TBU7 slice for DSP core `0..4`
 /// (`eswin-win2030-sid.c`: `SYSCON + 0x3f8`).
-pub(crate) fn win2030_tbu_power_dsp(
-    core_id: usize,
-    power_up: bool,
-) -> Result<(), &'static str> {
+pub(crate) fn win2030_tbu_power_dsp(core_id: usize, power_up: bool) -> Result<(), &'static str> {
     if core_id >= 4 {
         return Err("dsp_tbu_bad_core");
     }
@@ -531,11 +528,7 @@ impl SmmuController {
 
     /// Enqueues a single SMMU command followed by `CMD_SYNC` (SIG_NONE) and polls
     /// until `CMDQ_CONS` catches up.
-    pub(crate) fn issue_cmd_sync(
-        &mut self,
-        cmd0: u64,
-        cmd1: u64,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn issue_cmd_sync(&mut self, cmd0: u64, cmd1: u64) -> Result<(), &'static str> {
         self.push_cmd(cmd0, cmd1)?;
         // CMD_SYNC with CS=0 (SIG_NONE): full barrier, advances CONS without IRQ/SEV.
         self.push_cmd(CMDQ_OP_CMD_SYNC, 0)?;
@@ -592,11 +585,7 @@ impl SmmuController {
     }
 
     /// Installs a Stage-1 Context Descriptor table pointer into the STE for `sid`.
-    pub(crate) fn install_s1_ste(
-        &mut self,
-        sid: u32,
-        cd_paddr: usize,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn install_s1_ste(&mut self, sid: u32, cd_paddr: usize) -> Result<(), &'static str> {
         let idx = sid as usize;
         if idx >= self.num_stes {
             return Err("smmu_sid_out_of_range");
@@ -805,11 +794,7 @@ impl SmmuDomain {
         Ok(())
     }
 
-    fn ensure_l3(
-        &mut self,
-        l1_idx: usize,
-        l2_idx: usize,
-    ) -> Result<(), &'static str> {
+    fn ensure_l3(&mut self, l1_idx: usize, l2_idx: usize) -> Result<(), &'static str> {
         self.ensure_l2(l1_idx)?;
         if self.l3_tables.contains_key(&(l1_idx, l2_idx)) {
             return Ok(());
@@ -928,11 +913,7 @@ impl SmmuDomain {
     }
 
     /// Unmaps a page-aligned range `[iova..iova+size)` and invalidates TLBs.
-    pub(crate) fn unmap_range(
-        &mut self,
-        iova: u32,
-        size: usize,
-    ) -> Result<(), &'static str> {
+    pub(crate) fn unmap_range(&mut self, iova: u32, size: usize) -> Result<(), &'static str> {
         if size == 0 || (iova as usize) & (PAGE_SIZE - 1) != 0 || size & (PAGE_SIZE - 1) != 0 {
             return Err("smmu_unaligned_unmap");
         }

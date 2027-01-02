@@ -8,15 +8,14 @@
 //! - Core 1: Program core (`0x5a10_0000`, DTIM `0x5a11_0000`)
 //! - Cores 2..9: 8 Major cores (`0x5a20_0000..0x5a90_0000`)
 
+use alloc::vec::Vec;
+
+use aster_core::fs::read_vfs_file;
 use ostd::{
     io::IoMem,
     mm::{HasPaddr, VmIo, VmIoOnce, dma::DmaCoherent},
 };
 use spin::Once;
-
-use alloc::vec::Vec;
-
-use aster_core::fs::read_vfs_file;
 
 pub(super) const NUM_NPU_CORES: usize = 10;
 
@@ -144,11 +143,7 @@ fn find_bootloader_section(nim: &[u8], num_desc: usize) -> Option<&[u8]> {
     None
 }
 
-fn write_slice_to_iomem(
-    io: &IoMem,
-    dst_off: usize,
-    data: &[u8],
-) -> Result<(), &'static str> {
+fn write_slice_to_iomem(io: &IoMem, dst_off: usize, data: &[u8]) -> Result<(), &'static str> {
     let mut i = 0usize;
     while i + 4 <= data.len() {
         let w = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
@@ -164,11 +159,7 @@ fn write_slice_to_iomem(
     Ok(())
 }
 
-fn load_elf_to_core_tim(
-    elf: &[u8],
-    itim: &IoMem,
-    dtim: &IoMem,
-) -> Result<(), &'static str> {
+fn load_elf_to_core_tim(elf: &[u8], itim: &IoMem, dtim: &IoMem) -> Result<(), &'static str> {
     if !validate_elf32(elf) {
         return Err("invalid_core_elf32");
     }

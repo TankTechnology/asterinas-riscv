@@ -64,7 +64,10 @@ impl LandlockRulesetData {
             return Err(errno!(EINVAL, "unsupported Landlock access rights"));
         }
         if handled_access_fs == 0 && handled_access_net == 0 {
-            return Err(errno!(ENOMSG, "Landlock ruleset must handle at least one access right"));
+            return Err(errno!(
+                ENOMSG,
+                "Landlock ruleset must handle at least one access right"
+            ));
         }
         Ok(Self {
             handled_access_fs,
@@ -76,7 +79,10 @@ impl LandlockRulesetData {
 
     pub(crate) fn add_path_rule(&mut self, abs_path: String, allowed_access: u64) -> Result<()> {
         if allowed_access == 0 {
-            return Err(errno!(ENOMSG, "Landlock rule allowed_access must be non-zero"));
+            return Err(errno!(
+                ENOMSG,
+                "Landlock rule allowed_access must be non-zero"
+            ));
         }
         if (allowed_access & !self.handled_access_fs) != 0 {
             return Err(errno!(
@@ -98,7 +104,10 @@ impl LandlockRulesetData {
 
     pub(crate) fn add_net_port_rule(&mut self, port: u16, allowed_access: u64) -> Result<()> {
         if allowed_access == 0 {
-            return Err(errno!(ENOMSG, "Landlock net rule allowed_access must be non-zero"));
+            return Err(errno!(
+                ENOMSG,
+                "Landlock net rule allowed_access must be non-zero"
+            ));
         }
         if (allowed_access & !self.handled_access_net) != 0 {
             return Err(errno!(
@@ -234,6 +243,5 @@ fn path_is_beneath(path: &str, prefix: &str) -> bool {
     if prefix == "/" {
         return path.starts_with('/');
     }
-    path == prefix
-        || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }

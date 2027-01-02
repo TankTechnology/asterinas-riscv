@@ -3,13 +3,13 @@
 //! Xtensa ELF32 base firmware (`eic7700_dsp_fw`) loader for ESWIN EIC7700X
 //! Vision DSP cores (`dsp_firmware.c` + `dsp_platform.c`).
 
+use alloc::{vec, vec::Vec};
+
+use aster_core::fs::read_vfs_file;
 use aster_dmabuf::DmaBuf;
 use ostd::{io::IoMem, mm::VmIoOnce};
 
 use super::abi::{DSP_FIRMWARE_IOVA, DSP_FIRMWARE_IOVA_SIZE, rd_u16, rd_u32};
-use alloc::{vec, vec::Vec};
-
-use aster_core::fs::read_vfs_file;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -103,9 +103,7 @@ pub(crate) fn translate_dsp_local_sram(core_id: usize, dev_addr: u32, memsz: u32
 }
 
 /// Reads the DSP base firmware ELF from VFS.
-pub(crate) fn read_firmware_from_vfs(
-    path_str: &str,
-) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn read_firmware_from_vfs(path_str: &str) -> Result<Vec<u8>, &'static str> {
     read_vfs_file(path_str, 64, DSP_FIRMWARE_IOVA_SIZE)
 }
 

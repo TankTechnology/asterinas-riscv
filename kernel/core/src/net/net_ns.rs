@@ -72,7 +72,10 @@ impl NetNamespace {
     /// Enables or disables IPv4 packet forwarding in this network namespace.
     pub(crate) fn set_ipv4_forward(&self, enabled: bool) {
         self.ipv4_forward.store(enabled, Ordering::Relaxed);
-        if INIT.get().is_some_and(|init| core::ptr::eq(self, init.as_ref())) {
+        if INIT
+            .get()
+            .is_some_and(|init| core::ptr::eq(self, init.as_ref()))
+        {
             aster_bigtcp::iface::set_ipv4_forward_enabled(enabled);
         }
     }

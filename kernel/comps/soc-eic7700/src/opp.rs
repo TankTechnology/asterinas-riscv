@@ -8,8 +8,9 @@
 
 use alloc::sync::Arc;
 
-use crate::clk as eic7700_clk;
 use aster_thermal::{OppController, ThermalError};
+
+use crate::clk as eic7700_clk;
 
 /// EIC7700X SiFive P550 cluster OPP controller.
 #[derive(Debug)]

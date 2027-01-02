@@ -4,11 +4,18 @@
 //! power/clock/reset control, mailbox IPC, SMMU-mapped DMA buffers, and
 //! per-core operator/task runtime.
 
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use core::sync::atomic::{Ordering, fence};
 
+use aster_core::prelude::*;
 use aster_dmabuf::{DmaAccess, DmaBuf, alloc_contiguous, alloc_contiguous_with_cache};
 use aster_iommu::{DmaDomain, DomainMapping, DomainMappingCache};
-use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::{PAGE_SIZE, VmIoOnce}};
+use ostd::{
+    arch::boot::DEVICE_TREE,
+    io::IoMem,
+    mm::{PAGE_SIZE, VmIoOnce},
+    sync::Mutex,
+};
 use spin::Once;
 
 use super::{
@@ -27,10 +34,6 @@ use super::{
         win2030_dynm_sid_enable, win2030_tbu_power_dsp,
     },
 };
-use alloc::{collections::BTreeMap, string::String, sync::Arc};
-
-use aster_core::prelude::*;
-use ostd::sync::Mutex;
 
 // EIC7700X Die-0 PMU power domains for DSP1..3 (`eswin-win2030-die0-soc.dtsi`).
 // DSP0 lives in the always-on domain.

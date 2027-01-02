@@ -2,6 +2,8 @@
 
 //! Safe Rust port of ESWIN `conv.c` and `event.c`.
 
+use aster_core::prelude::*;
+
 use super::{
     abi::{
         CONV_DEV_HDR_SIZE, CONV_EMISSION_SIZE, CONV_PROGRAM_SIZE, DLA_EVENT_OP_COMPLETED,
@@ -12,7 +14,6 @@ use super::{
     },
     engine::AddrResolver,
 };
-use aster_core::prelude::*;
 
 const NUM_MAJOR_CORES: usize = 8;
 

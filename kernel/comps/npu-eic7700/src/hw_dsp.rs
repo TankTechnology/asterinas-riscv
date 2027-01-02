@@ -13,18 +13,11 @@
 //!   directly to the real Vision DSP cores and receives `DSP_EVAL_DONE` back
 //!   over Mailbox 4 without host U84 CPU involvement.
 
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use aster_dmabuf::DmaBuf;
-
-use super::{
-    abi::{DLA_MEM_CV, DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, rd_u32, wr_u32},
-    engine::AddrResolver,
-    ops_dsp::FrameIoBufs,
-};
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
-
 use aster_core::prelude::*;
+use aster_dmabuf::DmaBuf;
 use aster_dsp_eic7700::{
     abi::{
         BUFFER_CNT_MAXSIZE, FLAT1_BUFFER_ENTRY_SIZE, FLAT1_BUFFERS_OFFSET, Flat1Buffer,
@@ -32,6 +25,12 @@ use aster_dsp_eic7700::{
     },
     hw::{DspCoreRuntime, DspMappedBuf, LoadedDspOp, ensure_core_booted},
     smmu::smmu0,
+};
+
+use super::{
+    abi::{DLA_MEM_CV, DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, rd_u32, wr_u32},
+    engine::AddrResolver,
+    ops_dsp::FrameIoBufs,
 };
 
 const DSP_CFG_HEADER_SIZE: usize = 400; // offsetof(struct dsp_op_desc, dsp_core_id)
@@ -190,9 +189,7 @@ impl HwDspModelState {
             let mut core = core_lock.lock();
 
             let mut mapped_by_pa: BTreeMap<usize, u32> = BTreeMap::new();
-            let mut map_static = |core: &mut DspCoreRuntime,
-                                  buf: &Arc<DmaBuf>|
-             -> Result<u32> {
+            let mut map_static = |core: &mut DspCoreRuntime, buf: &Arc<DmaBuf>| -> Result<u32> {
                 let pa = buf
                     .contiguous_paddr()
                     .ok_or_else(|| errno!(EINVAL, "NPU DSP static buffer is not contiguous"))?;

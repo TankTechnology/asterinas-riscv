@@ -434,10 +434,11 @@ pub(crate) fn encode_task_status(
 
 #[cfg(ktest)]
 mod tests {
+    use alloc::vec;
+
     use ostd::prelude::ktest;
 
     use super::*;
-    use alloc::vec;
 
     #[ktest]
     fn dsp_h2d_and_d2h_message_packing() {

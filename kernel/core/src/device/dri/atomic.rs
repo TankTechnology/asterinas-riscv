@@ -534,14 +534,34 @@ mod test {
         let mut st = AtomicState::new(1, 1280, 800);
         // Valid FB_ID & ACTIVE staging.
         assert!(
-            st.stage_property(4, PROP_PLANE_FB_ID, 7, 1, 2, 4, None, |id| id == 7, |_| false)
-                .is_ok()
+            st.stage_property(
+                4,
+                PROP_PLANE_FB_ID,
+                7,
+                1,
+                2,
+                4,
+                None,
+                |id| id == 7,
+                |_| false
+            )
+            .is_ok()
         );
         assert_eq!(st.plane_fb_id, 7);
         // Unknown FB_ID must fail.
         assert!(
-            st.stage_property(4, PROP_PLANE_FB_ID, 99, 1, 2, 4, None, |id| id == 7, |_| false)
-                .is_err()
+            st.stage_property(
+                4,
+                PROP_PLANE_FB_ID,
+                99,
+                1,
+                2,
+                4,
+                None,
+                |id| id == 7,
+                |_| false
+            )
+            .is_err()
         );
         // Immutable plane type must fail.
         assert!(
@@ -550,12 +570,32 @@ mod test {
         );
         // Unknown MODE_ID blob must fail, known blob succeeds.
         assert!(
-            st.stage_property(1, PROP_CRTC_MODE_ID, 100, 1, 2, 4, None, |_| true, |b| b == 100)
-                .is_ok()
+            st.stage_property(
+                1,
+                PROP_CRTC_MODE_ID,
+                100,
+                1,
+                2,
+                4,
+                None,
+                |_| true,
+                |b| b == 100
+            )
+            .is_ok()
         );
         assert!(
-            st.stage_property(1, PROP_CRTC_MODE_ID, 101, 1, 2, 4, None, |_| true, |b| b == 100)
-                .is_err()
+            st.stage_property(
+                1,
+                PROP_CRTC_MODE_ID,
+                101,
+                1,
+                2,
+                4,
+                None,
+                |_| true,
+                |b| b == 100
+            )
+            .is_err()
         );
     }
 }

@@ -350,9 +350,7 @@ impl InodeHandle {
         writer: &VmWriter,
         status_flags: StatusFlags,
     ) -> Option<&Readahead> {
-        (self.has_page_cache
-            && writer.has_avail()
-            && !status_flags.contains(StatusFlags::O_DIRECT))
+        (self.has_page_cache && writer.has_avail() && !status_flags.contains(StatusFlags::O_DIRECT))
             .then_some(&self.readahead)
     }
 

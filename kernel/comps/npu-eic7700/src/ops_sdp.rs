@@ -2,6 +2,8 @@
 
 //! Safe Rust port of ESWIN `sdp.c` (`sdp_tensor_unfold` + `dla_sdp_prepare_prog_data`).
 
+use aster_core::prelude::*;
+
 use super::{
     abi::{
         DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, LUT_DEV_SIZE, NPU_DEP_INFO_SIZE,
@@ -10,7 +12,6 @@ use super::{
     },
     engine::AddrResolver,
 };
-use aster_core::prelude::*;
 
 // `dla_sdp_op` constants (`dla_interface.h`)
 const SDP_OP_NONE: u8 = 0;

@@ -13,6 +13,9 @@
 //! - `softmax_v2_s16f16_f16f16_axis1_c32`
 //! - `lut_act_f16f16`
 
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use aster_core::prelude::*;
 use aster_dmabuf::DmaBuf;
 
 use super::{
@@ -20,9 +23,6 @@ use super::{
     engine::AddrResolver,
     read_spram, write_spram,
 };
-use alloc::{sync::Arc, vec, vec::Vec};
-
-use aster_core::prelude::*;
 
 const DSP_CFG_HEADER_SIZE: usize = 400;
 

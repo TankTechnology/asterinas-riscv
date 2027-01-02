@@ -2,6 +2,8 @@
 
 //! Safe Rust port of ESWIN `edma.c` (`edma_tensor_unfold` + `edma_prepare_prog_data`).
 
+use aster_core::prelude::*;
+
 use super::{
     abi::{
         DataCube, INVALID_TENSOR_IDX, NPU_DEP_INFO_SIZE, dep_info_set_current_op, rd_u32, wr_u32,
@@ -9,7 +11,6 @@ use super::{
     },
     engine::AddrResolver,
 };
-use aster_core::prelude::*;
 
 const EDMA_BUFFER_LEN: u32 = 2048;
 const EDMA_BUFFER_LEN_OFFSET: u32 = 11;

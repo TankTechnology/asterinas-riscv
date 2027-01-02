@@ -35,7 +35,8 @@ struct LandlockRulesetFile {
 
 impl Debug for LandlockRulesetFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("LandlockRulesetFile").finish_non_exhaustive()
+        f.debug_struct("LandlockRulesetFile")
+            .finish_non_exhaustive()
     }
 }
 
@@ -107,7 +108,10 @@ pub(super) fn sys_landlock_create_ruleset(
         .read_bytes(attr_ptr as Vaddr, &mut raw[..n])?;
     // Reject non-zero unknown trailing bytes beyond ABI v4 (16 bytes)
     if n > 16 && raw[16..n].iter().any(|&b| b != 0) {
-        return Err(errno!(E2BIG, "unknown non-zero Landlock ruleset attr fields"));
+        return Err(errno!(
+            E2BIG,
+            "unknown non-zero Landlock ruleset attr fields"
+        ));
     }
     let handled_access_fs = u64::from_ne_bytes(raw[0..8].try_into().unwrap());
     let handled_access_net = if n >= 16 {
@@ -168,7 +172,10 @@ pub(super) fn sys_landlock_add_rule(
                 .read()
                 .make_abs_path(parent_file.path())
                 .into_string();
-            ruleset.data.lock().add_path_rule(abs_path, allowed_access)?;
+            ruleset
+                .data
+                .lock()
+                .add_path_rule(abs_path, allowed_access)?;
         }
         LANDLOCK_RULE_NET_PORT => {
             let mut buf = [0u8; 16];

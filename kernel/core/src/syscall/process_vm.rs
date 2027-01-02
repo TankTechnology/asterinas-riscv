@@ -52,10 +52,7 @@ fn copy_process_vm(
             .as_posix_thread()
             .ok_or_else(|| errno!(ESRCH, "target has no main thread"))?;
         target_pt
-            .check_alien_access_from(
-                ctx.posix_thread,
-                AlienAccessMode::ATTACH_WITH_FS_CREDS,
-            )
+            .check_alien_access_from(ctx.posix_thread, AlienAccessMode::ATTACH_WITH_FS_CREDS)
             .map_err(|_| errno!(EPERM, "alien memory access is denied"))?;
     }
 
@@ -145,7 +142,15 @@ pub(super) fn sys_process_vm_readv(
     if flags != 0 {
         return Err(errno!(EINVAL, "process_vm flags must be zero"));
     }
-    copy_process_vm(pid, local_ptr, local_count, remote_ptr, remote_count, true, ctx)
+    copy_process_vm(
+        pid,
+        local_ptr,
+        local_count,
+        remote_ptr,
+        remote_count,
+        true,
+        ctx,
+    )
 }
 
 pub(super) fn sys_process_vm_writev(
@@ -160,5 +165,13 @@ pub(super) fn sys_process_vm_writev(
     if flags != 0 {
         return Err(errno!(EINVAL, "process_vm flags must be zero"));
     }
-    copy_process_vm(pid, local_ptr, local_count, remote_ptr, remote_count, false, ctx)
+    copy_process_vm(
+        pid,
+        local_ptr,
+        local_count,
+        remote_ptr,
+        remote_count,
+        false,
+        ctx,
+    )
 }

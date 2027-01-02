@@ -215,11 +215,7 @@ impl GpuMmu4 {
         mapping.allocation.read_bytes(virt - mapping.start, dst)
     }
 
-    pub(crate) fn write_mapped_bytes(
-        &self,
-        virt: usize,
-        src: &[u8],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn write_mapped_bytes(&self, virt: usize, src: &[u8]) -> Result<(), &'static str> {
         if self.poisoned {
             return Err("gpu_mmu_table_poisoned");
         }

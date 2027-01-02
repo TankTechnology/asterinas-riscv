@@ -263,8 +263,7 @@ impl InitStackWriter<'_> {
         let argv_bytes: usize = self.argv.iter().map(|s| s.as_bytes_with_nul().len()).sum();
         // +1 for AT_RANDOM (added below), +1 for AT_NULL
         let auxvec_max_bytes = (self.auxvec.table().len() + 2) * (size_of::<u64>() * 2);
-        let pointers_bytes =
-            (self.envp.len() + 1 + self.argv.len() + 1 + 1) * size_of::<u64>();
+        let pointers_bytes = (self.envp.len() + 1 + self.argv.len() + 1 + 1) * size_of::<u64>();
         // 16B random + up to 24B alignment/padding slack
         let max_size = envp_bytes
             .checked_add(argv_bytes)

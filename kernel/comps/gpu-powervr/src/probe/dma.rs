@@ -551,11 +551,7 @@ impl GpuFirmwareStage {
         })
     }
 
-    pub(crate) fn write_fw_bytes(
-        &self,
-        gpu_vaddr: usize,
-        src: &[u8],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn write_fw_bytes(&self, gpu_vaddr: usize, src: &[u8]) -> Result<(), &'static str> {
         let mmu = self.mmu.as_ref().ok_or("gpu_fw_mmu_missing")?;
         mmu.write_mapped_bytes(gpu_vaddr, src)
     }
@@ -813,21 +809,13 @@ impl GpuDmaAllocation {
             .map_err(|_| "gpu_dma_table_read_failed")
     }
 
-    pub(crate) fn read_bytes(
-        &self,
-        offset: usize,
-        dst: &mut [u8],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), &'static str> {
         self.memory
             .read_bytes(offset, dst)
             .map_err(|_| "gpu_dma_bytes_read_failed")
     }
 
-    pub(crate) fn write_bytes(
-        &self,
-        offset: usize,
-        src: &[u8],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), &'static str> {
         self.memory
             .write_bytes(offset, src)
             .map_err(|_| "gpu_dma_bytes_write_failed")

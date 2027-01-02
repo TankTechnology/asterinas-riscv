@@ -3,8 +3,10 @@
 //! Linux `io_uring` asynchronous I/O ring (`io_uring_setup`, `io_uring_enter`,
 //! `io_uring_register`).
 
-use core::fmt::{self, Display};
-use core::sync::atomic::{Ordering, fence};
+use core::{
+    fmt::{self, Display},
+    sync::atomic::{Ordering, fence},
+};
 
 use ostd::{
     mm::{FrameAllocOptions, UFrame, VmIo, io::util::HasVmReaderWriter},
@@ -372,7 +374,11 @@ impl IoUringFile {
         let params = IoUringParams {
             sq_entries,
             cq_entries,
-            flags: if no_sqarray { IORING_SETUP_NO_SQARRAY } else { 0 },
+            flags: if no_sqarray {
+                IORING_SETUP_NO_SQARRAY
+            } else {
+                0
+            },
             sq_thread_cpu: 0,
             sq_thread_idle: 0,
             features: IORING_FEAT_SINGLE_MMAP
@@ -429,7 +435,13 @@ impl IoUringFile {
         Ok((file, params))
     }
 
-    fn push_cqe(&self, state: &mut IoUringState, user_data: u64, res: i32, flags: u32) -> Result<()> {
+    fn push_cqe(
+        &self,
+        state: &mut IoUringState,
+        user_data: u64,
+        res: i32,
+        flags: u32,
+    ) -> Result<()> {
         let cq_mask = self.cq_entries - 1;
         let idx = (state.cq_tail & cq_mask) as usize;
         let cqe = IoUringCqe {
@@ -699,13 +711,7 @@ impl IoUringFile {
         Ok(submitted)
     }
 
-    fn register(
-        &self,
-        opcode: u32,
-        arg: Vaddr,
-        nr_args: u32,
-        ctx: &Context,
-    ) -> Result<i32> {
+    fn register(&self, opcode: u32, arg: Vaddr, nr_args: u32, ctx: &Context) -> Result<i32> {
         match opcode {
             IORING_REGISTER_PROBE => {
                 if arg == 0 || nr_args == 0 {
@@ -745,9 +751,7 @@ impl IoUringFile {
                 let mut files = Vec::with_capacity(nr_args as usize);
                 let mut ft = ctx.thread_local.borrow_file_table_mut();
                 for i in 0..(nr_args as usize) {
-                    let raw_fd: i32 = ctx
-                        .user_space()
-                        .read_val(arg + i * size_of::<i32>())?;
+                    let raw_fd: i32 = ctx.user_space().read_val(arg + i * size_of::<i32>())?;
                     if raw_fd == -1 {
                         files.push(None);
                     } else {

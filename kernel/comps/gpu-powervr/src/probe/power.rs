@@ -2,12 +2,27 @@
 
 //! Opt-in, reversible PowerVR ID read after an exact Megrez CRG gate.
 
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
+    fmt::Debug,
     hint::spin_loop,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
 
+use aster_core::{
+    context::check_current_sys_rawio,
+    device::{Device, DeviceType, registry::char},
+    events::IoEvents,
+    fs::{
+        devtmpfs::DevtmpfsNodeMeta,
+        file::{PerOpenFileOps, StatusFlags},
+        vfs::inode::FileOps,
+    },
+    prelude::*,
+    process::signal::{PollHandle, Pollable},
+    time::wait::wait_until_or_timeout,
+};
 use device_id::{DeviceId, MinorId};
 use ostd::{
     arch::{
@@ -24,29 +39,16 @@ use spin::Once;
 use super::{
     CRG_BASE, CRG_GATE_BIT, CrgSnapshot, GPU_ACLK_OFFSET, GPU_CFG_OFFSET, GPU_GRAY_OFFSET,
     GPU_REG_SIZE, GPU_REG_START, GPU_RESET_OFFSET,
-    catalogue::{CatalogueIo, clear_selected_catalogue, install_selected_catalogue, validate_selected_catalogue},
+    catalogue::{
+        CatalogueIo, clear_selected_catalogue, install_selected_catalogue,
+        validate_selected_catalogue,
+    },
     dma::{FIRMWARE_STATUS_SIZE, FwObject, GpuDmaAllocation, GpuFirmwareStage},
     inspect_gpu_crg_dt, print_gpu_crg_snapshot,
     start::{
         FirmwareStartIo, StartIo, prepare_selected_meta, release_selected_meta,
         wait_selected_firmware,
     },
-};
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
-use core::fmt::Debug;
-
-use aster_core::{
-    context::check_current_sys_rawio,
-    device::{Device, DeviceType, registry::char},
-    events::IoEvents,
-    fs::{
-        devtmpfs::DevtmpfsNodeMeta,
-        file::{PerOpenFileOps, StatusFlags},
-        vfs::inode::FileOps,
-    },
-    prelude::*,
-    process::signal::{PollHandle, Pollable},
-    time::wait::wait_until_or_timeout,
 };
 
 const EXPECTED_INITIAL: CrgSnapshot = CrgSnapshot {
@@ -207,11 +209,7 @@ impl PowerVrRuntime {
         Ok(obj)
     }
 
-    pub(crate) fn write_fw_bytes(
-        &self,
-        gpu_vaddr: usize,
-        src: &[u8],
-    ) -> Result<(), &'static str> {
+    pub(crate) fn write_fw_bytes(&self, gpu_vaddr: usize, src: &[u8]) -> Result<(), &'static str> {
         self.stage.write_fw_bytes(gpu_vaddr, src)
     }
 
@@ -301,9 +299,7 @@ impl PowerVrRuntime {
         (f1, fpm)
     }
 
-    pub(crate) fn firmware_status_summary(
-        &self,
-    ) -> Result<(u32, u32, u32, u32), &'static str> {
+    pub(crate) fn firmware_status_summary(&self) -> Result<(u32, u32, u32, u32), &'static str> {
         Ok(self.stage.firmware_status()?.fault_summary())
     }
 

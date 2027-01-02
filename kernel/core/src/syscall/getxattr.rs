@@ -100,7 +100,10 @@ fn getxattr(
     if let XattrFileCtx::FileHandle(file) = &file_ctx
         && file.as_inode_handle_or_err().is_err()
     {
-        return Err(errno!(ENODATA, "no xattrs available on this file descriptor"));
+        return Err(errno!(
+            ENODATA,
+            "no xattrs available on this file descriptor"
+        ));
     }
 
     let path = lookup_path_for_xattr(&file_ctx, ctx)?;

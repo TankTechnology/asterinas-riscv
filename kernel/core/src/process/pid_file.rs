@@ -1,9 +1,7 @@
-use ostd::{mm::VmIo, task::Task};
-
 // SPDX-License-Identifier: MPL-2.0
-
 use core::fmt::Display;
 
+use ostd::{mm::VmIo, task::Task};
 
 use crate::{
     events::IoEvents,
@@ -11,13 +9,13 @@ use crate::{
         file::{AccessMode, CreationFlags, FileCommon, FileLike, StatusFlags, file_table::FdFlags},
         pseudofs::PidfdFs,
     },
-    util::ioctl::RawIoctl,
     prelude::*,
     process::{
         Process,
         posix_thread::AsPosixThread,
         signal::{PollHandle, Pollable},
     },
+    util::ioctl::RawIoctl,
 };
 
 pub(crate) struct PidFile {
@@ -75,7 +73,6 @@ impl PidFile {
         self.process.upgrade()
     }
 }
-
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod)]

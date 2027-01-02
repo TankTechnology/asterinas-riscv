@@ -134,7 +134,8 @@ impl Path {
         } else {
             mode
         };
-        if type_ != InodeType::Dir && mode.has_set_gid()
+        if type_ != InodeType::Dir
+            && mode.has_set_gid()
             && let Some(posix_thread) = current_thread!().as_posix_thread()
         {
             let creds = posix_thread.credentials();

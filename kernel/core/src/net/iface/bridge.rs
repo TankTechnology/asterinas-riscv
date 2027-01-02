@@ -476,8 +476,8 @@ pub(super) fn detach_port_rx_queue(rx_queue: &VethQueue) {
 
 /// Returns the interface index of the bridge that `iface` is enslaved to, if any.
 pub(crate) fn master_index_of(iface: &Arc<Iface>) -> Option<u32> {
-    let (rx_queue, _) = veth::veth_queues_for_iface(iface)
-        .or_else(|| super::tun::tun_queues_for_iface(iface))?;
+    let (rx_queue, _) =
+        veth::veth_queues_for_iface(iface).or_else(|| super::tun::tun_queues_for_iface(iface))?;
     let binding = rx_queue.bridge_master()?;
     binding.bridge.host_iface().map(|b| b.index())
 }

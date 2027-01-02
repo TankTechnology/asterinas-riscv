@@ -342,9 +342,7 @@ pub(crate) use current_thread;
 /// Exposed for privileged Layer 2 hardware control devices.
 pub fn check_current_sys_rawio() -> Result<()> {
     use crate::{
-        process::{
-            UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread,
-        },
+        process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
         security::lsm::hooks as lsm_hooks,
     };
 

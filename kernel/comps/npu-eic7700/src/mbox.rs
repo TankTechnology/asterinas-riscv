@@ -137,10 +137,7 @@ pub(super) fn mailbox() -> Result<&'static NpuMailbox, &'static str> {
 }
 
 impl NpuMailbox {
-    pub(super) fn send_to_e31(
-        &self,
-        payload: MsgPayload,
-    ) -> Result<(), &'static str> {
+    pub(super) fn send_to_e31(&self, payload: MsgPayload) -> Result<(), &'static str> {
         let _guard = self.tx_lock.lock();
         let mut locked = false;
         for _ in 0..64 {

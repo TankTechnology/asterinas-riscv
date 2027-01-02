@@ -27,7 +27,9 @@ impl ThreadFsInfo {
 
     /// Returns the associated `FileCreationMask`.
     pub(crate) fn umask(&self) -> FileCreationMask {
-        FileCreationMask((self.umask.load(Ordering::Acquire) & FileCreationMask::MASK as u32) as u16)
+        FileCreationMask(
+            (self.umask.load(Ordering::Acquire) & FileCreationMask::MASK as u32) as u16,
+        )
     }
 
     /// Sets a new `FileCreationMask`, returning the old one.

@@ -1011,8 +1011,8 @@ impl PerOpenFileOps for SoundControlFile {
                 }
                 if req.stream == SNDRV_PCM_STREAM_PLAYBACK {
                     let meta = current_card_metadata();
-                    let info = PcmStream::new()
-                        .build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, &meta);
+                    let info =
+                        PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, &meta);
                     cmd.write(&info)?;
                     Ok(0)
                 } else if req.stream == SNDRV_PCM_STREAM_CAPTURE && has_capture_stream() {
