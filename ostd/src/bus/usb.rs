@@ -184,9 +184,7 @@ fn discovery_decision(
     settled: bool,
     deadline_expired: bool,
 ) -> DiscoveryDecision {
-    if keyboard_found && mouse_found {
-        DiscoveryDecision::Complete
-    } else if settled && (keyboard_found || mouse_found) {
+    if (keyboard_found && mouse_found) || (settled && (keyboard_found || mouse_found)) {
         DiscoveryDecision::Complete
     } else if !deadline_expired {
         DiscoveryDecision::Continue

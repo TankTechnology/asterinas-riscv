@@ -118,7 +118,7 @@ impl KernelLog {
     /// Changes console verbosity without changing capture verbosity.
     pub fn set_console_level(&self, level: u8) {
         self.console_level.store(
-            level.min(CONSOLE_MAX_LEVEL).max(CONSOLE_MIN_LEVEL),
+            level.clamp(CONSOLE_MIN_LEVEL, CONSOLE_MAX_LEVEL),
             Ordering::Relaxed,
         );
         self.console_saved.store(0, Ordering::Relaxed);

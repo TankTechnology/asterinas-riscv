@@ -301,9 +301,9 @@ impl Driver<PciBus> for PciXhciDriver {
 }
 
 pub(crate) fn init() {
-    if let Some(bus) = aster_pci::PCI_BUS.get() {
-        if let Ok(handle) = bus.register_driver(Box::new(PciXhciDriver)) {
-            core::mem::forget(handle);
-        }
+    if let Some(bus) = aster_pci::PCI_BUS.get()
+        && let Ok(handle) = bus.register_driver(Box::new(PciXhciDriver))
+    {
+        core::mem::forget(handle);
     }
 }

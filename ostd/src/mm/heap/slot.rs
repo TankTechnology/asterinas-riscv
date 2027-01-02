@@ -84,7 +84,7 @@ struct PremappedPool {
 static PREMAPPED_POOL: Once<PremappedPool> = Once::new();
 
 fn pool_class_for_size(size: usize) -> Option<usize> {
-    if size >= PAGE_SIZE && size <= (PAGE_SIZE << 8) && size.is_power_of_two() {
+    if (PAGE_SIZE..=(PAGE_SIZE << 8)).contains(&size) && size.is_power_of_two() {
         let shift = size.trailing_zeros() as usize - PAGE_SIZE.trailing_zeros() as usize;
         Some(shift)
     } else {

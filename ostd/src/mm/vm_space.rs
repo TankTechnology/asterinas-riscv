@@ -36,6 +36,7 @@ use crate::{
     task::{DisabledPreemptGuard, atomic_mode::AsAtomicModeGuard, disable_preempt},
 };
 
+#[cfg(target_arch = "riscv64")]
 static NEXT_VM_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A virtual address space for user-mode tasks, enabling safe manipulation of user-space memory.
@@ -78,8 +79,10 @@ pub struct VmSpace {
     pt: PageTable<UserPtConfig>,
     cpus: AtomicCpuSet,
     iomems: SpinLock<Vec<IoMem>>,
+    #[cfg(target_arch = "riscv64")]
     vm_id: u64,
     tlb_gen: AtomicU64,
+    #[cfg(target_arch = "riscv64")]
     icache_gen: AtomicU64,
 }
 
@@ -90,8 +93,10 @@ impl VmSpace {
             pt: KERNEL_PAGE_TABLE.get().unwrap().create_user_page_table(),
             cpus: AtomicCpuSet::new(CpuSet::new_empty()),
             iomems: SpinLock::new(Vec::new()),
+            #[cfg(target_arch = "riscv64")]
             vm_id: NEXT_VM_SPACE_ID.fetch_add(1, Ordering::Relaxed),
             tlb_gen: AtomicU64::new(0),
+            #[cfg(target_arch = "riscv64")]
             icache_gen: AtomicU64::new(0),
         }
     }

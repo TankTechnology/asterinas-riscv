@@ -24,6 +24,7 @@ mod keyboard;
 pub mod mass_storage;
 #[cfg(target_arch = "riscv64")]
 mod mouse;
+#[cfg(target_arch = "riscv64")]
 mod pci_xhci;
 
 #[init_component]
@@ -34,6 +35,7 @@ fn init() -> Result<(), ComponentInitError> {
 
 /// Probes PCI xHCI host controllers and registers discovered USB Mass Storage devices.
 pub fn init_pci_xhci() {
+    #[cfg(target_arch = "riscv64")]
     pci_xhci::init();
 }
 

@@ -295,8 +295,18 @@ mod test {
         {
             let mut child_cursor = child_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
             let mut parent_cursor = vm_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
-            let num_copied = cow_copy_pt(&mut parent_cursor, &mut child_cursor, cow_range.len());
+            let mut protected_vas = [0usize; 4];
+            let mut protected_count = 0;
+            let num_copied = cow_copy_pt(
+                &mut parent_cursor,
+                &mut child_cursor,
+                cow_range.len(),
+                false,
+                &mut protected_vas,
+                &mut protected_count,
+            );
             assert_eq!(num_copied, 1); // Only one page should be copied
+            assert_eq!(protected_count, 1);
         };
 
         // Confirms that parent and child VAs map to the same physical address.
@@ -342,8 +352,18 @@ mod test {
                 .cursor_mut(&preempt_guard, &cow_range)
                 .unwrap();
             let mut parent_cursor = vm_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
-            let num_copied = cow_copy_pt(&mut parent_cursor, &mut sibling_cursor, cow_range.len());
+            let mut protected_vas = [0usize; 4];
+            let mut protected_count = 0;
+            let num_copied = cow_copy_pt(
+                &mut parent_cursor,
+                &mut sibling_cursor,
+                cow_range.len(),
+                false,
+                &mut protected_vas,
+                &mut protected_count,
+            );
             assert_eq!(num_copied, 0); // No pages should be copied
+            assert_eq!(protected_count, 0);
         }
 
         // Verifies that the sibling is unmapped as it was created after the parent unmapped the range.
@@ -426,8 +446,18 @@ mod test {
         {
             let mut child_cursor = child_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
             let mut parent_cursor = vm_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
-            let num_copied = cow_copy_pt(&mut parent_cursor, &mut child_cursor, cow_range.len());
+            let mut protected_vas = [0usize; 4];
+            let mut protected_count = 0;
+            let num_copied = cow_copy_pt(
+                &mut parent_cursor,
+                &mut child_cursor,
+                cow_range.len(),
+                false,
+                &mut protected_vas,
+                &mut protected_count,
+            );
             assert_eq!(num_copied, 0); // `IoMem` pages are not "copied" in the same sense as RAM pages.
+            assert_eq!(protected_count, 0);
         };
 
         // Confirms that parent and child VAs map to the same physical address.
@@ -477,8 +507,18 @@ mod test {
                 .cursor_mut(&preempt_guard, &cow_range)
                 .unwrap();
             let mut parent_cursor = vm_space.cursor_mut(&preempt_guard, &cow_range).unwrap();
-            let num_copied = cow_copy_pt(&mut parent_cursor, &mut sibling_cursor, cow_range.len());
+            let mut protected_vas = [0usize; 4];
+            let mut protected_count = 0;
+            let num_copied = cow_copy_pt(
+                &mut parent_cursor,
+                &mut sibling_cursor,
+                cow_range.len(),
+                false,
+                &mut protected_vas,
+                &mut protected_count,
+            );
             assert_eq!(num_copied, 0); // No pages should be copied
+            assert_eq!(protected_count, 0);
         }
 
         // Verifies that the sibling is unmapped as it was created after the parent unmapped the range.

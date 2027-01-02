@@ -45,7 +45,6 @@ impl<U: Uart> UartConsole<U> {
     }
 
     // Triggers the registered input callbacks without monopolizing an interrupt handler.
-    #[cfg_attr(not(target_arch = "riscv64"), expect(dead_code))]
     #[must_use]
     pub(super) fn trigger_input_callbacks_bounded(&self, batch_budget: usize) -> bool {
         if batch_budget == 0 {

@@ -322,7 +322,7 @@ impl SubmittedBioInner {
             submitted: false,
             sid_range: metadata.sid_range(),
             type_: metadata.type_(),
-            status: status,
+            status,
         });
         drop(segments);
 

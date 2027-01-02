@@ -2,6 +2,6 @@
 
 pub(super) fn init() {}
 
-pub fn run_polling() {}
+pub(super) fn run_polling() {}
 
-pub fn run_polling_secondary() {}
+pub(super) fn run_polling_secondary() {}

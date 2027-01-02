@@ -345,7 +345,6 @@ unsafe impl Memset for Infallible {
                 d = d.wrapping_add(1);
                 rem -= 1;
             }
-            return;
         }
 
         // SAFETY: The safety is upheld by the caller.

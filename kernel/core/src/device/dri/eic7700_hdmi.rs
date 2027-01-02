@@ -52,7 +52,7 @@ const DC_FLIP_IN_PROGRESS_BIT: u32 = 1 << 6;
 const DC_PRIMARY_ENABLE_BIT: u32 = 1 << 0;
 
 // Synopsys DW-HDMI v2.14a registers (`reg-io-width = 4` -> byte offset = idx * 4).
-const HDMI_DESIGN_ID: usize = 0x0000 * 4;
+const HDMI_DESIGN_ID: usize = 0x0000;
 const HDMI_REVISION_ID: usize = 0x0001 * 4;
 const HDMI_CONFIG2_ID: usize = 0x0006 * 4;
 
