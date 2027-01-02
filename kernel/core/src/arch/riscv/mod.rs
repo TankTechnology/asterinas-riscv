@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 pub(crate) mod cpu;
-pub mod eic7700_clk;
 pub(crate) mod first_process_diag;
 mod power;
 pub(crate) mod ptrace;
@@ -16,6 +15,4 @@ pub(crate) fn flush_icache_for_membarrier(
     Ok(())
 }
 
-pub(crate) fn init() {
-    eic7700_clk::init_if_supported();
-}
+pub(crate) fn init() {}

@@ -23,7 +23,10 @@ pub(crate) mod tty;
 
 use device_id::DeviceId;
 pub(crate) use mem::{getrandom, geturandom};
-pub use misc::sound::{SecondaryAudioSink, register_secondary_audio_sink};
+pub use misc::sound::{
+    AudioCardMetadata, PrimaryAudioSink, SecondaryAudioSink, register_primary_audio_sink,
+    register_secondary_audio_sink,
+};
 pub(crate) use pty::{PtyDriver, PtyMaster, PtySlave, new_pty_pair};
 pub(crate) use registry::lookup;
 
@@ -78,6 +81,14 @@ pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
     {
         None
     }
+}
+
+/// Temporary Phase 3 bridge exposing the shared DW-HDMI MMIO window to
+/// `aster-soc-eic7700`'s I2S0 audio driver until `eic7700_hdmi` moves into
+/// `aster-display-eic7700` in Phase 4.
+#[cfg(target_arch = "riscv64")]
+pub fn shared_hdmi_regs() -> Option<&'static ostd::sync::Mutex<ostd::io::IoMem>> {
+    dri::eic7700_hdmi::shared_hdmi_regs()
 }
 
 pub(crate) fn init_in_first_kthread() {

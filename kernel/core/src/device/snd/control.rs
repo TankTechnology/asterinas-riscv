@@ -287,30 +287,22 @@ pub(crate) mod ioctl_defs {
     pub(crate) type SubscribeEvents = ioc!(SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS, b'U', 0x16, InOutData<i32>);
 }
 
+/// Copies up to `dst.len() - 1` ASCII bytes into a NUL-terminated fixed array.
+fn copy_cstr(dst: &mut [u8], src: &str) {
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
 /// Builds the `SNDRV_CTL_IOCTL_CARD_INFO` reply for card 0 using the active
-/// platform backend name (e.g., `virtio-sound` on QEMU or `eic7700-audio` on Megrez).
-pub(crate) fn build_card_info(is_virtio: bool) -> SndCtlCardInfo {
+/// audio backend's [`crate::device::AudioCardMetadata`].
+pub(crate) fn build_card_info(meta: &crate::device::AudioCardMetadata) -> SndCtlCardInfo {
     let mut info = SndCtlCardInfo::new_zeroed();
     info.card = 0;
-    let (id, driver, name, longname): (&[u8], &[u8], &[u8], &[u8]) = if is_virtio {
-        (
-            b"virtio-sound",
-            b"virtio-sound",
-            b"Asterinas Virtio Sound",
-            b"Asterinas virtio-sound",
-        )
-    } else {
-        (
-            b"eic7700-audio",
-            b"eic7700-i2s",
-            b"Asterinas EIC7700 Audio",
-            b"Asterinas EIC7700 HDMI+Analog Audio",
-        )
-    };
-    info.id[..id.len()].copy_from_slice(id);
-    info.driver[..driver.len()].copy_from_slice(driver);
-    info.name[..name.len()].copy_from_slice(name);
-    info.longname[..longname.len()].copy_from_slice(longname);
+    copy_cstr(&mut info.id, meta.card_id);
+    copy_cstr(&mut info.driver, meta.driver);
+    copy_cstr(&mut info.name, meta.card_name);
+    copy_cstr(&mut info.longname, meta.long_name);
     info
 }
 

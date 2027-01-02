@@ -29,6 +29,8 @@ macro_rules! __log_prefix {
     };
 }
 
+#[cfg(target_arch = "riscv64")]
+mod clk;
 mod dma;
 #[cfg(target_arch = "riscv64")]
 mod dw_i2c;
@@ -36,6 +38,8 @@ mod dw_i2c;
 mod es8388;
 #[cfg(target_arch = "riscv64")]
 mod fan;
+#[cfg(target_arch = "riscv64")]
+mod i2s0;
 #[cfg(target_arch = "riscv64")]
 mod ina226;
 #[cfg(target_arch = "riscv64")]
@@ -55,7 +59,7 @@ use component::{ComponentInitError, init_component};
 /// clocks for `aster-dsp-eic7700` and `aster-npu-eic7700`).
 #[cfg(target_arch = "riscv64")]
 pub fn enable_lsp_clk_en1(mask: u32) -> bool {
-    aster_core::eic7700_clk::enable_lsp_clk_en1(mask)
+    clk::enable_lsp_clk_en1(mask)
 }
 
 /// Returns `true` when running on an EIC7700 / Win2030 SoC according to the
@@ -132,7 +136,11 @@ fn init_kthread() -> Result<(), ComponentInitError> {
     if !is_eic7700_soc() {
         return Ok(());
     }
+    #[cfg(target_arch = "riscv64")]
+    clk::init_if_supported();
     dma::init_platform_dma_and_pools();
+    #[cfg(target_arch = "riscv64")]
+    i2s0::probe_and_register();
     Ok(())
 }
 

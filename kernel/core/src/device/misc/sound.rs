@@ -53,6 +53,7 @@ const MAX_PLAYBACK_STREAMS: usize = 8;
 const MAX_MIXER_QUEUE_BYTES: usize = (DEV_BUFFER_BYTES as usize) * 2;
 
 static CAPTURE_IN_USE: AtomicBool = AtomicBool::new(false);
+static PRIMARY_SINK: Mutex<Option<Arc<dyn PrimaryAudioSink>>> = Mutex::new(None);
 static SECONDARY_SINK: Mutex<Option<Arc<dyn SecondaryAudioSink>>> = Mutex::new(None);
 static PLAYBACK_MIXER: Mutex<PlaybackMixer> = Mutex::new(PlaybackMixer::new());
 static PLAYBACK_HW_IO: Mutex<()> = Mutex::new(());
@@ -150,6 +151,63 @@ const PCM_PLAYBACK_MINOR: u32 = 116;
 const PCM_CAPTURE_MINOR: u32 = 117;
 const CONTROL_MINOR: u32 = 0;
 
+/// Hardware-agnostic ALSA card and PCM naming metadata for a primary playback
+/// backend (e.g., `virtio-sound` on QEMU or a SoC I2S/HDMI audio driver).
+#[derive(Clone, Copy, Debug)]
+pub struct AudioCardMetadata {
+    pub card_id: &'static str,
+    pub driver: &'static str,
+    pub card_name: &'static str,
+    pub long_name: &'static str,
+    pub pcm_id: &'static str,
+    pub playback_pcm_name: &'static str,
+    pub capture_pcm_name: &'static str,
+    pub proc_card_name: &'static str,
+}
+
+const VIRTIO_AUDIO_META: AudioCardMetadata = AudioCardMetadata {
+    card_id: "virtio-sound",
+    driver: "virtio-sound",
+    card_name: "Asterinas Virtio Sound",
+    long_name: "Asterinas virtio-sound",
+    pcm_id: "virtio-sound",
+    playback_pcm_name: "Asterinas virtio-sound playback",
+    capture_pcm_name: "Asterinas virtio-sound capture",
+    proc_card_name: "virtio-sound",
+};
+
+/// Hardware-agnostic primary stereo `S16_LE` 48 kHz playback sink registered by
+/// Layer 2 platform crates (e.g., SoC I2S / HDMI audio controllers).
+pub trait PrimaryAudioSink: Send + Sync + Debug + 'static {
+    /// Returns the ALSA card and PCM metadata for this backend.
+    fn metadata(&self) -> AudioCardMetadata;
+
+    /// Prepares the sink for 48 kHz 16-bit stereo PCM playback.
+    fn prepare(&self) -> Result<()>;
+
+    /// Starts streaming on the sink.
+    fn start(&self) -> Result<()>;
+
+    /// Stops streaming on the sink.
+    fn stop(&self) -> Result<()>;
+
+    /// Writes interleaved `S16_LE` stereo frames (4 bytes per frame).
+    fn write_bytes(&self, data: &[u8]) -> Result<usize>;
+}
+
+/// Registers the platform primary playback sink for ALSA card 0.
+pub fn register_primary_audio_sink(sink: Arc<dyn PrimaryAudioSink>) {
+    info!(
+        "sound: registered primary audio sink '{}'",
+        sink.metadata().card_id
+    );
+    *PRIMARY_SINK.lock() = Some(sink);
+}
+
+fn primary_sink() -> Option<Arc<dyn PrimaryAudioSink>> {
+    PRIMARY_SINK.lock().clone()
+}
+
 /// Hardware-agnostic secondary stereo `S16_LE` 48 kHz playback sink registered
 /// by Layer 2 platform crates (e.g., EIC7700 ES8388 3.5mm analog headphone jack).
 pub trait SecondaryAudioSink: Send + Sync + Debug + 'static {
@@ -236,17 +294,20 @@ impl Device for SoundPcmDevice {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
-use crate::device::snd::eic7700_i2s::Eic7700I2sAudio;
-
 #[derive(Clone)]
 enum PlaybackBackend {
     Virtio(Arc<SoundDevice>),
-    #[cfg(target_arch = "riscv64")]
-    Eic7700I2s(Arc<Eic7700I2sAudio>),
+    Platform(Arc<dyn PrimaryAudioSink>),
 }
 
 impl PlaybackBackend {
+    fn metadata(&self) -> AudioCardMetadata {
+        match self {
+            Self::Virtio(_) => VIRTIO_AUDIO_META,
+            Self::Platform(dev) => dev.metadata(),
+        }
+    }
+
     fn set_params_and_prepare(&self) -> Result<()> {
         match self {
             Self::Virtio(dev) => {
@@ -259,8 +320,7 @@ impl PlaybackBackend {
                 )?;
                 dev.prepare()?;
             }
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => {
+            Self::Platform(dev) => {
                 dev.prepare()?;
             }
         }
@@ -273,8 +333,7 @@ impl PlaybackBackend {
     fn start(&self) -> Result<()> {
         match self {
             Self::Virtio(dev) => dev.start()?,
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.start()?,
+            Self::Platform(dev) => dev.start()?,
         }
         if let Some(sec) = secondary_sink() {
             let _ = sec.start();
@@ -285,8 +344,7 @@ impl PlaybackBackend {
     fn stop(&self) -> Result<()> {
         match self {
             Self::Virtio(dev) => dev.stop()?,
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.stop()?,
+            Self::Platform(dev) => dev.stop()?,
         }
         if let Some(sec) = secondary_sink() {
             let _ = sec.stop();
@@ -297,8 +355,7 @@ impl PlaybackBackend {
     fn release(&self) -> Result<()> {
         match self {
             Self::Virtio(dev) => dev.release()?,
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.stop()?,
+            Self::Platform(dev) => dev.stop()?,
         }
         if let Some(sec) = secondary_sink() {
             let _ = sec.stop();
@@ -309,8 +366,7 @@ impl PlaybackBackend {
     fn write_bytes(&self, data: &[u8]) -> Result<usize> {
         let written = match self {
             Self::Virtio(dev) => dev.write_bytes(data)?,
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => {
+            Self::Platform(dev) => {
                 if control::hdmi_enabled() {
                     dev.write_bytes(data)?
                 } else {
@@ -329,8 +385,7 @@ impl PlaybackBackend {
     fn write_frames(&self, reader: &mut VmReader) -> Result<usize> {
         match self {
             Self::Virtio(dev) => Ok(dev.write_frames(reader)?),
-            #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(_) => {
+            Self::Platform(_) => {
                 let len = reader.remain().min(DEV_BUFFER_BYTES as usize) & !3;
                 if len == 0 {
                     return Ok(0);
@@ -661,8 +716,8 @@ impl PerOpenFileOps for SoundPcmFile {
                 Ok(0)
             }
             cmd @ Info => {
-                let is_virtio = matches!(self.device, PlaybackBackend::Virtio(_));
-                let info = self.pcm.lock().build_info(is_virtio);
+                let meta = self.device.metadata();
+                let info = self.pcm.lock().build_info(&meta);
                 cmd.write(&info)?;
                 Ok(0)
             }
@@ -892,10 +947,8 @@ impl PerOpenFileOps for SoundControlFile {
                 Ok(0)
             }
             cmd @ CardInfo => {
-                let is_virtio = sound::first_device()
-                    .and_then(|d| d.playback_stream())
-                    .is_some();
-                cmd.write(&control::build_card_info(is_virtio))?;
+                let meta = current_card_metadata();
+                cmd.write(&control::build_card_info(&meta))?;
                 Ok(0)
             }
             cmd @ ElemList => {
@@ -957,16 +1010,14 @@ impl PerOpenFileOps for SoundControlFile {
                     return Err(errno!(ENOENT, "no matching ALSA PCM subdevice"));
                 }
                 if req.stream == SNDRV_PCM_STREAM_PLAYBACK {
-                    let is_virtio = sound::first_device()
-                        .and_then(|d| d.playback_stream())
-                        .is_some();
+                    let meta = current_card_metadata();
                     let info = PcmStream::new()
-                        .build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, is_virtio);
+                        .build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, &meta);
                     cmd.write(&info)?;
                     Ok(0)
                 } else if req.stream == SNDRV_PCM_STREAM_CAPTURE && has_capture_stream() {
-                    let info =
-                        PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, true);
+                    let info = PcmStream::new()
+                        .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, &VIRTIO_AUDIO_META);
                     cmd.write(&info)?;
                     Ok(0)
                 } else {
@@ -994,11 +1045,16 @@ fn current_device() -> Option<PlaybackBackend> {
             return Some(PlaybackBackend::Virtio(dev));
         }
     }
-    #[cfg(target_arch = "riscv64")]
-    if let Some(dev) = Eic7700I2sAudio::probe() {
-        return Some(PlaybackBackend::Eic7700I2s(dev));
+    if let Some(dev) = primary_sink() {
+        return Some(PlaybackBackend::Platform(dev));
     }
     None
+}
+
+fn current_card_metadata() -> AudioCardMetadata {
+    current_device()
+        .map(|dev| dev.metadata())
+        .unwrap_or(VIRTIO_AUDIO_META)
 }
 
 /// The `/dev/snd/pcmC0D0c` capture device.
@@ -1210,7 +1266,7 @@ impl PerOpenFileOps for SoundCaptureFile {
                 let info = self
                     .pcm
                     .lock()
-                    .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, true);
+                    .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, &VIRTIO_AUDIO_META);
                 cmd.write(&info)?;
                 Ok(0)
             }
@@ -1308,14 +1364,7 @@ pub(crate) fn has_sound_card() -> bool {
 
 /// Returns the short ALSA card identifier for `/proc/asound/cards`.
 pub(crate) fn sound_card_name() -> &'static str {
-    if sound::first_device()
-        .and_then(|d| d.playback_stream())
-        .is_some()
-    {
-        "virtio-sound"
-    } else {
-        "eic7700-hdmi-i2s"
-    }
+    current_card_metadata().proc_card_name
 }
 
 /// Returns `true` when the ALSA capture stream (`pcmC0D0c`) is present.

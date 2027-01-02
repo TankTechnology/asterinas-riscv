@@ -98,7 +98,7 @@ const MEGREZ_0V9_OPP_TABLE: &[CpuPllEntry] = &[
 ];
 
 /// Supported fixed-0.9V CPU OPP frequencies in kHz (ascending).
-pub const MEGREZ_0V9_FREQS_KHZ: &[u32] = &[1_500_000, 1_600_000, 1_700_000, 1_800_000];
+pub(crate) const MEGREZ_0V9_FREQS_KHZ: &[u32] = &[1_500_000, 1_600_000, 1_700_000, 1_800_000];
 
 struct CpuPllHw {
     pll_io: IoMem,
@@ -382,7 +382,7 @@ pub(super) fn init_if_supported() {
 
 /// Returns the live EIC7700 CPU cluster frequency in kilohertz (`kHz`),
 /// decoded directly from the hardware `clk_pll_cpu` registers.
-pub fn current_cpu_freq_khz() -> Option<u32> {
+pub(crate) fn current_cpu_freq_khz() -> Option<u32> {
     let lock = CPU_PLL_HW.get()?;
     let hw = lock.lock();
     hw.read_freq_khz()
@@ -391,14 +391,14 @@ pub fn current_cpu_freq_khz() -> Option<u32> {
 /// Returns `true` when the board has the fixed-0.9V `force-1_8ghz` rail, so
 /// live OPP switching across [`MEGREZ_0V9_FREQS_KHZ`] requires no voltage
 /// scaling and is safe.
-pub fn supports_dynamic_0v9_opp() -> bool {
+pub(crate) fn supports_dynamic_0v9_opp() -> bool {
     CPU_PLL_HW
         .get()
         .is_some_and(|lock| lock.lock().force_1_8ghz)
 }
 
 /// Switches `clk_pll_cpu` glitch-free to a frequency in [`MEGREZ_0V9_FREQS_KHZ`].
-pub fn set_cpu_freq_khz(freq_khz: u32) -> Result<(), &'static str> {
+pub(crate) fn set_cpu_freq_khz(freq_khz: u32) -> Result<(), &'static str> {
     let entry = lookup_opp_entry(freq_khz).ok_or("unsupported_opp_freq")?;
     let lock = CPU_PLL_HW.get().ok_or("cpu_pll_unavailable")?;
     let hw = lock.lock();
@@ -415,7 +415,7 @@ pub fn set_cpu_freq_khz(freq_khz: u32) -> Result<(), &'static str> {
 /// Sets clock-enable bits in `SYSCRG + 0x204` (`LSP_CLK_EN1`) under a single
 /// shared lock so NPU mailboxes, Vision DSP mailboxes, and PVT0/PVT1 sensors
 /// never collide on `IoMem::acquire`.
-pub fn enable_lsp_clk_en1(mask: u32) -> bool {
+pub(crate) fn enable_lsp_clk_en1(mask: u32) -> bool {
     let lock = LSP_CLK_EN1_IO.call_once(|| {
         let io = IoMem::acquire(
             (SYSCRG_BASE + LSP_CLK_EN1_OFFSET)..(SYSCRG_BASE + LSP_CLK_EN1_OFFSET + REG_U32_SIZE),

@@ -41,9 +41,6 @@ macro_rules! __log_prefix {
 mod arch;
 
 #[cfg(target_arch = "riscv64")]
-pub use self::arch::eic7700_clk;
-
-#[cfg(target_arch = "riscv64")]
 mod boot_reboot;
 pub mod bpf;
 pub mod context;

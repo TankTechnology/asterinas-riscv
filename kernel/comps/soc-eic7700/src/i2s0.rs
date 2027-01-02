@@ -7,12 +7,15 @@
 //! safe Rust via `ostd::io::IoMem`, and streams PCM frames to the I2S TX FIFO
 //! with bounded polling so playback never hangs even if no HDMI sink clock is active.
 
-use core::hint::spin_loop;
+use alloc::sync::Arc;
+use core::{fmt, hint::spin_loop};
 
+use aster_core::{
+    device::{AudioCardMetadata, PrimaryAudioSink, register_primary_audio_sink},
+    prelude::*,
+};
 use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce, sync::Mutex, task::Task};
 use spin::Once;
-
-use crate::prelude::*;
 
 const I2S0_REG_START: usize = 0x5020_0000;
 const I2S0_REG_SIZE: usize = 0x10000;
@@ -64,10 +67,37 @@ const FIFO_BURST_FRAMES: usize = 8;
 
 static EIC7700_I2S_BACKEND: Once<Option<Arc<Eic7700I2sAudio>>> = Once::new();
 
+const EIC7700_AUDIO_META: AudioCardMetadata = AudioCardMetadata {
+    card_id: "eic7700-audio",
+    driver: "eic7700-i2s",
+    card_name: "Asterinas EIC7700 Audio",
+    long_name: "Asterinas EIC7700 HDMI+Analog Audio",
+    pcm_id: "eic7700-i2s",
+    playback_pcm_name: "Asterinas EIC7700 HDMI+Analog PCM",
+    capture_pcm_name: "Asterinas EIC7700 Capture",
+    proc_card_name: "eic7700-hdmi-i2s",
+};
+
 /// Native EIC7700 DesignWare I2S0 → DW-HDMI audio playback backend.
 pub(crate) struct Eic7700I2sAudio {
     i2s: Mutex<IoMem>,
     hdmi: Option<&'static Mutex<IoMem>>,
+}
+
+impl fmt::Debug for Eic7700I2sAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Eic7700I2sAudio")
+            .field("has_hdmi", &self.hdmi.is_some())
+            .finish()
+    }
+}
+
+/// Probes the EIC7700 I2S0 controller and registers it as the ALSA card 0
+/// primary playback sink if present in the device tree.
+pub(crate) fn probe_and_register() {
+    if let Some(dev) = Eic7700I2sAudio::probe() {
+        register_primary_audio_sink(dev);
+    }
 }
 
 impl Eic7700I2sAudio {
@@ -132,7 +162,7 @@ impl Eic7700I2sAudio {
         );
 
         let hdmi = if found_hdmi {
-            crate::device::dri::eic7700_hdmi::shared_hdmi_regs()
+            aster_core::device::shared_hdmi_regs()
         } else {
             None
         };
@@ -225,5 +255,27 @@ impl Eic7700I2sAudio {
             }
         }
         Ok(written * 4)
+    }
+}
+
+impl PrimaryAudioSink for Eic7700I2sAudio {
+    fn metadata(&self) -> AudioCardMetadata {
+        EIC7700_AUDIO_META
+    }
+
+    fn prepare(&self) -> Result<()> {
+        Self::prepare(self)
+    }
+
+    fn start(&self) -> Result<()> {
+        Self::start(self)
+    }
+
+    fn stop(&self) -> Result<()> {
+        Self::stop(self)
+    }
+
+    fn write_bytes(&self, data: &[u8]) -> Result<usize> {
+        Self::write_bytes(self, data)
     }
 }

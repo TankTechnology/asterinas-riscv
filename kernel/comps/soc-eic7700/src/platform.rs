@@ -134,9 +134,9 @@ impl Eic7700Platform {
     }
 
     /// Sets clock-enable bits in `LSP_CLK_EN1` (`0x5182_8204`) via the shared
-    /// `aster_core::eic7700_clk` lock.
+    /// `clk` lock.
     pub(crate) fn enable_lsp_clk_en1(&self, mask: u32) -> bool {
-        aster_core::eic7700_clk::enable_lsp_clk_en1(mask)
+        crate::clk::enable_lsp_clk_en1(mask)
     }
 
     /// Enables clock & deasserts reset for LSP `d0_i2c0` (`0x5095_0000`).

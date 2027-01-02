@@ -438,7 +438,11 @@ impl PcmStream {
     }
 
     /// Builds the `SNDRV_PCM_IOCTL_INFO` reply for playback or capture.
-    pub(crate) fn build_info_for_stream(&self, stream: i32, is_virtio: bool) -> SndPcmInfo {
+    pub(crate) fn build_info_for_stream(
+        &self,
+        stream: i32,
+        meta: &crate::device::AudioCardMetadata,
+    ) -> SndPcmInfo {
         let mut info = SndPcmInfo::new_zeroed();
         info.device = 0;
         info.subdevice = 0;
@@ -452,27 +456,24 @@ impl PcmStream {
             1
         };
         info.subdevices_avail = info.subdevices_count;
-        let id: &[u8] = if is_virtio {
-            b"virtio-sound"
+        let id = meta.pcm_id.as_bytes();
+        let id_len = id.len().min(info.id.len().saturating_sub(1));
+        info.id[..id_len].copy_from_slice(&id[..id_len]);
+        let (name_str, subname): (&str, &[u8]) = if stream == SNDRV_PCM_STREAM_CAPTURE {
+            (meta.capture_pcm_name, b"pcmC0D0c")
         } else {
-            b"eic7700-i2s"
+            (meta.playback_pcm_name, b"pcmC0D0p")
         };
-        info.id[..id.len()].copy_from_slice(id);
-        let (name, subname): (&[u8], &[u8]) = if stream == SNDRV_PCM_STREAM_CAPTURE {
-            (b"Asterinas virtio-sound capture", b"pcmC0D0c")
-        } else if is_virtio {
-            (b"Asterinas virtio-sound playback", b"pcmC0D0p")
-        } else {
-            (b"Asterinas EIC7700 HDMI+Analog PCM", b"pcmC0D0p")
-        };
-        info.name[..name.len()].copy_from_slice(name);
+        let name = name_str.as_bytes();
+        let name_len = name.len().min(info.name.len().saturating_sub(1));
+        info.name[..name_len].copy_from_slice(&name[..name_len]);
         info.subname[..subname.len()].copy_from_slice(subname);
         info
     }
 
     /// Builds the `SNDRV_PCM_IOCTL_INFO` reply.
-    pub(crate) fn build_info(&self, is_virtio: bool) -> SndPcmInfo {
-        self.build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, is_virtio)
+    pub(crate) fn build_info(&self, meta: &crate::device::AudioCardMetadata) -> SndPcmInfo {
+        self.build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, meta)
     }
 
     pub(crate) fn hw_ptr(&self) -> u64 {
