@@ -654,12 +654,6 @@ impl Device for NpuDevice {
     }
 }
 
-pub(in crate::device) use dmabuf::{DmaHeapBuf, lookup_dmabuf_file};
-
-pub(in crate::device) fn ensure_dma_heaps_registered() {
-    dmabuf::register_dma_heaps();
-}
-
 pub(super) fn init_in_first_kthread() {
     if !has_npu_cmdline() {
         return;
@@ -678,7 +672,6 @@ pub(super) fn init_in_first_kthread() {
                     aster_logger::println!("ASTERINAS_NPU_DEV status=failed err={:?}", err);
                 }
             }
-            dmabuf::register_dma_heaps();
         }
         Err(reason) => {
             aster_logger::println!("ASTERINAS_NPU_PROBE status=unavailable reason={}", reason);

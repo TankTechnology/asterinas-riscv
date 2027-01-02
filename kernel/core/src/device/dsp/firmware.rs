@@ -3,10 +3,11 @@
 //! Xtensa ELF32 base firmware (`eic7700_dsp_fw`) loader for ESWIN EIC7700X
 //! Vision DSP cores (`dsp_firmware.c` + `dsp_platform.c`).
 
+use aster_dmabuf::DmaBuf;
 use ostd::{io::IoMem, mm::VmIoOnce};
 
 use super::abi::{DSP_FIRMWARE_IOVA, DSP_FIRMWARE_IOVA_SIZE, rd_u16, rd_u32};
-use crate::{device::npu::dmabuf::NpuDmaBuf, fs::vfs::path::FsPath, prelude::*};
+use crate::{fs::vfs::path::FsPath, prelude::*};
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -164,7 +165,7 @@ fn write_iomem_aligned32(
 pub(crate) fn load_dsp_firmware_elf(
     core_id: usize,
     elf: &[u8],
-    fw_dram_buf: &NpuDmaBuf,
+    fw_dram_buf: &DmaBuf,
     sram: &DspLocalSramIo,
 ) -> core::result::Result<usize, &'static str> {
     if elf.len() < 52 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS32 {

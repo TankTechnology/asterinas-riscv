@@ -2,15 +2,14 @@
 
 //! Per-open-file DMA-BUF IOVA pinning table for `/dev/es_vdec` / `/dev/hantrodec`.
 //!
-//! Bridges ESWIN `libes_memory` (`/dev/dma_heap/mmz_nid_0_part_0`, `/dev/dma_heap/system`)
-//! buffers into Hantro VC8000D/VCMD physical DMA addresses (`HANTRODEC_IOC_DMA_HEAP_GET_IOVA`
-//! / `PUT_IOVA`).
+//! Imports buffers generically through [`crate::device::dmabuf::import_fd`]
+//! with zero coupling to the NPU or any other producer driver, and translates
+//! contiguous physical addresses for Hantro VC8000D/VCMD
+//! (`HANTRODEC_IOC_DMA_HEAP_GET_IOVA` / `PUT_IOVA`).
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use aster_dmabuf::DmaBuf;
 
-use ostd::task::Task;
-
-use crate::{device::npu::DmaHeapBuf, prelude::*};
+use crate::{device::dmabuf::import_fd, prelude::*};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]
@@ -22,35 +21,26 @@ pub(super) struct DmaBufCfg {
 
 #[derive(Debug, Default)]
 pub(super) struct VpuMemTable {
-    pinned: BTreeMap<i32, Arc<DmaHeapBuf>>,
+    pinned: BTreeMap<i32, Arc<DmaBuf>>,
 }
 
 impl VpuMemTable {
     pub(super) fn get_iova(&mut self, dmabuf_fd: i32) -> Result<u64> {
         if let Some(existing) = self.pinned.get(&dmabuf_fd) {
             existing.flush_cache();
-            return Ok(existing.paddr() as u64);
+            let paddr = existing
+                .contiguous_paddr()
+                .ok_or_else(|| errno!(EINVAL, "dma-buf is not physically contiguous"))?;
+            return Ok(paddr as u64);
         }
 
-        let current_task = Task::current().ok_or_else(|| errno!(ESRCH))?;
-        let thread_local = current_task
-            .as_thread_local()
-            .ok_or_else(|| errno!(ESRCH))?;
-        let file_table = thread_local.borrow_file_table();
-        let file_table_locked = file_table.read();
-        let fd_num = dmabuf_fd
-            .try_into()
-            .map_err(|_| errno!(EBADF, "invalid dmabuf fd"))?;
-        let file = file_table_locked
-            .get_file(fd_num)
-            .map_err(|_| errno!(EBADF, "dmabuf fd not found"))?;
-        let heap_buf = crate::device::npu::lookup_dmabuf_file(&**file)
-            .ok_or_else(|| errno!(EINVAL, "fd is not a DMA-Heap buffer"))?;
-
-        heap_buf.flush_cache();
-        let iova = heap_buf.paddr() as u64;
-        self.pinned.insert(dmabuf_fd, heap_buf);
-        Ok(iova)
+        let buf = import_fd(dmabuf_fd)?;
+        let paddr = buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "dma-buf is not physically contiguous"))?;
+        buf.flush_cache();
+        self.pinned.insert(dmabuf_fd, buf);
+        Ok(paddr as u64)
     }
 
     pub(super) fn put_iova(&mut self, dmabuf_fd: i32) -> Result<()> {

@@ -51,6 +51,11 @@ impl DevtmpfsNodeMeta {
         Self::with_mode(path, mkmod!(u+rw))
     }
 
+    /// Creates the metadata for a world-readable/writable (`a+rw`, `0666`) devtmpfs node.
+    pub fn new_world_rw(path: impl Into<Cow<'static, str>>) -> Result<Self, InvalidDevtmpfsPath> {
+        Self::with_mode(path, mkmod!(a+rw))
+    }
+
     /// Creates the metadata for a devtmpfs node with the specified mode.
     ///
     /// The path follows the same requirements as [`Self::new`].

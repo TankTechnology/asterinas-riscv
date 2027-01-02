@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod cpu_sysfs;
+pub mod dmabuf;
 #[cfg(target_arch = "riscv64")]
 mod dri;
 #[cfg(target_arch = "riscv64")]
@@ -19,6 +20,7 @@ mod ramdisk;
 pub mod registry;
 pub(crate) mod shm;
 mod snd;
+pub mod sync_file;
 pub(crate) mod tty;
 #[cfg(target_arch = "riscv64")]
 mod vpu;
@@ -86,6 +88,7 @@ pub(crate) fn init_in_first_kthread() {
     #[cfg(target_arch = "riscv64")]
     aster_usb::init_pci_xhci();
     registry::init_in_first_kthread();
+    dmabuf::init_in_first_kthread();
     loopback::init();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();

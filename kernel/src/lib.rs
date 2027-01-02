@@ -14,14 +14,16 @@
 // the kernel, because the assembler does not otherwise reference symbols from that crate.
 #[cfg(not(target_arch = "riscv64"))]
 extern crate aster_drm as _;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", feature = "eic7700_dwmac"))]
 extern crate aster_dwmac as _;
 #[cfg(target_arch = "x86_64")]
 extern crate aster_i8042 as _;
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", feature = "eic7700_mmc"))]
 extern crate aster_mmc as _;
 #[cfg(not(target_arch = "riscv64"))]
 extern crate aster_simpledrm as _;
+#[cfg(all(target_arch = "riscv64", feature = "soc_eic7700"))]
+extern crate aster_soc_eic7700 as _;
 extern crate aster_uart as _;
 
 #[ostd::main]

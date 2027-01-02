@@ -17,18 +17,23 @@ aster-drm.workspace = true
 aster-simpledrm.workspace = true
 
 [target.riscv64imac-unknown-none-elf.dependencies]
-aster-dwmac.workspace = true
-aster-mmc.workspace = true
+aster-dwmac = { workspace = true, optional = true }
+aster-mmc = { workspace = true, optional = true }
+aster-soc-eic7700 = { workspace = true, optional = true }
 
 [target.x86_64-unknown-none.dependencies]
 aster-i8042.workspace = true
 
 [features]
-default = ["cvm_guest"]
+default = ["cvm_guest", "megrez"]
 coverage = ["aster-core/coverage"]
 cvm_guest = ["aster-core/cvm_guest"]
+eic7700_dwmac = ["dep:aster-dwmac"]
+eic7700_mmc = ["dep:aster-mmc"]
+megrez = ["soc_eic7700", "eic7700_dwmac", "eic7700_mmc"]
 pvh_boot = ["aster-core/pvh_boot"]
 riscv_sv39_mode = ["aster-core/riscv_sv39_mode"]
+soc_eic7700 = ["dep:aster-soc-eic7700"]
 
 [lints]
 workspace = true

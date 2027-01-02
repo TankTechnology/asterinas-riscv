@@ -102,6 +102,7 @@
 use core::marker::PhantomData;
 
 use aster_util::safe_ptr::SafePtr;
+use ostd::mm::VmIo;
 use sealed::{DataSpec, IoctlCmd, IoctlDir, PtrDataSpec};
 
 use crate::{context::current_userspace, prelude::*};
@@ -130,6 +131,16 @@ impl RawIoctl {
     /// Returns the ioctl argument.
     pub const fn arg(self) -> usize {
         self.arg
+    }
+
+    /// Reads a POD struct from the userspace pointer carried in [`Self::arg`].
+    pub fn read_arg<T: Pod>(self) -> Result<T> {
+        Ok(current_userspace!().read_val(self.arg)?)
+    }
+
+    /// Writes a POD struct to the userspace pointer carried in [`Self::arg`].
+    pub fn write_arg<T: Pod>(self, val: &T) -> Result<()> {
+        Ok(current_userspace!().write_val(self.arg, val)?)
     }
 }
 

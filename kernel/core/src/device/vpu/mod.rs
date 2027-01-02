@@ -758,10 +758,6 @@ pub(super) fn init_in_first_kthread() {
     let irq_pin = cfg.irq_source.map(|s| s.arguments[0]);
     VPU_FDT_CFG.call_once(|| cfg);
 
-    // Ensure shared `/dev/dma_heap/{system,mmz_nid_0_part_0,mmz_nid_0_part_1}`
-    // nodes are available for VPU zero-copy buffers even without asterinas.npu=1.
-    super::npu::ensure_dma_heaps_registered();
-
     for &(minor, node_name) in &[
         (VPU_MINOR_ES_VDEC, "es_vdec"),
         (VPU_MINOR_HANTRODEC, "hantrodec"),

@@ -12,6 +12,7 @@
 //! - Default (absent or `asterinas.dsp=0`/`sw`): leaves SMMU0 untouched and
 //!   keeps `npu::ops_dsp` software proxy behavior unchanged.
 
+use aster_dmabuf::DmaBuf;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::mm::VmIo;
 
@@ -31,11 +32,7 @@ use self::{
 };
 use crate::{
     context::current_userspace,
-    device::{
-        Device, DeviceType, DevtmpfsNodeMeta,
-        npu::dmabuf::{NpuDmaBuf, dmabuf_from_fd, register_dma_heaps},
-        registry::char,
-    },
+    device::{Device, DeviceType, DevtmpfsNodeMeta, dmabuf::import_fd, registry::char},
     events::IoEvents,
     fs::{
         file::{PerOpenFileOps, StatusFlags, mkmod},
@@ -103,7 +100,7 @@ fn read_user_cstring(user_ptr: u64, max_len: usize) -> Result<String> {
 }
 
 struct PreparedDma {
-    buf: Arc<NpuDmaBuf>,
+    buf: Arc<DmaBuf>,
     iova: u32,
     count: usize,
 }
@@ -142,7 +139,7 @@ impl Drop for DspFile {
             let st = self.state.lock();
             st.prepared_dma
                 .values()
-                .map(|entry| entry.buf.paddr())
+                .filter_map(|entry| entry.buf.contiguous_paddr())
                 .collect()
         };
         if !dma_to_unmap.is_empty()
@@ -188,11 +185,11 @@ impl DspFile {
         &self,
         core: &mut hw::DspCoreRuntime,
         mem_fd: i32,
-    ) -> Result<(Arc<NpuDmaBuf>, u32, bool)> {
+    ) -> Result<(Arc<DmaBuf>, u32, bool)> {
         if let Some(prep) = self.state.lock().prepared_dma.get(&mem_fd) {
             return Ok((Arc::clone(&prep.buf), prep.iova, false));
         }
-        let buf = dmabuf_from_fd(mem_fd)?;
+        let buf = import_fd(mem_fd)?;
         let iova = core.map_dmabuf(&buf)?;
         Ok((buf, iova, true))
     }
@@ -218,7 +215,7 @@ impl DspFile {
 
         let mut flat_bufs = Vec::with_capacity(total_bufs);
         let mut temp_mapped: Vec<usize> = Vec::new();
-        let mut out_bufs: Vec<(Arc<NpuDmaBuf>, usize, usize)> = Vec::new();
+        let mut out_bufs: Vec<(Arc<DmaBuf>, usize, usize)> = Vec::new();
         let out_start = (task.buffer_cnt_cfg + task.buffer_cnt_input) as usize;
 
         for (idx, desc) in task.buffers[..total_bufs].iter().enumerate() {
@@ -231,8 +228,8 @@ impl DspFile {
                     return Err(err);
                 }
             };
-            if is_temp {
-                temp_mapped.push(buf.paddr());
+            if is_temp && let Some(pa) = buf.contiguous_paddr() {
+                temp_mapped.push(pa);
             }
             let off = desc.offset as usize;
             let len = if desc.size > 0 {
@@ -269,7 +266,10 @@ impl DspFile {
             &flat_bufs,
             &mut raw_flat,
         );
-        let write_res = flat_mapped.buf.write_bytes(0, &raw_flat);
+        let write_res = flat_mapped
+            .buf
+            .write_bytes(0, &raw_flat)
+            .map_err(Error::from);
         flat_mapped.flush();
 
         let exec_res = match write_res {
@@ -403,7 +403,7 @@ impl PerOpenFileOps for DspFile {
                         return Ok(0);
                     }
                 }
-                let buf = dmabuf_from_fd(desc.mem_fd)?;
+                let buf = import_fd(desc.mem_fd)?;
                 let core_lock = ensure_core_booted(self.core_id).map_err(|_| errno!(ENODEV))?;
                 let iova = core_lock.lock().map_dmabuf(&buf)?;
                 self.state.lock().prepared_dma.insert(
@@ -434,8 +434,9 @@ impl PerOpenFileOps for DspFile {
                 };
                 if let Some(entry) = removed
                     && let Ok(core_lock) = ensure_core_booted(self.core_id)
+                    && let Some(pa) = entry.buf.contiguous_paddr()
                 {
-                    core_lock.lock().unmap_dmabuf(entry.buf.paddr());
+                    core_lock.lock().unmap_dmabuf(pa);
                 }
                 Ok(0)
             }
@@ -596,10 +597,6 @@ pub(super) fn init_in_first_kthread() {
     if mode == DspMode::Disabled {
         return;
     }
-
-    // Ensure DMA heaps (`/dev/dma_heap/*`, `/dev/mmz_vb`) exist even if `asterinas.npu=1`
-    // was not specified alongside `asterinas.dsp=1`.
-    register_dma_heaps();
 
     match ensure_subsys_ready() {
         Ok(()) => {

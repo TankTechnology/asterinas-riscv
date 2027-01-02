@@ -5,6 +5,7 @@ cmdline = { name = "aster-cmdline" }
 console = { name = "aster-console" }
 core = { name = "aster-core" }
 device = { name = "aster-device" }
+dmabuf = { name = "aster-dmabuf" }
 drm = { name = "aster-drm" }
 dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
@@ -17,7 +18,9 @@ network = { name = "aster-network" }
 nvme = { name = "aster-nvme" }
 pci = { name = "aster-pci" }
 simpledrm = { name = "aster-simpledrm" }
+soc_eic7700 = { name = "aster-soc-eic7700" }
 softirq = { name = "aster-softirq" }
+sync = { name = "aster-sync" }
 systree = { name = "aster-systree" }
 time = { name = "aster-time" }
 uart = { name = "aster-uart" }

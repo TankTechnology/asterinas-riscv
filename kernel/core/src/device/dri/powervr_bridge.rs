@@ -10,13 +10,17 @@
 
 use core::{
     fmt,
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+use aster_dmabuf::{
+    CachePolicy, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection,
+    map_platform_uncached_alias,
+};
 use ostd::{
     io::IoMem,
-    mm::{FrameAllocOptions, HasPaddr, UFrame, VmIo, VmIoOnce},
-    task::Task,
+    mm::{FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, VmIoOnce},
 };
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -169,24 +173,14 @@ use super::powervr_probe::{
 };
 use crate::{
     context::current_userspace,
-    events::IoEvents,
-    fs::{
-        file::{
-            AccessMode, FileCommon, FileLike, Mappable, MappableObject, MappedObject, SeekFrom,
-            StatusFlags,
-            file_table::{FdFlags, FileTableInsert},
-        },
-        pseudofs::AnonInodeFs,
-    },
+    device::dmabuf::{DmaBufFile, export_fd, import_fd, new_file},
+    fs::file::{AccessMode, file_table::FdFlags},
     prelude::*,
-    process::signal::{PollHandle, Pollable},
-    util::ioctl::RawIoctl,
-    vm::vmar::{FileMmapRequest, MapHandle},
+    vm::vmar::MapHandle,
 };
 
 const PVRSRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK: u64 = 7 << 11;
 const PVRSRV_MEMALLOCFLAG_CPU_CACHED: u64 = 7 << 11;
-const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
 
 pub(super) const DRM_IOCTL_PVR_SRVKM_CMD: u32 = 0xc020_6440;
 pub(super) const DRM_IOCTL_PVR_SYNC_RENAME_CMD: u32 = 0x4020_6441;
@@ -381,7 +375,7 @@ pub(super) struct PvrPmr {
     pub(super) cpu_mapped_uncached_alias: AtomicBool,
 }
 
-impl fmt::Debug for PvrPmr {
+impl Debug for PvrPmr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PvrPmr")
             .field("size", &self.size)
@@ -1539,90 +1533,45 @@ impl PvrBridgeState {
         // OUT: uiAlign (0, u64), uiSize (8, u64), hPMRPtr (16, u64), eError (24, u32)
         let ifd = read_u32(in_buf, 8) as i32;
         let ui_flags = read_u64(in_buf, 16);
-        enum ImportedBacking {
-            PvrPmr(Arc<PvrPmr>),
-            Card0Object(u32),
-            DmaHeapBuf(Arc<crate::device::npu::DmaHeapBuf>),
-        }
-        let backing = {
-            let Some(current_task) = Task::current() else {
-                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
-                return Ok(());
-            };
-            let Some(thread_local) = current_task.as_thread_local() else {
-                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
-                return Ok(());
-            };
-            let file_table = thread_local.borrow_file_table();
-            let file_table_locked = file_table.read();
-            let Ok(fd_num) = ifd.try_into() else {
-                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
-                return Ok(());
-            };
-            let Ok(file) = file_table_locked.get_file(fd_num) else {
-                write_u32(out_buf, 24, PVRSRV_ERROR_HANDLE_NOT_FOUND);
-                return Ok(());
-            };
-            if let Some(pvr_dmabuf) = (**file).downcast_ref::<PvrPmrDmaBufFile>() {
-                ImportedBacking::PvrPmr(Arc::clone(&pvr_dmabuf.pmr))
-            } else if let Some(dma_buf) = (**file).downcast_ref::<super::prime::DmaBufFile>() {
-                ImportedBacking::Card0Object(dma_buf.object_id())
-            } else if let Some(heap_buf) = crate::device::npu::lookup_dmabuf_file(&**file) {
-                ImportedBacking::DmaHeapBuf(heap_buf)
-            } else {
-                write_u32(out_buf, 24, PVRSRV_ERROR_INVALID_PARAMS);
+        let dmabuf = match import_fd(ifd) {
+            Ok(buf) => buf,
+            Err(err) => {
+                let code = if err.error() == Errno::EBADF {
+                    PVRSRV_ERROR_HANDLE_NOT_FOUND
+                } else {
+                    PVRSRV_ERROR_INVALID_PARAMS
+                };
+                write_u32(out_buf, 24, code);
                 return Ok(());
             }
         };
-        let pmr = match backing {
-            ImportedBacking::PvrPmr(pmr) => pmr,
-            ImportedBacking::Card0Object(object_id) => {
-                let Ok((size, frames, paddrs)) = super::prime_object_backing(object_id) else {
-                    write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
-                    return Ok(());
-                };
-                let pmr = Arc::new(PvrPmr {
-                    size,
-                    frames,
-                    paddrs,
-                    flags: ui_flags,
-                    allow_uncached_alias: true,
-                    cpu_mapped: AtomicBool::new(false),
-                    cpu_mapped_uncached_alias: AtomicBool::new(false),
-                });
-                // Flush any dirty CPU cachelines from the GEM pool before the non-coherent
-                // PowerVR GPU renders into the imported scanout DMA-BUF.
-                pmr.flush_cache();
-                pmr
+
+        let pmr = if let Some(pvr_backing) = dmabuf.downcast_backing::<PvrPmrBacking>() {
+            // Fast path: re-importing a PowerVR-exported PMR reuses the exact object.
+            Arc::clone(&pvr_backing.pmr)
+        } else {
+            // Universal zero-copy import path for ANY producer (DRM card0 scanout,
+            // VPU VC8000D NV12, NPU/DSP DMA-Heap, G2D, etc.) with zero coupling.
+            if dmabuf.resv().has_unsignalled(false) {
+                let _ = dmabuf.resv().wait(false);
             }
-            ImportedBacking::DmaHeapBuf(heap_buf) => {
-                // Zero-copy import of a contiguous VPU/NPU DMA-Heap buffer into
-                // PowerVR GPU address space (e.g. VC8000D NV12 output -> EGLImage).
-                heap_buf.flush_cache();
-                let seg = heap_buf.segment();
-                let size = heap_buf.size();
-                let npages = size / PAGE_SIZE;
-                let mut frames = Vec::with_capacity(npages);
-                let mut paddrs = Vec::with_capacity(npages);
-                for page_idx in 0..npages {
-                    let frame = seg.slice(&(page_idx * PAGE_SIZE..(page_idx + 1) * PAGE_SIZE));
-                    let paddr = frame.paddr();
-                    paddrs.push(paddr);
-                    // Extract single-page UFrame from the USegment slice.
-                    if let Some(uframe) = frame.into_iter().next() {
-                        frames.push(uframe);
-                    }
-                }
-                Arc::new(PvrPmr {
-                    size,
-                    frames,
-                    paddrs,
-                    flags: ui_flags,
-                    allow_uncached_alias: true,
-                    cpu_mapped: AtomicBool::new(false),
-                    cpu_mapped_uncached_alias: AtomicBool::new(false),
-                })
-            }
+            dmabuf.sync_for_device(DmaDirection::ToDevice, None);
+            let Ok((frames, paddrs)) = dmabuf.export_frames() else {
+                write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
+                return Ok(());
+            };
+            let size = (frames.len() * PAGE_SIZE).max(dmabuf.size());
+            let pmr = Arc::new(PvrPmr {
+                size,
+                frames,
+                paddrs,
+                flags: ui_flags,
+                allow_uncached_alias: true,
+                cpu_mapped: AtomicBool::new(false),
+                cpu_mapped_uncached_alias: AtomicBool::new(false),
+            });
+            pmr.flush_cache();
+            pmr
         };
         let size = pmr.size;
         let handle = self.alloc_handle();
@@ -1644,20 +1593,8 @@ impl PvrBridgeState {
             write_u32(out_buf, 4, u32::MAX);
             return Ok(());
         };
-        let Some(current_task) = Task::current() else {
-            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
-            write_u32(out_buf, 4, u32::MAX);
-            return Ok(());
-        };
-        let Some(thread_local) = current_task.as_thread_local() else {
-            write_u32(out_buf, 0, PVRSRV_ERROR_INVALID_PARAMS);
-            write_u32(out_buf, 4, u32::MAX);
-            return Ok(());
-        };
-        let dmabuf = PvrPmrDmaBufFile::new(pmr);
-        let file_table = thread_local.borrow_file_table();
-        let fd = file_table.lock_and_insert(dmabuf, FdFlags::CLOEXEC)?;
-        let fd_num: i32 = fd.into();
+        let dmabuf = DmaBuf::new(Arc::new(PvrPmrBacking { pmr }));
+        let fd_num = export_fd(dmabuf, AccessMode::O_RDWR, FdFlags::CLOEXEC)?;
         write_u32(out_buf, 0, PVRSRV_OK);
         write_u32(out_buf, 4, fd_num as u32);
         Ok(())
@@ -2859,101 +2796,122 @@ fn write_u64(buf: &mut [u8], off: usize, val: u64) {
     }
 }
 
-#[derive(Debug)]
-struct PvrPmrMapHandle(Arc<PvrPmr>);
-
-impl MappedObject for PvrPmrMapHandle {
-    fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
-        Box::new(Self(Arc::clone(&self.0)))
-    }
-}
-
-/// Zero-copy DMA-BUF file descriptor wrapping an exported PowerVR [`PvrPmr`].
+/// Unified [`DmaBufBacking`] wrapping an exported PowerVR [`PvrPmr`].
 ///
-/// Exported via `BRIDGE_DMABUF (11, 1) PhysmemExportDmaBuf`, passed across
-/// Wayland sockets via `SCM_RIGHTS`, and imported zero-copy by Weston via
-/// `BRIDGE_DMABUF (11, 0) PhysmemImportDmaBuf`.
-pub(super) struct PvrPmrDmaBufFile {
-    common: FileCommon,
+/// Exported via `BRIDGE_DMABUF (11, 1) PhysmemExportDmaBuf` or `PRIME_HANDLE_TO_FD`,
+/// passed across Wayland sockets via `SCM_RIGHTS`, and importable zero-copy by
+/// Weston, PowerVR, or any other accelerator through `aster-dmabuf`.
+#[derive(Debug)]
+pub(super) struct PvrPmrBacking {
     pmr: Arc<PvrPmr>,
 }
 
-impl PvrPmrDmaBufFile {
-    pub(super) fn new(pmr: Arc<PvrPmr>) -> Arc<Self> {
-        Arc::new(Self {
-            common: FileCommon::new(
-                AnonInodeFs::new_path(|_| "dmabuf:[powervr-pmr]".to_string()),
-                AccessMode::O_RDWR,
-                StatusFlags::empty(),
-            ),
-            pmr,
-        })
-    }
-
+impl PvrPmrBacking {
     pub(super) fn pmr(&self) -> Arc<PvrPmr> {
         Arc::clone(&self.pmr)
     }
 }
 
-impl fmt::Debug for PvrPmrDmaBufFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PvrPmrDmaBufFile")
-            .field("size", &self.pmr.size)
-            .finish()
-    }
+/// Wraps a PowerVR [`PvrPmr`] in a unified [`DmaBufFile`].
+pub(super) fn new_pmr_dmabuf_file(pmr: Arc<PvrPmr>) -> Arc<DmaBufFile> {
+    new_file(
+        DmaBuf::new(Arc::new(PvrPmrBacking { pmr })),
+        AccessMode::O_RDWR,
+    )
 }
 
-impl Mappable for PvrPmrDmaBufFile {
-    fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
+impl DmaBufBacking for PvrPmrBacking {
+    fn exporter_name(&self) -> &'static str {
+        "powervr-pmr-dmabuf"
+    }
+
+    fn size(&self) -> usize {
+        self.pmr.size
+    }
+
+    fn cache_policy(&self) -> CachePolicy {
+        if self.pmr.is_cpu_cached() {
+            CachePolicy::Cached
+        } else {
+            CachePolicy::Uncached
+        }
+    }
+
+    fn contiguous_paddr(&self) -> Option<Paddr> {
+        let first = *self.pmr.paddrs.first()?;
+        if self
+            .pmr
+            .paddrs
+            .windows(2)
+            .all(|w| w[1] == w[0].saturating_add(PAGE_SIZE))
+        {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    fn export_frames(&self) -> core::result::Result<(Vec<UFrame>, Vec<Paddr>), DmaBufError> {
+        Ok((self.pmr.frames.clone(), self.pmr.paddrs.clone()))
+    }
+
+    fn mmap_plan(
+        &self,
+        offset: usize,
+        _max_len: usize,
+    ) -> core::result::Result<DmaBufMmapPlan, DmaBufError> {
+        if offset >= self.pmr.size || (offset % PAGE_SIZE) != 0 {
+            return Err(DmaBufError::InvalidArgument);
+        }
         let start_page = offset / PAGE_SIZE;
-        self.pmr.map_into_userspace(start_page, &mut handle);
+        self.pmr.mark_cpu_mapped();
+        let slice_paddrs = self.pmr.paddrs.get(start_page..).unwrap_or(&[]);
+        if !self.pmr.is_cpu_cached()
+            && self.pmr.allow_uncached_alias
+            && self.pmr.size >= UNCACHED_ALIAS_MIN_BYTES
+            && !slice_paddrs.is_empty()
+        {
+            let mut alias_runs = Vec::new();
+            let mut all_ok = true;
+            for_each_contiguous_run(slice_paddrs, |rel_page, run_start, run_end| {
+                if !all_ok {
+                    return;
+                }
+                match map_platform_uncached_alias(run_start..run_end) {
+                    Some(io_mem) => alias_runs.push((rel_page * PAGE_SIZE, io_mem)),
+                    None => all_ok = false,
+                }
+            });
+            if all_ok && !alias_runs.is_empty() {
+                self.pmr
+                    .cpu_mapped_uncached_alias
+                    .store(true, Ordering::Relaxed);
+                return Ok(DmaBufMmapPlan::IoMemRuns(alias_runs));
+            }
+        }
+        let frames: Vec<UFrame> = self.pmr.frames.iter().skip(start_page).cloned().collect();
         if !self.pmr.is_mapped_uncached_alias() {
             self.pmr.flush_cache();
         }
-        Ok(Box::new(PvrPmrMapHandle(Arc::clone(&self.pmr))))
-    }
-}
-
-impl Pollable for PvrPmrDmaBufFile {
-    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
-        mask & (IoEvents::IN | IoEvents::OUT)
-    }
-}
-
-impl FileLike for PvrPmrDmaBufFile {
-    fn common(&self) -> &FileCommon {
-        &self.common
+        Ok(DmaBufMmapPlan::Frames(frames))
     }
 
-    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
-        Ok(MappableObject::Device(self))
+    fn sync_for_device(&self, _dir: DmaDirection, _range: Option<Range<usize>>) {
+        drain_all_pending_ccbs();
+        self.pmr.flush_cache();
     }
 
-    fn seek(&self, seek_from: SeekFrom) -> Result<usize> {
-        match seek_from {
-            SeekFrom::Start(0) | SeekFrom::Current(0) => Ok(0),
-            SeekFrom::End(0) => Ok(self.pmr.size),
-            _ => Err(errno!(EINVAL, "unsupported dma-buf seek")),
-        }
+    fn sync_for_cpu(&self, _dir: DmaDirection, _range: Option<Range<usize>>) {
+        drain_all_pending_ccbs();
+        self.pmr.flush_cache();
     }
 
-    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
-        if raw_ioctl.cmd() == DMA_BUF_IOCTL_SYNC {
-            drain_all_pending_ccbs();
-            self.pmr.flush_cache();
-            return Ok(0);
-        }
-        Err(errno!(ENOTTY))
+    fn prepare_cpu_write(&self) {
+        drain_all_pending_ccbs();
+        self.pmr.flush_cache();
     }
 
-    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn fmt::Display> {
-        struct Info(usize);
-        impl fmt::Display for Info {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                writeln!(f, "size:\t{}", self.0)?;
-                writeln!(f, "exp_name:\tpowervr-pmr-dmabuf")
-            }
-        }
-        Box::new(Info(self.pmr.size))
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }

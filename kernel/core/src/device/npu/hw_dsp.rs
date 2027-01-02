@@ -15,9 +15,10 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use aster_dmabuf::DmaBuf;
+
 use super::{
     abi::{DLA_MEM_CV, DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, rd_u32, wr_u32},
-    dmabuf::NpuDmaBuf,
     engine::AddrResolver,
     ops_dsp::FrameIoBufs,
 };
@@ -190,9 +191,11 @@ impl HwDspModelState {
 
             let mut mapped_by_pa: BTreeMap<usize, u32> = BTreeMap::new();
             let mut map_static = |core: &mut crate::device::dsp::hw::DspCoreRuntime,
-                                  buf: &Arc<NpuDmaBuf>|
+                                  buf: &Arc<DmaBuf>|
              -> Result<u32> {
-                let pa = buf.paddr();
+                let pa = buf
+                    .contiguous_paddr()
+                    .ok_or_else(|| errno!(EINVAL, "NPU DSP static buffer is not contiguous"))?;
                 if let Some(&iova) = mapped_by_pa.get(&pa) {
                     return Ok(iova);
                 }

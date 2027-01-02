@@ -1,0 +1,17 @@
+[package]
+name = "aster-soc-eic7700"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+aster-core.workspace = true
+aster-dmabuf.workspace = true
+component.workspace = true
+device-id.workspace = true
+ostd.workspace = true
+ostd-pod.workspace = true
+spin.workspace = true
+zerocopy.workspace = true
+
+[lints]
+workspace = true

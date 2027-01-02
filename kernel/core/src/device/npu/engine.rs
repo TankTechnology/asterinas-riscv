@@ -10,6 +10,8 @@
 
 use alloc::collections::BTreeMap;
 
+use aster_dmabuf::{DmaBuf, alloc_contiguous};
+use aster_sync::{DmaResvUsage, FenceTimeline};
 use ostd::{io::IoMem, mm::VmIoOnce, sync::Mutex};
 use spin::Once;
 
@@ -32,7 +34,6 @@ use super::{
         op_desc_dep_cnt, op_desc_index, op_desc_type, rd_i16, rd_i32, rd_u32, rd_u64, wr_u16,
         wr_u64,
     },
-    dmabuf::{NpuDmaBuf, dmabuf_from_fd},
     e31,
     hw_dsp::{HwDspModelState, RawDspOpItem},
     mbox::{self, MsgPayload},
@@ -42,7 +43,10 @@ use super::{
     ops_sdp::prepare_sdp_op,
 };
 use crate::{
-    device::dsp::{DspMode, dsp_mode},
+    device::{
+        dmabuf::import_fd,
+        dsp::{DspMode, dsp_mode},
+    },
     prelude::*,
 };
 
@@ -88,7 +92,7 @@ pub(super) struct AddrResolver {
     addrs: Vec<AddrDesc>,
     input_num: u32,
     output_num: u32,
-    pinned: BTreeMap<i32, Arc<NpuDmaBuf>>,
+    pinned: BTreeMap<i32, Arc<DmaBuf>>,
 }
 
 impl AddrResolver {
@@ -110,11 +114,11 @@ impl AddrResolver {
         }
     }
 
-    fn get_or_pin(&mut self, fd: i32) -> Result<Arc<NpuDmaBuf>> {
+    fn get_or_pin(&mut self, fd: i32) -> Result<Arc<DmaBuf>> {
         if let Some(buf) = self.pinned.get(&fd) {
             return Ok(Arc::clone(buf));
         }
-        let buf = dmabuf_from_fd(fd)?;
+        let buf = import_fd(fd)?;
         buf.flush_cache();
         self.pinned.insert(fd, Arc::clone(&buf));
         Ok(buf)
@@ -136,7 +140,10 @@ impl AddrResolver {
             return Ok((0, (desc.bind_id as u32 + self.input_num) as u8));
         }
         let buf = self.get_or_pin(desc.mem_fd)?;
-        let phys = (buf.paddr() as u64)
+        let paddr = buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "npu dma-buf is not physically contiguous"))?;
+        let phys = (paddr as u64)
             .wrapping_add(desc.offset)
             .wrapping_add(extra_off as u64);
         Ok((phys, INVALID_TENSOR_IDX))
@@ -185,7 +192,7 @@ impl AddrResolver {
     pub(super) fn resolve_cube_buf(
         &mut self,
         cube: &DataCube,
-    ) -> Result<(Option<Arc<NpuDmaBuf>>, usize, u8)> {
+    ) -> Result<(Option<Arc<DmaBuf>>, usize, u8)> {
         if cube.address < 0 || (cube.address as usize) >= self.addrs.len() {
             return Err(errno!(EINVAL, "dsp cube addr_idx out of range"));
         }
@@ -208,7 +215,7 @@ impl AddrResolver {
         ))
     }
 
-    pub(super) fn resolve_index_buf(&mut self, addr_idx: i16) -> Result<(Arc<NpuDmaBuf>, usize)> {
+    pub(super) fn resolve_index_buf(&mut self, addr_idx: i16) -> Result<(Arc<DmaBuf>, usize)> {
         if addr_idx < 0 || (addr_idx as usize) >= self.addrs.len() {
             return Err(errno!(EINVAL, "npu config addr_idx out of range"));
         }
@@ -217,7 +224,7 @@ impl AddrResolver {
         Ok((buf, desc.offset as usize))
     }
 
-    fn into_pinned(self) -> Vec<Arc<NpuDmaBuf>> {
+    fn into_pinned(self) -> Vec<Arc<DmaBuf>> {
         self.pinned.into_values().collect()
     }
 }
@@ -227,8 +234,8 @@ pub(super) struct LoadedModel {
     pub(super) output_num: u32,
     frame_info: Vec<u8>,
     frame_info_active_len: usize,
-    _prog_bufs: [Option<Arc<NpuDmaBuf>>; NUM_OP_TYPE],
-    _pinned_static: Vec<Arc<NpuDmaBuf>>,
+    _prog_bufs: [Option<Arc<DmaBuf>>; NUM_OP_TYPE],
+    _pinned_static: Vec<Arc<DmaBuf>>,
     event_sink_map: BTreeMap<u32, i16>,
     event_source_map: BTreeMap<u16, u32>,
     dsp_ops: BTreeMap<u32, DspOpPlan>,
@@ -243,11 +250,12 @@ pub(super) struct FrameExecOutcome {
 }
 
 struct NpuEngineState {
-    _host_node_dma: Arc<NpuDmaBuf>,
+    _host_node_dma: Arc<DmaBuf>,
     next_model_id: u16,
     tiktok: u8,
     models: BTreeMap<u16, Arc<LoadedModel>>,
     dsp_scratch: DspScratch,
+    timeline: FenceTimeline,
 }
 
 static NPU_ENGINE: Once<core::result::Result<Mutex<NpuEngineState>, &'static str>> = Once::new();
@@ -294,8 +302,10 @@ fn init_engine_once() -> core::result::Result<Mutex<NpuEngineState>, &'static st
 
     // 3. Allocate 32-bit Die-0 `host_node` buffer and write its paddr to `emission_dtim`.
     let host_node_dma =
-        NpuDmaBuf::alloc(HOST_NODE_DMA_SIZE).map_err(|_| "host_node_alloc_failed")?;
-    let host_paddr = host_node_dma.paddr() as u32;
+        alloc_contiguous(HOST_NODE_DMA_SIZE).map_err(|_| "host_node_alloc_failed")?;
+    let host_paddr = host_node_dma
+        .contiguous_paddr()
+        .ok_or("host_node_noncontig")? as u32;
     let _ = rt
         .emission_dtim
         .write_once(EMISSION_HOST_BASE_ADDR_OFF, &host_paddr);
@@ -311,6 +321,7 @@ fn init_engine_once() -> core::result::Result<Mutex<NpuEngineState>, &'static st
         tiktok: 0,
         models: BTreeMap::new(),
         dsp_scratch: DspScratch::new(),
+        timeline: FenceTimeline::new("eswin-npu", "e31-frame"),
     }))
 }
 
@@ -347,7 +358,7 @@ fn dep_info_offset_in_buf(pcer: usize, idx_in_pcer: usize) -> Option<usize> {
 
 pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
     let eng_mutex = engine()?;
-    let shm = dmabuf_from_fd(shm_fd)?;
+    let shm = import_fd(shm_fd)?;
     shm.flush_cache();
 
     let mut hdr = [0u8; MODEL_SHM_ADDR_LIST_OFF];
@@ -367,7 +378,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
 
     // Read `dla_network_desc` (128 bytes)
     let net_ad = addrs[net_addr_id];
-    let net_buf = dmabuf_from_fd(net_ad.mem_fd)?;
+    let net_buf = import_fd(net_ad.mem_fd)?;
     let mut net_bytes = [0u8; 128];
     net_buf.read_bytes(net_ad.offset as usize, &mut net_bytes)?;
     let net = NetworkDesc::parse(&net_bytes);
@@ -382,7 +393,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
             return Err(errno!(EINVAL, "invalid descriptor table index"));
         }
         let ad = addrs[idx as usize];
-        let buf = dmabuf_from_fd(ad.mem_fd)?;
+        let buf = import_fd(ad.mem_fd)?;
         let need = num_ops
             .checked_mul(elem_sz)
             .ok_or_else(|| errno!(EINVAL, "descriptor table overflow"))?;
@@ -656,7 +667,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
     }
 
     // Copy each non-empty program staging buffer into 32-bit Die-0 DMA RAM and build `hetero_ipc_frame_t` (2192 B).
-    let mut prog_bufs: [Option<Arc<NpuDmaBuf>>; NUM_OP_TYPE] = core::array::from_fn(|_| None);
+    let mut prog_bufs: [Option<Arc<DmaBuf>>; NUM_OP_TYPE] = core::array::from_fn(|_| None);
     let mut frame_info = vec![0u8; HETERO_IPC_FRAME_SIZE];
 
     for pcer in 0..NUM_OP_TYPE {
@@ -664,7 +675,10 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
             continue;
         }
         let staging = &prog_staging[pcer];
-        let dma = NpuDmaBuf::alloc(staging.len())?;
+        let dma = alloc_contiguous(staging.len())?;
+        let dma_paddr = dma
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "npu program buffer is not contiguous"))?;
         dma.write_bytes(0, staging)?;
         dma.flush_cache();
 
@@ -674,7 +688,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
         //   next_conv_hdr: [u8; 16] @ 112
         //   op_dependency.num_op: u16 @ 128
         //   op_dependency.ref_count: [u8; 2048] @ 130 (4 bits per op)
-        wr_u64(&mut frame_info, pcer * 8, dma.paddr() as u64);
+        wr_u64(&mut frame_info, pcer * 8, dma_paddr as u64);
         wr_u16(&mut frame_info, 88 + pcer * 2, op_counts[pcer] as u16);
         if pcer == IDX_CONV {
             frame_info[112..112 + CONV_DEV_HDR_SIZE].copy_from_slice(&first_conv_hdr);
@@ -755,7 +769,8 @@ pub(super) fn submit_and_wait_frame(
     let mut frame_io = FrameIoBufs {
         slots: core::array::from_fn(|_| None),
     };
-    let mut out_bufs: Vec<(Arc<NpuDmaBuf>, usize, usize)> = Vec::new();
+    let mut in_bufs: Vec<Arc<DmaBuf>> = Vec::new();
+    let mut out_bufs: Vec<(Arc<DmaBuf>, usize, usize)> = Vec::new();
     let count = io_descs_raw.len() / ADDR_DESC_SIZE;
     for i in 0..count {
         let ad = AddrDesc::parse(&io_descs_raw[i * ADDR_DESC_SIZE..(i + 1) * ADDR_DESC_SIZE]);
@@ -764,27 +779,38 @@ pub(super) fn submit_and_wait_frame(
         if ad.flag == MEM_FLAG_INPUT {
             let slot = ad.bind_id as usize;
             if slot < MAX_IO_TENSORS {
-                let buf = dmabuf_from_fd(ad.mem_fd)?;
+                let buf = import_fd(ad.mem_fd)?;
+                let paddr = buf
+                    .contiguous_paddr()
+                    .ok_or_else(|| errno!(EINVAL, "npu input dma-buf is not contiguous"))?;
+                // Wait for any upstream cross-accelerator producer fence on this input buffer.
+                if buf.resv().has_unsignalled(false) {
+                    let _ = buf.resv().wait(false);
+                }
                 let flush_len = if len > 0 {
                     len
                 } else {
                     buf.size().saturating_sub(off)
                 };
                 buf.flush_range(off, flush_len);
-                io_addrs[slot] = (buf.paddr() as u64).wrapping_add(ad.offset);
+                in_bufs.push(Arc::clone(&buf));
+                io_addrs[slot] = (paddr as u64).wrapping_add(ad.offset);
                 frame_io.slots[slot] = Some((buf, off));
             }
         } else if ad.flag == MEM_FLAG_OUTPUT {
             let slot = (ad.bind_id as u32 + input_num) as usize;
             if slot < MAX_IO_TENSORS {
-                let buf = dmabuf_from_fd(ad.mem_fd)?;
+                let buf = import_fd(ad.mem_fd)?;
+                let paddr = buf
+                    .contiguous_paddr()
+                    .ok_or_else(|| errno!(EINVAL, "npu output dma-buf is not contiguous"))?;
                 let flush_len = if len > 0 {
                     len
                 } else {
                     buf.size().saturating_sub(off)
                 };
                 buf.flush_range(off, flush_len);
-                io_addrs[slot] = (buf.paddr() as u64).wrapping_add(ad.offset);
+                io_addrs[slot] = (paddr as u64).wrapping_add(ad.offset);
                 frame_io.slots[slot] = Some((Arc::clone(&buf), off));
                 out_bufs.push((buf, off, flush_len));
             }
@@ -821,6 +847,19 @@ pub(super) fn submit_and_wait_frame(
         lparam: 0,
     })
     .map_err(|_| errno!(EBUSY, "npu mailbox tx busy"))?;
+
+    // Attach an active timeline fence to all in-flight input/output DMA-BUFs
+    // only after submission succeeds so no early error path can leak an
+    // unsignalled fence.
+    let (_, frame_fence) = guard.timeline.alloc_fence();
+    for buf in &in_bufs {
+        buf.resv()
+            .add_fence(Arc::clone(&frame_fence), DmaResvUsage::Read);
+    }
+    for (buf, _, _) in &out_bufs {
+        buf.resv()
+            .add_fence(Arc::clone(&frame_fence), DmaResvUsage::Write);
+    }
 
     // Wait for `FRAME_DONE` (and handle E31->DSP proxy requests + `NOTIFY_EVENT_SINK_DONE`).
     let mut outcome = FrameExecOutcome {
@@ -895,6 +934,12 @@ pub(super) fn submit_and_wait_frame(
     // Flush output DMA-BUFs (exact tensor subranges) so CPU reads coherent NPU results.
     for (buf, off, flush_len) in &out_bufs {
         buf.flush_range(*off, *flush_len);
+    }
+
+    if done {
+        let _ = guard.timeline.advance();
+    } else {
+        frame_fence.signal_error(-110, 0);
     }
 
     if !done {

@@ -32,12 +32,14 @@ members = [
     "kernel/comps/i8042",
     "kernel/comps/mmc",
     "kernel/comps/simpledrm",
+    "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
     "kernel/core",
     "kernel/core/comps/block",
     "kernel/core/comps/cmdline",
     "kernel/core/comps/console",
     "kernel/core/comps/device",
+    "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
     "kernel/core/comps/input",
     "kernel/core/comps/logger",
@@ -46,6 +48,7 @@ members = [
     "kernel/core/comps/nvme",
     "kernel/core/comps/pci",
     "kernel/core/comps/softirq",
+    "kernel/core/comps/sync",
     "kernel/core/comps/systree",
     "kernel/core/comps/time",
     "kernel/core/comps/usb",
@@ -90,12 +93,14 @@ default-members = [
     "kernel/comps/i8042",
     "kernel/comps/mmc",
     "kernel/comps/simpledrm",
+    "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
     "kernel/core",
     "kernel/core/comps/block",
     "kernel/core/comps/cmdline",
     "kernel/core/comps/console",
     "kernel/core/comps/device",
+    "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
     "kernel/core/comps/input",
     "kernel/core/comps/logger",
@@ -104,6 +109,7 @@ default-members = [
     "kernel/core/comps/nvme",
     "kernel/core/comps/pci",
     "kernel/core/comps/softirq",
+    "kernel/core/comps/sync",
     "kernel/core/comps/systree",
     "kernel/core/comps/time",
     "kernel/core/comps/usb",
@@ -180,6 +186,7 @@ aster-dwmac = { path = "kernel/comps/dwmac" }
 aster-i8042 = { path = "kernel/comps/i8042" }
 aster-mmc = { path = "kernel/comps/mmc" }
 aster-simpledrm = { path = "kernel/comps/simpledrm" }
+aster-soc-eic7700 = { path = "kernel/comps/soc-eic7700" }
 aster-uart = { path = "kernel/comps/uart" }
 
 # Crates under kernel/core/comps
@@ -187,6 +194,7 @@ aster-block = { path = "kernel/core/comps/block" }
 aster-cmdline = { path = "kernel/core/comps/cmdline" }
 aster-console = { path = "kernel/core/comps/console" }
 aster-device = { path = "kernel/core/comps/device" }
+aster-dmabuf = { path = "kernel/core/comps/dmabuf" }
 aster-framebuffer = { path = "kernel/core/comps/framebuffer" }
 aster-input = { path = "kernel/core/comps/input" }
 aster-logger = { path = "kernel/core/comps/logger" }
@@ -194,6 +202,7 @@ aster-network = { path = "kernel/core/comps/network" }
 aster-nvme = { path = "kernel/core/comps/nvme" }
 aster-pci = { path = "kernel/core/comps/pci" }
 aster-softirq = { path = "kernel/core/comps/softirq" }
+aster-sync = { path = "kernel/core/comps/sync" }
 aster-systree = { path = "kernel/core/comps/systree" }
 aster-time = { path = "kernel/core/comps/time" }
 aster-usb = { path = "kernel/core/comps/usb" }

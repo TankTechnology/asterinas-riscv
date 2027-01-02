@@ -6,6 +6,7 @@
 
 use core::sync::atomic::{Ordering, fence};
 
+use aster_dmabuf::{DmaBuf, alloc_contiguous, alloc_contiguous_with_cache};
 use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
 use spin::Once;
 
@@ -25,7 +26,7 @@ use super::{
         win2030_tbu_power_dsp,
     },
 };
-use crate::{device::npu::dmabuf::NpuDmaBuf, prelude::*};
+use crate::prelude::*;
 
 // EIC7700X Die-0 PMU power domains for DSP1..3 (`eswin-win2030-die0-soc.dtsi`).
 // DSP0 lives in the always-on domain.
@@ -223,12 +224,12 @@ pub(crate) fn ensure_subsys_ready() -> core::result::Result<(), &'static str> {
 /// Loaded Xtensa operator cached in a DSP core's 32-bit IOVA address space.
 pub(crate) struct LoadedDspOp {
     pub(crate) funcs: OperatorFuncs,
-    _code_buf: Arc<NpuDmaBuf>,
+    _code_buf: Arc<DmaBuf>,
 }
 
 /// A contiguous DMA buffer mapped into a specific DSP core's 32-bit IOVA space.
 pub(crate) struct DspMappedBuf {
-    pub(crate) buf: Arc<NpuDmaBuf>,
+    pub(crate) buf: Arc<DmaBuf>,
     pub(crate) iova: u32,
     core_id: usize,
 }
@@ -254,13 +255,13 @@ struct DmaMapEntry {
     iova: u32,
     size: usize,
     refcount: usize,
-    _buf: Arc<NpuDmaBuf>,
+    _buf: Arc<DmaBuf>,
 }
 
 struct CachedIoDmaEntry {
     iova: u32,
     size: usize,
-    weak: Weak<NpuDmaBuf>,
+    weak: Weak<DmaBuf>,
     last_used: u64,
 }
 
@@ -270,8 +271,8 @@ const MAX_CACHED_IO_DMABUFS: usize = 64;
 pub(crate) struct DspCoreRuntime {
     core_id: usize,
     domain: SmmuDomain,
-    _fw_buf: Arc<NpuDmaBuf>,
-    _iddr_buf: Arc<NpuDmaBuf>,
+    _fw_buf: Arc<DmaBuf>,
+    _iddr_buf: Arc<DmaBuf>,
     sram_iova_base: u32,
     mbox_tx: IoMem,
     mbox_rx: IoMem,
@@ -318,8 +319,12 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
     let _ = mbox_rx.write_once(MBOX_INT_CTRL, &0x1u32);
 
     // 3. Allocate contiguous firmware (4 MiB) and IDDR/SPAD (6 MiB) DRAM buffers.
-    let fw_buf = NpuDmaBuf::alloc(DSP_FIRMWARE_IOVA_SIZE).map_err(|_| "dsp_fw_buf_alloc_failed")?;
-    let iddr_buf = NpuDmaBuf::alloc(DSP_IDDR_IOVA_SIZE).map_err(|_| "dsp_iddr_buf_alloc_failed")?;
+    let fw_buf = alloc_contiguous(DSP_FIRMWARE_IOVA_SIZE).map_err(|_| "dsp_fw_buf_alloc_failed")?;
+    let iddr_buf = alloc_contiguous(DSP_IDDR_IOVA_SIZE).map_err(|_| "dsp_iddr_buf_alloc_failed")?;
+    let fw_paddr = fw_buf.contiguous_paddr().ok_or("dsp_fw_buf_noncontig")?;
+    let iddr_paddr = iddr_buf
+        .contiguous_paddr()
+        .ok_or("dsp_iddr_buf_noncontig")?;
 
     // 4. Enable core clock (`USR_CONF0`) and power up DSP TBU7 slice.
     {
@@ -343,13 +348,13 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
 
     domain.map_fixed(
         DSP_FIRMWARE_IOVA,
-        fw_buf.paddr(),
+        fw_paddr,
         DSP_FIRMWARE_IOVA_SIZE,
         SmmuMemAttr::NormalNc,
     )?;
     domain.map_fixed(
         DSP_IDDR_IOVA,
-        iddr_buf.paddr(),
+        iddr_paddr,
         DSP_IDDR_IOVA_SIZE,
         SmmuMemAttr::NormalNc,
     )?;
@@ -661,9 +666,11 @@ impl DspCoreRuntime {
         Some(D2hMsg::from_words(d0, d1))
     }
 
-    /// Maps an `NpuDmaBuf` into this DSP core's 32-bit IOVA space (refcounted by `paddr`).
-    pub(crate) fn map_dmabuf(&mut self, buf: &Arc<NpuDmaBuf>) -> Result<u32> {
-        let pa = buf.paddr();
+    /// Maps a contiguous [`DmaBuf`] into this DSP core's 32-bit IOVA space (refcounted by `paddr`).
+    pub(crate) fn map_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
+        let pa = buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "DSP requires physically contiguous DMA-BUF"))?;
         if let Some(entry) = self.mapped_dmabufs.get_mut(&pa) {
             entry.refcount += 1;
             return Ok(entry.iova);
@@ -709,7 +716,7 @@ impl DspCoreRuntime {
         Ok(iova)
     }
 
-    /// Reclaims cached runtime IO SMMU mappings whose owning `NpuDmaBuf` was dropped.
+    /// Reclaims cached runtime IO SMMU mappings whose owning [`DmaBuf`] was dropped.
     pub(crate) fn evict_dead_io_dmabufs(&mut self) {
         let dead: Vec<usize> = self
             .cached_io_dmabufs
@@ -723,13 +730,15 @@ impl DspCoreRuntime {
         }
     }
 
-    /// Maps (or reuses a cached SMMU mapping for) a per-frame runtime IO `NpuDmaBuf`
+    /// Maps (or reuses a cached SMMU mapping for) a per-frame runtime IO [`DmaBuf`]
     /// without per-frame page-table rebuilds or `TLBI_NH_ASID` churn.
     ///
-    /// Safety against physical-address reuse: each cache entry stores a `Weak<NpuDmaBuf>`
+    /// Safety against physical-address reuse: each cache entry stores a `Weak<DmaBuf>`
     /// and verifies `Arc::ptr_eq` on hit; dropped buffers are unmapped automatically.
-    pub(crate) fn map_cached_io_dmabuf(&mut self, buf: &Arc<NpuDmaBuf>) -> Result<u32> {
-        let pa = buf.paddr();
+    pub(crate) fn map_cached_io_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
+        let pa = buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "DSP requires physically contiguous IO DMA-BUF"))?;
         if let Some(entry) = self.mapped_dmabufs.get(&pa) {
             return Ok(entry.iova);
         }
@@ -780,7 +789,7 @@ impl DspCoreRuntime {
         Ok(iova)
     }
 
-    /// Decrements refcount and unmaps a previously mapped `NpuDmaBuf` when it reaches zero.
+    /// Decrements refcount and unmaps a previously mapped [`DmaBuf`] when it reaches zero.
     pub(crate) fn unmap_dmabuf(&mut self, paddr: usize) {
         let remove = if let Some(entry) = self.mapped_dmabufs.get_mut(&paddr) {
             entry.refcount = entry.refcount.saturating_sub(1);
@@ -797,15 +806,13 @@ impl DspCoreRuntime {
     /// 32-bit IOVA space (used for `es_dsp_flat1_desc` staging with zero L3 flush cost).
     pub(crate) fn alloc_mapped_buf(&mut self, size: usize) -> Result<DspMappedBuf> {
         self.evict_dead_io_dmabufs();
-        let buf = NpuDmaBuf::alloc_with_cache(size, true)?;
+        let buf = alloc_contiguous_with_cache(size, true)?;
+        let pa = buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "DSP flat1 buffer is not contiguous"))?;
         let iova = self
             .domain
-            .map_dynamic(
-                buf.paddr(),
-                buf.size(),
-                PAGE_SIZE as u32,
-                SmmuMemAttr::NormalNc,
-            )
+            .map_dynamic(pa, buf.size(), PAGE_SIZE as u32, SmmuMemAttr::NormalNc)
             .map_err(|_| errno!(ENOMEM, "failed to map DSP flat1 buffer"))?;
         Ok(DspMappedBuf {
             buf,
@@ -837,11 +844,14 @@ impl DspCoreRuntime {
 
         self.evict_dead_io_dmabufs();
         let seg_size = parsed.shared_seg_size;
-        let code_buf = NpuDmaBuf::alloc(seg_size)?;
+        let code_buf = alloc_contiguous(seg_size)?;
+        let code_pa = code_buf
+            .contiguous_paddr()
+            .ok_or_else(|| errno!(EINVAL, "DSP code buffer is not contiguous"))?;
         let iova_base = self
             .domain
             .map_dynamic(
-                code_buf.paddr(),
+                code_pa,
                 code_buf.size(),
                 DSP_2M_SIZE as u32,
                 SmmuMemAttr::NormalNc,
@@ -864,7 +874,7 @@ impl DspCoreRuntime {
 
         if let Err(err) = code_buf.write_bytes(0, &relocated.code_image) {
             self.domain.unmap_dynamic(iova_base, code_buf.size());
-            return Err(err);
+            return Err(err.into());
         }
         code_buf.flush_cache();
 

@@ -1,0 +1,15 @@
+[package]
+name = "aster-dmabuf"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+aster-sync.workspace = true
+ostd.workspace = true
+spin.workspace = true
+
+[features]
+riscv_sv39_mode = ["ostd/riscv_sv39_mode"]
+
+[lints]
+workspace = true

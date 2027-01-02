@@ -13,11 +13,10 @@
 //! - `softmax_v2_s16f16_f16f16_axis1_c32`
 //! - `lut_act_f16f16`
 
-use alloc::{sync::Arc, vec::Vec};
+use aster_dmabuf::DmaBuf;
 
 use super::{
     abi::{DLA_MEM_CV, DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, rd_u16, rd_u32},
-    dmabuf::NpuDmaBuf,
     engine::AddrResolver,
     read_spram, write_spram,
 };
@@ -30,7 +29,7 @@ const DSP_CFG_HEADER_SIZE: usize = 400;
 pub(super) enum DspTensorRef {
     /// Static model DMA buffer (`DLA_MEM_MC`, non-IO).
     StaticDma {
-        buf: Arc<NpuDmaBuf>,
+        buf: Arc<DmaBuf>,
         offset: usize,
         size: usize,
     },
@@ -58,7 +57,7 @@ pub(super) enum DspKernel {
         q_heads: usize,
         k_heads: usize,
         head_dim: usize,
-        cfg_buf: Arc<NpuDmaBuf>,
+        cfg_buf: Arc<DmaBuf>,
         sin_off: usize,
         cos_off: usize,
     },
@@ -112,7 +111,7 @@ impl DspScratch {
 
 /// Runtime I/O DMA buffers for the currently executing frame.
 pub(super) struct FrameIoBufs {
-    pub(super) slots: [Option<(Arc<NpuDmaBuf>, usize)>; 16],
+    pub(super) slots: [Option<(Arc<DmaBuf>, usize)>; 16],
 }
 
 impl DspTensorRef {
@@ -129,7 +128,7 @@ impl DspTensorRef {
             Self::StaticDma { buf, offset, .. } => {
                 let off = *offset + extra_off;
                 buf.flush_range(off, dst.len());
-                buf.read_bytes(off, dst)
+                buf.read_bytes(off, dst).map_err(Error::from)
             }
             Self::IoSlot { slot, offset, .. } => {
                 let (buf, base_off) = io.slots[*slot]
@@ -137,7 +136,7 @@ impl DspTensorRef {
                     .ok_or_else(|| errno!(EINVAL, "missing DSP IO input slot"))?;
                 let off = base_off + *offset + extra_off;
                 buf.flush_range(off, dst.len());
-                buf.read_bytes(off, dst)
+                buf.read_bytes(off, dst).map_err(Error::from)
             }
             Self::Spram { offset, .. } => read_spram(*offset + extra_off, dst),
         }

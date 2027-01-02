@@ -27,9 +27,9 @@ mod cursor;
 #[cfg(target_arch = "riscv64")]
 mod eic7700;
 #[cfg(target_arch = "riscv64")]
-pub(crate) mod eic7700_hdmi;
-#[cfg(target_arch = "riscv64")]
 mod eic7700_contract;
+#[cfg(target_arch = "riscv64")]
+pub(crate) mod eic7700_hdmi;
 #[expect(dead_code)]
 mod fence;
 #[cfg(target_arch = "riscv64")]
@@ -1642,10 +1642,7 @@ fn install_file(file: Arc<dyn FileLike>, fd_flags: FdFlags) -> Result<i32> {
 #[expect(dead_code)]
 /// Creates a completed-fence descriptor in the calling thread's file table.
 fn install_fence_file() -> Result<i32> {
-    install_file(
-        Arc::new(fence::FenceFile::new_signalled()),
-        FdFlags::empty(),
-    )
+    install_file(fence::new_signalled(), FdFlags::empty())
 }
 
 /// Reads a NUL-terminated debug name from userspace.
@@ -2059,17 +2056,8 @@ impl DriHandle {
     /// pool, so accepting a stranger's descriptor would produce a handle that
     /// resolves to bytes the caller never had.
     fn prime_fd_to_handle(&self, fd: i32) -> Result<u32> {
-        let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-        let thread_local = current_task
-            .as_thread_local()
-            .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-        let file_table = thread_local.borrow_file_table();
-        let file_table_locked = file_table.read();
-        let file = file_table_locked.get_file(fd.try_into()?)?;
-        let dma_buf = (**file)
-            .downcast_ref::<prime::DmaBufFile>()
-            .ok_or_else(|| errno!(EINVAL, "descriptor is not a dma-buf from this device",))?;
-        prime::fd_to_handle(self, dma_buf)
+        let dmabuf = crate::device::dmabuf::import_fd(fd)?;
+        prime::fd_to_handle(self, &dmabuf)
     }
 
     fn map_dumb(&self, req: &DrmModeMapDumb) -> Result<DrmModeMapDumb> {
@@ -2277,7 +2265,11 @@ impl DriHandle {
             .pool
             .as_ref()
             .ok_or_else(|| errno!(ENOMEM, "no dumb buffer pool"))?;
-        let pitch = if fb.pitch != 0 { fb.pitch } else { object.pitch };
+        let pitch = if fb.pitch != 0 {
+            fb.pitch
+        } else {
+            object.pitch
+        };
         let buffer = ScanoutBuffer::new(
             pool.clone_handle(),
             object.offset,
@@ -3061,8 +3053,7 @@ impl PerOpenFileOps for DriHandle {
             }
             cmd @ ModeGetPlane => {
                 let mut plane = cmd.read()?;
-                let is_cursor =
-                    self.display.cursor.is_some() && plane.plane_id == CURSOR_PLANE_ID;
+                let is_cursor = self.display.cursor.is_some() && plane.plane_id == CURSOR_PLANE_ID;
                 if plane.plane_id != PLANE_ID && !is_cursor {
                     return Err(errno!(EINVAL, "unknown plane id"));
                 }

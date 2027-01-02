@@ -7,7 +7,6 @@
 //! EIC7700 display controller (`card0` / `renderD128`) so display scanout is
 //! never disturbed.
 
-use alloc::collections::BTreeMap;
 use core::{
     fmt,
     sync::atomic::{AtomicU64, Ordering},
@@ -15,37 +14,42 @@ use core::{
 
 use align_ext::AlignExt;
 use aster_device::common::DevNum;
+use aster_dmabuf::{DmaBuf, DmaBufBacking, DmaBufError};
+use aster_sync::FenceTimeline;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
-    mm::{FrameAllocOptions, UFrame, VmIo, io::util::HasVmReaderWriter},
+    mm::{FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, io::util::HasVmReaderWriter},
     task::Task,
 };
 
-use super::powervr_bridge::{
-    BRIDGE_SRVCORE, BRIDGE_SRVCORE_EVENT_WAIT, BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT,
-    DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
-    DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrDmaBufFile,
+use super::{
+    powervr_bridge::{
+        BRIDGE_SRVCORE, BRIDGE_SRVCORE_EVENT_WAIT, BRIDGE_SRVCORE_EVENT_WAIT_TIMEOUT,
+        DRM_IOCTL_PVR_SRVKM_CMD, DRM_IOCTL_PVR_SRVKM_INIT, DRM_IOCTL_PVR_SYNC_FORCE_SW_ONLY_CMD,
+        DRM_IOCTL_PVR_SYNC_RENAME_CMD, DrmPvrSrvkmCmd, PvrBridgeState, PvrPmr, PvrPmrBacking,
+        new_pmr_dmabuf_file,
+    },
+    powervr_probe::power::{irq_count, wait_for_gpu_event_since},
 };
-use super::powervr_probe::power::{irq_count, wait_for_gpu_event_since};
 use crate::{
     context::current_userspace,
-    device::{Device, DeviceType, DevtmpfsNodeMeta, registry::char},
+    device::{
+        Device, DeviceType, DevtmpfsNodeMeta,
+        dmabuf::{export_fd as export_dmabuf_fd, import_fd as import_dmabuf_fd},
+        registry::char,
+        sync_file::export_fd as export_sync_fd,
+    },
     events::IoEvents,
     fs::{
         file::{
-            AccessMode, FileCommon, FileLike, Mappable, MappableObject, MappedObject,
-            PerOpenFileOps, StatusFlags,
+            AccessMode, Mappable, MappableObject, MappedObject, PerOpenFileOps, StatusFlags,
             file_table::{FdFlags, FileTableInsert},
             mkmod,
         },
-        pseudofs::AnonInodeFs,
         vfs::inode::FileOps,
     },
     prelude::*,
-    process::{
-        posix_thread::AsThreadLocal,
-        signal::{PollHandle, Pollable, Pollee},
-    },
+    process::signal::{PollHandle, Pollable},
     util::ioctl::RawIoctl,
     vm::vmar::{FileMmapRequest, MapHandle},
 };
@@ -68,10 +72,6 @@ const DRM_IOCTL_PVR_SW_SYNC_CREATE_FENCE_CMD: u32 = 0xc030_6443;
 const DRM_IOCTL_PVR_SW_SYNC_INC_CMD: u32 = 0x8008_6444;
 const DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD: u32 = 0xc030_6446;
 const DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD: u32 = 0xc030_6447;
-
-// Linux `sync_file` ioctls (`<uapi/linux/sync_file.h>`)
-const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
-const SYNC_IOC_FILE_INFO: u32 = 0xc038_3e04;
 
 // Upstream Linux `drivers/gpu/drm/imagination` (`<drm/pvr_drm.h>`) ioctls
 const DRM_IOCTL_PVR_DEV_QUERY: u32 = 0xc010_6440;
@@ -257,16 +257,34 @@ impl PvrRenderInner {
     }
 }
 
-struct PvrDmaBufFile {
-    common: FileCommon,
+struct PvrBoBacking {
     bo: Arc<PvrBo>,
 }
 
-impl fmt::Debug for PvrDmaBufFile {
+impl Debug for PvrBoBacking {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PvrDmaBufFile")
+        f.debug_struct("PvrBoBacking")
             .field("size", &self.bo.size)
             .finish()
+    }
+}
+
+impl DmaBufBacking for PvrBoBacking {
+    fn exporter_name(&self) -> &'static str {
+        "powervr-dmabuf"
+    }
+
+    fn size(&self) -> usize {
+        self.bo.size
+    }
+
+    fn export_frames(&self) -> core::result::Result<(Vec<UFrame>, Vec<Paddr>), DmaBufError> {
+        let paddrs: Vec<Paddr> = self.bo.frames.iter().map(HasPaddr::paddr).collect();
+        Ok((self.bo.frames.clone(), paddrs))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -276,51 +294,6 @@ struct PvrMapHandle(Option<Arc<PvrPmr>>);
 impl MappedObject for PvrMapHandle {
     fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
         Box::new(Self(self.0.clone()))
-    }
-}
-
-impl Mappable for PvrDmaBufFile {
-    fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
-        let start_page = offset / PAGE_SIZE;
-        for (i, frame) in self.bo.frames.iter().skip(start_page).enumerate() {
-            handle.map_frame(i * PAGE_SIZE, frame.clone());
-        }
-        Ok(Box::new(PvrMapHandle(None)))
-    }
-}
-
-impl Pollable for PvrDmaBufFile {
-    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
-        (IoEvents::IN | IoEvents::OUT) & mask
-    }
-}
-
-impl FileLike for PvrDmaBufFile {
-    fn read(&self, _writer: &mut VmWriter) -> Result<usize> {
-        Err(errno!(EINVAL))
-    }
-
-    fn write(&self, _reader: &mut VmReader) -> Result<usize> {
-        Err(errno!(EINVAL))
-    }
-
-    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
-        Ok(MappableObject::Device(self))
-    }
-
-    fn common(&self) -> &FileCommon {
-        &self.common
-    }
-
-    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn fmt::Display> {
-        struct Info(usize);
-        impl fmt::Display for Info {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                writeln!(f, "size:\t{}", self.0)?;
-                writeln!(f, "exp_name:\tpowervr-dmabuf")
-            }
-        }
-        Box::new(Info(self.bo.size))
     }
 }
 
@@ -339,148 +312,6 @@ struct PvrSwTimelineAdvanceData {
     sync_pt_idx: u64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
-struct SyncMergeData {
-    name: [u8; 32],
-    fd2: i32,
-    fence: i32,
-    flags: u32,
-    pad: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod)]
-struct SyncFileInfo {
-    name: [u8; 32],
-    status: i32,
-    flags: u32,
-    num_fences: u32,
-    pad: u32,
-    sync_fence_info: u64,
-}
-
-struct PvrSwSyncTimeline {
-    current_pt: AtomicU64,
-    next_pt: AtomicU64,
-    pollee: Pollee,
-}
-
-impl PvrSwSyncTimeline {
-    fn new() -> Self {
-        Self {
-            current_pt: AtomicU64::new(0),
-            next_pt: AtomicU64::new(1),
-            pollee: Pollee::new(),
-        }
-    }
-
-    fn alloc_pt(&self) -> u64 {
-        self.next_pt.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn advance(&self) -> u64 {
-        let new_pt = self.current_pt.fetch_add(1, Ordering::Release) + 1;
-        self.pollee.notify(IoEvents::IN);
-        new_pt
-    }
-}
-
-struct PvrSyncFenceFile {
-    common: FileCommon,
-    timeline: Arc<PvrSwSyncTimeline>,
-    target_pt: u64,
-}
-
-impl PvrSyncFenceFile {
-    fn new(timeline: Arc<PvrSwSyncTimeline>, target_pt: u64) -> Arc<Self> {
-        Arc::new(Self {
-            common: FileCommon::new(
-                AnonInodeFs::new_path(|_| "sync_file".to_string()),
-                AccessMode::O_RDWR,
-                StatusFlags::empty(),
-            ),
-            timeline,
-            target_pt,
-        })
-    }
-
-    fn is_signaled(&self) -> bool {
-        self.target_pt == 0 || self.timeline.current_pt.load(Ordering::Acquire) >= self.target_pt
-    }
-}
-
-impl fmt::Debug for PvrSyncFenceFile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PvrSyncFenceFile")
-            .field("target_pt", &self.target_pt)
-            .finish()
-    }
-}
-
-impl Pollable for PvrSyncFenceFile {
-    fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
-        self.timeline.pollee.poll_with(mask, poller, || {
-            if self.is_signaled() {
-                IoEvents::IN
-            } else {
-                IoEvents::empty()
-            }
-        })
-    }
-}
-
-impl FileLike for PvrSyncFenceFile {
-    fn common(&self) -> &FileCommon {
-        &self.common
-    }
-
-    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
-        match raw_ioctl.cmd() {
-            SYNC_IOC_FILE_INFO => {
-                let mut info: SyncFileInfo = current_userspace!().read_val(raw_ioctl.arg())?;
-                info.status = if self.is_signaled() { 1 } else { 0 };
-                info.num_fences = 1;
-                current_userspace!().write_val(raw_ioctl.arg(), &info)?;
-                Ok(0)
-            }
-            SYNC_IOC_MERGE => {
-                let mut req: SyncMergeData = current_userspace!().read_val(raw_ioctl.arg())?;
-                let current_task =
-                    Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                let file_table = thread_local.borrow_file_table();
-                let other_pt = {
-                    let ft_read = file_table.read();
-                    let other = ft_read.get_file(req.fd2.try_into()?)?.clone();
-                    other
-                        .downcast_ref::<PvrSyncFenceFile>()
-                        .map(|f| f.target_pt)
-                        .unwrap_or(0)
-                };
-                let merged = Self::new(Arc::clone(&self.timeline), self.target_pt.max(other_pt));
-                let fd = file_table.lock_and_insert(merged, FdFlags::CLOEXEC)?;
-                req.fence = fd.into();
-                current_userspace!().write_val(raw_ioctl.arg(), &req)?;
-                Ok(0)
-            }
-            _ => Err(errno!(ENOTTY)),
-        }
-    }
-
-    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn fmt::Display> {
-        struct Info(u64);
-        impl fmt::Display for Info {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                writeln!(f, "sync_pt:\t{}", self.0)
-            }
-        }
-        Box::new(Info(self.target_pt))
-    }
-}
-
 pub(super) fn open_render_file() -> Box<dyn PerOpenFileOps> {
     Box::new(PvrRenderFile::new())
 }
@@ -488,7 +319,7 @@ pub(super) fn open_render_file() -> Box<dyn PerOpenFileOps> {
 struct PvrRenderFile {
     inner: Mutex<PvrRenderInner>,
     bridge: Mutex<PvrBridgeState>,
-    sw_timeline: Arc<PvrSwSyncTimeline>,
+    sw_timeline: Arc<FenceTimeline>,
     last_sync_flush_irq: AtomicU64,
     event_last_irq: SpinLock<BTreeMap<u64, u64>>,
 }
@@ -498,7 +329,7 @@ impl PvrRenderFile {
         Self {
             inner: Mutex::new(PvrRenderInner::new()),
             bridge: Mutex::new(PvrBridgeState::new()),
-            sw_timeline: Arc::new(PvrSwSyncTimeline::new()),
+            sw_timeline: Arc::new(FenceTimeline::new("powervr", "sw_sync")),
             last_sync_flush_irq: AtomicU64::new(0),
             event_last_irq: SpinLock::new(BTreeMap::new()),
         }
@@ -789,8 +620,7 @@ impl PerOpenFileOps for PvrRenderFile {
                     // Write `PVRSRV_OK` (0) directly to out_buf without acquiring
                     // `self.bridge` lock on the hot wait path!
                     if pkg.out_data_ptr != 0 && pkg.out_data_size >= 4 {
-                        current_userspace!()
-                            .write_val(pkg.out_data_ptr as usize, &0u32)?;
+                        current_userspace!().write_val(pkg.out_data_ptr as usize, &0u32)?;
                     }
                     return Ok(0);
                 }
@@ -803,16 +633,9 @@ impl PerOpenFileOps for PvrRenderFile {
             DRM_IOCTL_PVR_SW_SYNC_CREATE_FENCE_CMD => {
                 let mut req: PvrSwSyncCreateFenceData =
                     current_userspace!().read_val(raw_ioctl.arg())?;
-                let pt = self.sw_timeline.alloc_pt();
-                let current_task =
-                    Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                let file_table = thread_local.borrow_file_table();
-                let fence_file = PvrSyncFenceFile::new(Arc::clone(&self.sw_timeline), pt);
-                let fd = file_table.lock_and_insert(fence_file, FdFlags::CLOEXEC)?;
-                req.fence = fd.into();
+                let (pt, fence) = self.sw_timeline.alloc_fence();
+                let fd = export_sync_fd(fence, FdFlags::CLOEXEC)?;
+                req.fence = fd;
                 req.sync_pt_idx = pt;
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
@@ -827,15 +650,8 @@ impl PerOpenFileOps for PvrRenderFile {
             DRM_IOCTL_PVR_EXP_FENCE_SYNC_FORCE_CMD | DRM_IOCTL_PVR_SYNC_CREATE_EXPORT_FENCE_CMD => {
                 let mut req: PvrSwSyncCreateFenceData =
                     current_userspace!().read_val(raw_ioctl.arg())?;
-                let current_task =
-                    Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                let file_table = thread_local.borrow_file_table();
-                let fence_file = PvrSyncFenceFile::new(Arc::clone(&self.sw_timeline), 0);
-                let fd = file_table.lock_and_insert(fence_file, FdFlags::CLOEXEC)?;
-                req.fence = fd.into();
+                let fd = export_sync_fd(self.sw_timeline.signalled_fence(), FdFlags::CLOEXEC)?;
+                req.fence = fd;
                 req.sync_pt_idx = 0;
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
@@ -865,14 +681,15 @@ impl PerOpenFileOps for PvrRenderFile {
                 } else {
                     FdFlags::empty()
                 };
-                let current_task =
-                    Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                let file_table = thread_local.borrow_file_table();
                 let fd = if let Some(pmr) = self.bridge.lock().lookup_gem_pmr(req.handle) {
-                    file_table.lock_and_insert(PvrPmrDmaBufFile::new(pmr), fd_flags)?
+                    let current_task =
+                        Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
+                    let thread_local = current_task
+                        .as_thread_local()
+                        .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
+                    let file_table = thread_local.borrow_file_table();
+                    let raw_fd = file_table.lock_and_insert(new_pmr_dmabuf_file(pmr), fd_flags)?;
+                    raw_fd.into()
                 } else {
                     let bo = self
                         .inner
@@ -881,44 +698,47 @@ impl PerOpenFileOps for PvrRenderFile {
                         .get(&req.handle)
                         .cloned()
                         .ok_or_else(|| errno!(ENOENT, "unknown PowerVR BO handle"))?;
-                    let dmabuf = Arc::new(PvrDmaBufFile {
-                        common: FileCommon::new(
-                            AnonInodeFs::new_path(|_| "dmabuf:[powervr]".to_string()),
-                            AccessMode::O_RDWR,
-                            StatusFlags::empty(),
-                        ),
-                        bo,
-                    });
-                    file_table.lock_and_insert(dmabuf, fd_flags)?
+                    let dmabuf = DmaBuf::new(Arc::new(PvrBoBacking { bo }));
+                    export_dmabuf_fd(dmabuf, AccessMode::O_RDWR, fd_flags)?
                 };
-                req.fd = fd.into();
+                req.fd = fd;
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE => {
                 let mut req: DrmPrimeHandle = current_userspace!().read_val(raw_ioctl.arg())?;
-                let current_task =
-                    Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-                let file = {
-                    let file_table = thread_local.borrow_file_table();
-                    let ft_read = file_table.read();
-                    ft_read.get_file(req.fd.try_into()?)?.clone()
-                };
-                if let Some(pvr_pmr_dmabuf) = file.downcast_ref::<PvrPmrDmaBufFile>() {
-                    req.handle = self.bridge.lock().insert_gem_pmr(pvr_pmr_dmabuf.pmr());
+                let dmabuf = import_dmabuf_fd(req.fd)?;
+                if let Some(pvr_pmr_backing) = dmabuf.downcast_backing::<PvrPmrBacking>() {
+                    req.handle = self.bridge.lock().insert_gem_pmr(pvr_pmr_backing.pmr());
                     current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                     return Ok(0);
                 }
-                let dmabuf = file
-                    .downcast_ref::<PvrDmaBufFile>()
-                    .ok_or_else(|| errno!(EINVAL, "fd is not a PowerVR dmabuf"))?;
+                if let Some(bo_backing) = dmabuf.downcast_backing::<PvrBoBacking>() {
+                    let mut inner = self.inner.lock();
+                    let handle = inner.next_handle;
+                    inner.next_handle += 1;
+                    inner.bos.insert(handle, Arc::clone(&bo_backing.bo));
+                    req.handle = handle;
+                    current_userspace!().write_val(raw_ioctl.arg(), &req)?;
+                    return Ok(0);
+                }
+                // Universal import of any external DMA-BUF (e.g. VPU/NPU/card0)
+                // into a PowerVR BO handle on `renderD129`.
+                let (frames, _paddrs) = dmabuf.export_frames()?;
                 let mut inner = self.inner.lock();
                 let handle = inner.next_handle;
                 inner.next_handle += 1;
-                inner.bos.insert(handle, Arc::clone(&dmabuf.bo));
+                let mmap_offset = inner.next_mmap_offset;
+                let size = (frames.len() * PAGE_SIZE).max(dmabuf.size());
+                inner.next_mmap_offset = inner.next_mmap_offset.saturating_add(size);
+                inner.bos.insert(
+                    handle,
+                    Arc::new(PvrBo {
+                        size,
+                        mmap_offset,
+                        frames,
+                    }),
+                );
                 req.handle = handle;
                 current_userspace!().write_val(raw_ioctl.arg(), &req)?;
                 Ok(0)
