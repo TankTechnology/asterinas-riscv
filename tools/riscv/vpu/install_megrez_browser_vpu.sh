@@ -23,8 +23,22 @@ gcc -O2 "$DIR/es_glxtest.c" -o "$FF_LIB/glxtest"
 gcc -O2 "$DIR/es_v4l2test.c" -o "$FF_LIB/v4l2test"
 chmod 755 "$FF_LIB/glxtest" "$FF_LIB/v4l2test"
 
-# 2. Install Firefox launchers, system prefs, userContent.css, and Weston config
+# 2. Install Firefox/mpv launchers, desktop entry, system prefs, userContent.css, and Weston config
 install -m 755 "$DIR/es-firefox" /usr/local/bin/es-firefox
+install -m 755 "$DIR/es-mpv" /usr/local/bin/es-mpv
+mkdir -p /usr/share/applications
+install -m 644 "$DIR/es-mpv.desktop" /usr/share/applications/es-mpv.desktop
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications || true
+fi
+if command -v xdg-mime >/dev/null 2>&1; then
+    for mime in video/mp4 video/x-matroska video/webm; do
+        xdg-mime default es-mpv.desktop "$mime" || true
+        if id asterinas >/dev/null 2>&1; then
+            su -s /bin/sh asterinas -c "xdg-mime default es-mpv.desktop $mime" || true
+        fi
+    done
+fi
 install -m 755 "$DIR/launch-wayland-firefox.sh" /usr/local/bin/launch-wayland-firefox.sh
 install -m 755 "$DIR/sync-asterinas-firefox-profile.sh" /usr/local/bin/sync-asterinas-firefox-profile.sh
 install -m 644 "$DIR/90-asterinas-megrez-perf.js" /etc/firefox/90-asterinas-megrez-perf.js

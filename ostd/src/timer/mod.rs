@@ -5,7 +5,11 @@
 mod jiffies;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{cell::RefCell, sync::atomic::Ordering, time::Duration};
+use core::{
+    cell::RefCell,
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
+};
 
 pub use jiffies::Jiffies;
 
@@ -13,7 +17,49 @@ use crate::{
     arch::trap::TrapFrame,
     cpu::{CpuId, PinCurrentCpu},
     cpu_local, irq,
+    util::id_set::Id,
 };
+
+const MAX_SAMPLED_CPUS: usize = 8;
+static LAST_TIMER_PC: [AtomicUsize; MAX_SAMPLED_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_SAMPLED_CPUS];
+static LAST_TIMER_RA: [AtomicUsize; MAX_SAMPLED_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_SAMPLED_CPUS];
+static LAST_TIMER_TICKS: [AtomicU64; MAX_SAMPLED_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_SAMPLED_CPUS];
+static LAST_IRQ_IN_FLIGHT: [AtomicU32; MAX_SAMPLED_CPUS] =
+    [const { AtomicU32::new(0) }; MAX_SAMPLED_CPUS];
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn record_irq_in_flight(cpu: usize, tag: u32) {
+    if cpu < MAX_SAMPLED_CPUS {
+        LAST_IRQ_IN_FLIGHT[cpu].store(tag, Ordering::Relaxed);
+    }
+}
+
+/// Returns `(pc, ra, timer_ticks)` observed on the most recent periodic timer
+/// interrupt on `cpu` (used for IRQ-context watchdog stall diagnostics).
+pub fn last_timer_irq_sample(cpu: usize) -> (usize, usize, u64) {
+    if cpu >= MAX_SAMPLED_CPUS {
+        return (0, 0, 0);
+    }
+    (
+        LAST_TIMER_PC[cpu].load(Ordering::Relaxed),
+        LAST_TIMER_RA[cpu].load(Ordering::Relaxed),
+        LAST_TIMER_TICKS[cpu].load(Ordering::Relaxed),
+    )
+}
+
+/// Returns `(irq_in_flight_tag, ipi_pending)` for `cpu` (used for IRQ-context
+/// watchdog stall diagnostics).
+pub fn last_cpu_irq_diag(cpu: usize) -> (u32, bool) {
+    if cpu >= MAX_SAMPLED_CPUS {
+        return (0, false);
+    }
+    let tag = LAST_IRQ_IN_FLIGHT[cpu].load(Ordering::Relaxed);
+    let ipi_pending = crate::smp::has_pending_ipis_for_cpu(cpu);
+    (tag, ipi_pending)
+}
 
 /// The timer frequency in Hz.
 ///
@@ -71,8 +117,20 @@ pub fn request_interrupt_after(duration: Duration) {
     crate::arch::request_timer_interrupt_after(duration);
 }
 
-pub(crate) fn call_timer_callback_functions(_: &TrapFrame) {
+pub(crate) fn call_timer_callback_functions(tf: &TrapFrame) {
     let irq_guard = irq::disable_local();
+
+    let cpu = irq_guard.current_cpu().as_usize();
+    if cpu < MAX_SAMPLED_CPUS {
+        #[cfg(target_arch = "riscv64")]
+        {
+            LAST_TIMER_PC[cpu].store(tf.sepc, Ordering::Relaxed);
+            LAST_TIMER_RA[cpu].store(tf.general.ra, Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        let _ = tf;
+        LAST_TIMER_TICKS[cpu].fetch_add(1, Ordering::Relaxed);
+    }
 
     if irq_guard.current_cpu() == CpuId::bsp() {
         jiffies::ELAPSED.fetch_add(1, Ordering::Relaxed);

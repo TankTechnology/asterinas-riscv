@@ -26,6 +26,7 @@ pref("media.hardware-video-decoding.force-enabled", true);
 pref("media.ffmpeg.vaapi.force-surface-zero-copy", 1);
 
 // === Codec Policy: hardware H.264/HEVC + fast JPEG/PNG; avoid scalar SW AV1/AVIF on non-RVV P550 ===
+pref("media.hevc.enabled", true);
 pref("media.av1.enabled", false);
 pref("image.avif.enabled", false);
 pref("image.mem.decode_bytes_at_a_time", 65536);

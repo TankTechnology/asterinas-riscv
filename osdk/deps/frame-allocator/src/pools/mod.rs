@@ -94,9 +94,12 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
         drop(local_pool);
         reclaim_local_pools(guard.current_cpu());
 
+        // Acquire the local pool lock before the global pool lock to preserve
+        // the global lock ordering (`LOCAL_POOL -> GLOBAL_POOL`) against
+        // concurrent `drain_local_pool` / `alloc_from_remote_pool` callers.
+        local_pool = local_pool_lock.lock();
         global_pool = OnDemandGlobalLock::new();
         chunk_addr = global_pool.get().alloc_chunk(order);
-        local_pool = local_pool_lock.lock();
     }
 
     // If the alignment order is larger than the size order, we need to split
@@ -150,9 +153,10 @@ pub(super) fn alloc_in(
         drop(local_pool);
         reclaim_local_pools(guard.current_cpu());
 
+        // Preserve `LOCAL_POOL -> GLOBAL_POOL` lock ordering.
+        local_pool = local_pool_lock.lock();
         global_pool = OnDemandGlobalLock::new();
         chunk_addr = global_pool.get().alloc_chunk_in(order, paddr_range);
-        local_pool = local_pool_lock.lock();
     }
 
     let allocated_size = size_of_order(order);

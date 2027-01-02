@@ -110,6 +110,34 @@ fn kvirt_area_untracked_drop() {
 }
 
 #[ktest]
+fn kvirt_area_untracked_reuses_region_after_4k_drop() {
+    let small_frame = FrameAllocOptions::default()
+        .alloc_segment_with(1, |_| ())
+        .unwrap();
+    let small = KVirtArea::map_frames(PAGE_SIZE, 0, small_frame.into_iter(), default_prop());
+    drop(small);
+
+    // Map a >= 2 MiB untracked range over the freed VA space that now contains
+    // an empty level-1 page table node left behind by the 4 KiB mapping above.
+    let huge_len = 512 * PAGE_SIZE;
+    let pa_start = (max_paddr() + huge_len - 1) & !(huge_len - 1);
+    let big = unsafe {
+        KVirtArea::map_untracked_frames(
+            huge_len * 2,
+            0,
+            pa_start..pa_start + huge_len * 2,
+            default_prop(),
+        )
+    };
+    let guard = disable_preempt();
+    let MappedItemRef::Untracked(pa, level, _) = big.query(&guard, big.start()).unwrap() else {
+        panic!("Expected an untracked page");
+    };
+    assert_eq!(pa, pa_start);
+    assert_eq!(level, 1);
+}
+
+#[ktest]
 fn manual_paddr_to_vaddr() {
     let pa = 0x1000;
     let va = paddr_to_vaddr(pa);

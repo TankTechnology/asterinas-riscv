@@ -23,6 +23,7 @@ use ostd::{
     mm::io::VmIoOnce,
     power::{self, ExitCode},
     timer,
+    util::id_set::Id,
 };
 use spin::Once;
 
@@ -161,11 +162,43 @@ pub(super) fn handoff_if_requested() {
             WatchdogAction::StopPetting => return,
             WatchdogAction::DeclareStall { stalled_ms } => {
                 STALLED.store(true, Ordering::Release);
+                let (rq_lens, idle_mask, ncpus) = crate::sched::watchdog_sched_snapshot();
+                let (wq_pending, wq_workers, wq_hb) = work_queue::watchdog_high_pri_snapshot();
+                let cpu = ostd::cpu::CpuId::current_racy().as_usize();
+                let last_sched = LAST_SCHED_MS.load(Ordering::Acquire);
+                let last_submit = LAST_SUBMIT_MS.load(Ordering::Acquire);
+                let in_flight = WORK_IN_FLIGHT.load(Ordering::Acquire);
+                let hb_pending = HEARTBEAT_WORK.get().is_some_and(|w| w.is_pending());
                 ostd::early_println!(
-                    "ASTERINAS_HARDWARE_WATCHDOG_STALL stalled_ms={} threshold_ms={}",
+                    "ASTERINAS_HARDWARE_WATCHDOG_STALL stalled_ms={} threshold_ms={} cpu={} now_ms={} last_sched_ms={} last_submit_ms={} in_flight={} hb_pending={} ncpus={} idle_mask={:#x} rq_lens={:?} wq_pending={:?} wq_workers={:?} wq_hb={:?}",
                     stalled_ms,
-                    SCHED_STALL_TIMEOUT_MS
+                    SCHED_STALL_TIMEOUT_MS,
+                    cpu,
+                    now_ms,
+                    last_sched,
+                    last_submit,
+                    in_flight,
+                    hb_pending,
+                    ncpus,
+                    idle_mask,
+                    &rq_lens[..ncpus],
+                    wq_pending,
+                    &wq_workers[..ncpus],
+                    &wq_hb[..ncpus],
                 );
+                for c in 0..ncpus {
+                    let (pc, ra, ticks) = timer::last_timer_irq_sample(c);
+                    let (irq_tag, ipi_pending) = timer::last_cpu_irq_diag(c);
+                    ostd::early_println!(
+                        "ASTERINAS_WATCHDOG_CPU cpu={} pc={:#x} ra={:#x} ticks={} irq_tag={:#x} ipi={}",
+                        c,
+                        pc,
+                        ra,
+                        ticks,
+                        irq_tag,
+                        ipi_pending,
+                    );
+                }
                 power::emergency_restart(ExitCode::Failure);
             }
             WatchdogAction::PetAndSubmitProbe => {

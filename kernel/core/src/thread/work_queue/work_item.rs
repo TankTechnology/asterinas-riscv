@@ -50,7 +50,7 @@ impl WorkItem {
         self.was_pending.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_pending(&self) -> bool {
+    pub(crate) fn is_pending(&self) -> bool {
         self.was_pending.load(Ordering::Acquire)
     }
 

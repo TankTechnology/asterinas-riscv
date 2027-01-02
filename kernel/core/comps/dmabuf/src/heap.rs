@@ -157,12 +157,17 @@ impl ContiguousBacking {
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> Arc<Self> {
         let size = segment.size();
-        sync_platform_segment(&segment, 0..size, DmaDirection::ToDevice);
+        // `map_platform_uncached_segment` already cleans the range before
+        // returning the uncached alias, so avoid flushing multi-megabyte
+        // buffers (e.g. 12 MiB 4K NV12 VPU frames) twice on allocation.
         let uncached_view = if uncached {
             map_platform_uncached_segment(&segment, 0..size)
         } else {
             None
         };
+        if uncached_view.is_none() {
+            sync_platform_segment(&segment, 0..size, DmaDirection::ToDevice);
+        }
         Arc::new(Self {
             exporter_name,
             uncached_view,

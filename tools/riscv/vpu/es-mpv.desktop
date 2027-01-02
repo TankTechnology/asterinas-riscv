@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Megrez VPU Video Player (es-mpv)
+GenericName=Media Player
+Comment=Zero-copy Hantro VC8000D VPU hardware video player
+Exec=/usr/local/bin/es-mpv %U
+Icon=mpv
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;TV;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/ogg;
+StartupNotify=false

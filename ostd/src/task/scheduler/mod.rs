@@ -631,11 +631,28 @@ fn reschedule<F>(cause: Option<SwitchCause>, mut f: F)
 where
     F: FnMut(&mut dyn LocalRunQueue) -> ReschedAction,
 {
-    // Even if the decision below is `DoNothing`, we should clear this flag. Meanwhile, to avoid
-    // race conditions, we should do this before making the decision.
-    cpu_local::clear_need_preempt();
+    // Finish any pending RCU grace period BEFORE touching the runqueue or
+    // dequeueing the current task, then keep local IRQs disabled continuously
+    // across the runqueue update and `context_switch`.
+    //
+    // Running RCU callbacks (or servicing an IRQ / bottom-half softirq) after
+    // `dequeue_current()` and before `context_switch()` causes a two-CPU SMP
+    // deadlock: another CPU may wake and pick up the outgoing task, disable
+    // IRQs, and spin in `wait_for_context` waiting for `switched_to_cpu` to
+    // clear, while this CPU's RCU callback or softirq waits forever in
+    // `PendingIpis::wait()` for that remote CPU to handle a TLB shootdown IPI.
+    super::atomic_mode::might_sleep();
+    // SAFETY: `might_sleep` rules out atomic mode, which RCU readers require.
+    unsafe { crate::sync::finish_grace_period() };
 
-    let next_task = loop {
+    let (next_task, irq_guard) = loop {
+        let irq_guard = crate::irq::disable_local();
+
+        // Even if the decision below is `DoNothing`, we should clear this flag.
+        // Meanwhile, to avoid race conditions, we should do this before making
+        // the decision.
+        cpu_local::clear_need_preempt();
+
         let mut action = ReschedAction::DoNothing;
         scheduler_singleton().mut_local_rq_with(&mut |rq| {
             action = f(rq);
@@ -646,24 +663,20 @@ where
                 return;
             }
             ReschedAction::Retry => {
+                drop(irq_guard);
+                core::hint::spin_loop();
                 continue;
             }
             ReschedAction::SwitchTo(next_task) => {
-                break next_task;
+                break (next_task, irq_guard);
             }
         };
     };
 
-    // `switch_to_task` will spin if it finds that the next task is still running on some CPU core,
-    // which guarantees soundness regardless of the scheduler implementation.
-    //
-    // FIXME: The scheduler decision and context switching are not atomic, which can lead to some
-    // strange behavior even if the scheduler is implemented correctly. See "Problem 2" at
-    // <https://github.com/asterinas/asterinas/issues/1633> for details.
     if let Some(cause) = cause {
         account_switch(cause);
     }
-    processor::switch_to_task(next_task);
+    processor::switch_to_task_with_local_irqs_disabled(next_task, irq_guard);
 }
 
 /// Possible actions of a rescheduling.

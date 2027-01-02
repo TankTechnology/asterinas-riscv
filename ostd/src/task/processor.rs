@@ -36,6 +36,7 @@ pub(super) fn current_task() -> Option<NonNull<Task>> {
 ///
 /// This function will panic if called while holding preemption locks or with
 /// local IRQ disabled.
+#[expect(dead_code)]
 #[track_caller]
 pub(super) fn switch_to_task(next_task: Arc<Task>) {
     let irq_guard = prepare_task_switch();

@@ -175,6 +175,14 @@ pub(crate) unsafe fn do_inter_processor_call(_trapframe: &TrapFrame) {
         .store(false, Ordering::Release);
 }
 
+/// Returns whether `cpu_idx` currently has an unacknowledged remote IPI pending.
+pub(crate) fn has_pending_ipis_for_cpu(cpu_idx: usize) -> bool {
+    let Ok(cpu_id) = crate::cpu::CpuId::try_from(cpu_idx) else {
+        return false;
+    };
+    HAS_PENDING_IPIS.get_on_cpu(cpu_id).load(Ordering::Relaxed)
+}
+
 pub(super) fn init() {
     IPI_SENDER.call_once(|| {
         let hw_cpu_ids = crate::boot::smp::construct_hw_cpu_id_mapping();

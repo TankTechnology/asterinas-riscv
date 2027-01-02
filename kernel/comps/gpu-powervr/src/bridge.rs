@@ -175,7 +175,7 @@ use aster_core::{
     prelude::*,
     vm::vmar::MapHandle,
 };
-use ostd::sync::Mutex;
+use ostd::{mm::HasSize, sync::Mutex};
 
 use crate::probe::{
     dma::FwObject,
@@ -377,6 +377,8 @@ pub(super) struct PvrPmr {
     pub(super) allow_uncached_alias: bool,
     pub(super) cpu_mapped: AtomicBool,
     pub(super) cpu_mapped_uncached_alias: AtomicBool,
+    imported_uncached_iomem: Option<ostd::io::IoMem>,
+    cached_uncached_runs: spin::Once<Option<Vec<(usize, UncachedView)>>>,
 }
 
 impl Debug for PvrPmr {
@@ -445,6 +447,8 @@ impl PvrPmr {
             allow_uncached_alias,
             cpu_mapped: AtomicBool::new(false),
             cpu_mapped_uncached_alias: AtomicBool::new(false),
+            imported_uncached_iomem: None,
+            cached_uncached_runs: spin::Once::new(),
         });
         // Clean/invalidate the CPU-zeroed pages once so dirty zero cachelines
         // never evict over later non-coherent GPU writes.
@@ -479,15 +483,46 @@ impl PvrPmr {
             && self.allow_uncached_alias
             && self.size >= UNCACHED_ALIAS_MIN_BYTES
             && !slice_frames.is_empty()
-            && let Ok(Some(alias_runs)) = UncachedView::try_from_frames(slice_frames)
-            && !alias_runs.is_empty()
         {
-            for (offset_bytes, view) in alias_runs {
-                handle.map_iomem(offset_bytes, view.io_mem().clone());
+            if let Some(ref imported_io) = self.imported_uncached_iomem {
+                let byte_off = start_page * PAGE_SIZE;
+                if byte_off < imported_io.size() {
+                    let sliced = if byte_off == 0 {
+                        imported_io.clone()
+                    } else {
+                        imported_io.slice(byte_off..imported_io.size())
+                    };
+                    handle.map_iomem(0, sliced);
+                    self.cpu_mapped_uncached_alias
+                        .store(true, Ordering::Relaxed);
+                    return;
+                }
             }
-            self.cpu_mapped_uncached_alias
-                .store(true, Ordering::Relaxed);
-            return;
+
+            if start_page == 0 {
+                let cached = self
+                    .cached_uncached_runs
+                    .call_once(|| UncachedView::try_from_frames(&self.frames).ok().flatten());
+                if let Some(alias_runs) = cached.as_ref()
+                    && !alias_runs.is_empty()
+                {
+                    for (offset_bytes, view) in alias_runs {
+                        handle.map_iomem(*offset_bytes, view.io_mem().clone());
+                    }
+                    self.cpu_mapped_uncached_alias
+                        .store(true, Ordering::Relaxed);
+                    return;
+                }
+            } else if let Ok(Some(alias_runs)) = UncachedView::try_from_frames(slice_frames)
+                && !alias_runs.is_empty()
+            {
+                for (offset_bytes, view) in alias_runs {
+                    handle.map_iomem(offset_bytes, view.io_mem().clone());
+                }
+                self.cpu_mapped_uncached_alias
+                    .store(true, Ordering::Relaxed);
+                return;
+            }
         }
 
         for (i, frame) in self.frames.iter().skip(start_page).enumerate() {
@@ -1553,6 +1588,7 @@ impl PvrBridgeState {
                 return Ok(());
             };
             let size = (frames.len() * PAGE_SIZE).max(dmabuf.size());
+            let imported_uncached_iomem = dmabuf.uncached_iomem().cloned();
             Arc::new(PvrPmr {
                 size,
                 frames,
@@ -1561,6 +1597,8 @@ impl PvrBridgeState {
                 allow_uncached_alias: true,
                 cpu_mapped: AtomicBool::new(false),
                 cpu_mapped_uncached_alias: AtomicBool::new(false),
+                imported_uncached_iomem,
+                cached_uncached_runs: spin::Once::new(),
             })
         };
         let size = pmr.size;

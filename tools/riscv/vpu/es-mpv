@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+#
+# Standalone zero-copy Hantro VC8000D VPU + PowerVR Wayland EGL video player
+# for Milk-V Megrez. Set ES_MPV_SW=1 to force software decoding for A/B tests.
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-1}" ]; then
+    if [ -S /run/user/1000/wayland-1 ]; then
+        export XDG_RUNTIME_DIR=/run/user/1000
+        export WAYLAND_DISPLAY=wayland-1
+    elif [ -S /run/user/1000/wayland-0 ]; then
+        export XDG_RUNTIME_DIR=/run/user/1000
+        export WAYLAND_DISPLAY=wayland-0
+    fi
+fi
+
+export __EGL_VENDOR_LIBRARY_FILENAMES="/opt/powervr-userspace/pvr_egl.json"
+export LIBGL_DRIVERS_PATH="/opt/powervr-userspace/dri"
+export LD_LIBRARY_PATH="/opt/powervr-userspace:/opt/eswin-vpu/usr/lib/riscv64-linux-gnu:/opt/eswin-vpu/usr/lib:/usr/lib/riscv64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if [ "${ES_MPV_SW:-0}" = "1" ]; then
+    exec /opt/eswin-vpu/usr/bin/mpv \
+        --hwdec=no \
+        --vd=-lavc:h264_esmppvdec,-lavc:hevc_esmppvdec,-lavc:mjpeg_esmppvdec \
+        --vo=gpu --gpu-context=wayland --gpu-api=opengl \
+        --profile=fast --fbo-format=rgba8 \
+        --autofit-larger=100%x100% \
+        --ao=alsa \
+        "$@"
+fi
+
+exec /opt/eswin-vpu/usr/bin/mpv \
+    --hwdec=esmpp --hwdec-codecs=all --gpu-hwdec-interop=drmprime \
+    --vd-lavc-o=dfd=1,buf_cache_mode=0,dec_pixfmt=nv12,extra_hw_frames=12 \
+    --vo=gpu --gpu-context=wayland --gpu-api=opengl \
+    --profile=fast --fbo-format=rgba8 \
+    --autofit-larger=100%x100% \
+    --ao=alsa \
+    "$@"

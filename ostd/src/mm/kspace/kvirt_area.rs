@@ -5,14 +5,13 @@
 use core::ops::Range;
 
 use self::allocator::kvirt_area_allocator;
-use super::{KERNEL_PAGE_TABLE, KernelPtConfig, MappedItem};
+use super::{KERNEL_PAGE_TABLE, MappedItem};
 use crate::{
     irq,
     mm::{
         HasSize, PAGE_SIZE, Paddr, Split, Vaddr,
         frame::{Frame, meta::AnyFrameMeta},
         page_prop::PageProperty,
-        page_table::{largest_pages, max_page_level},
     },
 };
 
@@ -199,16 +198,17 @@ impl KVirtArea {
             let len = pa_range.len();
             let va_range = range.start + map_offset..range.start + map_offset + len;
 
+            // `VMALLOC_VADDR_RANGE` is shared with 4 KiB `KVirtArea` mappings
+            // whose drop leaves empty level-1 page table nodes behind. Mapping
+            // untracked ranges at base `PAGE_SIZE` (level 1), matching
+            // `map_frames`, avoids panicking when a huge-page `cursor.map`
+            // encounters a previously populated level-1 table node.
             let page_table = KERNEL_PAGE_TABLE.get().unwrap();
-            let min_level = max_page_level::<KernelPtConfig>(len);
-            let mut cursor = page_table
-                .cursor_mut_with_min_level(&irq_guard, &va_range, min_level)
-                .unwrap();
+            let mut cursor = page_table.cursor_mut(&irq_guard, &va_range).unwrap();
 
-            for (pa, level) in largest_pages::<KernelPtConfig>(va_range.start, pa_range.start, len)
-            {
+            for pa in pa_range.step_by(PAGE_SIZE) {
                 // SAFETY: The caller of `map_untracked_frames` has ensured the safety of this mapping.
-                unsafe { cursor.map(MappedItem::Untracked(pa, level, prop)) };
+                unsafe { cursor.map(MappedItem::Untracked(pa, 1, prop)) };
             }
         }
 

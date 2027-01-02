@@ -94,8 +94,11 @@ unsafe extern "C" fn trap_handler(f: &mut TrapFrame) {
 }
 
 pub(super) fn handle_irq(trap_frame: &TrapFrame, interrupt: Interrupt, priv_level: PrivilegeLevel) {
+    use crate::util::id_set::Id;
+    let cpu = crate::cpu::CpuId::current_racy().as_usize();
     match interrupt {
         Interrupt::SupervisorTimer => {
+            crate::timer::record_irq_in_flight(cpu, 0x100);
             crate::irq::call_timer_sample_hook(
                 trap_frame.sepc,
                 matches!(priv_level, PrivilegeLevel::User),
@@ -105,15 +108,19 @@ pub(super) fn handle_irq(trap_frame: &TrapFrame, interrupt: Interrupt, priv_leve
                 &HwIrqLine::new(TIMER_IRQ.get().unwrap().num(), InterruptSource::Timer),
                 priv_level,
             );
+            crate::timer::record_irq_in_flight(cpu, 0);
         }
         Interrupt::SupervisorExternal => {
             // No races because we're in IRQs.
             let hart_id = crate::arch::boot::smp::get_current_hart_id();
             while let Some(hw_irq_line) = IRQ_CHIP.get().unwrap().claim_interrupt(hart_id) {
+                crate::timer::record_irq_in_flight(cpu, 0x200 | u32::from(hw_irq_line.irq_num()));
                 call_irq_callback_functions(trap_frame, &hw_irq_line, priv_level);
             }
+            crate::timer::record_irq_in_flight(cpu, 0);
         }
         Interrupt::SupervisorSoft => {
+            crate::timer::record_irq_in_flight(cpu, 0x300);
             // Clear SSIP before draining IPI callbacks. A sender can enqueue
             // another callback while this handler runs; a post-callback clear
             // would erase its new pending interrupt and strand the callback.
@@ -126,6 +133,7 @@ pub(super) fn handle_irq(trap_frame: &TrapFrame, interrupt: Interrupt, priv_leve
                 &HwIrqLine::new(ipi_irq_num, InterruptSource::Software),
                 priv_level,
             );
+            crate::timer::record_irq_in_flight(cpu, 0);
         }
     }
 }

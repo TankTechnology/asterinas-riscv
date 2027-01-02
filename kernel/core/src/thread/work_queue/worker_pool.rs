@@ -11,6 +11,7 @@ use ostd::{
     cpu::{CpuId, CpuSet},
     sync::{WaitQueue, Waiter},
     task::Task,
+    util::id_set::Id,
 };
 
 use super::{WorkItem, WorkPriority, WorkQueue, simple_scheduler::SimpleScheduler, worker::Worker};
@@ -173,6 +174,24 @@ impl WorkerPool {
 
     pub(crate) fn num_workers(&self, cpu_id: CpuId) -> u16 {
         self.local_pool(cpu_id).workers.disable_irq().lock().len() as u16
+    }
+
+    /// Best-effort non-blocking snapshot for IRQ-context watchdog diagnostics.
+    pub(crate) fn try_debug_snapshot(&self) -> ([Option<u16>; 8], [bool; 8]) {
+        let mut counts = [None; 8];
+        let mut heartbeats = [false; 8];
+        for local_pool in &self.local_pools {
+            let idx = local_pool.cpu_id.as_usize();
+            if idx < 8 {
+                counts[idx] = local_pool
+                    .workers
+                    .disable_irq()
+                    .try_lock()
+                    .map(|g| g.len() as u16);
+                heartbeats[idx] = local_pool.heartbeat();
+            }
+        }
+        (counts, heartbeats)
     }
 
     pub(crate) fn cpu_set(&self) -> &CpuSet {

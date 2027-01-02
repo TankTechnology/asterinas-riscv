@@ -99,6 +99,22 @@ pub(crate) fn submit_work_item(work_item: Arc<WorkItem>, work_priority: WorkPrio
     }
 }
 
+/// Best-effort non-blocking snapshot of the global high-priority workqueue
+/// for IRQ-context watchdog stall diagnostics.
+pub(crate) fn watchdog_high_pri_snapshot() -> (Option<usize>, [Option<u16>; 8], [bool; 8]) {
+    let pending = WORKQUEUE_GLOBAL_HIGH_PRI.get().and_then(|wq| {
+        wq.inner
+            .disable_irq()
+            .try_lock()
+            .map(|g| g.pending_work_items.iter().count())
+    });
+    let (workers, heartbeats) = WORKERPOOL_HIGH_PRI
+        .get()
+        .map(|pool| pool.try_debug_snapshot())
+        .unwrap_or(([None; 8], [false; 8]));
+    (pending, workers, heartbeats)
+}
+
 /// A work queue maintains a series of work items to be handled
 /// asynchronously in a process context.
 pub(crate) struct WorkQueue {

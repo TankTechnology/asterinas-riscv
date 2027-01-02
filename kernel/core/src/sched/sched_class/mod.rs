@@ -80,6 +80,20 @@ pub(crate) fn has_other_runnable_on_current_cpu() -> bool {
         .is_none_or(|len| len.load(Ordering::Relaxed) != 0)
 }
 
+/// Lock-free scheduler snapshot safe to call from timer IRQ watchdog context.
+pub(crate) fn watchdog_sched_snapshot() -> ([u32; 8], u64, usize) {
+    let Some(sched) = SCHEDULER_INSTANCE.get() else {
+        return ([0; 8], 0, 0);
+    };
+    let mut lens = [0u32; 8];
+    let ncpus = sched.rq_queue_lens.len().min(8);
+    for (slot, len) in lens.iter_mut().zip(sched.rq_queue_lens.iter()).take(ncpus) {
+        *slot = len.load(Ordering::Relaxed);
+    }
+    let idle_mask = sched.idle_cpus.load(Ordering::Relaxed);
+    (lens, idle_mask, ncpus)
+}
+
 /// Represents the middle layer between scheduling classes and generic scheduler
 /// traits. It consists of all the sets of run queues for CPU cores. Other global
 /// information may also be stored here.
