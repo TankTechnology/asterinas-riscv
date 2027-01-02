@@ -438,7 +438,7 @@ impl PcmStream {
     }
 
     /// Builds the `SNDRV_PCM_IOCTL_INFO` reply for playback or capture.
-    pub(crate) fn build_info_for_stream(&self, stream: i32) -> SndPcmInfo {
+    pub(crate) fn build_info_for_stream(&self, stream: i32, is_virtio: bool) -> SndPcmInfo {
         let mut info = SndPcmInfo::new_zeroed();
         info.device = 0;
         info.subdevice = 0;
@@ -446,14 +446,24 @@ impl PcmStream {
         info.card = 0;
         info.dev_class = SNDRV_PCM_CLASS_GENERIC;
         info.dev_subclass = SNDRV_PCM_SUBCLASS_GENERIC_MIX;
-        info.subdevices_count = 1;
-        info.subdevices_avail = 1;
-        let id = b"virtio-sound";
+        info.subdevices_count = if stream == SNDRV_PCM_STREAM_PLAYBACK {
+            8
+        } else {
+            1
+        };
+        info.subdevices_avail = info.subdevices_count;
+        let id: &[u8] = if is_virtio {
+            b"virtio-sound"
+        } else {
+            b"eic7700-i2s"
+        };
         info.id[..id.len()].copy_from_slice(id);
         let (name, subname): (&[u8], &[u8]) = if stream == SNDRV_PCM_STREAM_CAPTURE {
             (b"Asterinas virtio-sound capture", b"pcmC0D0c")
-        } else {
+        } else if is_virtio {
             (b"Asterinas virtio-sound playback", b"pcmC0D0p")
+        } else {
+            (b"Asterinas EIC7700 HDMI+Analog PCM", b"pcmC0D0p")
         };
         info.name[..name.len()].copy_from_slice(name);
         info.subname[..subname.len()].copy_from_slice(subname);
@@ -461,15 +471,92 @@ impl PcmStream {
     }
 
     /// Builds the `SNDRV_PCM_IOCTL_INFO` reply.
-    pub(crate) fn build_info(&self) -> SndPcmInfo {
-        self.build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK)
+    pub(crate) fn build_info(&self, is_virtio: bool) -> SndPcmInfo {
+        self.build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, is_virtio)
     }
 
     pub(crate) fn hw_ptr(&self) -> u64 {
         self.hw_ptr
     }
 
-    /// Applies (and constrains) a `HW_REFINE`/`HW_PARAMS` request, returning the
+    /// Refines a `HW_REFINE` request, intersecting the caller's masks/intervals
+    /// with hardware capabilities while preserving multiple supported choices
+    /// (such as both `RW_INTERLEAVED` and `MMAP_INTERLEAVED`, which ALSA `dmix`
+    /// queries during refine).
+    pub(crate) fn refine_hw_params(&self, p: &SndPcmHwParams) -> Result<SndPcmHwParams> {
+        let mask_has =
+            |m: &SndMask, bit: u32| -> bool { (m.0[(bit / 32) as usize] & (1 << (bit % 32))) != 0 };
+
+        let mut access_mask = SndMask::default();
+        if mask_has(&p.masks[HW_PARAM_ACCESS], SNDRV_PCM_ACCESS_MMAP_INTERLEAVED) {
+            access_mask.0[0] |= 1 << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED;
+        }
+        if mask_has(&p.masks[HW_PARAM_ACCESS], SNDRV_PCM_ACCESS_RW_INTERLEAVED) {
+            access_mask.0[0] |= 1 << SNDRV_PCM_ACCESS_RW_INTERLEAVED;
+        }
+        if access_mask.0.iter().all(|&w| w == 0) {
+            return Err(Error::new(Errno::EINVAL));
+        }
+
+        let mut format_mask = SndMask::default();
+        if mask_has(&p.masks[HW_PARAM_FORMAT], SNDRV_PCM_FORMAT_S16_LE) {
+            format_mask.0[0] |= 1 << SNDRV_PCM_FORMAT_S16_LE;
+        }
+        if mask_has(&p.masks[HW_PARAM_FORMAT], SNDRV_PCM_FORMAT_S32_LE) {
+            format_mask.0[0] |= 1 << SNDRV_PCM_FORMAT_S32_LE;
+        }
+        if format_mask.0.iter().all(|&w| w == 0) {
+            return Err(Error::new(Errno::EINVAL));
+        }
+
+        let ch_range = p.intervals[HW_PARAM_CHANNELS];
+        let min_ch = ch_range.min.max(1);
+        let max_ch = ch_range.max.min(2);
+        if min_ch > max_ch {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        let channels = if max_ch >= 2 { 2 } else { 1 };
+        let sample_bits = if mask_has(&format_mask, SNDRV_PCM_FORMAT_S16_LE) {
+            16
+        } else {
+            32
+        };
+        let frame_bits = sample_bits * channels;
+        let frame_bytes = frame_bits / 8;
+        let buffer_frames = DEV_BUFFER_BYTES / frame_bytes;
+        let period_frames = DEV_PERIOD_BYTES / frame_bytes;
+
+        let mut out = *p;
+        out.masks[HW_PARAM_ACCESS] = access_mask;
+        out.masks[HW_PARAM_FORMAT] = format_mask;
+        out.masks[HW_PARAM_SUBFORMAT] = SndMask::single(SNDRV_PCM_SUBFORMAT_STD);
+        out.intervals[HW_PARAM_SAMPLE_BITS] = SndInterval::single(sample_bits);
+        out.intervals[HW_PARAM_FRAME_BITS] = SndInterval::single(frame_bits);
+        out.intervals[HW_PARAM_CHANNELS] = SndInterval {
+            min: min_ch,
+            max: max_ch,
+            flags: 1 << 4, // INTEGER
+        };
+        out.intervals[HW_PARAM_RATE] = SndInterval::single(DEV_RATE);
+        out.intervals[HW_PARAM_PERIOD_SIZE] = SndInterval::single(period_frames);
+        out.intervals[HW_PARAM_PERIOD_BYTES] = SndInterval::single(DEV_PERIOD_BYTES);
+        out.intervals[HW_PARAM_PERIODS] = SndInterval::single(DEV_BUFFER_BYTES / DEV_PERIOD_BYTES);
+        out.intervals[HW_PARAM_BUFFER_SIZE] = SndInterval::single(buffer_frames);
+        out.intervals[HW_PARAM_BUFFER_BYTES] = SndInterval::single(DEV_BUFFER_BYTES);
+        out.info = SNDRV_PCM_INFO_MMAP
+            | SNDRV_PCM_INFO_MMAP_VALID
+            | SNDRV_PCM_INFO_INTERLEAVED
+            | SNDRV_PCM_INFO_PAUSE;
+        out.msbits = sample_bits;
+        out.rate_num = DEV_RATE;
+        out.rate_den = 1;
+        out.fifo_size = 0;
+        out.cmask = u32::MAX;
+        out.rmask = 0;
+        Ok(out)
+    }
+
+    /// Applies (and constrains) a `HW_PARAMS` request, returning the
     /// constrained copy to hand back to userspace.
     ///
     /// Accepts `RW_INTERLEAVED` or `MMAP_INTERLEAVED`, `S16_LE` or `S32_LE`,

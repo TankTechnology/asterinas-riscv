@@ -49,11 +49,136 @@ use crate::{
     },
 };
 
-static IN_USE: AtomicBool = AtomicBool::new(false);
+const MAX_PLAYBACK_STREAMS: usize = 8;
+const MAX_MIXER_QUEUE_BYTES: usize = (DEV_BUFFER_BYTES as usize) * 2;
+
 static CAPTURE_IN_USE: AtomicBool = AtomicBool::new(false);
+static SECONDARY_SINK: Mutex<Option<Arc<dyn SecondaryAudioSink>>> = Mutex::new(None);
+static PLAYBACK_MIXER: Mutex<PlaybackMixer> = Mutex::new(PlaybackMixer::new());
+static PLAYBACK_HW_IO: Mutex<()> = Mutex::new(());
+
+struct PlaybackMixer {
+    slots: [Option<VecDeque<u8>>; MAX_PLAYBACK_STREAMS],
+    configured_count: usize,
+    started_count: usize,
+}
+
+impl PlaybackMixer {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; MAX_PLAYBACK_STREAMS],
+            configured_count: 0,
+            started_count: 0,
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Option<usize> {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(VecDeque::new());
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn free_slot(&mut self, slot_id: usize) {
+        if let Some(slot) = self.slots.get_mut(slot_id) {
+            *slot = None;
+        }
+    }
+
+    fn active_open_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Pushes interleaved stereo `S16_LE` bytes into `slot_id` and extracts a
+    /// saturating-mixed stereo `S16_LE` buffer ready for the hardware backend.
+    fn push_and_mix(&mut self, slot_id: usize, pcm_s16le: &[u8]) -> Vec<u8> {
+        let aligned_len = pcm_s16le.len() & !3;
+        if aligned_len == 0 {
+            return Vec::new();
+        }
+        if let Some(Some(q)) = self.slots.get_mut(slot_id) {
+            if q.len() + aligned_len > MAX_MIXER_QUEUE_BYTES {
+                let drop_bytes = (q.len() + aligned_len - MAX_MIXER_QUEUE_BYTES) & !3;
+                q.drain(..drop_bytes.min(q.len()));
+            }
+            q.extend(&pcm_s16le[..aligned_len]);
+        }
+
+        // Drain up to the calling stream's queued bytes while mixing in any
+        // simultaneously queued audio from sibling streams. This guarantees
+        // concurrent apps mix cleanly and a paused sibling never stalls audio.
+        let mut drain_bytes = self
+            .slots
+            .get(slot_id)
+            .and_then(|s| s.as_ref())
+            .map(|q| q.len() & !3)
+            .unwrap_or(0);
+        if drain_bytes == 0 {
+            return Vec::new();
+        }
+        drain_bytes = drain_bytes.min(DEV_BUFFER_BYTES as usize) & !3;
+
+        let mut acc = vec![0i32; drain_bytes / 2];
+        for q in self.slots.iter_mut().flatten() {
+            let take = (q.len() & !3).min(drain_bytes);
+            if take == 0 {
+                continue;
+            }
+            for i in 0..(take / 2) {
+                let lo = q.pop_front().unwrap_or(0);
+                let hi = q.pop_front().unwrap_or(0);
+                acc[i] += i16::from_le_bytes([lo, hi]) as i32;
+            }
+        }
+        mix_i32_to_s16le(&acc)
+    }
+}
+
+/// Clamps accumulated `i32` stereo samples into interleaved `S16_LE` bytes.
+fn mix_i32_to_s16le(acc: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(acc.len() * 2);
+    for &sample in acc {
+        let clamped = sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        out.extend_from_slice(&clamped.to_le_bytes());
+    }
+    out
+}
 const PCM_PLAYBACK_MINOR: u32 = 116;
 const PCM_CAPTURE_MINOR: u32 = 117;
 const CONTROL_MINOR: u32 = 0;
+
+/// Hardware-agnostic secondary stereo `S16_LE` 48 kHz playback sink registered
+/// by Layer 2 platform crates (e.g., EIC7700 ES8388 3.5mm analog headphone jack).
+pub trait SecondaryAudioSink: Send + Sync + Debug + 'static {
+    /// Human-readable sink name (e.g., `"es8388-i2s1"`).
+    fn name(&self) -> &str;
+
+    /// Prepares the sink for 48 kHz 16-bit stereo PCM playback.
+    fn prepare(&self) -> Result<()>;
+
+    /// Starts streaming on the sink.
+    fn start(&self) -> Result<()>;
+
+    /// Stops streaming on the sink.
+    fn stop(&self) -> Result<()>;
+
+    /// Writes interleaved `S16_LE` stereo frames (4 bytes per frame).
+    fn write_bytes(&self, data: &[u8]) -> Result<usize>;
+}
+
+/// Registers a secondary playback sink (e.g., 3.5mm analog jack) that mirrors
+/// card 0 playback alongside HDMI when `Headphone Playback Switch` is enabled.
+pub fn register_secondary_audio_sink(sink: Arc<dyn SecondaryAudioSink>) {
+    info!("sound: registered secondary audio sink '{}'", sink.name());
+    *SECONDARY_SINK.lock() = Some(sink);
+}
+
+fn secondary_sink() -> Option<Arc<dyn SecondaryAudioSink>> {
+    SECONDARY_SINK.lock().clone()
+}
 
 /// The `/dev/snd/pcmC0D0p` playback device.
 #[derive(Debug)]
@@ -88,13 +213,22 @@ impl Device for SoundPcmDevice {
             Some(device) => device,
             None => return Err(errno!(ENODEV, "no virtio-sound device")),
         };
-        if IN_USE.swap(true, Ordering::AcqRel) {
-            return Err(Error::new(Errno::EBUSY));
-        }
-        let mmap_buf = VmoOptions::new(DEV_BUFFER_BYTES as usize).alloc()?;
+        let slot_id = PLAYBACK_MIXER
+            .lock()
+            .alloc_slot()
+            .ok_or_else(|| Error::new(Errno::EBUSY))?;
+        let mmap_buf = match VmoOptions::new(DEV_BUFFER_BYTES as usize).alloc() {
+            Ok(vmo) => vmo,
+            Err(err) => {
+                PLAYBACK_MIXER.lock().free_slot(slot_id);
+                return Err(err);
+            }
+        };
         Ok(Box::new(SoundPcmFile {
+            slot_id,
             io: Mutex::new(()),
             configured: AtomicBool::new(false),
+            hw_started: AtomicBool::new(false),
             device,
             pcm: Mutex::new(PcmStream::new()),
             mmap_buf,
@@ -124,50 +258,79 @@ impl PlaybackBackend {
                     DEV_PERIOD_BYTES,
                 )?;
                 dev.prepare()?;
-                Ok(())
             }
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.prepare(),
+            Self::Eic7700I2s(dev) => {
+                dev.prepare()?;
+            }
         }
+        if let Some(sec) = secondary_sink() {
+            let _ = sec.prepare();
+        }
+        Ok(())
     }
 
     fn start(&self) -> Result<()> {
         match self {
-            Self::Virtio(dev) => Ok(dev.start()?),
+            Self::Virtio(dev) => dev.start()?,
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.start(),
+            Self::Eic7700I2s(dev) => dev.start()?,
         }
+        if let Some(sec) = secondary_sink() {
+            let _ = sec.start();
+        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<()> {
         match self {
-            Self::Virtio(dev) => Ok(dev.stop()?),
+            Self::Virtio(dev) => dev.stop()?,
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.stop(),
+            Self::Eic7700I2s(dev) => dev.stop()?,
         }
+        if let Some(sec) = secondary_sink() {
+            let _ = sec.stop();
+        }
+        Ok(())
     }
 
     fn release(&self) -> Result<()> {
         match self {
-            Self::Virtio(dev) => Ok(dev.release()?),
+            Self::Virtio(dev) => dev.release()?,
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.stop(),
+            Self::Eic7700I2s(dev) => dev.stop()?,
         }
+        if let Some(sec) = secondary_sink() {
+            let _ = sec.stop();
+        }
+        Ok(())
     }
 
     fn write_bytes(&self, data: &[u8]) -> Result<usize> {
-        match self {
-            Self::Virtio(dev) => Ok(dev.write_bytes(data)?),
+        let written = match self {
+            Self::Virtio(dev) => dev.write_bytes(data)?,
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => dev.write_bytes(data),
+            Self::Eic7700I2s(dev) => {
+                if control::hdmi_enabled() {
+                    dev.write_bytes(data)?
+                } else {
+                    data.len()
+                }
+            }
+        };
+        if control::headphone_enabled()
+            && let Some(sec) = secondary_sink()
+        {
+            let _ = sec.write_bytes(data);
         }
+        Ok(written)
     }
 
     fn write_frames(&self, reader: &mut VmReader) -> Result<usize> {
         match self {
             Self::Virtio(dev) => Ok(dev.write_frames(reader)?),
             #[cfg(target_arch = "riscv64")]
-            Self::Eic7700I2s(dev) => {
+            Self::Eic7700I2s(_) => {
                 let len = reader.remain().min(DEV_BUFFER_BYTES as usize) & !3;
                 if len == 0 {
                     return Ok(0);
@@ -175,7 +338,7 @@ impl PlaybackBackend {
                 let mut buf = vec![0u8; len];
                 let mut writer = VmWriter::from(&mut buf[..]).to_fallible();
                 reader.read_fallible(&mut writer)?;
-                dev.write_bytes(&buf)
+                self.write_bytes(&buf)
             }
         }
     }
@@ -183,31 +346,54 @@ impl PlaybackBackend {
 
 /// A file handle opened from `/dev/snd/pcmC0D0p`.
 struct SoundPcmFile {
+    slot_id: usize,
     device: PlaybackBackend,
     pcm: Mutex<PcmStream>,
     io: Mutex<()>,
     configured: AtomicBool,
+    hw_started: AtomicBool,
     mmap_buf: VmoHandle,
 }
 
 impl Drop for SoundPcmFile {
     fn drop(&mut self) {
         let _ = self.release();
-        IN_USE.store(false, Ordering::Release);
+        PLAYBACK_MIXER.lock().free_slot(self.slot_id);
     }
 }
 impl SoundPcmFile {
     fn release(&self) -> Result<()> {
         if self.configured.swap(false, Ordering::AcqRel) {
             let _ = self.stop_device();
-            self.device.release()?;
+            let should_release = {
+                let mut mixer = PLAYBACK_MIXER.lock();
+                mixer.configured_count = mixer.configured_count.saturating_sub(1);
+                mixer.configured_count == 0
+            };
+            if should_release {
+                let _hw = PLAYBACK_HW_IO.lock();
+                self.device.release()?;
+            }
         }
         Ok(())
     }
     /// Runs the `PREPARE` handshake: parameterize + prepare the stream.
     fn prepare_device(&self) -> Result<()> {
         self.release()?;
-        self.device.set_params_and_prepare()?;
+        let should_prepare = {
+            let mut mixer = PLAYBACK_MIXER.lock();
+            let first = mixer.configured_count == 0;
+            mixer.configured_count += 1;
+            first
+        };
+        if should_prepare {
+            let _hw = PLAYBACK_HW_IO.lock();
+            if let Err(err) = self.device.set_params_and_prepare() {
+                let mut mixer = PLAYBACK_MIXER.lock();
+                mixer.configured_count = mixer.configured_count.saturating_sub(1);
+                return Err(err);
+            }
+        }
         self.configured.store(true, Ordering::Release);
         self.pcm.lock().on_prepare();
         Ok(())
@@ -222,7 +408,23 @@ impl SoundPcmFile {
         if pcm.is_started() {
             return Ok(());
         }
-        self.device.start()?;
+        if !self.hw_started.swap(true, Ordering::AcqRel) {
+            let should_start = {
+                let mut mixer = PLAYBACK_MIXER.lock();
+                let first = mixer.started_count == 0;
+                mixer.started_count += 1;
+                first
+            };
+            if should_start {
+                let _hw = PLAYBACK_HW_IO.lock();
+                if let Err(err) = self.device.start() {
+                    let mut mixer = PLAYBACK_MIXER.lock();
+                    mixer.started_count = mixer.started_count.saturating_sub(1);
+                    self.hw_started.store(false, Ordering::Release);
+                    return Err(err);
+                }
+            }
+        }
         pcm.on_start();
         Ok(())
     }
@@ -234,9 +436,53 @@ impl SoundPcmFile {
             pcm.on_stop();
             return Ok(());
         }
-        self.device.stop()?;
+        if self.hw_started.swap(false, Ordering::AcqRel) {
+            let should_stop = {
+                let mut mixer = PLAYBACK_MIXER.lock();
+                mixer.started_count = mixer.started_count.saturating_sub(1);
+                mixer.started_count == 0
+            };
+            if should_stop {
+                let _hw = PLAYBACK_HW_IO.lock();
+                self.device.stop()?;
+            }
+        }
         pcm.on_stop();
         Ok(())
+    }
+
+    /// Submits converted `S16_LE` stereo PCM bytes, using zero-overhead direct
+    /// submission when only one client is open or saturating software mixing
+    /// when multiple clients play audio concurrently.
+    fn submit_mixed_s16le(&self, mut data: Vec<u8>) -> Result<usize> {
+        let submitted_bytes = data.len() & !3;
+        if submitted_bytes == 0 {
+            return Ok(0);
+        }
+        let mut out = {
+            let mut mixer = PLAYBACK_MIXER.lock();
+            if mixer.active_open_count() <= 1 {
+                data.truncate(submitted_bytes);
+                data
+            } else {
+                mixer.push_and_mix(self.slot_id, &data[..submitted_bytes])
+            }
+        };
+        if out.is_empty() {
+            return Ok(submitted_bytes);
+        }
+        control::apply_volume_s16le(&mut out);
+
+        let _hw = PLAYBACK_HW_IO.lock();
+        let mut total_bytes = 0usize;
+        while total_bytes < out.len() {
+            let copied = self.device.write_bytes(&out[total_bytes..])?;
+            if copied == 0 {
+                break;
+            }
+            total_bytes += copied;
+        }
+        Ok(submitted_bytes.min(total_bytes))
     }
 
     /// Handles `SNDRV_PCM_IOCTL_WRITEI_FRAMES`: copies interleaved frames from
@@ -278,17 +524,8 @@ impl SoundPcmFile {
         // `current_userspace!()` temporary cannot outlive a single statement.
         let mut raw_data = vec![0u8; len];
         current_userspace!().read_bytes(xferi.buf as usize, &mut raw_data)?;
-        let mut data = convert_to_s16le_stereo(raw_data, format, channels);
-        control::apply_volume_s16le(&mut data);
-
-        let mut total_bytes = 0usize;
-        while total_bytes < data.len() {
-            let copied = self.device.write_bytes(&data[total_bytes..])?;
-            if copied == 0 {
-                break;
-            }
-            total_bytes += copied;
-        }
+        let data = convert_to_s16le_stereo(raw_data, format, channels);
+        let total_bytes = self.submit_mixed_s16le(data)?;
 
         let frames_written = total_bytes / 4;
         self.pcm.lock().on_writei_frames(frames_written as u64);
@@ -336,16 +573,8 @@ impl SoundPcmFile {
                 None,
             )?;
         }
-        let mut data = convert_to_s16le_stereo(raw, format, channels);
-        control::apply_volume_s16le(&mut data);
-        let mut total = 0usize;
-        while total < data.len() {
-            let copied = self.device.write_bytes(&data[total..])?;
-            if copied == 0 {
-                break;
-            }
-            total += copied;
-        }
+        let data = convert_to_s16le_stereo(raw, format, channels);
+        let total = self.submit_mixed_s16le(data)?;
         let mut pcm = self.pcm.lock();
         pcm.advance_drained((total / 4) as u64);
         pcm.update_hw_ptr_from_clock();
@@ -432,7 +661,8 @@ impl PerOpenFileOps for SoundPcmFile {
                 Ok(0)
             }
             cmd @ Info => {
-                let info = self.pcm.lock().build_info();
+                let is_virtio = matches!(self.device, PlaybackBackend::Virtio(_));
+                let info = self.pcm.lock().build_info(is_virtio);
                 cmd.write(&info)?;
                 Ok(0)
             }
@@ -443,7 +673,7 @@ impl PerOpenFileOps for SoundPcmFile {
             }
             cmd @ HwRefine => {
                 let input = cmd.read()?;
-                let out = PcmStream::new().apply_hw_params(&input)?;
+                let out = PcmStream::new().refine_hw_params(&input)?;
                 cmd.write(&out)?;
                 Ok(0)
             }
@@ -662,7 +892,10 @@ impl PerOpenFileOps for SoundControlFile {
                 Ok(0)
             }
             cmd @ CardInfo => {
-                cmd.write(&control::build_card_info())?;
+                let is_virtio = sound::first_device()
+                    .and_then(|d| d.playback_stream())
+                    .is_some();
+                cmd.write(&control::build_card_info(is_virtio))?;
                 Ok(0)
             }
             cmd @ ElemList => {
@@ -724,11 +957,16 @@ impl PerOpenFileOps for SoundControlFile {
                     return Err(errno!(ENOENT, "no matching ALSA PCM subdevice"));
                 }
                 if req.stream == SNDRV_PCM_STREAM_PLAYBACK {
-                    let info = PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK);
+                    let is_virtio = sound::first_device()
+                        .and_then(|d| d.playback_stream())
+                        .is_some();
+                    let info = PcmStream::new()
+                        .build_info_for_stream(SNDRV_PCM_STREAM_PLAYBACK, is_virtio);
                     cmd.write(&info)?;
                     Ok(0)
                 } else if req.stream == SNDRV_PCM_STREAM_CAPTURE && has_capture_stream() {
-                    let info = PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE);
+                    let info =
+                        PcmStream::new().build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, true);
                     cmd.write(&info)?;
                     Ok(0)
                 } else {
@@ -972,7 +1210,7 @@ impl PerOpenFileOps for SoundCaptureFile {
                 let info = self
                     .pcm
                     .lock()
-                    .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE);
+                    .build_info_for_stream(SNDRV_PCM_STREAM_CAPTURE, true);
                 cmd.write(&info)?;
                 Ok(0)
             }
@@ -981,7 +1219,7 @@ impl PerOpenFileOps for SoundCaptureFile {
             }
             cmd @ HwRefine => {
                 let input = cmd.read()?;
-                let out = PcmStream::new().apply_hw_params(&input)?;
+                let out = PcmStream::new().refine_hw_params(&input)?;
                 cmd.write(&out)?;
                 Ok(0)
             }
@@ -1140,5 +1378,40 @@ pub(super) fn init_in_first_kthread() {
                 let _ = aster_device::add_device(&cap_sys);
             }
         }
+    }
+}
+
+#[cfg(ktest)]
+mod mixer_tests {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    #[ktest]
+    fn playback_mixer_concurrent_saturating_mix() {
+        let mut mixer = PlaybackMixer::new();
+        let s0 = mixer.alloc_slot().unwrap();
+        let s1 = mixer.alloc_slot().unwrap();
+        assert_eq!(mixer.active_open_count(), 2);
+
+        // Pre-queue one stereo frame on stream 0: L=+20000, R=-25000.
+        let mut f0 = [0u8; 4];
+        f0[0..2].copy_from_slice(&20_000i16.to_le_bytes());
+        f0[2..4].copy_from_slice(&(-25_000i16).to_le_bytes());
+        mixer.slots[s0].as_mut().unwrap().extend(&f0);
+
+        // Submit one stereo frame on stream 1: L=+20000 (saturates to 32767),
+        // R=-20000 (saturates to -32768).
+        let mut f1 = [0u8; 4];
+        f1[0..2].copy_from_slice(&20_000i16.to_le_bytes());
+        f1[2..4].copy_from_slice(&(-20_000i16).to_le_bytes());
+        let mixed = mixer.push_and_mix(s1, &f1);
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(i16::from_le_bytes([mixed[0], mixed[1]]), i16::MAX);
+        assert_eq!(i16::from_le_bytes([mixed[2], mixed[3]]), i16::MIN);
+
+        mixer.free_slot(s0);
+        mixer.free_slot(s1);
+        assert_eq!(mixer.active_open_count(), 0);
     }
 }
