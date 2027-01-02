@@ -24,7 +24,7 @@ use aster_device::{
     common::{Attr, DeviceType as SysDeviceType, Error as DevError, Result as DevResult},
     uevent::UeventVars,
 };
-use aster_thermal::{CoolingDeviceEntry, ThermalMode, ThermalZone};
+use aster_thermal::{CoolingDeviceEntry, PowerSensor, ThermalMode, ThermalZone};
 use ostd::sync::WaitQueue;
 use spin::Once;
 
@@ -233,19 +233,89 @@ static COOLING_DEV_TYPE: SysDeviceType<ClassDevice<ThermalClass>> = SysDeviceTyp
     append_uevent_vars_fn: None,
 };
 
+struct HwmonClass;
+
+fn show_hwmon_name(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    writeln!(w, "{}", dev.payload().name()).map_err(|_| DevError::Format)
+}
+
+fn show_hwmon_label(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    writeln!(w, "{}", dev.payload().label()).map_err(|_| DevError::Format)
+}
+
+fn show_hwmon_in1(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    let mv = dev
+        .payload()
+        .read_bus_mv()
+        .map_err(|_| DevError::Attribute)?;
+    writeln!(w, "{mv}").map_err(|_| DevError::Format)
+}
+
+fn show_hwmon_curr1(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    let ma = dev
+        .payload()
+        .read_current_ma()
+        .map_err(|_| DevError::Attribute)?;
+    writeln!(w, "{ma}").map_err(|_| DevError::Format)
+}
+
+fn show_hwmon_power1(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    let uw = dev
+        .payload()
+        .read_power_uw()
+        .map_err(|_| DevError::Attribute)?;
+    writeln!(w, "{uw}").map_err(|_| DevError::Format)
+}
+
+fn show_hwmon_shunt(dev: &ClassDevice<HwmonClass>, w: &mut dyn Write) -> DevResult<()> {
+    match dev.payload().shunt_resistor_uohm() {
+        Some(uohm) => writeln!(w, "{uohm}").map_err(|_| DevError::Format),
+        None => writeln!(w, "0").map_err(|_| DevError::Format),
+    }
+}
+
+static HWMON_POWER_ATTRS: &[Attr<ClassDevice<HwmonClass>>] = &[
+    Attr::ro("name", show_hwmon_name),
+    Attr::ro("in1_label", show_hwmon_label),
+    Attr::ro("in1_input", show_hwmon_in1),
+    Attr::ro("curr1_label", show_hwmon_label),
+    Attr::ro("curr1_input", show_hwmon_curr1),
+    Attr::ro("power1_label", show_hwmon_label),
+    Attr::ro("power1_input", show_hwmon_power1),
+    Attr::ro("shunt_resistor", show_hwmon_shunt),
+];
+
+impl Class for HwmonClass {
+    const NAME: &'static str = "hwmon";
+    type Device = Arc<dyn PowerSensor>;
+
+    fn dev_attrs(&self) -> &'static [Attr<ClassDevice<Self>>] {
+        HWMON_POWER_ATTRS
+    }
+
+    fn append_uevent_vars(&self, dev: &ClassDevice<Self>, vars: &mut UeventVars) -> DevResult<()> {
+        vars.add("HWMON_NAME", dev.payload().name())
+    }
+}
+
 struct PublishedState {
     zones: usize,
     coolers: usize,
     opps: usize,
+    hwmons: usize,
     _devices: Vec<Arc<ClassDevice<ThermalClass>>>,
+    _hwmon_devices: Vec<Arc<ClassDevice<HwmonClass>>>,
 }
 
 static THERMAL_CLASS: Once<Arc<ClassHandle<ThermalClass>>> = Once::new();
+static HWMON_CLASS: Once<Arc<ClassHandle<HwmonClass>>> = Once::new();
 static PUBLISHED: Mutex<PublishedState> = Mutex::new(PublishedState {
     zones: 0,
     coolers: 0,
     opps: 0,
+    hwmons: 0,
     _devices: Vec::new(),
+    _hwmon_devices: Vec::new(),
 });
 static GOVERNOR_STARTED: AtomicBool = AtomicBool::new(false);
 static GOVERNOR_NUDGED: AtomicBool = AtomicBool::new(false);
@@ -256,16 +326,19 @@ fn nudge_governor() {
     GOVERNOR_WAKE.wake_all();
 }
 
-/// Registers `/sys/class/thermal` during kthread device initialization.
+/// Registers `/sys/class/thermal` and `/sys/class/hwmon` during kthread device initialization.
 pub(super) fn init_in_first_kthread() {
     let handle =
         aster_device::class::register(ThermalClass).expect("failed to register /sys/class/thermal");
     THERMAL_CLASS.call_once(|| handle);
+    let hwmon =
+        aster_device::class::register(HwmonClass).expect("failed to register /sys/class/hwmon");
+    HWMON_CLASS.call_once(|| hwmon);
 }
 
-/// Publishes any newly registered thermal zones, cooling devices, and OPP
-/// controllers into sysfs, and starts the periodic governor worker if any
-/// zone-to-cooling bindings exist.
+/// Publishes any newly registered thermal zones, cooling devices, OPP
+/// controllers, and hwmon power sensors into sysfs, and starts the periodic
+/// governor worker if any zone-to-cooling bindings exist.
 ///
 /// Safe to call multiple times (idempotent).
 pub fn sync_sysfs_and_start_governor() {
@@ -276,6 +349,7 @@ pub fn sync_sysfs_and_start_governor() {
     let zones = aster_thermal::thermal_zones();
     let coolers = aster_thermal::cooling_devices();
     let opps = aster_thermal::opp_controllers();
+    let power_sensors = aster_thermal::power_sensors();
 
     {
         let mut pub_state = PUBLISHED.lock();
@@ -327,6 +401,26 @@ pub fn sync_sysfs_and_start_governor() {
         for (idx, opp) in opps.iter().enumerate().skip(pub_state.opps) {
             cpu_sysfs::attach_cpufreq_policy(idx, Arc::clone(opp));
             pub_state.opps += 1;
+        }
+
+        if let Some(hwmon_handle) = HWMON_CLASS.get() {
+            for (idx, sensor) in power_sensors.iter().enumerate().skip(pub_state.hwmons) {
+                let dev = ClassDevice::builder(
+                    hwmon_handle,
+                    alloc::format!("hwmon{idx}"),
+                    Arc::clone(sensor),
+                )
+                .build();
+                if let Err(err) = aster_device::add_device(&dev) {
+                    warn!(
+                        "hwmon: failed to publish /sys/class/hwmon/hwmon{}: {}",
+                        idx, err
+                    );
+                } else {
+                    pub_state._hwmon_devices.push(dev);
+                }
+                pub_state.hwmons += 1;
+            }
         }
     }
 

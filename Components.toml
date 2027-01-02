@@ -9,6 +9,7 @@ dmabuf = { name = "aster-dmabuf" }
 drm = { name = "aster-drm" }
 dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
+i2c = { name = "aster-i2c" }
 i8042 = { name = "aster-i8042" }
 input = { name = "aster-input" }
 iommu = { name = "aster-iommu" }

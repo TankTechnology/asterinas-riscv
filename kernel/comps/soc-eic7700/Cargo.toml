@@ -6,7 +6,9 @@ edition.workspace = true
 [dependencies]
 aster-core.workspace = true
 aster-dmabuf.workspace = true
+aster-i2c.workspace = true
 aster-thermal.workspace = true
+aster-time.workspace = true
 component.workspace = true
 device-id.workspace = true
 ostd.workspace = true

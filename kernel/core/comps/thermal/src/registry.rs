@@ -8,7 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use ostd::sync::Mutex;
 
 use crate::{
-    CoolingBinding, CoolingDevice, CoolingDeviceEntry, GovernorReport, OppController,
+    CoolingBinding, CoolingDevice, CoolingDeviceEntry, GovernorReport, OppController, PowerSensor,
     StepWiseGovernor, ThermalError, ThermalSensor, ThermalTrip, ThermalZone,
 };
 
@@ -17,6 +17,7 @@ struct ThermalRegistry {
     coolers: Vec<Arc<CoolingDeviceEntry>>,
     bindings: Vec<CoolingBinding>,
     opps: Vec<Arc<dyn OppController>>,
+    power_sensors: Vec<Arc<dyn PowerSensor>>,
 }
 
 impl ThermalRegistry {
@@ -26,6 +27,7 @@ impl ThermalRegistry {
             coolers: Vec::new(),
             bindings: Vec::new(),
             opps: Vec::new(),
+            power_sensors: Vec::new(),
         }
     }
 }
@@ -95,6 +97,19 @@ pub fn cooling_devices() -> Vec<Arc<CoolingDeviceEntry>> {
 /// Returns a snapshot of all registered OPP controllers.
 pub fn opp_controllers() -> Vec<Arc<dyn OppController>> {
     REGISTRY.lock().opps.clone()
+}
+
+/// Registers a new [`PowerSensor`] and returns its assigned zero-based index.
+pub fn register_power_sensor(sensor: Arc<dyn PowerSensor>) -> usize {
+    let mut reg = REGISTRY.lock();
+    let id = reg.power_sensors.len();
+    reg.power_sensors.push(sensor);
+    id
+}
+
+/// Returns a snapshot of all registered power sensors.
+pub fn power_sensors() -> Vec<Arc<dyn PowerSensor>> {
+    REGISTRY.lock().power_sensors.clone()
 }
 
 /// Returns `true` if at least one zone-to-cooling binding has been registered.

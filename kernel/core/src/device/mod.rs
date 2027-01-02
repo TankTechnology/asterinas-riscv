@@ -18,6 +18,7 @@ mod npu;
 pub(crate) mod pty;
 mod ramdisk;
 pub mod registry;
+pub mod rtc;
 pub(crate) mod shm;
 mod snd;
 pub mod sync_file;
@@ -28,6 +29,7 @@ mod vpu;
 
 use device_id::DeviceId;
 pub(crate) use mem::{getrandom, geturandom};
+pub use misc::sound::{SecondaryAudioSink, register_secondary_audio_sink};
 pub(crate) use pty::{PtyDriver, PtyMaster, PtySlave, new_pty_pair};
 pub(crate) use registry::lookup;
 
@@ -91,6 +93,7 @@ pub(crate) fn init_in_first_kthread() {
     registry::init_in_first_kthread();
     dmabuf::init_in_first_kthread();
     thermal::init_in_first_kthread();
+    rtc::init_in_first_kthread();
     loopback::init();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();
@@ -113,6 +116,7 @@ pub(crate) fn init_in_first_kthread() {
 pub(crate) fn init_in_first_process() -> Result<()> {
     tty::init_in_first_process()?;
     registry::init_in_first_process()?;
+    rtc::sync_rtc_devices_and_seed_clock();
     thermal::sync_sysfs_and_start_governor();
 
     Ok(())

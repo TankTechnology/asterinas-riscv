@@ -16,6 +16,7 @@
 extern crate alloc;
 
 mod governor;
+mod power;
 mod registry;
 #[cfg(ktest)]
 mod tests;
@@ -28,9 +29,11 @@ use core::{
 
 pub use self::{
     governor::{CoolingBinding, GovernorReport, StateTransition, StepWiseGovernor},
+    power::PowerSensor,
     registry::{
         bind_zone_cooling, cooling_devices, evaluate_all, has_active_bindings, opp_controllers,
-        register_cooling_device, register_opp_controller, register_thermal_zone, thermal_zones,
+        power_sensors, register_cooling_device, register_opp_controller, register_power_sensor,
+        register_thermal_zone, thermal_zones,
     },
 };
 

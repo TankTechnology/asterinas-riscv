@@ -18,14 +18,31 @@ pub(crate) const SNDRV_CTL_ELEM_ACCESS_READWRITE: u32 = 0x3;
 
 pub(crate) const ELEM_NUMID_MASTER_VOLUME: u32 = 1;
 pub(crate) const ELEM_NUMID_MASTER_SWITCH: u32 = 2;
-pub(crate) const ELEM_COUNT: u32 = 2;
+pub(crate) const ELEM_NUMID_HDMI_SWITCH: u32 = 3;
+pub(crate) const ELEM_NUMID_HEADPHONE_SWITCH: u32 = 4;
+pub(crate) const ELEM_COUNT: u32 = 4;
 
 const MASTER_VOLUME_NAME: &[u8] = b"Master Playback Volume";
 const MASTER_SWITCH_NAME: &[u8] = b"Master Playback Switch";
+const HDMI_SWITCH_NAME: &[u8] = b"HDMI Playback Switch";
+const HEADPHONE_SWITCH_NAME: &[u8] = b"Headphone Playback Switch";
 
 static MASTER_VOL_L: AtomicU8 = AtomicU8::new(100);
 static MASTER_VOL_R: AtomicU8 = AtomicU8::new(100);
 static MASTER_UNMUTED: AtomicBool = AtomicBool::new(true);
+static HDMI_ENABLED: AtomicBool = AtomicBool::new(true);
+static HEADPHONE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Returns whether HDMI audio playback routing is enabled.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+pub(crate) fn hdmi_enabled() -> bool {
+    HDMI_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Returns whether 3.5mm headphone / analog playback routing is enabled.
+pub(crate) fn headphone_enabled() -> bool {
+    HEADPHONE_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Applies the current stereo Master Volume and Mute state to interleaved
 /// S16_LE stereo PCM bytes in place.
@@ -110,6 +127,8 @@ pub(crate) fn elem_id_for(numid: u32) -> Option<SndCtlElemId> {
     let name_bytes = match numid {
         ELEM_NUMID_MASTER_VOLUME => MASTER_VOLUME_NAME,
         ELEM_NUMID_MASTER_SWITCH => MASTER_SWITCH_NAME,
+        ELEM_NUMID_HDMI_SWITCH => HDMI_SWITCH_NAME,
+        ELEM_NUMID_HEADPHONE_SWITCH => HEADPHONE_SWITCH_NAME,
         _ => return None,
     };
     let mut id = SndCtlElemId::new_zeroed();
@@ -122,7 +141,10 @@ pub(crate) fn elem_id_for(numid: u32) -> Option<SndCtlElemId> {
 pub(crate) fn resolve_numid(id: &SndCtlElemId) -> Option<u32> {
     if id.numid != 0 {
         return match id.numid {
-            ELEM_NUMID_MASTER_VOLUME | ELEM_NUMID_MASTER_SWITCH => Some(id.numid),
+            ELEM_NUMID_MASTER_VOLUME
+            | ELEM_NUMID_MASTER_SWITCH
+            | ELEM_NUMID_HDMI_SWITCH
+            | ELEM_NUMID_HEADPHONE_SWITCH => Some(id.numid),
             _ => None,
         };
     }
@@ -136,6 +158,10 @@ pub(crate) fn resolve_numid(id: &SndCtlElemId) -> Option<u32> {
         Some(ELEM_NUMID_MASTER_VOLUME)
     } else if name == MASTER_SWITCH_NAME {
         Some(ELEM_NUMID_MASTER_SWITCH)
+    } else if name == HDMI_SWITCH_NAME {
+        Some(ELEM_NUMID_HDMI_SWITCH)
+    } else if name == HEADPHONE_SWITCH_NAME {
+        Some(ELEM_NUMID_HEADPHONE_SWITCH)
     } else {
         None
     }
@@ -155,7 +181,7 @@ pub(crate) fn build_elem_info(numid: u32) -> Option<SndCtlElemInfo> {
             info.value[8..16].copy_from_slice(&100i64.to_le_bytes()); // max = 100
             info.value[16..24].copy_from_slice(&1i64.to_le_bytes()); // step = 1
         }
-        ELEM_NUMID_MASTER_SWITCH => {
+        ELEM_NUMID_MASTER_SWITCH | ELEM_NUMID_HDMI_SWITCH | ELEM_NUMID_HEADPHONE_SWITCH => {
             info.type_ = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
             info.count = 1;
         }
@@ -175,6 +201,12 @@ pub(crate) fn read_elem_value(numid: u32) -> Option<SndCtlElemValue> {
         }
         ELEM_NUMID_MASTER_SWITCH => {
             val.value[0] = i64::from(MASTER_UNMUTED.load(Ordering::Relaxed));
+        }
+        ELEM_NUMID_HDMI_SWITCH => {
+            val.value[0] = i64::from(HDMI_ENABLED.load(Ordering::Relaxed));
+        }
+        ELEM_NUMID_HEADPHONE_SWITCH => {
+            val.value[0] = i64::from(HEADPHONE_ENABLED.load(Ordering::Relaxed));
         }
         _ => return None,
     }
@@ -200,6 +232,16 @@ pub(crate) fn write_elem_value(numid: u32, val: &SndCtlElemValue) -> Result<i32>
         ELEM_NUMID_MASTER_SWITCH => {
             let on = val.value[0] != 0;
             let old = MASTER_UNMUTED.swap(on, Ordering::AcqRel);
+            Ok(i32::from(old != on))
+        }
+        ELEM_NUMID_HDMI_SWITCH => {
+            let on = val.value[0] != 0;
+            let old = HDMI_ENABLED.swap(on, Ordering::AcqRel);
+            Ok(i32::from(old != on))
+        }
+        ELEM_NUMID_HEADPHONE_SWITCH => {
+            let on = val.value[0] != 0;
+            let old = HEADPHONE_ENABLED.swap(on, Ordering::AcqRel);
             Ok(i32::from(old != on))
         }
         _ => Err(errno!(ENOENT, "unknown ALSA mixer element")),
@@ -245,18 +287,29 @@ pub(crate) mod ioctl_defs {
     pub(crate) type SubscribeEvents = ioc!(SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS, b'U', 0x16, InOutData<i32>);
 }
 
-/// Builds the `SNDRV_CTL_IOCTL_CARD_INFO` reply for the (single) virtio-sound
-/// card.
-pub(crate) fn build_card_info() -> SndCtlCardInfo {
+/// Builds the `SNDRV_CTL_IOCTL_CARD_INFO` reply for card 0 using the active
+/// platform backend name (e.g., `virtio-sound` on QEMU or `eic7700-audio` on Megrez).
+pub(crate) fn build_card_info(is_virtio: bool) -> SndCtlCardInfo {
     let mut info = SndCtlCardInfo::new_zeroed();
     info.card = 0;
-    let id = b"virtio-sound";
+    let (id, driver, name, longname): (&[u8], &[u8], &[u8], &[u8]) = if is_virtio {
+        (
+            b"virtio-sound",
+            b"virtio-sound",
+            b"Asterinas Virtio Sound",
+            b"Asterinas virtio-sound",
+        )
+    } else {
+        (
+            b"eic7700-audio",
+            b"eic7700-i2s",
+            b"Asterinas EIC7700 Audio",
+            b"Asterinas EIC7700 HDMI+Analog Audio",
+        )
+    };
     info.id[..id.len()].copy_from_slice(id);
-    let driver = b"virtio-sound";
     info.driver[..driver.len()].copy_from_slice(driver);
-    let name = b"Asterinas Virtio Sound";
     info.name[..name.len()].copy_from_slice(name);
-    let longname = b"Asterinas virtio-sound";
     info.longname[..longname.len()].copy_from_slice(longname);
     info
 }

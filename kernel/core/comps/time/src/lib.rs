@@ -27,6 +27,10 @@ mod system_time;
 mod tsc;
 
 pub use clocksource::{ClockSource, Instant};
+pub use rtc::{
+    PlatformRtc, RtcDateTime, RtcError, bcd_to_bin, bin_to_bcd, days_in_month, is_leap_year,
+    platform_rtcs, register_platform_rtc,
+};
 pub use system_time::SystemTime;
 
 pub static VDSO_DATA_HIGH_RES_UPDATE_FN: Once<fn(Instant, u64)> = Once::new();

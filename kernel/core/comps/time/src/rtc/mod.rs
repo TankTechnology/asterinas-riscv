@@ -34,6 +34,13 @@ macro_rules! declare_rtc_drivers {
     }
 }
 
+mod platform;
+
+pub use self::platform::{
+    PlatformRtc, RtcDateTime, RtcError, bcd_to_bin, bin_to_bcd, days_in_month, is_leap_year,
+    platform_rtcs, register_platform_rtc,
+};
+
 #[cfg(target_arch = "x86_64")]
 mod cmos;
 #[cfg(target_arch = "riscv64")]

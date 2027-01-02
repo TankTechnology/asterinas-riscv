@@ -10,6 +10,10 @@
 //! - EIC7700X PVT temperature/voltage sensors (`pvt0` CPU, `pvt1` DDR), DWC
 //!   PWM0 + fan tachometer cooling device, and SiFive P550 CPU OPP controller
 //!   into the hardware-agnostic `aster-thermal` subsystem.
+//! - Synopsys DesignWare APB I2C masters (`d0_i2c0`, `d0_aon_i2c0`, `d0_aon_i2c1`)
+//!   into `aster-i2c`, powering the battery-backed `PCF8563` + on-chip `die0_rtc`
+//!   (`/dev/rtc*`), 4x TI `INA226` board rail power monitors (`/sys/class/hwmon/`),
+//!   and the `ES8388` + `I2S1` 3.5mm analog audio jack.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -27,19 +31,27 @@ macro_rules! __log_prefix {
 
 mod dma;
 #[cfg(target_arch = "riscv64")]
+mod dw_i2c;
+#[cfg(target_arch = "riscv64")]
+mod es8388;
+#[cfg(target_arch = "riscv64")]
 mod fan;
+#[cfg(target_arch = "riscv64")]
+mod ina226;
 #[cfg(target_arch = "riscv64")]
 mod opp;
 #[cfg(target_arch = "riscv64")]
 mod platform;
 #[cfg(target_arch = "riscv64")]
 mod pvt;
+#[cfg(target_arch = "riscv64")]
+mod rtc;
 
 use component::{ComponentInitError, init_component};
 
 /// Returns `true` when running on an EIC7700 / Win2030 SoC according to the
 /// boot device tree. On QEMU or non-EIC7700 boards this returns `false` so no
-/// SoC memory pools, thermal sensors, or device nodes are created.
+/// SoC memory pools, sensors, I2C buses, or device nodes are created.
 pub fn is_eic7700_soc() -> bool {
     #[cfg(target_arch = "riscv64")]
     {
@@ -98,6 +110,14 @@ fn init_thermal_and_opp() {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+fn init_i2c_peripherals() {
+    dw_i2c::probe_all();
+    rtc::probe_all();
+    ina226::probe_all();
+    es8388::probe_and_register();
+}
+
 #[init_component(kthread)]
 fn init_kthread() -> Result<(), ComponentInitError> {
     if !is_eic7700_soc() {
@@ -114,6 +134,9 @@ fn init_process() -> Result<(), ComponentInitError> {
     }
     dma::register_eic7700_heap_devices();
     #[cfg(target_arch = "riscv64")]
-    init_thermal_and_opp();
+    {
+        init_thermal_and_opp();
+        init_i2c_peripherals();
+    }
     Ok(())
 }

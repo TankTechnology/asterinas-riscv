@@ -41,6 +41,7 @@ members = [
     "kernel/core/comps/device",
     "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
+    "kernel/core/comps/i2c",
     "kernel/core/comps/input",
     "kernel/core/comps/iommu",
     "kernel/core/comps/logger",
@@ -104,6 +105,7 @@ default-members = [
     "kernel/core/comps/device",
     "kernel/core/comps/dmabuf",
     "kernel/core/comps/framebuffer",
+    "kernel/core/comps/i2c",
     "kernel/core/comps/input",
     "kernel/core/comps/iommu",
     "kernel/core/comps/logger",
@@ -200,6 +202,7 @@ aster-console = { path = "kernel/core/comps/console" }
 aster-device = { path = "kernel/core/comps/device" }
 aster-dmabuf = { path = "kernel/core/comps/dmabuf" }
 aster-framebuffer = { path = "kernel/core/comps/framebuffer" }
+aster-i2c = { path = "kernel/core/comps/i2c" }
 aster-input = { path = "kernel/core/comps/input" }
 aster-iommu = { path = "kernel/core/comps/iommu" }
 aster-logger = { path = "kernel/core/comps/logger" }

@@ -25,5 +25,8 @@ fdt-util.workspace = true
 [target.aarch64-unknown-none-softfloat.dependencies]
 fdt-util.workspace = true
 
+[features]
+riscv_sv39_mode = ["ostd/riscv_sv39_mode"]
+
 [lints]
 workspace = true

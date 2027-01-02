@@ -320,6 +320,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aster-i2c"
+version = "0.1.0"
+dependencies = [
+ "ostd",
+]
+
+[[package]]
 name = "aster-i8042"
 version = "0.1.0"
 dependencies = [
@@ -478,7 +485,9 @@ version = "0.1.0"
 dependencies = [
  "aster-core",
  "aster-dmabuf",
+ "aster-i2c",
  "aster-thermal",
+ "aster-time",
  "component",
  "device-id",
  "fdt",

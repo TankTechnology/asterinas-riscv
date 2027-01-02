@@ -3,11 +3,20 @@
 //! Lock-protected EIC7700 / EIC7700X platform CRG clock/reset and FDT helpers.
 //!
 //! Only acquires SYSCRG register windows that are NOT owned by other drivers:
-//! - `0x5182_8200` (`LSP_CLK_EN0`): FAN PCLK (bit 0), PVT PCLK (bit 1), TIMER/PWM PCLK (bit 25)
+//! - `0x5182_81bc` (`VO_MCLK_CTRL`): `GATE_VO_I2S_MCLK` (bit 31)
+//! - `0x5182_81ec` (`RTC_CLK_CTRL`): `GATE_CLK_RTC` (bit 1), `GATE_CLK_RTC_CFG` (bit 2)
+//! - `0x5182_8200` (`LSP_CLK_EN0`): FAN PCLK (bit 0), PVT PCLK (bit 1), I2C0 PCLK (bit 7), TIMER/PWM PCLK (bit 25)
 //! - `0x5182_820c` (`SYSCFG_CLK_CTRL`): live `clk_clk_sys_cfg` mux & divider
+//! - `0x5182_8210` (`I2C0_CLK_CTRL`): `GATE_AON_I2C0_PCLK` (bit 31)
+//! - `0x5182_8214` (`I2C1_CLK_CTRL`): `GATE_AON_I2C1_PCLK` (bit 31)
+//! - `0x5182_8424` (`I2C_RST_CTRL`): `SW_I2C_RST_N_0` (bit 0)
 //! - `0x5182_8428` (`FAN_RST_CTRL`): `SW_FAN_RST_N` (bit 0)
 //! - `0x5182_842c` (`PVT_RST_CTRL`): `SW_PVT_RST_N_0` (bit 0), `SW_PVT_RST_N_1` (bit 1)
 //! - `0x5182_843c` (`TIMER_RST_CTRL`): `SW_TIMER_RST_N` (bit 0)
+//! - `0x5182_8488` (`VO_I2SRST_CTRL`): `SW_VO_I2S_RSTN` (bit 0), `SW_VO_I2S_PRSTN` (bit 1)
+//! - `0x5182_8494` (`I2C1_RST_CTRL`): `SW_I2C1_PRSTN` (bit 0)
+//! - `0x5182_8498` (`I2C0_RST_CTRL`): `SW_I2C0_PRSTN` (bit 0)
+//! - `0x5182_84d0` (`RTC_RST_CTRL`): `SW_RTC_RSTN` (bit 0)
 //!
 //! `LSP_CLK_EN1` (`0x5182_8204`, shared with NPU/DSP mailboxes and PVT0/PVT1
 //! sampling clocks) is delegated to `aster_core::eic7700_clk::enable_lsp_clk_en1`.
@@ -23,39 +32,69 @@ use ostd::{
 use spin::Once;
 
 const SYSCRG_BASE: usize = 0x5182_8000;
+const REG_VO_MCLK_CTRL: usize = SYSCRG_BASE + 0x1bc;
+const REG_RTC_CLK_CTRL: usize = SYSCRG_BASE + 0x1ec;
 const REG_LSP_CLK_EN0: usize = SYSCRG_BASE + 0x200;
 const REG_SYSCFG_CLK_CTRL: usize = SYSCRG_BASE + 0x20c;
+const REG_AON_I2C0_CLK_CTRL: usize = SYSCRG_BASE + 0x210;
+const REG_AON_I2C1_CLK_CTRL: usize = SYSCRG_BASE + 0x214;
+const REG_I2C_RST_CTRL: usize = SYSCRG_BASE + 0x424;
 const REG_FAN_RST_CTRL: usize = SYSCRG_BASE + 0x428;
 const REG_PVT_RST_CTRL: usize = SYSCRG_BASE + 0x42c;
 const REG_TIMER_RST_CTRL: usize = SYSCRG_BASE + 0x43c;
+const REG_VO_I2SRST_CTRL: usize = SYSCRG_BASE + 0x488;
+const REG_AON_I2C1_RST_CTRL: usize = SYSCRG_BASE + 0x494;
+const REG_AON_I2C0_RST_CTRL: usize = SYSCRG_BASE + 0x498;
+const REG_RTC_RST_CTRL: usize = SYSCRG_BASE + 0x4d0;
 
 // `LSP_CLK_EN0` (`0x5182_8200`) gate bits (`clk-eic7700.c`)
 pub(crate) const LSP_CLK_EN0_FAN_PCLK: u32 = 1 << 0;
 pub(crate) const LSP_CLK_EN0_PVT_PCLK: u32 = 1 << 1;
+pub(crate) const LSP_CLK_EN0_I2C0_PCLK: u32 = 1 << 7;
+pub(crate) const LSP_CLK_EN0_I2C1_PCLK: u32 = 1 << 8;
 pub(crate) const LSP_CLK_EN0_TIMER_PCLK: u32 = 1 << 25;
 
 // `LSP_CLK_EN1` (`0x5182_8204`) gate bits (`clk-eic7700.c`)
 pub(crate) const LSP_CLK_EN1_PVT0_CLK: u32 = 1 << 16;
 pub(crate) const LSP_CLK_EN1_PVT1_CLK: u32 = 1 << 17;
 
+// AON / RTC / VO gate bits (`clk-eic7700.c`)
+const GATE_AON_I2C_PCLK: u32 = 1 << 31;
+const GATE_RTC_CLKS: u32 = (1 << 1) | (1 << 2);
+const GATE_VO_I2S_MCLK: u32 = 1 << 31;
+
 // Active-low software reset bits (`eswin,eic7700-reset.h` & `reset-eswin.c`:
 // 0 = assert reset, 1 = deassert reset).
+pub(crate) const SW_I2C_RST_N_0: u32 = 1 << 0;
+pub(crate) const SW_I2C_RST_N_1: u32 = 1 << 1;
 pub(crate) const SW_FAN_RST_N: u32 = 1 << 0;
 pub(crate) const SW_PVT_RST_N_0: u32 = 1 << 0;
 pub(crate) const SW_PVT_RST_N_1: u32 = 1 << 1;
 pub(crate) const SW_TIMER_RST_N: u32 = 1 << 0;
+const SW_AON_I2C_PRSTN: u32 = 1 << 0;
+const SW_RTC_RSTN: u32 = 1 << 0;
+const SW_VO_I2S_ALL_RSTN: u32 = (1 << 0) | (1 << 1);
 
 const SPLL0_FOUT3_HZ: u64 = 400_000_000;
 const XTAL_24M_HZ: u64 = 24_000_000;
 const DEFAULT_SYSCFG_CLK_HZ: u64 = 200_000_000;
 
-/// Shared, lock-protected EIC7700X LSP clock/reset manager.
+/// Shared, lock-protected EIC7700X LSP/AON/VO clock and reset manager.
 pub(crate) struct Eic7700Platform {
+    vo_mclk_ctrl: Mutex<Option<IoMem>>,
+    rtc_clk_ctrl: Mutex<Option<IoMem>>,
     lsp_clk_en0: Mutex<Option<IoMem>>,
     syscfg_clk_ctrl: Option<IoMem>,
+    aon_i2c0_clk: Mutex<Option<IoMem>>,
+    aon_i2c1_clk: Mutex<Option<IoMem>>,
+    i2c_rst: Mutex<Option<IoMem>>,
     fan_rst: Mutex<Option<IoMem>>,
     pvt_rst: Mutex<Option<IoMem>>,
     timer_rst: Mutex<Option<IoMem>>,
+    vo_i2s_rst: Mutex<Option<IoMem>>,
+    aon_i2c0_rst: Mutex<Option<IoMem>>,
+    aon_i2c1_rst: Mutex<Option<IoMem>>,
+    rtc_rst: Mutex<Option<IoMem>>,
 }
 
 static PLATFORM: Once<Eic7700Platform> = Once::new();
@@ -63,29 +102,91 @@ static PLATFORM: Once<Eic7700Platform> = Once::new();
 /// Initializes and returns the singleton [`Eic7700Platform`] resource manager.
 pub(crate) fn platform() -> &'static Eic7700Platform {
     PLATFORM.call_once(|| Eic7700Platform {
+        vo_mclk_ctrl: Mutex::new(IoMem::acquire(REG_VO_MCLK_CTRL..REG_VO_MCLK_CTRL + 4).ok()),
+        rtc_clk_ctrl: Mutex::new(IoMem::acquire(REG_RTC_CLK_CTRL..REG_RTC_CLK_CTRL + 4).ok()),
         lsp_clk_en0: Mutex::new(IoMem::acquire(REG_LSP_CLK_EN0..REG_LSP_CLK_EN0 + 4).ok()),
         syscfg_clk_ctrl: IoMem::acquire(REG_SYSCFG_CLK_CTRL..REG_SYSCFG_CLK_CTRL + 4).ok(),
+        aon_i2c0_clk: Mutex::new(
+            IoMem::acquire(REG_AON_I2C0_CLK_CTRL..REG_AON_I2C0_CLK_CTRL + 4).ok(),
+        ),
+        aon_i2c1_clk: Mutex::new(
+            IoMem::acquire(REG_AON_I2C1_CLK_CTRL..REG_AON_I2C1_CLK_CTRL + 4).ok(),
+        ),
+        i2c_rst: Mutex::new(IoMem::acquire(REG_I2C_RST_CTRL..REG_I2C_RST_CTRL + 4).ok()),
         fan_rst: Mutex::new(IoMem::acquire(REG_FAN_RST_CTRL..REG_FAN_RST_CTRL + 4).ok()),
         pvt_rst: Mutex::new(IoMem::acquire(REG_PVT_RST_CTRL..REG_PVT_RST_CTRL + 4).ok()),
         timer_rst: Mutex::new(IoMem::acquire(REG_TIMER_RST_CTRL..REG_TIMER_RST_CTRL + 4).ok()),
+        vo_i2s_rst: Mutex::new(IoMem::acquire(REG_VO_I2SRST_CTRL..REG_VO_I2SRST_CTRL + 4).ok()),
+        aon_i2c0_rst: Mutex::new(
+            IoMem::acquire(REG_AON_I2C0_RST_CTRL..REG_AON_I2C0_RST_CTRL + 4).ok(),
+        ),
+        aon_i2c1_rst: Mutex::new(
+            IoMem::acquire(REG_AON_I2C1_RST_CTRL..REG_AON_I2C1_RST_CTRL + 4).ok(),
+        ),
+        rtc_rst: Mutex::new(IoMem::acquire(REG_RTC_RST_CTRL..REG_RTC_RST_CTRL + 4).ok()),
     })
 }
 
 impl Eic7700Platform {
     /// Sets clock-enable bits in `LSP_CLK_EN0` (`0x5182_8200`).
     pub(crate) fn enable_lsp_clk_en0(&self, mask: u32) -> bool {
-        let guard = self.lsp_clk_en0.lock();
-        let Some(io) = guard.as_ref() else {
-            return false;
-        };
-        let cur = io.read_once::<u32>(0).unwrap_or(0);
-        io.write_once(0, &(cur | mask)).is_ok()
+        set_reg_bits(&self.lsp_clk_en0, mask)
     }
 
     /// Sets clock-enable bits in `LSP_CLK_EN1` (`0x5182_8204`) via the shared
     /// `aster_core::eic7700_clk` lock.
     pub(crate) fn enable_lsp_clk_en1(&self, mask: u32) -> bool {
         aster_core::eic7700_clk::enable_lsp_clk_en1(mask)
+    }
+
+    /// Enables clock & deasserts reset for LSP `d0_i2c0` (`0x5095_0000`).
+    pub(crate) fn enable_lsp_i2c0(&self) -> bool {
+        let c = self.enable_lsp_clk_en0(LSP_CLK_EN0_I2C0_PCLK);
+        let r = set_reg_bits(&self.i2c_rst, SW_I2C_RST_N_0);
+        delay_us(10);
+        c && r
+    }
+
+    /// Enables clock & deasserts reset for LSP `d0_i2c1` (`0x5096_0000`).
+    pub(crate) fn enable_lsp_i2c1(&self) -> bool {
+        let c = self.enable_lsp_clk_en0(LSP_CLK_EN0_I2C1_PCLK);
+        let r = set_reg_bits(&self.i2c_rst, SW_I2C_RST_N_1);
+        delay_us(10);
+        c && r
+    }
+
+    /// Enables clock & deasserts reset for AON `d0_aon_i2c0` (`0x5183_0000`).
+    pub(crate) fn enable_aon_i2c0(&self) -> bool {
+        let c = set_reg_bits(&self.aon_i2c0_clk, GATE_AON_I2C_PCLK);
+        let r = set_reg_bits(&self.aon_i2c0_rst, SW_AON_I2C_PRSTN);
+        delay_us(10);
+        c && r
+    }
+
+    /// Enables clock & deasserts reset for AON `d0_aon_i2c1` (`0x5183_8000`).
+    pub(crate) fn enable_aon_i2c1(&self) -> bool {
+        let c = set_reg_bits(&self.aon_i2c1_clk, GATE_AON_I2C_PCLK);
+        let r = set_reg_bits(&self.aon_i2c1_rst, SW_AON_I2C_PRSTN);
+        delay_us(10);
+        c && r
+    }
+
+    /// Enables on-chip `die0_rtc` clocks and deasserts reset (never pulses reset
+    /// so warm reboots preserve the counter).
+    pub(crate) fn enable_die0_rtc(&self) -> bool {
+        let c = set_reg_bits(&self.rtc_clk_ctrl, GATE_RTC_CLKS);
+        let r = set_reg_bits(&self.rtc_rst, SW_RTC_RSTN);
+        delay_us(10);
+        c && r
+    }
+
+    /// Ensures `VO_I2S_MCLK` gate is enabled and `VO_I2S` resets are deasserted
+    /// without disturbing running `i2s0` HDMI audio.
+    pub(crate) fn enable_vo_i2s_clocks(&self) -> bool {
+        let c = set_reg_bits(&self.vo_mclk_ctrl, GATE_VO_I2S_MCLK);
+        let r = set_reg_bits(&self.vo_i2s_rst, SW_VO_I2S_ALL_RSTN);
+        delay_us(10);
+        c && r
     }
 
     /// Reads the live `clk_clk_sys_cfg` frequency in Hz from `SYSCFG_CLK_CTRL`
@@ -97,11 +198,9 @@ impl Eic7700Platform {
         let Ok(reg) = io.read_once::<u32>(0) else {
             return DEFAULT_SYSCFG_CLK_HZ;
         };
-        // Bit 0: `mux_u_syscfg_clk_root_2mux1_gfree` (0 = spll0_fout3/div, 1 = xtal 24M).
         if reg & 0x1 != 0 {
             return XTAL_24M_HZ;
         }
-        // Bits [6:4]: `u_3_bit_special_div_table` where raw 0, 1, 2 all divide by 2.
         let raw_div = (reg >> 4) & 0x7;
         let div = if raw_div <= 2 { 2 } else { u64::from(raw_div) };
         SPLL0_FOUT3_HZ / div
@@ -120,13 +219,17 @@ impl Eic7700Platform {
     /// Deasserts (without pulsing) an active-low reset bit in `TIMER_RST_CTRL`
     /// (`0x5182_843c`), matching `pwm-dwc-eswin.c::dwc_pwm_probe`.
     pub(crate) fn deassert_timer_reset(&self, mask: u32) -> bool {
-        let guard = self.timer_rst.lock();
-        let Some(io) = guard.as_ref() else {
-            return false;
-        };
-        let cur = io.read_once::<u32>(0).unwrap_or(0);
-        io.write_once(0, &(cur | mask)).is_ok()
+        set_reg_bits(&self.timer_rst, mask)
     }
+}
+
+fn set_reg_bits(lock: &Mutex<Option<IoMem>>, mask: u32) -> bool {
+    let guard = lock.lock();
+    let Some(io) = guard.as_ref() else {
+        return false;
+    };
+    let cur = io.read_once::<u32>(0).unwrap_or(0);
+    io.write_once(0, &(cur | mask)).is_ok()
 }
 
 fn pulse_reset_reg(lock: &Mutex<Option<IoMem>>, mask: u32) -> bool {
