@@ -875,6 +875,55 @@ impl SmmuDomain {
         Ok(())
     }
 
+    /// Maps an arbitrary slice of 4 KiB [`ostd::mm::UFrame`] pages contiguously
+    /// in 32-bit IOVA space starting at `iova`, flushing touched L3 tables and
+    /// issuing a single batched `TLBI_NH_ASID`.
+    pub(crate) fn map_frames_batch(
+        &mut self,
+        iova: u32,
+        frames: &[ostd::mm::UFrame],
+        attr: SmmuMemAttr,
+    ) -> core::result::Result<(), &'static str> {
+        if (iova as usize) & (PAGE_SIZE - 1) != 0 || frames.is_empty() {
+            return Err("smmu_unaligned_map");
+        }
+        let flags = attr.leaf_flags();
+        let mut touched_l3: Vec<(usize, usize)> = Vec::new();
+
+        for (page_i, frame) in frames.iter().enumerate() {
+            let cur_iova = (iova as u64)
+                .checked_add((page_i * PAGE_SIZE) as u64)
+                .filter(|&v| v < (1u64 << 32))
+                .ok_or("smmu_iova_overflow")?;
+            let cur_pa = frame.paddr();
+
+            let l1_idx = ((cur_iova >> 30) & 0x3) as usize;
+            let l2_idx = ((cur_iova >> 21) & 0x1ff) as usize;
+            let l3_idx = ((cur_iova >> 12) & 0x1ff) as usize;
+
+            self.ensure_l3(l1_idx, l2_idx)?;
+            let l3 = self
+                .l3_tables
+                .get(&(l1_idx, l2_idx))
+                .ok_or("smmu_missing_l3")?;
+            let pte = ((cur_pa as u64) & PTE_ADDR_MASK) | flags;
+            write_dma_u64(l3, l3_idx * 8, pte);
+            if touched_l3.last() != Some(&(l1_idx, l2_idx)) {
+                touched_l3.push((l1_idx, l2_idx));
+            }
+        }
+
+        for key in touched_l3 {
+            if let Some(l3) = self.l3_tables.get(&key) {
+                flush_dma_page(l3);
+            }
+        }
+
+        let smmu_lock = smmu0()?;
+        smmu_lock.lock().tlbi_asid(self.asid)?;
+        Ok(())
+    }
+
     /// Unmaps a page-aligned range `[iova..iova+size)` and invalidates TLBs.
     pub(crate) fn unmap_range(
         &mut self,
@@ -946,7 +995,6 @@ impl SmmuDomain {
 
 /// [`aster_iommu::DmaDomain`] adapter exposing an EIC7700X ARM SMMUv3
 /// Stage-1 domain through the hardware-agnostic multi-domain DMA contract.
-#[expect(dead_code)]
 pub(crate) struct SmmuV3DomainAdapter {
     id: aster_iommu::DomainId,
     name: &'static str,
@@ -962,7 +1010,6 @@ impl Debug for SmmuV3DomainAdapter {
     }
 }
 
-#[expect(dead_code)]
 impl SmmuV3DomainAdapter {
     /// Wraps an initialized [`SmmuDomain`] as a unified [`aster_iommu::DmaDomain`].
     pub(crate) fn new(sid: u32, name: &'static str, domain: SmmuDomain) -> Self {
@@ -971,6 +1018,24 @@ impl SmmuV3DomainAdapter {
             name,
             inner: Mutex::new(domain),
         }
+    }
+
+    /// Maps an aligned contiguous operator code segment (e.g. 2 MiB-aligned
+    /// relocated Xtensa `.pkg.lib`) into this SMMUv3 domain.
+    pub(crate) fn map_aligned_code(
+        &self,
+        paddr: usize,
+        size: usize,
+        align: u32,
+    ) -> core::result::Result<u32, &'static str> {
+        self.inner
+            .lock()
+            .map_dynamic(paddr, size, align, SmmuMemAttr::NormalNc)
+    }
+
+    /// Unmaps a previously mapped aligned operator code segment.
+    pub(crate) fn unmap_aligned_code(&self, iova: u32, size: usize) {
+        self.inner.lock().unmap_dynamic(iova, size);
     }
 }
 
@@ -1006,18 +1071,13 @@ impl aster_iommu::DmaDomain for SmmuV3DomainAdapter {
             .iova_alloc
             .alloc(size_u32, PAGE_SIZE as u32)
             .map_err(|_| aster_iommu::DmaDomainError::OutOfIova)?;
-        for (idx, frame) in frames.iter().enumerate() {
-            let page_iova = iova + (idx * PAGE_SIZE) as u32;
-            if domain
-                .map_fixed(page_iova, frame.paddr(), PAGE_SIZE, SmmuMemAttr::NormalNc)
-                .is_err()
-            {
-                if idx > 0 {
-                    let _ = domain.unmap_range(iova, idx * PAGE_SIZE);
-                }
-                domain.iova_alloc.free(iova, size_u32);
-                return Err(aster_iommu::DmaDomainError::MappingFailed);
-            }
+        if domain
+            .map_frames_batch(iova, frames, SmmuMemAttr::NormalNc)
+            .is_err()
+        {
+            let _ = domain.unmap_range(iova, len);
+            domain.iova_alloc.free(iova, size_u32);
+            return Err(aster_iommu::DmaDomainError::MappingFailed);
         }
         Ok(aster_iommu::DeviceAddrRange {
             iova: iova as u64,
