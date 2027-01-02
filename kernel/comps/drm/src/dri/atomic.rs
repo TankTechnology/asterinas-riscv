@@ -2,7 +2,9 @@
 
 //! DRM/KMS property, property-blob, and atomic modesetting support.
 
-use crate::prelude::*;
+use alloc::{vec, vec::Vec};
+
+use aster_core::prelude::*;
 
 pub(super) const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
 pub(super) const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
@@ -337,6 +339,7 @@ impl AtomicState {
     }
 
     /// Returns `(prop_id, current_value)` pairs for a given KMS object.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn properties_for(
         &self,
         obj_type: u32,
@@ -403,6 +406,7 @@ impl AtomicState {
     }
 
     /// Stages one property update into `self` with validation.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn stage_property(
         &mut self,
         obj_id: u32,

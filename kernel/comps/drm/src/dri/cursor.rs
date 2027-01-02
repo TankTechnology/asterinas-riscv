@@ -2,8 +2,6 @@
 
 //! Validation for the legacy DRM hardware-cursor ioctls.
 
-use crate::prelude::*;
-
 pub(super) const MODE_CURSOR_BO: u32 = 0x01;
 pub(super) const MODE_CURSOR_MOVE: u32 = 0x02;
 
@@ -67,7 +65,7 @@ pub(super) struct CursorBuffer {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct CursorPosition {
+pub struct CursorPosition {
     pub x: i32,
     pub y: i32,
 }
@@ -143,7 +141,7 @@ pub(super) fn validate_cursor(
     request: DrmModeCursor2,
     buffer: Option<CursorBuffer>,
     expected_crtc: u32,
-) -> core::result::Result<CursorUpdate, CursorValidationError> {
+) -> Result<CursorUpdate, CursorValidationError> {
     if request.crtc_id != expected_crtc {
         return Err(CursorValidationError::InvalidCrtc);
     }

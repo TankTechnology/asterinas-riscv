@@ -394,6 +394,35 @@ pub fn export_fd_rw(buf: Arc<DmaBuf>, cloexec: bool) -> Result<i32> {
     export_fd(buf, AccessMode::O_RDWR, fd_flags)
 }
 
+/// Installs `buf` with a delegated VMO mapping as a new `dma-buf` file
+/// descriptor in the current process (public API for external Layer 2 crates
+/// such as `aster-drm` PRIME export).
+pub fn export_fd_with_vmo(
+    buf: Arc<DmaBuf>,
+    vmo: VmoHandle,
+    writable: bool,
+    cloexec: bool,
+) -> Result<i32> {
+    let access_mode = if writable {
+        AccessMode::O_RDWR
+    } else {
+        AccessMode::O_RDONLY
+    };
+    let fd_flags = if cloexec {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
+    };
+    let current_task = Task::current().ok_or_else(|| errno!(ESRCH, "no current task"))?;
+    let thread_local = current_task
+        .as_thread_local()
+        .ok_or_else(|| errno!(ESRCH, "no thread-local storage"))?;
+    let file_table = thread_local.borrow_file_table();
+    let fd =
+        file_table.lock_and_insert(DmaBufFile::new_with_vmo(buf, access_mode, vmo), fd_flags)?;
+    Ok(fd.into())
+}
+
 #[derive(Debug)]
 struct IoMemDmaBufMapHandle;
 

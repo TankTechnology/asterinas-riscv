@@ -131,8 +131,8 @@ pub(crate) use cache_page::{CachePage, CachePageExt, CachePageMeta, LockedCacheP
 pub(crate) use error_record::{ErrorObserver, ErrorRecord};
 pub use readahead::Readahead;
 pub(super) use reclaim::init_in_first_kthread;
-pub(crate) use vmo::{TmpfsPagePool, VmoCommitError, VmoFlags, VmoMapMode, VmoOptions};
-pub use vmo::{Vmo, VmoHandle};
+pub(crate) use vmo::{TmpfsPagePool, VmoCommitError, VmoMapMode};
+pub use vmo::{Vmo, VmoFlags, VmoHandle, VmoOptions};
 
 /// The page cache for a file-like object.
 ///

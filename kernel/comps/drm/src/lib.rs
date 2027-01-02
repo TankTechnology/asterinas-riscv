@@ -15,6 +15,7 @@
 
 #![no_std]
 #![deny(unsafe_code)]
+#![cfg_attr(target_arch = "riscv64", feature(format_args_nl))]
 
 use alloc::sync::Arc;
 
@@ -43,12 +44,25 @@ macro_rules! __log_prefix {
 }
 
 pub mod device;
+#[cfg(target_arch = "riscv64")]
+pub mod dri;
 mod file;
 pub mod gem;
 mod ioctl;
 pub mod kms;
 mod minor;
 pub mod utils;
+
+#[cfg(target_arch = "riscv64")]
+use component::{ComponentInitError, init_component};
+
+#[cfg(target_arch = "riscv64")]
+#[init_component(process)]
+fn init_riscv_dri() -> core::result::Result<(), ComponentInitError> {
+    aster_core::device::register_drm_scanout_snapshot_fn(dri::firmware_snapshot_line);
+    dri::init_in_first_process();
+    Ok(())
+}
 
 /// The major number shared by all DRM devices.
 const DRM_MAJOR_ID: u16 = 226;

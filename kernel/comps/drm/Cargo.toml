@@ -18,5 +18,18 @@ sparse-id-alloc.workspace = true
 spin.workspace = true
 zerocopy.workspace = true
 
+[target.riscv64imac-unknown-none-elf.dependencies]
+align_ext.workspace = true
+aster-cmdline.workspace = true
+aster-device.workspace = true
+aster-dmabuf.workspace = true
+aster-framebuffer.workspace = true
+aster-logger.workspace = true
+aster-sync.workspace = true
+aster-systree.workspace = true
+aster-time.workspace = true
+aster-virtio.workspace = true
+component.workspace = true
+
 [lints]
 workspace = true

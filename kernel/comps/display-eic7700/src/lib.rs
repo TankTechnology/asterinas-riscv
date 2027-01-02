@@ -3,8 +3,8 @@
 //! ESWIN EIC7700 / EIC7700X native display controller (VeriSilicon DC8000 +
 //! Synopsys DW-HDMI) Layer 2 component crate.
 //!
-//! Registers an [`aster_core::device::dri::NativeDisplayProvider`] during
-//! `#[init_component(kthread)]` before `aster-core`'s generic DRM KMS device
+//! Registers an [`aster_drm::dri::NativeDisplayProvider`] during
+//! `#[init_component(kthread)]` before `aster-drm`'s generic DRM KMS device
 //! initializes `/dev/dri/card0`.
 
 #![no_std]
@@ -31,13 +31,11 @@ mod hdmi;
 mod provider {
     use alloc::{string::String, sync::Arc};
 
-    use aster_core::{
-        device::dri::{
-            NativeDisplayProvider, NativePoolInfo,
-            backend::{CursorBackend, ScanoutBackend},
-            register_native_display_provider,
-        },
-        prelude::*,
+    use aster_core::prelude::*;
+    use aster_drm::dri::{
+        NativeDisplayProvider, NativePoolInfo,
+        backend::{CursorBackend, ScanoutBackend},
+        register_native_display_provider,
     };
     use aster_framebuffer::framebuffer::FrameBuffer;
 

@@ -82,7 +82,7 @@ fn parse_cstr_fixed(buf: &[u8; 32]) -> &str {
 ///
 /// Only reports `IoEvents::IN` when the caller asked for it (never claims
 /// unrequested `IoEvents::OUT`, which would spin `epoll_wait`).
-pub(crate) fn fence_readiness(mask: IoEvents, is_signalled: bool) -> IoEvents {
+pub fn fence_readiness(mask: IoEvents, is_signalled: bool) -> IoEvents {
     if is_signalled {
         mask & IoEvents::IN
     } else {

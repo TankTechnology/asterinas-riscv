@@ -1,25 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! DRM completion fence helper backed by the unified [`crate::device::sync_file`]
+//! DRM completion fence helper backed by the unified [`aster_core::device::sync_file`]
 //! and [`aster_sync::DmaFence`] subsystem.
 
-use alloc::sync::Arc;
-
+use aster_core::{device::sync_file::export_sync_fd, prelude::*};
 use aster_sync::DmaFence;
-
-use crate::device::sync_file::{SyncFile, new_file_with_name};
 
 /// Creates a completed fence file descriptor for a synchronous 3D submission.
 #[expect(dead_code)]
-pub(super) fn new_signalled() -> Arc<SyncFile> {
-    new_file_with_name(DmaFence::new_signalled("drm", "drm-fence"), "drm-fence")
+pub(super) fn export_signalled_fd() -> Result<i32> {
+    export_sync_fd(DmaFence::new_signalled("drm", "drm-fence"), false)
 }
 
 #[cfg(ktest)]
 mod tests {
+    use aster_core::{device::sync_file::fence_readiness, events::IoEvents};
     use ostd::prelude::ktest;
-
-    use crate::{device::sync_file::fence_readiness, events::IoEvents};
 
     #[ktest]
     fn a_signalled_fence_reports_readable() {

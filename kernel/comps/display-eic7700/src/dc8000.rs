@@ -20,17 +20,14 @@ use core::{
     time::Duration,
 };
 
-use aster_core::{
-    device::dri::{
-        MAX_CURSOR_SIZE, NativePoolInfo,
-        backend::{
-            CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend,
-            ScanoutBackend, ScanoutBuffer, phase_profile_enabled, visit_damage_union,
-        },
-        drain_gpu_render_work,
+use aster_core::{prelude::*, time::wait::wait_until_or_timeout};
+use aster_drm::dri::{
+    MAX_CURSOR_SIZE, NativePoolInfo,
+    backend::{
+        CursorBackend, CursorScanoutBuffer, DamageRect, FirmwareFramebufferBackend, ScanoutBackend,
+        ScanoutBuffer, phase_profile_enabled, visit_damage_union,
     },
-    prelude::*,
-    time::wait::wait_until_or_timeout,
+    drain_gpu_render_work,
 };
 use aster_framebuffer::framebuffer::FrameBuffer;
 use ostd::{

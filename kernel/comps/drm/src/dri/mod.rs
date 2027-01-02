@@ -24,16 +24,42 @@
 mod atomic;
 pub mod backend;
 mod cursor;
-#[expect(dead_code)]
 mod fence;
 mod prime;
 
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{
+    fmt::Debug,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
 
 use align_ext::AlignExt;
+use aster_core::{
+    context::{read_user_bytes, read_user_val, write_user_bytes, write_user_val},
+    device::{Device, DeviceType, registry::char},
+    dispatch_ioctl,
+    events::IoEvents,
+    fs::{
+        devtmpfs::DevtmpfsNodeMeta,
+        file::{MappableObject, PerOpenFileOps, StatusFlags},
+        vfs::{inode::FileOps, path::Path},
+    },
+    prelude::*,
+    process::signal::{PollHandle, Pollable, Pollee},
+    util::ioctl::RawIoctl,
+    vm::{
+        page_cache::{VmoFlags, VmoHandle, VmoOptions},
+        vmar::FileMmapRequest,
+    },
+};
 use aster_device::{
     bus::{self, Bus, BusDevice, Driver},
     class::{self, Class, ClassDevice},
@@ -45,10 +71,10 @@ use aster_systree::SysObj;
 pub use cursor::MAX_CURSOR_SIZE;
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
-    mm::{HasPaddr, Paddr, VmIo},
-    sync::{Waiter, Waker},
-    task::Task,
+    mm::{FallibleVmWrite, HasPaddr, PAGE_SIZE, Paddr, VmReader, VmWriter},
+    sync::{Mutex, SpinLock, Waiter, Waker},
 };
+use ostd_pod::{FromZeros, Pod};
 
 use self::{
     backend::{
@@ -58,29 +84,6 @@ use self::{
     cursor::{
         CursorBuffer, CursorImage, CursorState, DrmModeCursor, DrmModeCursor2, MODE_CURSOR_BO,
         validate_cursor,
-    },
-};
-use crate::{
-    context::current_userspace,
-    device::{Device, DeviceType, registry::char},
-    dispatch_ioctl,
-    events::IoEvents,
-    fs::{
-        devtmpfs::DevtmpfsNodeMeta,
-        file::{
-            FileLike, MappableObject, PerOpenFileOps, StatusFlags,
-            file_table::{FdFlags, FileTableInsert},
-            mkmod,
-        },
-        vfs::{inode::FileOps, path::Path},
-    },
-    prelude::*,
-    process::signal::{PollHandle, Pollable, Pollee},
-    time::clocks::MonotonicClock,
-    util::ioctl::RawIoctl,
-    vm::{
-        page_cache::{VmoFlags, VmoHandle, VmoOptions},
-        vmar::FileMmapRequest,
     },
 };
 
@@ -474,9 +477,9 @@ pub(super) fn prime_object_backing(
     let mut frames = Vec::with_capacity(num_pages);
     let mut paddrs = Vec::with_capacity(num_pages);
     for page_idx in start_page..start_page + num_pages {
-        let page = pool.commit_page(page_idx)?;
-        paddrs.push(page.paddr());
-        frames.push(page.into());
+        let frame = pool.commit_uframe(page_idx)?;
+        paddrs.push(frame.paddr());
+        frames.push(frame);
     }
     Ok((num_pages * PAGE_SIZE, frames, paddrs))
 }
@@ -493,6 +496,9 @@ pub struct NativePoolInfo<'a> {
     pub segment: Option<&'a ostd::mm::USegment>,
 }
 
+/// Pair of native primary scanout and optional hardware cursor backends.
+pub type NativeBackendPair = (Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>);
+
 /// Hardware-agnostic native display controller provider registered by a Layer 2
 /// display crate (e.g., `aster-display-eic7700` for VeriSilicon DC8000 + DW-HDMI)
 /// during `#[init_component(kthread)]`.
@@ -506,7 +512,7 @@ pub trait NativeDisplayProvider: Send + Sync + 'static {
         &self,
         framebuffer: &Arc<FrameBuffer>,
         pool: NativePoolInfo<'_>,
-    ) -> Result<(Arc<dyn ScanoutBackend>, Option<Arc<dyn CursorBackend>>)>;
+    ) -> Result<NativeBackendPair>;
 
     /// Returns a diagnostic snapshot line for `/proc/asterinas_drm_scanout`.
     fn native_snapshot_line(&self) -> Option<String>;
@@ -778,12 +784,10 @@ fn validate_client_cap(cap: DrmSetClientCap) -> Result<()> {
             Ok(())
         }
         DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => {
-            return Err(errno!(EOPNOTSUPP, "DRM client cap is not implemented"));
+            Err(errno!(EOPNOTSUPP, "DRM client cap is not implemented"))
         }
-        DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => {
-            return Err(errno!(EINVAL, "writeback requires atomic KMS"));
-        }
-        _ => return Err(errno!(EINVAL, "unsupported DRM client cap")),
+        DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => Err(errno!(EINVAL, "writeback requires atomic KMS")),
+        _ => Err(errno!(EINVAL, "unsupported DRM client cap")),
     }
 }
 
@@ -1309,7 +1313,7 @@ static VBLANK: SpinLock<VblankState> = SpinLock::new(VblankState {
 
 /// Advances the scanout sequence and releases everyone waiting on it.
 fn note_vblank() {
-    let now = MonotonicClock::get().read_time();
+    let now = aster_time::read_monotonic_time();
     let waiters = {
         let mut state = VBLANK.lock();
         state.sequence = state.sequence.wrapping_add(1);
@@ -1324,7 +1328,7 @@ fn note_vblank() {
 fn vblank_now() -> (u32, Duration) {
     let state = VBLANK.lock();
     let time = if state.time.is_zero() {
-        MonotonicClock::get().read_time()
+        aster_time::read_monotonic_time()
     } else {
         state.time
     };
@@ -1413,11 +1417,7 @@ fn read_dirty_clips(req: &DrmModeFbDirtyCmd) -> Result<Vec<DrmClipRect>> {
     let mut clips = Vec::with_capacity(req.num_clips as usize);
     for index in 0..req.num_clips as usize {
         let offset = req.clips_ptr as usize + index * size_of::<DrmClipRect>();
-        clips.push(
-            current_userspace!()
-                .read_val(offset)
-                .map_err(|_| errno!(EFAULT, "bad damage clip rectangle"))?,
-        );
+        clips.push(read_user_val(offset).map_err(|_| errno!(EFAULT, "bad damage clip rectangle"))?);
     }
     Ok(clips)
 }
@@ -1430,6 +1430,11 @@ fn read_dirty_clips(req: &DrmModeFbDirtyCmd) -> Result<Vec<DrmClipRect>> {
 static NEXT_MAGIC: AtomicU32 = AtomicU32::new(1);
 
 mod ioctl_defs {
+    use aster_core::{
+        ioc,
+        util::ioctl::{InData, InOutData, NoData, OutData},
+    };
+
     use super::{
         DrmAuth, DrmGemClose, DrmGemFlink, DrmGemOpen, DrmGetCap, DrmModeCardRes,
         DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip, DrmModeCursor, DrmModeCursor2,
@@ -1439,10 +1444,6 @@ mod ioctl_defs {
         DrmVirtgpuContextInit, DrmVirtgpuExecbuffer, DrmVirtgpuGetCaps, DrmVirtgpuGetparam,
         DrmVirtgpuMap, DrmVirtgpuResourceCreate, DrmVirtgpuResourceInfo, DrmVirtgpuTransfer3d,
         DrmVirtgpuWait, DrmWaitVblank,
-    };
-    use crate::{
-        ioc,
-        util::ioctl::{InData, InOutData, NoData, OutData},
     };
 
     // Reference: <https://elixir.bootlin.com/linux/v6.18/source/include/uapi/drm/drm.h>.
@@ -1586,8 +1587,6 @@ impl Dri {
             display: Arc::clone(&self.display),
             context_operation: Mutex::new(()),
             cursor_operation: Mutex::new(()),
-            events: Pollee::new(),
-            event_queue: SpinLock::new(VecDeque::new()),
             inner: SpinLock::new(DriInner {
                 handles: BTreeMap::new(),
                 next_handle: 1,
@@ -1603,6 +1602,8 @@ impl Dri {
                 prop_blobs: BTreeMap::new(),
                 next_blob_id: 100,
             }),
+            events: Pollee::new(),
+            event_queue: SpinLock::new(VecDeque::new()),
         }))
     }
 }
@@ -1664,7 +1665,7 @@ impl Class for DrmClass {
     fn devnode(&self, dev: &ClassDevice<Self>) -> Option<DevNode> {
         Some(DevNode {
             path: Some(alloc::format!("dri/{}", dev.name()).into()),
-            mode: Some(mkmod!(a+rw).bits()),
+            mode: Some(0o666),
         })
     }
 
@@ -1683,7 +1684,9 @@ impl Class for DrmClass {
 
 type DrmClassDevice = ClassDevice<DrmClass>;
 
-impl Device for DrmClassDevice {
+struct DriCharDevice(Arc<DrmClassDevice>);
+
+impl Device for DriCharDevice {
     fn type_(&self) -> DeviceType {
         DeviceType::Char
     }
@@ -1691,7 +1694,7 @@ impl Device for DrmClassDevice {
     fn id(&self) -> DeviceId {
         DeviceId::new(
             MajorId::new(DRM_MAJOR),
-            MinorId::new(self.payload().node.minor()),
+            MinorId::new(self.0.payload().node.minor()),
         )
     }
 
@@ -1700,25 +1703,14 @@ impl Device for DrmClassDevice {
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
-        self.payload().open_handle()
+        self.0.payload().open_handle()
     }
-}
-
-/// Installs a file the driver synthesized into the calling thread's file
-/// table, returning the descriptor that names it.
-fn install_file(file: Arc<dyn FileLike>, fd_flags: FdFlags) -> Result<i32> {
-    let current_task = Task::current().ok_or_else(|| errno!(EAGAIN, "no current task"))?;
-    let thread_local = current_task
-        .as_thread_local()
-        .ok_or_else(|| errno!(EAGAIN, "no thread-local storage"))?;
-    let file_table = thread_local.borrow_file_table();
-    Ok(file_table.lock_and_insert(file, fd_flags)?.into())
 }
 
 #[expect(dead_code)]
 /// Creates a completed-fence descriptor in the calling thread's file table.
 fn install_fence_file() -> Result<i32> {
-    install_file(fence::new_signalled(), FdFlags::empty())
+    fence::export_signalled_fd()
 }
 
 /// Reads a NUL-terminated debug name from userspace.
@@ -1729,9 +1721,7 @@ fn read_user_debug_name(address: usize) -> Result<String> {
     const MAX_DEBUG_NAME: usize = 64;
 
     let mut buffer = [0u8; MAX_DEBUG_NAME];
-    current_userspace!()
-        .read_bytes(address, &mut buffer)
-        .map_err(|_| errno!(EFAULT, "bad debug name pointer"))?;
+    read_user_bytes(address, &mut buffer).map_err(|_| errno!(EFAULT, "bad debug name pointer"))?;
     let length = buffer
         .iter()
         .position(|byte| *byte == 0)
@@ -2138,7 +2128,7 @@ impl DriHandle {
     /// pool, so accepting a stranger's descriptor would produce a handle that
     /// resolves to bytes the caller never had.
     fn prime_fd_to_handle(&self, fd: i32) -> Result<u32> {
-        let dmabuf = crate::device::dmabuf::import_fd(fd)?;
+        let dmabuf = aster_core::device::dmabuf::import_fd(fd)?;
         prime::fd_to_handle(self, &dmabuf)
     }
 
@@ -2442,18 +2432,19 @@ impl DriHandle {
         if req.values_ptr != 0 && cap_values > 0 {
             let n = cap_values.min(spec.values.len());
             for (i, &val) in spec.values[..n].iter().enumerate() {
-                current_userspace!()
-                    .write_val(req.values_ptr as usize + i * size_of::<u64>(), &val)?;
+                write_user_val(req.values_ptr as usize + i * size_of::<u64>(), &val)?;
             }
         }
         if req.enum_blob_ptr != 0 && cap_enums > 0 {
             let n = cap_enums.min(spec.enums.len());
             for (i, &(val, ename)) in spec.enums[..n].iter().enumerate() {
-                let mut entry = atomic::DrmModePropertyEnum::default();
-                entry.value = val;
+                let mut entry = atomic::DrmModePropertyEnum {
+                    value: val,
+                    ..Default::default()
+                };
                 let elen = ename.len().min(31);
                 entry.name[..elen].copy_from_slice(&ename[..elen]);
-                current_userspace!().write_val(
+                write_user_val(
                     req.enum_blob_ptr as usize + i * size_of::<atomic::DrmModePropertyEnum>(),
                     &entry,
                 )?;
@@ -2487,10 +2478,8 @@ impl DriHandle {
         if req.props_ptr != 0 && req.prop_values_ptr != 0 && cap > 0 {
             let n = cap.min(props.len());
             for (i, &(pid, pval)) in props[..n].iter().enumerate() {
-                current_userspace!()
-                    .write_val(req.props_ptr as usize + i * size_of::<u32>(), &pid)?;
-                current_userspace!()
-                    .write_val(req.prop_values_ptr as usize + i * size_of::<u64>(), &pval)?;
+                write_user_val(req.props_ptr as usize + i * size_of::<u32>(), &pid)?;
+                write_user_val(req.prop_values_ptr as usize + i * size_of::<u64>(), &pval)?;
             }
         }
         Ok(req)
@@ -2524,7 +2513,7 @@ impl DriHandle {
             return Err(errno!(EINVAL, "invalid DRM property blob length"));
         }
         let mut buf = vec![0u8; len];
-        current_userspace!().read_bytes(req.data as usize, &mut buf)?;
+        read_user_bytes(req.data as usize, &mut buf)?;
         let mut inner = self.inner.lock();
         let blob_id = inner.next_blob_id;
         inner.next_blob_id += 1;
@@ -2545,7 +2534,7 @@ impl DriHandle {
         let cap = req.length as usize;
         req.length = data.len() as u32;
         if req.data != 0 && cap >= data.len() {
-            current_userspace!().write_bytes(req.data as usize, &data)?;
+            write_user_bytes(req.data as usize, &data)?;
         }
         Ok(req)
     }
@@ -2576,10 +2565,8 @@ impl DriHandle {
         let mut objs = vec![0u32; count_objs];
         let mut counts = vec![0u32; count_objs];
         for i in 0..count_objs {
-            objs[i] =
-                current_userspace!().read_val(req.objs_ptr as usize + i * size_of::<u32>())?;
-            counts[i] = current_userspace!()
-                .read_val(req.count_props_ptr as usize + i * size_of::<u32>())?;
+            objs[i] = read_user_val(req.objs_ptr as usize + i * size_of::<u32>())?;
+            counts[i] = read_user_val(req.count_props_ptr as usize + i * size_of::<u32>())?;
         }
         let total_props: usize = counts.iter().map(|&c| c as usize).sum();
         if total_props > atomic::MAX_ATOMIC_PROPS {
@@ -2589,10 +2576,10 @@ impl DriHandle {
         let mut prop_idx = 0usize;
         for (obj_i, &obj_id) in objs.iter().enumerate() {
             for _ in 0..counts[obj_i] {
-                let prop_id: u32 = current_userspace!()
-                    .read_val(req.props_ptr as usize + prop_idx * size_of::<u32>())?;
-                let prop_val: u64 = current_userspace!()
-                    .read_val(req.prop_values_ptr as usize + prop_idx * size_of::<u64>())?;
+                let prop_id: u32 =
+                    read_user_val(req.props_ptr as usize + prop_idx * size_of::<u32>())?;
+                let prop_val: u64 =
+                    read_user_val(req.prop_values_ptr as usize + prop_idx * size_of::<u64>())?;
                 updates.push((obj_id, prop_id, prop_val));
                 prop_idx += 1;
             }
@@ -2704,7 +2691,7 @@ impl DriHandle {
             {
                 let (buffer, width, height) = self.scanout_buffer(fb_id)?;
                 let mut damage = Vec::new();
-                for chunk in blob.chunks_exact(size_of::<atomic::DrmModeRect>()) {
+                for chunk in blob.as_chunks::<{ size_of::<atomic::DrmModeRect>() }>().0 {
                     let rect = atomic::DrmModeRect::from_bytes(chunk);
                     let x1 = rect.x1.clamp(0, width as i32) as u32;
                     let y1 = rect.y1.clamp(0, height as i32) as u32;
@@ -3101,13 +3088,13 @@ impl PerOpenFileOps for DriHandle {
                 res.min_height = 0;
                 res.max_height = max_height;
                 if res.crtc_id_ptr != 0 {
-                    current_userspace!().write_val(res.crtc_id_ptr as usize, &CRTC_ID)?;
+                    write_user_val(res.crtc_id_ptr as usize, &CRTC_ID)?;
                 }
                 if res.connector_id_ptr != 0 {
-                    current_userspace!().write_val(res.connector_id_ptr as usize, &CONNECTOR_ID)?;
+                    write_user_val(res.connector_id_ptr as usize, &CONNECTOR_ID)?;
                 }
                 if res.encoder_id_ptr != 0 {
-                    current_userspace!().write_val(res.encoder_id_ptr as usize, &ENCODER_ID)?;
+                    write_user_val(res.encoder_id_ptr as usize, &ENCODER_ID)?;
                 }
                 cmd.write(&res)?;
                 Ok(0)
@@ -3124,8 +3111,7 @@ impl PerOpenFileOps for DriHandle {
                 res.count_planes = planes.len() as u32;
                 if res.plane_id_ptr != 0 && cap > 0 {
                     for (i, &pid) in planes[..cap.min(planes.len())].iter().enumerate() {
-                        current_userspace!()
-                            .write_val(res.plane_id_ptr as usize + i * size_of::<u32>(), &pid)?;
+                        write_user_val(res.plane_id_ptr as usize + i * size_of::<u32>(), &pid)?;
                     }
                 }
                 cmd.write(&res)?;
@@ -3151,7 +3137,7 @@ impl PerOpenFileOps for DriHandle {
                 if plane.format_type_ptr != 0 && cap_formats > 0 {
                     let n = cap_formats.min(atomic::SUPPORTED_PLANE_FORMATS.len());
                     for (i, &fmt) in atomic::SUPPORTED_PLANE_FORMATS[..n].iter().enumerate() {
-                        current_userspace!().write_val(
+                        write_user_val(
                             plane.format_type_ptr as usize + i * size_of::<u32>(),
                             &fmt,
                         )?;
@@ -3199,21 +3185,20 @@ impl PerOpenFileOps for DriHandle {
                     // about, and on a virtio-gpu machine the two agree.
                     let (width, height) = self.display.scanout.dimensions();
                     let mode = build_mode(width, height);
-                    current_userspace!().write_val(conn.modes_ptr as usize, &mode)?;
+                    write_user_val(conn.modes_ptr as usize, &mode)?;
                 }
                 if conn.props_ptr != 0 && conn.prop_values_ptr != 0 && cap_props > 0 {
                     let n = cap_props.min(conn_props.len());
                     for (i, &(pid, pval)) in conn_props[..n].iter().enumerate() {
-                        current_userspace!()
-                            .write_val(conn.props_ptr as usize + i * size_of::<u32>(), &pid)?;
-                        current_userspace!().write_val(
+                        write_user_val(conn.props_ptr as usize + i * size_of::<u32>(), &pid)?;
+                        write_user_val(
                             conn.prop_values_ptr as usize + i * size_of::<u64>(),
                             &pval,
                         )?;
                     }
                 }
                 if conn.encoders_ptr != 0 {
-                    current_userspace!().write_val(conn.encoders_ptr as usize, &ENCODER_ID)?;
+                    write_user_val(conn.encoders_ptr as usize, &ENCODER_ID)?;
                 }
                 cmd.write(&conn)?;
                 Ok(0)
@@ -3267,8 +3252,7 @@ impl PerOpenFileOps for DriHandle {
             }
             cmd @ PrimeHandleToFd => {
                 let mut req = cmd.read()?;
-                let (file, fd_flags) = prime::handle_to_fd(self, req.handle, req.flags)?;
-                req.fd = install_file(file, fd_flags)?;
+                req.fd = prime::handle_to_fd(self, req.handle, req.flags)?;
                 cmd.write(&req)?;
                 Ok(0)
             }
@@ -3539,17 +3523,17 @@ fn copy_field(dst: usize, len: &mut usize, src: &str) -> Result<()> {
     if dst != 0 && *len > 0 {
         let copy = (src_bytes.len() + 1).min(*len);
         if copy > src_bytes.len() {
-            current_userspace!().write_bytes(dst, src_bytes)?;
-            current_userspace!().write_val(dst + src_bytes.len(), &0u8)?;
+            write_user_bytes(dst, src_bytes)?;
+            write_user_val(dst + src_bytes.len(), &0u8)?;
         } else {
-            current_userspace!().write_bytes(dst, &src_bytes[..copy])?;
+            write_user_bytes(dst, &src_bytes[..copy])?;
         }
     }
     *len = src_bytes.len();
     Ok(())
 }
 
-pub(super) fn init_in_first_kthread() {
+pub(crate) fn init_in_first_process() {
     let Some(source) = display_source() else {
         return;
     };
@@ -3584,7 +3568,8 @@ pub(super) fn init_in_first_kthread() {
     )))
     .build();
     aster_device::add_device(&card).expect("failed to register DRM card0 device");
-    char::register(card).expect("failed to register DRM card0 char device");
+    char::register(Arc::new(DriCharDevice(card)))
+        .expect("failed to register DRM card0 char device");
 
     let render = DrmClassDevice::builder(
         &drm_class,
@@ -3601,7 +3586,8 @@ pub(super) fn init_in_first_kthread() {
     )))
     .build();
     aster_device::add_device(&render).expect("failed to register DRM renderD128 device");
-    char::register(render).expect("failed to register DRM renderD128 char device");
+    char::register(Arc::new(DriCharDevice(render)))
+        .expect("failed to register DRM renderD128 char device");
 
     if let Some(gpu) = gpu_render_provider() {
         gpu.probe_on_request();
@@ -3623,7 +3609,7 @@ pub(super) fn init_in_first_kthread() {
             )))
             .build();
             let _ = aster_device::add_device(&pvr_render);
-            if char::register(pvr_render).is_ok() {
+            if char::register(Arc::new(DriCharDevice(pvr_render))).is_ok() {
                 aster_logger::println!("{}", gpu.register_log_line());
             }
         }
@@ -3632,10 +3618,10 @@ pub(super) fn init_in_first_kthread() {
 
 #[cfg(ktest)]
 mod tests {
+    use aster_core::util::ioctl::NoData;
     use ostd::prelude::ktest;
 
     use super::{ioctl_defs::*, *};
-    use crate::util::ioctl::NoData;
 
     /// The event record `read(2)` returns must be Linux's
     /// `struct drm_event_vblank`, field for field.

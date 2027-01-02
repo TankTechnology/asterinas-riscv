@@ -14,7 +14,6 @@
 // the kernel, because the assembler does not otherwise reference symbols from that crate.
 #[cfg(all(target_arch = "riscv64", feature = "display_eic7700"))]
 extern crate aster_display_eic7700 as _;
-#[cfg(not(target_arch = "riscv64"))]
 extern crate aster_drm as _;
 #[cfg(all(target_arch = "riscv64", feature = "dsp_eic7700"))]
 extern crate aster_dsp_eic7700 as _;

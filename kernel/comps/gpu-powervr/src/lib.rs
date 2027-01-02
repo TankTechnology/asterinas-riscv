@@ -3,8 +3,8 @@
 //! Imagination PowerVR AXM-8-256 GPU (`/dev/dri/renderD129`) Layer 2 component
 //! crate for ESWIN EIC7700X (Milk-V Megrez).
 //!
-//! Registers an [`aster_core::device::dri::GpuRenderProvider`] during
-//! `#[init_component(kthread)]` before `aster-core`'s DRM subsystem initializes
+//! Registers an [`aster_drm::dri::GpuRenderProvider`] during
+//! `#[init_component(kthread)]` before `aster-drm`'s DRM subsystem initializes
 //! `/dev/dri/renderD129`.
 
 #![no_std]
@@ -36,10 +36,8 @@ mod render;
 mod provider {
     use alloc::{boxed::Box, sync::Arc};
 
-    use aster_core::{
-        device::dri::{GpuRenderProvider, register_gpu_render_provider},
-        fs::file::PerOpenFileOps,
-    };
+    use aster_core::fs::file::PerOpenFileOps;
+    use aster_drm::dri::{GpuRenderProvider, register_gpu_render_provider};
 
     struct PowerVrGpuProvider;
 

@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! PRIME / dma-buf sharing for GEM objects backed by the unified
-//! [`aster_dmabuf::DmaBuf`] & [`crate::device::dmabuf::DmaBufFile`] subsystem.
+//! [`aster_dmabuf::DmaBuf`] & [`aster_core::device::dmabuf`] subsystem.
 //!
 //! `DRM_IOCTL_PRIME_HANDLE_TO_FD` exports a GEM handle as a unified
-//! [`DmaBufFile`] carrying a [`DriGemBacking`]; `DRM_IOCTL_PRIME_FD_TO_HANDLE`
+//! `DmaBufFile` carrying a [`DriGemBacking`]; `DRM_IOCTL_PRIME_FD_TO_HANDLE`
 //! re-imports it back into `card0`'s handle space, while external consumers
 //! (PowerVR GPU, VPU, NPU, DSP, G2D) import the exact same fd zero-copy via
 //! [`DmaBufBacking::export_frames`] with zero compile-time coupling to `prime`.
 
-use core::{fmt, ops::Range};
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    any::Any,
+    fmt::{self, Debug},
+    ops::Range,
+};
 
+use aster_core::{device::dmabuf::export_fd_with_vmo, prelude::*};
 use aster_dmabuf::{
     DmaAccess, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection,
     sync_platform_frames,
@@ -18,11 +24,6 @@ use aster_dmabuf::{
 use ostd::mm::{Paddr, UFrame};
 
 use super::{DriHandle, GEM_OBJECTS, ensure_pool, object_for_handle};
-use crate::{
-    device::dmabuf::{DmaBufFile, new_file_with_vmo},
-    fs::file::{AccessMode, CreationFlags, file_table::FdFlags},
-    prelude::*,
-};
 
 /// Unified [`DmaBufBacking`] naming one exported `card0` GEM object.
 struct DriGemBacking {
@@ -81,13 +82,9 @@ impl DmaBufBacking for DriGemBacking {
     }
 }
 
-/// Exports a per-file GEM handle as a unified [`DmaBufFile`] plus descriptor flags.
-pub(super) fn handle_to_fd(
-    handle: &DriHandle,
-    gem_handle: u32,
-    flags: u32,
-) -> Result<(Arc<DmaBufFile>, FdFlags)> {
-    let (access_mode, fd_flags) = export_flags(flags)?;
+/// Exports a per-file GEM handle as a unified `dma-buf` file descriptor.
+pub(super) fn handle_to_fd(handle: &DriHandle, gem_handle: u32, flags: u32) -> Result<i32> {
+    let (writable, cloexec) = export_flags(flags)?;
 
     let object_id = object_for_handle(&handle.inner.lock(), gem_handle)?;
 
@@ -108,33 +105,24 @@ pub(super) fn handle_to_fd(
     // DRM GEM dumb buffers may be written by userspace via the delegated GEM
     // VMO mmap without explicit `DMA_BUF_IOCTL_SYNC`, so start them CpuDirty.
     dmabuf.begin_cpu_access(DmaAccess::Write);
-    let file = new_file_with_vmo(dmabuf, access_mode, pool);
-
-    Ok((file, fd_flags))
+    export_fd_with_vmo(dmabuf, pool, writable, cloexec)
 }
 
-/// Interprets `DRM_IOCTL_PRIME_HANDLE_TO_FD`'s `flags` argument.
-fn export_flags(flags: u32) -> Result<(AccessMode, FdFlags)> {
+/// Interprets `DRM_IOCTL_PRIME_HANDLE_TO_FD`'s `flags` argument, returning
+/// `(writable, cloexec)`.
+fn export_flags(flags: u32) -> Result<(bool, bool)> {
     /// `DRM_CLOEXEC`, which is `O_CLOEXEC` under another name.
-    const DRM_CLOEXEC: u32 = CreationFlags::O_CLOEXEC.bits();
+    const DRM_CLOEXEC: u32 = 0o2000000;
     /// `DRM_RDWR`, which is `O_RDWR` under another name.
-    const DRM_RDWR: u32 = AccessMode::O_RDWR as u32;
+    const DRM_RDWR: u32 = 0o2;
 
     if flags & !(DRM_CLOEXEC | DRM_RDWR) != 0 {
         return Err(errno!(EINVAL, "unsupported PRIME export flags"));
     }
 
-    let access_mode = if flags & DRM_RDWR != 0 {
-        AccessMode::O_RDWR
-    } else {
-        AccessMode::O_RDONLY
-    };
-    let fd_flags = if flags & DRM_CLOEXEC != 0 {
-        FdFlags::CLOEXEC
-    } else {
-        FdFlags::empty()
-    };
-    Ok((access_mode, fd_flags))
+    let writable = (flags & DRM_RDWR) != 0;
+    let cloexec = (flags & DRM_CLOEXEC) != 0;
+    Ok((writable, cloexec))
 }
 
 /// Imports a `card0`-exported [`DmaBuf`] as a new handle in this file's handle space.
@@ -164,41 +152,35 @@ mod tests {
     use super::*;
 
     #[ktest]
-    fn prime_export_flags_alias_the_open_flags() {
-        assert_eq!(CreationFlags::O_CLOEXEC.bits(), 0o2000000);
-        assert_eq!(AccessMode::O_RDWR as u32, 0o2);
-    }
-
-    #[ktest]
     fn no_flags_means_a_read_only_descriptor_that_survives_exec() {
-        let (access, fd_flags) = export_flags(0).expect("no flags is legal");
-        assert_eq!(access, AccessMode::O_RDONLY);
-        assert!(!fd_flags.contains(FdFlags::CLOEXEC));
+        let (writable, cloexec) = export_flags(0).expect("no flags is legal");
+        assert!(!writable);
+        assert!(!cloexec);
     }
 
     #[ktest]
     fn each_flag_selects_its_own_field() {
-        let cloexec = CreationFlags::O_CLOEXEC.bits();
-        let rdwr = AccessMode::O_RDWR as u32;
+        let cloexec_flag = 0o2000000;
+        let rdwr_flag = 0o2;
 
-        let (access, fd_flags) = export_flags(rdwr).expect("DRM_RDWR");
-        assert_eq!(access, AccessMode::O_RDWR);
-        assert!(!fd_flags.contains(FdFlags::CLOEXEC));
+        let (writable, cloexec) = export_flags(rdwr_flag).expect("DRM_RDWR");
+        assert!(writable);
+        assert!(!cloexec);
 
-        let (access, fd_flags) = export_flags(cloexec).expect("DRM_CLOEXEC");
-        assert_eq!(access, AccessMode::O_RDONLY);
-        assert!(fd_flags.contains(FdFlags::CLOEXEC));
+        let (writable, cloexec) = export_flags(cloexec_flag).expect("DRM_CLOEXEC");
+        assert!(!writable);
+        assert!(cloexec);
 
-        let (access, fd_flags) = export_flags(cloexec | rdwr).expect("both");
-        assert_eq!(access, AccessMode::O_RDWR);
-        assert!(fd_flags.contains(FdFlags::CLOEXEC));
+        let (writable, cloexec) = export_flags(cloexec_flag | rdwr_flag).expect("both");
+        assert!(writable);
+        assert!(cloexec);
     }
 
     #[ktest]
     fn a_flag_the_uapi_does_not_define_is_refused() {
         let undefined = 0o4000;
         assert!(export_flags(undefined).is_err());
-        assert!(export_flags(CreationFlags::O_CLOEXEC.bits() | undefined).is_err());
+        assert!(export_flags(0o2000000 | undefined).is_err());
         assert!(export_flags(0o1).is_err());
     }
 }

@@ -11,6 +11,7 @@ component.workspace = true
 [target.riscv64imac-unknown-none-elf.dependencies]
 aster-cmdline.workspace = true
 aster-core.workspace = true
+aster-drm.workspace = true
 aster-framebuffer.workspace = true
 aster-soc-eic7700.workspace = true
 aster-time.workspace = true

@@ -26,20 +26,25 @@
 //! `Vmo` and letting each backend derive what it needs costs the virtio path one
 //! `paddr()` call and keeps the copy path in terms of `VmIo`.
 
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
+    fmt::Debug,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use aster_framebuffer::{framebuffer::FrameBuffer, pixel::PixelFormat};
-use ostd::mm::{HasSize, USegment, VmIo, io::util::HasVmReaderWriter};
-use spin::Once;
-
-use super::cursor::CursorPosition;
-use crate::{
+use aster_core::{
     prelude::*,
     vm::page_cache::{Vmo, VmoHandle},
 };
+use aster_framebuffer::{framebuffer::FrameBuffer, pixel::PixelFormat};
+use ostd::{
+    mm::{HasSize, PAGE_SIZE, USegment, VmIo, VmWriter, io::util::HasVmReaderWriter},
+    sync::Mutex,
+};
+use spin::Once;
+
+use super::cursor::CursorPosition;
 
 /// Bytes per pixel of the `BgrReserved8888` format the firmware path requires.
 const BGRX8888_BYTES_PER_PIXEL: usize = 4;
@@ -646,9 +651,10 @@ impl FirmwareFramebufferBackend {
             );
         }
         let before = sample.then(aster_time::read_monotonic_time);
-        let mut writer = VmWriter::from(&mut *scratch).to_fallible();
-        source.read(source_offset, &mut writer, None)?;
-        drop(writer);
+        {
+            let mut writer = VmWriter::from(&mut *scratch).to_fallible();
+            source.read_bytes(source_offset, &mut writer)?;
+        }
         let after_read = sample.then(aster_time::read_monotonic_time);
         self.framebuffer
             .write_bytes_at(destination_offset, scratch)?;
@@ -692,7 +698,7 @@ impl FirmwareFramebufferBackend {
             let position = source_offset + copied;
             let page_offset = position % PAGE_SIZE;
             let chunk_len = (PAGE_SIZE - page_offset).min(length - copied);
-            let page = source.commit_page(position / PAGE_SIZE)?;
+            let page = source.commit_uframe(position / PAGE_SIZE)?;
             let mut reader = page.reader();
             reader.skip(page_offset).limit(chunk_len);
             let mut reader = reader.to_fallible();
@@ -715,6 +721,7 @@ impl FirmwareFramebufferBackend {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn copy_history_span(
         &self,
         source: &Arc<Vmo>,
@@ -726,11 +733,7 @@ impl FirmwareFramebufferBackend {
         phase: Option<&mut PhaseStats>,
     ) -> Result<usize> {
         let before = phase.is_some().then(aster_time::read_monotonic_time);
-        source.read(
-            source_offset,
-            &mut VmWriter::from(&mut *row).to_fallible(),
-            None,
-        )?;
+        source.read_bytes(source_offset, &mut VmWriter::from(&mut *row).to_fallible())?;
         let after_read = before.map(|_| aster_time::read_monotonic_time());
         let mut copied = 0;
         let mut changed_start = None;
@@ -1111,10 +1114,10 @@ impl FirmwareFramebufferBackend {
 mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
+    use aster_core::vm::page_cache::VmoOptions;
     use ostd::prelude::ktest;
 
     use super::*;
-    use crate::vm::page_cache::VmoOptions;
 
     /// A backend that records how it was called, so the dispatch can be
     /// observed without a display device.

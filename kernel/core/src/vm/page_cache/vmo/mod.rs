@@ -51,7 +51,7 @@ mod reclaim;
 mod tmpfs;
 
 pub use handle::VmoHandle;
-pub(crate) use options::VmoOptions;
+pub use options::VmoOptions;
 pub(super) use reclaim::ReclaimResult;
 pub(crate) use tmpfs::TmpfsPagePool;
 use tmpfs::TmpfsPages;
@@ -181,7 +181,7 @@ impl Vmo {
 bitflags! {
     /// VMO flags.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct VmoFlags: u32 {
+    pub struct VmoFlags: u32 {
         /// Set this flag if a VMO is resizable.
         const RESIZABLE  = 1 << 0;
         /// Set this flags if a VMO is backed by physically contiguous memory
@@ -579,7 +579,7 @@ impl Vmo {
     /// Returns the current page-aligned size of the VMO in bytes.
     ///
     /// Higher layers may keep a smaller logical EOF alongside this capacity.
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.size.load(Ordering::Acquire)
     }
 
@@ -717,7 +717,7 @@ impl Vmo {
     }
 
     /// Returns the starting physical address of a contiguous VMO.
-    pub(crate) fn paddr(&self) -> Option<Paddr> {
+    pub fn paddr(&self) -> Option<Paddr> {
         if !self.flags.contains(VmoFlags::CONTIGUOUS) {
             return None;
         }
@@ -729,11 +729,21 @@ impl Vmo {
     }
 
     /// Returns the owned contiguous [`USegment`] capability for a contiguous VMO.
-    pub(crate) fn contiguous_segment(&self) -> Option<&USegment> {
+    pub fn contiguous_segment(&self) -> Option<&USegment> {
         if !self.flags.contains(VmoFlags::CONTIGUOUS) {
             return None;
         }
         self.contiguous_segment.get()
+    }
+
+    /// Commits the page at `page_idx` and returns it as an untyped [`ostd::mm::UFrame`].
+    pub fn commit_uframe(self: &Arc<Self>, page_idx: usize) -> Result<ostd::mm::UFrame> {
+        self.commit_page(page_idx).map(Into::into)
+    }
+
+    /// Reads bytes from this VMO starting at `offset` into `writer`.
+    pub fn read_bytes(self: &Arc<Self>, offset: usize, writer: &mut VmWriter) -> Result<()> {
+        self.read(offset, writer, None)
     }
 }
 

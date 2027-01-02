@@ -2,8 +2,6 @@
 
 mod cpu_sysfs;
 pub mod dmabuf;
-#[cfg(target_arch = "riscv64")]
-pub mod dri;
 mod evdev;
 mod fb;
 pub(crate) mod kmsg;
@@ -72,15 +70,16 @@ pub(crate) fn dma_snapshot_line() -> String {
     dmabuf::dma_snapshot_line()
 }
 
+static DRM_SCANOUT_SNAPSHOT_FN: spin::Once<fn() -> Option<String>> = spin::Once::new();
+
+/// Registers the DRM scanout telemetry provider reported via
+/// `/proc/asterinas_drm_scanout`.
+pub fn register_drm_scanout_snapshot_fn(f: fn() -> Option<String>) {
+    DRM_SCANOUT_SNAPSHOT_FN.call_once(|| f);
+}
+
 pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        dri::firmware_snapshot_line()
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    {
-        None
-    }
+    DRM_SCANOUT_SNAPSHOT_FN.get().and_then(|f| f())
 }
 
 pub(crate) fn init_in_first_kthread() {
@@ -100,8 +99,6 @@ pub(crate) fn init_in_first_kthread() {
     mem::init_in_first_kthread();
     misc::init_in_first_kthread();
     evdev::init_in_first_kthread();
-    #[cfg(target_arch = "riscv64")]
-    dri::init_in_first_kthread();
     // TODO: Transfer ownership of the boot framebuffer to DRM and skip registering the
     // legacy framebuffer device once DRM has initialized successfully.
     fb::init_in_first_kthread();
