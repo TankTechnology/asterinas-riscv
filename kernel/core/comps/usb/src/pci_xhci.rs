@@ -172,7 +172,11 @@ impl BlockDevice for UsbBlockDevice {
                         let mut all_ok = true;
                         for seg in &segments[start_idx..idx] {
                             let n = seg.nbytes();
-                            if seg.dma_slice().write_bytes(0, &bounce[off..off + n]).is_err() {
+                            if seg
+                                .dma_slice()
+                                .write_bytes(0, &bounce[off..off + n])
+                                .is_err()
+                            {
                                 all_ok = false;
                                 break;
                             }
@@ -188,13 +192,20 @@ impl BlockDevice for UsbBlockDevice {
                     let mut all_ok = true;
                     for seg in &segments[start_idx..idx] {
                         let n = seg.nbytes();
-                        if seg.dma_slice().read_bytes(0, &mut bounce[off..off + n]).is_err() {
+                        if seg
+                            .dma_slice()
+                            .read_bytes(0, &mut bounce[off..off + n])
+                            .is_err()
+                        {
                             all_ok = false;
                             break;
                         }
                         off += n;
                     }
-                    all_ok && disk.write_blocks(lba, count, &bounce[..total_bytes]).is_ok()
+                    all_ok
+                        && disk
+                            .write_blocks(lba, count, &bounce[..total_bytes])
+                            .is_ok()
                 }
                 _ => true,
             };
@@ -223,6 +234,41 @@ impl BlockDevice for UsbBlockDevice {
     fn id(&self) -> DeviceId {
         self.id
     }
+}
+
+/// Probes SCSI capacity on an opened [`UsbBulkDevice`] and registers it into
+/// `aster-block` as `/dev/usb{N}`. Shared by both PCI xHCI and platform DWC3
+/// xHCI hosts (e.g., Milk-V Megrez).
+pub(crate) fn register_usb_bulk_device(
+    source: &str,
+    bulk: UsbBulkDevice,
+) -> Result<String, MassStorageError> {
+    let disk = UsbMassStorageDevice::probe(XhciBulkTransport(Mutex::new(bulk)), 0)?;
+    let cap = disk.capacity();
+    let nr_sectors = (cap.block_count as usize) * (cap.block_size as usize / SECTOR_SIZE).max(1);
+    let major = USB_BLK_MAJOR
+        .call_once(|| aster_block::allocate_major("usbblk").unwrap())
+        .get();
+    let minor = USB_BLK_MINOR.fetch_add(1, Ordering::Relaxed);
+    let name = format!("usb{}", minor);
+    ostd::info!(
+        "{}: registered USB Mass Storage /dev/{} ({} sectors, {}B blocks)",
+        source,
+        name,
+        nr_sectors,
+        cap.block_size,
+    );
+    let blk = Arc::new(UsbBlockDevice {
+        name: name.clone(),
+        id: DeviceId::new(major, MinorId::new(minor)),
+        inner: Mutex::new(UsbBlockInner {
+            disk,
+            bounce: vec![0u8; MAX_XFER_BYTES],
+        }),
+        nr_sectors,
+    });
+    let _ = aster_block::register(blk);
+    Ok(name)
 }
 
 struct PciXhciDriver;
@@ -261,37 +307,9 @@ impl Driver<PciBus> for PciXhciDriver {
                 return Ok(());
             }
         };
-        let disk = match UsbMassStorageDevice::probe(XhciBulkTransport(Mutex::new(bulk)), 0) {
-            Ok(d) => d,
-            Err(err) => {
-                ostd::warn!("xhci-pci: USB Mass Storage SCSI probe failed: {:?}", err);
-                return Ok(());
-            }
-        };
-        let cap = disk.capacity();
-        let nr_sectors =
-            (cap.block_count as usize) * (cap.block_size as usize / SECTOR_SIZE).max(1);
-        let major = USB_BLK_MAJOR
-            .call_once(|| aster_block::allocate_major("usbblk").unwrap())
-            .get();
-        let minor = USB_BLK_MINOR.fetch_add(1, Ordering::Relaxed);
-        let name = format!("usb{}", minor);
-        ostd::info!(
-            "xhci-pci: registered USB Mass Storage /dev/{} ({} sectors, {}B blocks)",
-            name,
-            nr_sectors,
-            cap.block_size,
-        );
-        let blk = Arc::new(UsbBlockDevice {
-            name,
-            id: DeviceId::new(major, MinorId::new(minor)),
-            inner: Mutex::new(UsbBlockInner {
-                disk,
-                bounce: vec![0u8; MAX_XFER_BYTES],
-            }),
-            nr_sectors,
-        });
-        let _ = aster_block::register(blk);
+        if let Err(err) = register_usb_bulk_device("xhci-pci", bulk) {
+            ostd::warn!("xhci-pci: USB Mass Storage SCSI probe failed: {:?}", err);
+        }
         Ok(())
     }
 

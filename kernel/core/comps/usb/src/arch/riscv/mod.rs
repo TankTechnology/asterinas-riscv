@@ -11,8 +11,8 @@ use ostd::{
         irq::{self as arch_irq, InterruptSourceInFdt},
     },
     bus::usb::{
-        MouseReportLayout, PollingUsbHidHost, UsbDeviceInfo, UsbHidInfo, UsbHidReport,
-        UsbKeyboardError,
+        MouseReportLayout, PollingUsbHidHost, UsbBulkDevice, UsbDeviceInfo, UsbHidInfo,
+        UsbHidReport, UsbKeyboardError,
     },
     io::IoMem,
     irq::IrqLine,
@@ -25,6 +25,7 @@ use spin::Once;
 use crate::{
     keyboard::{HidBootKeyboard, register as register_keyboard},
     mouse::{HidBootMouse, register as register_mouse},
+    pci_xhci::register_usb_bulk_device,
 };
 
 mod capability;
@@ -39,6 +40,13 @@ const USB_HOST_SELECTOR: &str = "asterinas,usb-host";
 const DWC3_GCTL: usize = 0xc110;
 const DWC3_GCTL_PRTCAPDIR_MASK: u32 = 0x3 << 12;
 const DWC3_GCTL_PRTCAP_HOST: u32 = 0x1 << 12;
+const XHCI_PORTSC_OFFSET_FROM_OP: usize = 0x400;
+const XHCI_PORTSC_STRIDE: usize = 0x10;
+const XHCI_PORTSC_CCS: u32 = 1 << 0;
+// 250 Hz timer wakeup ticks used for low-overhead hotplug port polling (~250 ms)
+// and debounce settle delay (~160 ms).
+const HOTPLUG_POLL_TICKS: usize = 64;
+const HOTPLUG_DEBOUNCE_TICKS: usize = 40;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Dwc3HostConfig {
@@ -53,6 +61,33 @@ struct HostResources {
     mmio: IoMem,
     dma_window: DmaWindow,
     interrupt_source: InterruptSourceInFdt,
+    max_ports: u8,
+}
+
+/// Computes the byte offset of xHCI `PORTSC` for 0-based `port_index`.
+const fn xhci_portsc_offset(op_base: usize, port_index: u8) -> usize {
+    op_base + XHCI_PORTSC_OFFSET_FROM_OP + (port_index as usize) * XHCI_PORTSC_STRIDE
+}
+
+/// Returns a bitmask of xHCI root-hub ports currently reporting Current Connect
+/// Status (`PORTSC.CCS == 1`).
+fn xhci_port_connect_mask(mmio: &IoMem, max_ports: u8) -> u64 {
+    let op_base = (mmio.read_once::<u32>(0).unwrap_or(0) & 0xff) as usize;
+    if op_base == 0 || op_base >= 0x100 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    let ports = max_ports.min(64);
+    for port in 0..ports {
+        let off = xhci_portsc_offset(op_base, port);
+        if off + 4 <= mmio.size() {
+            let portsc = mmio.read_once::<u32>(off).unwrap_or(0);
+            if (portsc & XHCI_PORTSC_CCS) != 0 {
+                mask |= 1u64 << port;
+            }
+        }
+    }
+    mask
 }
 
 const MAX_SELECTED_DWC3_HOSTS: usize = 2;
@@ -331,6 +366,7 @@ pub(super) fn init() {
                 interrupt_parent: config.interrupt_parent,
                 arguments: [config.interrupt],
             },
+            max_ports: capabilities.max_ports,
         });
     }
 }
@@ -518,16 +554,55 @@ fn run_dwc3_hid_worker(index: usize) {
         return;
     }
     ostd::info!(
-        "Starting DWC3 xHCI host {}: bytes={:#x}, irq={}:{}",
+        "Starting DWC3 xHCI host {}: bytes={:#x}, ports={}, irq={}:{}",
         index,
         resources.mmio.size(),
+        resources.max_ports,
         resources.interrupt_source.interrupt_parent,
         resources.interrupt_source.arguments[0],
     );
-    run_hid_interrupt_driven(resources, &HID_HOSTS[index]);
+    run_hid_interrupt_driven(index, resources, &HID_HOSTS[index]);
+}
+
+fn sleep_timer_ticks(waiter: &Waiter, ticks: usize) {
+    for _ in 0..ticks {
+        waiter.wait();
+    }
+}
+
+fn bind_mass_storage_unique(
+    index: usize,
+    mmio: IoMem,
+    dma_window: DmaWindow,
+) -> Result<(), UsbKeyboardError> {
+    let bulk = UsbBulkDevice::open_mass_storage(mmio, dma_window)?;
+    let tag = if index == 0 {
+        "dwc3-xhci0"
+    } else {
+        "dwc3-xhci1"
+    };
+    match register_usb_bulk_device(tag, bulk) {
+        Ok(dev_name) => {
+            ostd::info!(
+                "DWC3 xHCI host {} bound USB Mass Storage block device /dev/{}",
+                index,
+                dev_name
+            );
+            Ok(())
+        }
+        Err(err) => {
+            ostd::warn!(
+                "DWC3 xHCI host {} USB Mass Storage SCSI probe failed: {:?}",
+                index,
+                err
+            );
+            Err(UsbKeyboardError::Enumeration)
+        }
+    }
 }
 
 fn run_hid_interrupt_driven(
+    index: usize,
     resources: HostResources,
     host_slot: &'static Once<Mutex<PollingUsbHidHost>>,
 ) {
@@ -548,11 +623,58 @@ fn run_hid_interrupt_driven(
         }
     });
 
-    let host = match PollingUsbHidHost::open(resources.mmio, resources.dma_window, || waiter.wait())
-    {
+    // OSTD's xHCI constructor requires unique ownership of `IoMem`
+    // (`mmio.is_unique() == true`). Host 0 moves its unique `IoMem` directly
+    // into `PollingUsbHidHost` (keyboard + mouse fast path); secondary DWC3
+    // hosts (Host 1) watch `PORTSC.CCS` for attachment and move their unique
+    // `IoMem` into `UsbBulkDevice::open_mass_storage` to expose `/dev/usb*`.
+    let HostResources {
+        mmio,
+        dma_window,
+        interrupt_source,
+        max_ports,
+    } = resources;
+
+    if index > 0 {
+        let mut mask = xhci_port_connect_mask(&mmio, max_ports);
+        if mask == 0 {
+            ostd::info!(
+                "DWC3 xHCI host {} idle at boot (no port connected); watching {} ports for USB storage hotplug",
+                index,
+                max_ports
+            );
+            while mask == 0 {
+                sleep_timer_ticks(&waiter, HOTPLUG_POLL_TICKS);
+                mask = xhci_port_connect_mask(&mmio, max_ports);
+            }
+            ostd::info!(
+                "DWC3 xHCI host {} hotplug detected (port_mask={:#x}); debouncing",
+                index,
+                mask
+            );
+            sleep_timer_ticks(&waiter, HOTPLUG_DEBOUNCE_TICKS);
+        } else {
+            ostd::info!(
+                "DWC3 xHCI host {} port connect mask={:#x}; probing USB Mass Storage",
+                index,
+                mask
+            );
+        }
+
+        if let Err(err) = bind_mass_storage_unique(index, mmio, dma_window) {
+            ostd::info!(
+                "DWC3 xHCI host {}: no USB Mass Storage device attached ({:?})",
+                index,
+                err
+            );
+        }
+        return;
+    }
+
+    let host = match PollingUsbHidHost::open(mmio, dma_window, || waiter.wait()) {
         Ok(host) => Mutex::new(host),
         Err(error) => {
-            ostd::warn!("xHCI HID startup failed: {:?}", error);
+            ostd::warn!("xHCI host {} HID startup failed: {:?}", index, error);
             return;
         }
     };
@@ -577,8 +699,7 @@ fn run_hid_interrupt_driven(
             return;
         }
     };
-    let mut mapped_irq = match irq_chip.map_fdt_pin_to_masked(resources.interrupt_source, irq_line)
-    {
+    let mut mapped_irq = match irq_chip.map_fdt_pin_to_masked(interrupt_source, irq_line) {
         Ok(mapped) => mapped,
         Err(_) => {
             ostd::warn!("failed to map USB interrupt to PLIC");
@@ -805,5 +926,13 @@ mod tests {
         );
         drop(state);
         assert_eq!(aster_input::count_devices(), before);
+    }
+
+    #[ktest]
+    fn computes_xhci_portsc_offsets_from_op_base() {
+        // EIC7700 DWC3 xHCI uses CAPLENGTH = 0x20, PORTSC[0] at op_base + 0x400.
+        assert_eq!(xhci_portsc_offset(0x20, 0), 0x420);
+        assert_eq!(xhci_portsc_offset(0x20, 1), 0x430);
+        assert_eq!(xhci_portsc_offset(0x20, 3), 0x450);
     }
 }
