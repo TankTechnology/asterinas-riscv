@@ -36,8 +36,21 @@ mod render;
 mod provider {
     use alloc::{boxed::Box, sync::Arc};
 
-    use aster_core::fs::file::PerOpenFileOps;
+    use aster_core::{
+        device::xpu::{
+            XpuCapabilityFlags, XpuEngineDescriptor, XpuEngineHandle, XpuEngineKind,
+            register_xpu_engine,
+        },
+        fs::file::PerOpenFileOps,
+    };
     use aster_drm::dri::{GpuRenderProvider, register_gpu_render_provider};
+    use spin::Once;
+
+    static GPU_XPU_HANDLE: Once<XpuEngineHandle> = Once::new();
+
+    pub(crate) fn gpu_xpu_handle() -> Option<&'static XpuEngineHandle> {
+        GPU_XPU_HANDLE.get()
+    }
 
     struct PowerVrGpuProvider;
 
@@ -71,6 +84,22 @@ mod provider {
     }
 
     pub(super) fn register() {
+        if PowerVrGpuProvider.is_enabled() {
+            GPU_XPU_HANDLE.call_once(|| {
+                register_xpu_engine(XpuEngineDescriptor {
+                    id: "gpu0",
+                    kind: XpuEngineKind::Gpu,
+                    device_path: "/dev/dri/renderD129",
+                    domain_name: "powervr-mmu4-40bit",
+                    capabilities: XpuCapabilityFlags::COMPUTE_SHADER
+                        | XpuCapabilityFlags::GRAPHICS_2D_3D
+                        | XpuCapabilityFlags::DMABUF_ZERO_COPY
+                        | XpuCapabilityFlags::IOMMU_ISOLATED
+                        | XpuCapabilityFlags::SYNC_FENCE,
+                    max_concurrent_jobs: 8,
+                })
+            });
+        }
         register_gpu_render_provider(Arc::new(PowerVrGpuProvider));
     }
 }

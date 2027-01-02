@@ -311,6 +311,7 @@ dependencies = [
  "aster-dmabuf",
  "aster-iommu",
  "aster-soc-eic7700",
+ "aster-sync",
  "component",
  "device-id",
  "ostd",

@@ -950,7 +950,13 @@ impl PvrBridgeState {
             | (BRIDGE_RGXCMP, 5)
             | (BRIDGE_RGXCMP, 6)
             | (BRIDGE_RGXCMP, 11) => write_u32(&mut out_buf, 0, PVRSRV_OK),
-            (BRIDGE_RGXCMP, 9) => self.rgx_kick_cdm(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXCMP, 9) => {
+                let guard = crate::provider::gpu_xpu_handle().map(|h| h.begin_job(0));
+                self.rgx_kick_cdm(&in_buf, &mut out_buf)?;
+                if let Some(g) = guard {
+                    g.complete();
+                }
+            }
 
             // ===== Bridge 130: rgxta3d =====
             (BRIDGE_RGXTA3D, 0)
@@ -970,7 +976,13 @@ impl PvrBridgeState {
                 write_u64(&mut out_buf, 0, h);
                 write_u32(&mut out_buf, 8, PVRSRV_OK);
             }
-            (BRIDGE_RGXTA3D, 10) => self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTA3D, 10) => {
+                let guard = crate::provider::gpu_xpu_handle().map(|h| h.begin_job(0));
+                self.rgx_kick_ta3d2(&in_buf, &mut out_buf)?;
+                if let Some(g) = guard {
+                    g.complete();
+                }
+            }
             (BRIDGE_RGXTA3D, 13) => self.rgx_create_freelist(&in_buf, &mut out_buf),
             (BRIDGE_RGXTA3D, 14) => self.rgx_create_render_context(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXTA3D, 15) => self.rgx_create_hw_rt_data_set2(&in_buf, &mut out_buf)?,
@@ -978,7 +990,13 @@ impl PvrBridgeState {
             // ===== Bridge 137: rgxtq2 =====
             (BRIDGE_RGXTQ2, 0) => self.rgx_tdm_create_transfer_context(&in_buf, &mut out_buf)?,
             (BRIDGE_RGXTQ2, 1) | (BRIDGE_RGXTQ2, 6) => write_u32(&mut out_buf, 0, PVRSRV_OK),
-            (BRIDGE_RGXTQ2, 4) => self.rgx_tdm_submit_transfer2(&in_buf, &mut out_buf)?,
+            (BRIDGE_RGXTQ2, 4) => {
+                let guard = crate::provider::gpu_xpu_handle().map(|h| h.begin_job(0));
+                self.rgx_tdm_submit_transfer2(&in_buf, &mut out_buf)?;
+                if let Some(g) = guard {
+                    g.complete();
+                }
+            }
             (BRIDGE_RGXTQ2, 5) => self.rgx_tdm_get_shared_memory(&mut out_buf)?,
 
             (bid, fid) => {

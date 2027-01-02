@@ -542,6 +542,22 @@ impl Eic7700Scanout {
     }
 }
 
+static DC_XPU_HANDLE: Once<aster_core::device::xpu::XpuEngineHandle> = Once::new();
+
+fn dc_xpu_handle() -> &'static aster_core::device::xpu::XpuEngineHandle {
+    DC_XPU_HANDLE.call_once(|| {
+        aster_core::device::xpu::register_xpu_engine(aster_core::device::xpu::XpuEngineDescriptor {
+            id: "dc0",
+            kind: aster_core::device::xpu::XpuEngineKind::Display,
+            device_path: "/dev/dri/card0",
+            domain_name: "platform-dram-window",
+            capabilities: aster_core::device::xpu::XpuCapabilityFlags::GRAPHICS_2D_3D
+                | aster_core::device::xpu::XpuCapabilityFlags::DMABUF_ZERO_COPY,
+            max_concurrent_jobs: 1,
+        })
+    })
+}
+
 impl ScanoutBackend for Eic7700Scanout {
     fn dimensions(&self) -> (u32, u32) {
         (self.mode_width, self.mode_height)
@@ -552,11 +568,19 @@ impl ScanoutBackend for Eic7700Scanout {
     }
 
     fn present_framebuffer(&self, buffer: ScanoutBuffer) -> Result<()> {
-        self.submit(buffer, None)
+        let bytes = buffer.size_bytes() as u64;
+        let guard = dc_xpu_handle().begin_job(bytes);
+        self.submit(buffer, None)?;
+        guard.complete();
+        Ok(())
     }
 
     fn dirty_framebuffer(&self, buffer: ScanoutBuffer, damage: &[DamageRect]) -> Result<()> {
-        self.submit(buffer, Some(damage))
+        let bytes = buffer.size_bytes() as u64;
+        let guard = dc_xpu_handle().begin_job(bytes);
+        self.submit(buffer, Some(damage))?;
+        guard.complete();
+        Ok(())
     }
 }
 

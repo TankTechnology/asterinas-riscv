@@ -45,11 +45,22 @@ mod driver {
         vec,
         vec::Vec,
     };
-    use core::fmt::Debug;
+    use core::{
+        fmt::Debug,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use aster_core::{
         context::{read_user_bytes, read_user_cstring, read_user_val, write_user_bytes},
-        device::{Device, DeviceType, dmabuf::import_fd, registry::char},
+        device::{
+            Device, DeviceType,
+            dmabuf::import_fd,
+            registry::char,
+            xpu::{
+                XpuCapabilityFlags, XpuEngineDescriptor, XpuEngineHandle, XpuEngineKind,
+                register_xpu_engine,
+            },
+        },
         events::IoEvents,
         fs::{
             devtmpfs::DevtmpfsNodeMeta,
@@ -61,11 +72,31 @@ mod driver {
         util::ioctl::RawIoctl,
     };
     use aster_dmabuf::DmaBuf;
+    use aster_sync::{DmaFence, DmaResvUsage};
     use device_id::{DeviceId, MajorId, MinorId};
     use ostd::{
         mm::{VmReader, VmWriter},
         sync::Mutex,
     };
+    use spin::Once;
+
+    static DSP_XPU_HANDLES: [Once<XpuEngineHandle>; NUM_DSP_CORES] =
+        [const { Once::new() }; NUM_DSP_CORES];
+    static DSP_FENCE_SEQNO: AtomicU64 = AtomicU64::new(1);
+
+    const DSP_ENGINE_IDS: [&str; NUM_DSP_CORES] = ["dsp0", "dsp1", "dsp2", "dsp3"];
+    const DSP_DEV_PATHS: [&str; NUM_DSP_CORES] = [
+        "/dev/es-dsp0",
+        "/dev/es-dsp1",
+        "/dev/es-dsp2",
+        "/dev/es-dsp3",
+    ];
+    const DSP_DOMAIN_NAMES: [&str; NUM_DSP_CORES] = [
+        "eic7700-smmu0-sid18",
+        "eic7700-smmu0-sid19",
+        "eic7700-smmu0-sid20",
+        "eic7700-smmu0-sid21",
+    ];
 
     use crate::{
         abi::{
@@ -223,6 +254,12 @@ mod driver {
                 return Err(errno!(EINVAL, "DSP task buffer count exceeds limit"));
             }
 
+            let total_io_bytes: u64 = task.buffers[..total_bufs].iter().map(|d| d.size).sum();
+            let xpu_guard = DSP_XPU_HANDLES
+                .get(self.core_id)
+                .and_then(|cell| cell.get())
+                .map(|h| h.begin_job(total_io_bytes));
+
             let core_lock = ensure_core_booted(self.core_id).map_err(|_| errno!(ENODEV))?;
             let mut core = core_lock.lock();
 
@@ -261,10 +298,34 @@ mod driver {
                 });
             }
 
+            // Attach a real cross-engine `DmaFence` to every output DMA-BUF's
+            // reservation object before kicking the Vision DSP core so downstream
+            // consumers (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / GPU / CPU poll) observe
+            // hardware completion without polling.
+            let seqno = DSP_FENCE_SEQNO.fetch_add(1, Ordering::Relaxed);
+            let out_fence = if !out_bufs.is_empty() {
+                let fence = DmaFence::new(
+                    0x4453_5000 + self.core_id as u64,
+                    seqno,
+                    "dsp-eic7700",
+                    DSP_ENGINE_IDS.get(self.core_id).copied().unwrap_or("dsp"),
+                );
+                for (buf, _, _) in &out_bufs {
+                    buf.resv()
+                        .add_fence(Arc::clone(&fence), DmaResvUsage::Write);
+                }
+                Some(fence)
+            } else {
+                None
+            };
+
             let flat_alloc = flat1_alloc_size(total_bufs);
             let flat_mapped = match core.alloc_mapped_buf(flat_alloc) {
                 Ok(m) => m,
                 Err(err) => {
+                    if let Some(ref f) = out_fence {
+                        let _ = f.signal_error(-12, 0);
+                    }
                     for pa in temp_mapped {
                         core.unmap_dmabuf(pa);
                     }
@@ -306,7 +367,23 @@ mod driver {
             drop(core);
             drop(flat_mapped);
 
-            let d2h = exec_res?;
+            let d2h = match exec_res {
+                Ok(d2h) => {
+                    if let Some(ref f) = out_fence {
+                        let _ = f.signal();
+                    }
+                    if let Some(g) = xpu_guard {
+                        g.complete();
+                    }
+                    d2h
+                }
+                Err(err) => {
+                    if let Some(ref f) = out_fence {
+                        let _ = f.signal_error(-5, 0);
+                    }
+                    return Err(err);
+                }
+            };
             let finish = if d2h.status == 0 {
                 d2h.return_value as i32
             } else {
@@ -635,6 +712,19 @@ mod driver {
                         node_name,
                     });
                     if char::register(dev).is_ok() {
+                        DSP_XPU_HANDLES[core_id].call_once(|| {
+                            register_xpu_engine(XpuEngineDescriptor {
+                                id: DSP_ENGINE_IDS[core_id],
+                                kind: XpuEngineKind::Dsp,
+                                device_path: DSP_DEV_PATHS[core_id],
+                                domain_name: DSP_DOMAIN_NAMES[core_id],
+                                capabilities: XpuCapabilityFlags::VECTOR_OPS
+                                    | XpuCapabilityFlags::DMABUF_ZERO_COPY
+                                    | XpuCapabilityFlags::IOMMU_ISOLATED
+                                    | XpuCapabilityFlags::SYNC_FENCE,
+                                max_concurrent_jobs: 1,
+                            })
+                        });
                         registered += 1;
                     }
                 }

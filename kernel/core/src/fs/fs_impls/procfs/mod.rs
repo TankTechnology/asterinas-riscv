@@ -45,6 +45,7 @@ use crate::{
 
 mod asound;
 mod asterinas_dma;
+mod asterinas_xpu;
 mod buddyinfo;
 mod cgroups;
 mod cmdline;
@@ -220,6 +221,11 @@ impl RootDirOps {
             "asterinas_dma",
             InodeType::File,
             asterinas_dma::AsterinasDmaFileOps::new_inode,
+        ),
+        (
+            "asterinas_xpu",
+            InodeType::File,
+            asterinas_xpu::AsterinasXpuFileOps::new_inode,
         ),
         (
             "asterinas_drm_scanout",

@@ -44,7 +44,14 @@ mod driver {
 
     use aster_core::{
         context::{read_user_val, write_user_bytes, write_user_val},
-        device::{Device, DeviceType, registry::char},
+        device::{
+            Device, DeviceType,
+            registry::char,
+            xpu::{
+                XpuCapabilityFlags, XpuEngineDescriptor, XpuEngineHandle, XpuEngineKind,
+                register_xpu_engine,
+            },
+        },
         events::IoEvents,
         fs::{
             devtmpfs::DevtmpfsNodeMeta,
@@ -625,6 +632,7 @@ mod driver {
                 }
                 HANTRO_VCMD_IOCH_WAIT_CMDBUF => {
                     let req_id: u16 = read_user_val(arg)?;
+                    let xpu_guard = VPU_XPU_HANDLE.get().map(|h| h.begin_job(0));
                     let start = aster_time::read_monotonic_time();
                     let deadline = start + Duration::from_millis(2000);
                     let spin_until = start + Duration::from_micros(150);
@@ -640,6 +648,9 @@ mod driver {
                         };
                         if let Some(done_id) = ready {
                             write_user_val(arg, &done_id)?;
+                            if let Some(g) = xpu_guard {
+                                g.complete();
+                            }
                             return Ok(0);
                         }
                         let now = aster_time::read_monotonic_time();
@@ -778,6 +789,8 @@ mod driver {
         }
     }
 
+    static VPU_XPU_HANDLE: Once<XpuEngineHandle> = Once::new();
+
     pub(super) fn init_vpu() {
         let Some(cfg) = probe_vpu_fdt() else {
             return;
@@ -785,6 +798,19 @@ mod driver {
         let base_addr = cfg.base_addr;
         let irq_pin = cfg.irq_source.map(|s| s.arguments[0]);
         VPU_FDT_CFG.call_once(|| cfg);
+
+        VPU_XPU_HANDLE.call_once(|| {
+            register_xpu_engine(XpuEngineDescriptor {
+                id: "vpu0",
+                kind: XpuEngineKind::Vpu,
+                device_path: "/dev/es_vdec",
+                domain_name: "hantro-vc8000d-axi40",
+                capabilities: XpuCapabilityFlags::VIDEO_DECODE
+                    | XpuCapabilityFlags::DMABUF_ZERO_COPY
+                    | XpuCapabilityFlags::SYNC_FENCE,
+                max_concurrent_jobs: 4,
+            })
+        });
 
         for &(minor, node_name) in &[
             (VPU_MINOR_ES_VDEC, "es_vdec"),

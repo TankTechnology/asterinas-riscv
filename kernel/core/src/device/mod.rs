@@ -18,6 +18,7 @@ mod snd;
 pub mod sync_file;
 pub mod thermal;
 pub(crate) mod tty;
+pub mod xpu;
 
 use device_id::DeviceId;
 pub(crate) use mem::{getrandom, geturandom};
@@ -68,6 +69,10 @@ pub enum DeviceType {
 
 pub(crate) fn dma_snapshot_line() -> String {
     dmabuf::dma_snapshot_line()
+}
+
+pub(crate) fn xpu_snapshot_text() -> String {
+    xpu::xpu_snapshot_text()
 }
 
 static DRM_SCANOUT_SNAPSHOT_FN: spin::Once<fn() -> Option<String>> = spin::Once::new();

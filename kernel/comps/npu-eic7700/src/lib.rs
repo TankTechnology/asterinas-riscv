@@ -574,7 +574,13 @@ mod driver {
                     }
                     let mut io_raw = vec![0u8; tensor_size];
                     read_user_bytes(win_arg.data as usize, &mut io_raw)?;
+                    let xpu_guard = NPU_XPU_HANDLE
+                        .get()
+                        .map(|h| h.begin_job(tensor_size as u64));
                     let outcome = crate::engine::submit_and_wait_frame(win_arg.model_idx, &io_raw)?;
+                    if let Some(g) = xpu_guard {
+                        g.complete();
+                    }
                     if win_arg.hetero_cmd == SYNC_EXECUTE_TASK {
                         let ev_id = if outcome.event_count > 0 {
                             outcome.events[0] as i64 as u64
@@ -681,6 +687,8 @@ mod driver {
         }
     }
 
+    static NPU_XPU_HANDLE: Once<aster_core::device::xpu::XpuEngineHandle> = Once::new();
+
     pub(super) fn init_npu() {
         if !has_npu_cmdline() {
             return;
@@ -693,6 +701,19 @@ mod driver {
                 });
                 match char::register(dev) {
                     Ok(()) => {
+                        NPU_XPU_HANDLE.call_once(|| {
+                            aster_core::device::xpu::register_xpu_engine(
+                                aster_core::device::xpu::XpuEngineDescriptor {
+                                    id: "npu0",
+                                    kind: aster_core::device::xpu::XpuEngineKind::Npu,
+                                    device_path: "/dev/npu0",
+                                    domain_name: "platform-dram-window",
+                                    capabilities: aster_core::device::xpu::XpuCapabilityFlags::MATRIX_ML
+                                        | aster_core::device::xpu::XpuCapabilityFlags::DMABUF_ZERO_COPY,
+                                    max_concurrent_jobs: 1,
+                                },
+                            )
+                        });
                         aster_logger::println!(
                             "ASTERINAS_NPU_DEV status=registered node=/dev/npu0"
                         );

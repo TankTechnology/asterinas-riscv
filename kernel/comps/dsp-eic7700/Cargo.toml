@@ -13,6 +13,7 @@ aster-core.workspace = true
 aster-dmabuf.workspace = true
 aster-iommu.workspace = true
 aster-soc-eic7700.workspace = true
+aster-sync.workspace = true
 device-id.workspace = true
 ostd.workspace = true
 spin.workspace = true
