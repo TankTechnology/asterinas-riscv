@@ -9,14 +9,35 @@
 //! address-window validation (F5), ownership-driven coherency (F4), and
 //! fence-before-release teardown (F2).
 
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, sync::Arc};
 
-use aster_core::{
-    device::dmabuf::{default_system_domain, import_fd},
-    prelude::*,
-};
+use aster_core::{device::dmabuf::import_fd, prelude::*};
 use aster_dmabuf::DmaAccess;
-use aster_iommu::DomainMapping;
+use aster_iommu::{DmaDomain, DomainId, DomainMapping, WindowDomain};
+use spin::Once;
+
+/// EIC7700X Hantro VC8000D/VCMD 40-bit AXI DMA domain (`0x8000_0000..=0xFF_FFFF_FFFF`).
+///
+/// Unlike 32-bit-only masters (DC8000 / NPU E31), Hantro VC8000D uses 64-bit
+/// `BASE_MSB`/`BASE_LSB` AXI addressing and directly accesses the 1.5 GiB
+/// high-DRAM MMZ pool (`/dev/dma_heap/mmz_nid_0_part_{0,1}`) above 4 GiB.
+const VPU_DOMAIN_ID: DomainId = DomainId(0x5650_5500);
+const VPU_AXI_MIN_ADDR: u64 = 0x8000_0000;
+const VPU_AXI_MAX_ADDR: u64 = 0x00ff_ffff_ffff;
+
+static VPU_DMA_DOMAIN: Once<Arc<dyn DmaDomain>> = Once::new();
+
+fn vpu_dma_domain() -> Arc<dyn DmaDomain> {
+    Arc::clone(VPU_DMA_DOMAIN.call_once(|| {
+        Arc::new(WindowDomain::new(
+            VPU_DOMAIN_ID,
+            "hantro-vc8000d-axi40",
+            VPU_AXI_MIN_ADDR,
+            VPU_AXI_MAX_ADDR,
+            false,
+        ))
+    }))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]
@@ -44,9 +65,15 @@ impl VpuMemTable {
         }
 
         let buf = import_fd(dmabuf_fd)?;
-        let domain = default_system_domain();
-        let mapping = DomainMapping::attach(domain, buf, DmaAccess::ReadWrite)
-            .map_err(|_| errno!(EINVAL, "dma-buf cannot attach to VPU DMA domain"))?;
+        let domain = vpu_dma_domain();
+        let mapping = DomainMapping::attach(domain, buf, DmaAccess::ReadWrite).map_err(|err| {
+            ostd::warn!(
+                "ASTERINAS_VPU_MEM attach failed fd={} err={:?}",
+                dmabuf_fd,
+                err
+            );
+            errno!(EINVAL, "dma-buf cannot attach to VPU DMA domain")
+        })?;
         let iova = mapping.iova();
         self.pinned.insert(dmabuf_fd, mapping);
         Ok(iova)
