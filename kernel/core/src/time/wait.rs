@@ -10,6 +10,14 @@ use crate::{
     time::timer::{TimerFn, TimerGuard},
 };
 
+/// Waits on `queue` until `cond()` returns `Some(value)` or `timeout` elapses.
+pub fn wait_until_or_timeout<F, R>(queue: &WaitQueue, cond: F, timeout: Duration) -> Result<R>
+where
+    F: FnMut() -> Option<R>,
+{
+    queue.wait_until_or_timeout(cond, &timeout)
+}
+
 /// A trait that provide the timeout related function for [`Waiter`] and [`WaitQueue`]`.
 pub(crate) trait WaitTimeout {
     /// Waits until some condition returns `Some(_)` or a given timeout is reached.

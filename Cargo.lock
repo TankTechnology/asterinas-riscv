@@ -632,6 +632,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aster-vpu-hantro"
+version = "0.1.0"
+dependencies = [
+ "aster-core",
+ "aster-dmabuf",
+ "aster-iommu",
+ "aster-time",
+ "component",
+ "device-id",
+ "ostd",
+ "ostd-pod",
+ "spin 0.9.9",
+ "zerocopy",
+]
+
+[[package]]
 name = "asterinas"
 version = "0.1.0"
 dependencies = [
@@ -643,6 +659,7 @@ dependencies = [
  "aster-simpledrm",
  "aster-soc-eic7700",
  "aster-uart",
+ "aster-vpu-hantro",
  "ostd",
 ]
 

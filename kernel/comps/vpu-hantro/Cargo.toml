@@ -1,0 +1,24 @@
+[package]
+name = "aster-vpu-hantro"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+component.workspace = true
+
+[target.riscv64imac-unknown-none-elf.dependencies]
+aster-core.workspace = true
+aster-dmabuf.workspace = true
+aster-iommu.workspace = true
+aster-time.workspace = true
+device-id.workspace = true
+ostd.workspace = true
+ostd-pod.workspace = true
+spin.workspace = true
+zerocopy.workspace = true
+
+[features]
+riscv_sv39_mode = ["ostd/riscv_sv39_mode"]
+
+[lints]
+workspace = true

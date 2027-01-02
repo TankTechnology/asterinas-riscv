@@ -25,6 +25,8 @@ extern crate aster_simpledrm as _;
 #[cfg(all(target_arch = "riscv64", feature = "soc_eic7700"))]
 extern crate aster_soc_eic7700 as _;
 extern crate aster_uart as _;
+#[cfg(all(target_arch = "riscv64", feature = "vpu_hantro"))]
+extern crate aster_vpu_hantro as _;
 
 #[ostd::main]
 fn main() {

@@ -27,6 +27,7 @@ systree = { name = "aster-systree" }
 thermal = { name = "aster-thermal" }
 time = { name = "aster-time" }
 uart = { name = "aster-uart" }
+vpu-hantro = { name = "aster-vpu-hantro" }
 usb = { name = "aster-usb" }
 virtio = { name = "aster-virtio" }
 

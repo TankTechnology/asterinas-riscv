@@ -68,7 +68,7 @@ mod sched;
 pub mod security;
 mod syscall;
 mod thread;
-mod time;
+pub mod time;
 pub mod trace;
 pub mod util;
 // TODO: Add vDSO support for LoongArch.

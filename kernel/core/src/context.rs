@@ -192,7 +192,7 @@ impl<'a> CurrentUserSpace<'a> {
     /// This method is commonly used to read a file name or path. In that case, when the nul byte
     /// cannot be found within `max_len` bytes, the correct error code is [`Errno::ENAMETOOLONG`].
     /// However, in other cases, the caller may want to fix the error code manually.
-    pub(crate) fn read_cstring(&self, vaddr: Vaddr, max_len: usize) -> Result<CString> {
+    pub fn read_cstring(&self, vaddr: Vaddr, max_len: usize) -> Result<CString> {
         if max_len > 0 {
             check_vaddr_lowerbound(vaddr)?;
         }
@@ -251,6 +251,41 @@ impl VmIo for CurrentUserSpace<'_> {
 impl VmIo for &CurrentUserSpace<'_> {
     fn read(&self, offset: usize, writer: &mut VmWriter) -> ostd::Result<()>;
     fn write(&self, offset: usize, reader: &mut VmReader) -> ostd::Result<()>;
+}
+
+/// Runs `f` with the [`CurrentUserSpace`] of the current POSIX task.
+pub fn with_current_userspace<R>(f: impl FnOnce(&CurrentUserSpace<'_>) -> Result<R>) -> Result<R> {
+    let task = Task::current().ok_or_else(|| errno!(ESRCH, "no current task"))?;
+    let thread_local = task
+        .as_thread_local()
+        .ok_or_else(|| errno!(ESRCH, "no thread-local userspace"))?;
+    let userspace = CurrentUserSpace::new(thread_local);
+    f(&userspace)
+}
+
+/// Reads a `Pod` value from `vaddr` in the current task's user space.
+pub fn read_user_val<T: Pod>(vaddr: Vaddr) -> Result<T> {
+    with_current_userspace(|u| Ok(u.read_val(vaddr)?))
+}
+
+/// Writes a `Pod` value to `vaddr` in the current task's user space.
+pub fn write_user_val<T: Pod>(vaddr: Vaddr, val: &T) -> Result<()> {
+    with_current_userspace(|u| Ok(u.write_val(vaddr, val)?))
+}
+
+/// Reads raw bytes from `vaddr` in the current task's user space.
+pub fn read_user_bytes(vaddr: Vaddr, dst: &mut [u8]) -> Result<()> {
+    with_current_userspace(|u| Ok(u.read_bytes(vaddr, dst)?))
+}
+
+/// Writes raw bytes to `vaddr` in the current task's user space.
+pub fn write_user_bytes(vaddr: Vaddr, src: &[u8]) -> Result<()> {
+    with_current_userspace(|u| Ok(u.write_bytes(vaddr, src)?))
+}
+
+/// Reads a NUL-terminated C string of at most `max_len` bytes from user space.
+pub fn read_user_cstring(vaddr: Vaddr, max_len: usize) -> Result<CString> {
+    with_current_userspace(|u| u.read_cstring(vaddr, max_len))
 }
 
 /// Checks if the user space pointer is below the lowest userspace address.

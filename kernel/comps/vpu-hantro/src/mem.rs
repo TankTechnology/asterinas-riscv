@@ -9,13 +9,14 @@
 //! address-window validation (F5), ownership-driven coherency (F4), and
 //! fence-before-release teardown (F2).
 
-use aster_dmabuf::DmaAccess;
-use aster_iommu::DomainMapping;
+use alloc::collections::BTreeMap;
 
-use crate::{
+use aster_core::{
     device::dmabuf::{default_system_domain, import_fd},
     prelude::*,
 };
+use aster_dmabuf::DmaAccess;
+use aster_iommu::DomainMapping;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod)]

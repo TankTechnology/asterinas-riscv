@@ -34,6 +34,7 @@ members = [
     "kernel/comps/simpledrm",
     "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
+    "kernel/comps/vpu-hantro",
     "kernel/core",
     "kernel/core/comps/block",
     "kernel/core/comps/cmdline",
@@ -98,6 +99,7 @@ default-members = [
     "kernel/comps/simpledrm",
     "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
+    "kernel/comps/vpu-hantro",
     "kernel/core",
     "kernel/core/comps/block",
     "kernel/core/comps/cmdline",
@@ -194,6 +196,7 @@ aster-mmc = { path = "kernel/comps/mmc" }
 aster-simpledrm = { path = "kernel/comps/simpledrm" }
 aster-soc-eic7700 = { path = "kernel/comps/soc-eic7700" }
 aster-uart = { path = "kernel/comps/uart" }
+aster-vpu-hantro = { path = "kernel/comps/vpu-hantro" }
 
 # Crates under kernel/core/comps
 aster-block = { path = "kernel/core/comps/block" }

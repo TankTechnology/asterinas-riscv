@@ -12,12 +12,15 @@
 //! - Hardware interrupt-driven completion on PLIC0 IRQ 236 with automatic
 //!   chaining (`JMP_RDY_1`) and per-process leak cleanup on fd close.
 
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
+use aster_core::{
+    fs::file::MappedObject, prelude::*, time::wait::wait_until_or_timeout, vm::vmar::MapHandle,
+};
 use ostd::{
     io::IoMem,
     mm::{FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, USegment, VmIo, VmIoOnce},
@@ -28,7 +31,6 @@ use super::regs::{
     AXIFE_OFFSET, VCMD_OFFSET, VCMD_REG_CONTROL, VCMD_REG_EXT_INT_GATE, VCMD_REG_INT_CTL,
     VCMD_REG_INT_STATUS, VDEC_OFFSET,
 };
-use crate::{fs::file::MappedObject, prelude::*, vm::vmar::MapHandle};
 
 pub(super) const CMDBUF_UNIT_SIZE: usize = 8192; // 512 * 4 * 4 (matches RockOS CMDBUF_MAX_SIZE)
 pub(super) const CMDBUF_POOL_TOTAL_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
@@ -174,7 +176,7 @@ impl MappedObject for VcmdPoolMapHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CmdbufSlot {
     in_use: bool,
     owner_id: u64,
@@ -183,20 +185,6 @@ struct CmdbufSlot {
     linked: bool,
     run_done: bool,
     waited: bool,
-}
-
-impl Default for CmdbufSlot {
-    fn default() -> Self {
-        Self {
-            in_use: false,
-            owner_id: 0,
-            cmdbuf_size: 0,
-            has_end_cmd: false,
-            linked: false,
-            run_done: false,
-            waited: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -353,7 +341,8 @@ impl VcmdEngine {
                 completed = true;
                 break;
             }
-            let _ = wait_queue.wait_until_or_timeout(
+            let _ = wait_until_or_timeout(
+                wait_queue,
                 || {
                     if irq_count.load(Ordering::Acquire) != irq_seq {
                         Some(())
@@ -361,7 +350,7 @@ impl VcmdEngine {
                         None
                     }
                 },
-                &Duration::from_millis(2),
+                Duration::from_millis(2),
             );
         }
         if !completed {
@@ -387,7 +376,7 @@ impl VcmdEngine {
     fn start_hw_with_head(&mut self, head_id: u16) {
         let slot = self.slots[head_id as usize];
         let cmd_paddr = (self.cmdbuf_pool.paddr() + (head_id as usize) * CMDBUF_UNIT_SIZE) as u64;
-        let qwords = ((slot.cmdbuf_size + 7) / 8) as u32;
+        let qwords = slot.cmdbuf_size.div_ceil(8) as u32;
 
         core::sync::atomic::fence(Ordering::SeqCst);
 
@@ -416,9 +405,9 @@ impl VcmdEngine {
 
     pub(super) fn reserve_cmdbuf(&mut self, owner_id: u64) -> Result<u16> {
         let parked_id = self.parked_tail.map(|(id, _)| id);
-        for id in 1..MAX_CMDBUFS {
-            if !self.slots[id].in_use && parked_id != Some(id as u16) {
-                self.slots[id] = CmdbufSlot {
+        for (id, slot) in self.slots.iter_mut().enumerate().skip(1) {
+            if !slot.in_use && parked_id != Some(id as u16) {
+                *slot = CmdbufSlot {
                     in_use: true,
                     owner_id,
                     cmdbuf_size: CMDBUF_UNIT_SIZE,
@@ -447,7 +436,7 @@ impl VcmdEngine {
         if !self.slots[idx].in_use || self.slots[idx].owner_id != owner_id {
             return Err(errno!(EINVAL, "VCMD cmdbuf_id not owned by caller"));
         }
-        if cmdbuf_size < 8 || cmdbuf_size > CMDBUF_UNIT_SIZE {
+        if !(8..=CMDBUF_UNIT_SIZE).contains(&cmdbuf_size) {
             return Err(errno!(EINVAL, "invalid VCMD cmdbuf_size"));
         }
 
@@ -534,7 +523,7 @@ impl VcmdEngine {
             let prev_base = (prev_id as usize) * CMDBUF_UNIT_SIZE;
             let jmp_off = prev_base + prev_size - 16;
             let next_paddr = (self.cmdbuf_pool.paddr() + slot_base) as u64;
-            let next_qwords = ((cmdbuf_size + 7) / 8) as u32;
+            let next_qwords = cmdbuf_size.div_ceil(8) as u32;
             let prev_op = self.cmdbuf_pool.read_u32(jmp_off) & 0xffff_0000;
             self.cmdbuf_pool.write_u32(jmp_off + 12, cmdbuf_id as u32);
             self.cmdbuf_pool
@@ -659,8 +648,7 @@ impl VcmdEngine {
             }
             return None;
         }
-        for id in 1..MAX_CMDBUFS {
-            let s = &mut self.slots[id];
+        for (id, s) in self.slots.iter_mut().enumerate().skip(1) {
             if s.in_use && s.owner_id == owner_id && s.run_done && !s.waited {
                 s.waited = true;
                 return Some(id as u16);
