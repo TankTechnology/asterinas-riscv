@@ -3,8 +3,16 @@
 //! PowerVR MMUv4 preparation for the selected Megrez firmware session.
 
 use alloc::vec::Vec;
+use core::fmt;
 
-use ostd::mm::PAGE_SIZE;
+use aster_dmabuf::DmaAccess;
+use aster_iommu::{
+    DeviceAddrRange, DmaDomain, DmaDomainError, DomainCapabilities, DomainId, IovaAllocator,
+};
+use ostd::{
+    mm::{HasPaddr, PAGE_SIZE, UFrame},
+    sync::Mutex,
+};
 
 use super::dma::GpuDmaAllocation;
 
@@ -314,7 +322,18 @@ impl GpuMmu4 {
         Ok(())
     }
 
-    #[cfg_attr(not(ktest), expect(dead_code))]
+    /// Maps owned [`UFrame`] pages at GPU virtual address `virt`.
+    pub(crate) fn map_frames(
+        &mut self,
+        virt: usize,
+        frames: &[UFrame],
+        read_only: bool,
+        pm_meta_protect: bool,
+    ) -> Result<(), &'static str> {
+        let paddrs: Vec<usize> = frames.iter().map(HasPaddr::paddr).collect();
+        self.map_external_pages(virt, &paddrs, read_only, pm_meta_protect)
+    }
+
     pub(crate) fn unmap_external_pages(
         &mut self,
         virt: usize,
@@ -345,7 +364,119 @@ impl GpuMmu4 {
         }
         Ok(())
     }
+}
 
+/// [`aster_iommu::DmaDomain`] adapter exposing a PowerVR 4-level GPU MMU
+/// address space (`GpuMmu4`) under the unified safe-Rust multi-domain DMA model.
+pub(crate) struct PowerVrMmuDomain {
+    id: DomainId,
+    name: &'static str,
+    mmu: Mutex<GpuMmu4>,
+    allocator: IovaAllocator,
+}
+
+impl fmt::Debug for PowerVrMmuDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PowerVrMmuDomain")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("root_daddr", &self.root_daddr())
+            .finish()
+    }
+}
+
+impl PowerVrMmuDomain {
+    /// Dynamic scatter-gather GPU VA window (`0x0080_0000_0000..0x00c0_0000_0000`),
+    /// disjoint from PowerVR DDK client heaps (`0x0001_0000_0000..0x007f_ffff_ffff`)
+    /// and USC/PDS code heaps (`0x00e0_0000_0000+`).
+    const DYNAMIC_VA_START: u64 = 0x0080_0000_0000;
+    const DYNAMIC_VA_END: u64 = 0x00c0_0000_0000;
+
+    /// Wraps a newly created [`GpuMmu4`] page table as a [`DmaDomain`].
+    pub(crate) fn new(id: DomainId, name: &'static str, mmu: GpuMmu4) -> Self {
+        Self {
+            id,
+            name,
+            mmu: Mutex::new(mmu),
+            allocator: IovaAllocator::new(Self::DYNAMIC_VA_START, Self::DYNAMIC_VA_END),
+        }
+    }
+
+    /// Returns the physical address of the level-0 Page Catalogue for firmware
+    /// `RGXFWIF_FWMEMCONTEXT` registration.
+    pub(crate) fn root_daddr(&self) -> usize {
+        self.mmu.lock().root_daddr()
+    }
+
+    /// Maps externally-owned [`UFrame`] pages at a client-chosen GPU virtual address.
+    pub(crate) fn map_fixed_frames(
+        &self,
+        virt: usize,
+        frames: &[UFrame],
+        read_only: bool,
+        pm_meta_protect: bool,
+    ) -> Result<(), &'static str> {
+        self.mmu
+            .lock()
+            .map_frames(virt, frames, read_only, pm_meta_protect)
+    }
+}
+
+impl DmaDomain for PowerVrMmuDomain {
+    fn id(&self) -> DomainId {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn capabilities(&self) -> DomainCapabilities {
+        DomainCapabilities {
+            requires_contiguous: false,
+            min_device_addr: Self::DYNAMIC_VA_START,
+            max_device_addr: Self::DYNAMIC_VA_END - 1,
+            is_cache_coherent: false,
+            supports_scatter_gather: true,
+        }
+    }
+
+    fn map_frames(
+        &self,
+        _buf_id: u64,
+        frames: &[UFrame],
+        access: DmaAccess,
+    ) -> Result<DeviceAddrRange, DmaDomainError> {
+        if frames.is_empty() {
+            return Err(DmaDomainError::NotContiguous);
+        }
+        let len = frames.len() * PAGE_SIZE;
+        let iova = self.allocator.alloc(len)?;
+        let read_only = matches!(access, DmaAccess::Read);
+        if self
+            .mmu
+            .lock()
+            .map_frames(iova as usize, frames, read_only, false)
+            .is_err()
+        {
+            self.allocator.free(iova, len);
+            return Err(DmaDomainError::MappingFailed);
+        }
+        Ok(DeviceAddrRange { iova, len })
+    }
+
+    fn unmap_and_invalidate(&self, range: DeviceAddrRange) {
+        let pages = range.len / PAGE_SIZE;
+        let _ = self
+            .mmu
+            .lock()
+            .unmap_external_pages(range.iova as usize, pages);
+        let _ = super::power::with_runtime(|rt| rt.invalidate_mmu_cache(0));
+        self.allocator.free(range.iova, range.len);
+    }
+}
+
+impl GpuMmu4 {
     #[cfg(ktest)]
     pub(super) fn test_pte(&self, virt: usize) -> Result<u64, &'static str> {
         let (pc_index, pd_index, pt_index) = page_indices(virt)?;

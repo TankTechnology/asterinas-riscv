@@ -331,3 +331,26 @@ fn domain_mapping_cache_reuses_and_evicts_cleanly() {
     assert!(cleared.load(Ordering::Relaxed));
     assert_eq!(cache.stats().entries, 0);
 }
+
+#[ktest]
+fn x86_vtd_domain_capabilities_and_mapping_contract() {
+    let vtd = Arc::new(crate::X86VtdDomain::new(DomainId(100), "x86-vtd-test"));
+    let caps = vtd.capabilities();
+    assert!(!caps.requires_contiguous);
+    assert!(caps.supports_scatter_gather);
+    assert!(caps.is_cache_coherent);
+    assert_eq!(caps.min_device_addr, crate::X86VtdDomain::IOVA_WINDOW_START);
+
+    let buf = new_test_buf(2, CachePolicy::Cached, false).buf;
+    if crate::X86VtdDomain::is_available() {
+        let mapping = DomainMapping::attach(vtd, buf, DmaAccess::ReadWrite).unwrap();
+        assert!(mapping.iova() >= crate::X86VtdDomain::IOVA_WINDOW_START);
+        assert_eq!(mapping.len(), 2 * PAGE_SIZE);
+        drop(mapping);
+    } else {
+        // Without VT-d enabled in QEMU (no intel-iommu device), attach cleanly
+        // returns `MappingFailed` instead of panicking or leaking IOVAs.
+        let err = DomainMapping::attach(vtd, buf, DmaAccess::ReadWrite).unwrap_err();
+        assert_eq!(err, DmaDomainError::MappingFailed);
+    }
+}

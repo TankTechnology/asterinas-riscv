@@ -354,6 +354,7 @@ dependencies = [
  "align_ext",
  "aster-core",
  "aster-dmabuf",
+ "aster-iommu",
  "aster-logger",
  "aster-sync",
  "aster-time",

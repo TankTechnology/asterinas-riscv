@@ -12,6 +12,7 @@ component.workspace = true
 align_ext.workspace = true
 aster-core.workspace = true
 aster-dmabuf.workspace = true
+aster-iommu.workspace = true
 aster-logger.workspace = true
 aster-sync.workspace = true
 aster-time.workspace = true

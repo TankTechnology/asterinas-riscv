@@ -683,6 +683,11 @@ pub fn default_system_domain() -> Arc<dyn aster_iommu::DmaDomain> {
                 (range.end - 1) as u64,
                 false,
             ))
+        } else if aster_iommu::X86VtdDomain::is_available() {
+            Arc::new(aster_iommu::X86VtdDomain::new(
+                aster_iommu::DomainId(0),
+                "x86-vtd",
+            ))
         } else {
             Arc::new(aster_iommu::IdentityDomain::new(
                 aster_iommu::DomainId(0),

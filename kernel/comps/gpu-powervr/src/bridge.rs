@@ -179,7 +179,7 @@ use ostd::sync::Mutex;
 
 use crate::probe::{
     dma::FwObject,
-    mmu::GpuMmu4,
+    mmu::{GpuMmu4, PowerVrMmuDomain},
     power::{PowerVrRuntime, get_tq_shaders, irq_count, wait_for_gpu_event_since, with_runtime},
 };
 
@@ -554,7 +554,7 @@ struct SyncBlock {
 }
 
 struct DevMemCtx {
-    mmu: GpuMmu4,
+    mmu: Arc<PowerVrMmuDomain>,
     fw_mem_ctx: FwObject,
     mapped_pmrs: Vec<u64>,
 }
@@ -1170,10 +1170,16 @@ impl PvrBridgeState {
     }
 
     fn mm_devmem_ctx_create(&mut self, out_buf: &mut [u8]) {
-        let Ok(mut mmu) = GpuMmu4::new() else {
+        let Ok(mmu_raw) = GpuMmu4::new() else {
             write_u32(out_buf, 16, PVRSRV_ERROR_OUT_OF_MEMORY);
             return;
         };
+        let h = self.alloc_handle();
+        let mmu = Arc::new(PowerVrMmuDomain::new(
+            aster_iommu::DomainId(0x5056_0000 | (h as u32 & 0xffff)),
+            "powervr-gpu-mmu4",
+            mmu_raw,
+        ));
         let mut mapped_pmrs = Vec::new();
         // Map the TQ USC shader code binary (rgx.sh.30.3.408.101 fragment section)
         // at RGX_USCCODE_HEAP_BASE + 0x10000 (0xe0_0001_0000), matching USCHeapInit.
@@ -1182,7 +1188,7 @@ impl PvrBridgeState {
         {
             usc_pmr.write_all_bytes(&usc);
             if mmu
-                .map_external_pages(0x00e0_0001_0000, &usc_pmr.paddrs, true, false)
+                .map_fixed_frames(0x00e0_0001_0000, &usc_pmr.frames, true, false)
                 .is_ok()
             {
                 let usc_h = self.alloc_handle();
@@ -1205,7 +1211,6 @@ impl PvrBridgeState {
                 return;
             }
         };
-        let h = self.alloc_handle();
         self.mem_ctxs.insert(
             h,
             DevMemCtx {
@@ -1291,7 +1296,7 @@ impl PvrBridgeState {
         };
         if ctx
             .mmu
-            .map_external_pages(dev_vaddr as usize, &pmr.paddrs, false, false)
+            .map_fixed_frames(dev_vaddr as usize, &pmr.frames, false, false)
             .is_err()
         {
             write_u32(out_buf, 0, PVRSRV_ERROR_OUT_OF_MEMORY);
@@ -1334,7 +1339,7 @@ impl PvrBridgeState {
         let _ = flags;
         if ctx
             .mmu
-            .map_external_pages(dev_vaddr as usize, &pmr.paddrs, read_only, false)
+            .map_fixed_frames(dev_vaddr as usize, &pmr.frames, read_only, false)
             .is_err()
         {
             write_u32(out_buf, 8, PVRSRV_ERROR_INVALID_PARAMS);
@@ -1430,7 +1435,7 @@ impl PvrBridgeState {
         };
         if ctx
             .mmu
-            .map_external_pages(target_va, &pmr.paddrs[phys_4k..end_phys], false, false)
+            .map_fixed_frames(target_va, &pmr.frames[phys_4k..end_phys], false, false)
             .is_err()
         {
             write_u32(out_buf, 0, PVRSRV_ERROR_OUT_OF_MEMORY);

@@ -3,12 +3,15 @@
 //! Multi-domain DMA translation trait ([`DmaDomain`]), built-in direct/window
 //! domains, and a deterministic page-aligned [`IovaAllocator`].
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt;
 
 use aster_dmabuf::{DmaAccess, DmaBufError};
 use ostd::{
-    mm::{HasPaddr, PAGE_SIZE, Paddr, UFrame},
+    mm::{
+        HasPaddr, PAGE_SIZE, Paddr, UFrame,
+        dma::{IommuMappedFrame, has_iommu_remapping},
+    },
     sync::Mutex,
 };
 
@@ -296,5 +299,106 @@ impl IovaAllocator {
             merged.push((s, l));
         }
         *free = merged;
+    }
+}
+
+/// Hardware Intel VT-d DMA-remapping [`DmaDomain`] backed by OSTD's
+/// frame-capability-bound [`IommuMappedFrame`].
+///
+/// Allocates scatter-gather IOVAs from a high 39-bit window (`256 GiB..508 GiB`)
+/// disjoint from OSTD's identity-mapped `DmaCoherent`/`DmaStream` addresses so
+/// multi-domain scatter-gather `DmaBuf` attachments coexist cleanly with legacy
+/// PCI DMA streams.
+#[derive(Debug)]
+pub struct X86VtdDomain {
+    id: DomainId,
+    name: &'static str,
+    allocator: IovaAllocator,
+    active: Mutex<BTreeMap<u64, Vec<IommuMappedFrame>>>,
+}
+
+impl X86VtdDomain {
+    /// Start of the 39-bit VT-d dynamic scatter-gather IOVA window (256 GiB).
+    pub const IOVA_WINDOW_START: u64 = 0x0000_0040_0000_0000;
+    /// Exclusive end of the 39-bit VT-d dynamic scatter-gather IOVA window (508 GiB).
+    pub const IOVA_WINDOW_END: u64 = 0x0000_007f_0000_0000;
+
+    /// Returns `true` if OSTD initialized x86 VT-d DMA remapping.
+    pub fn is_available() -> bool {
+        has_iommu_remapping()
+    }
+
+    /// Creates a new [`X86VtdDomain`] managing the default 39-bit dynamic IOVA window.
+    pub fn new(id: DomainId, name: &'static str) -> Self {
+        Self::with_window(id, name, Self::IOVA_WINDOW_START, Self::IOVA_WINDOW_END)
+    }
+
+    /// Creates a new [`X86VtdDomain`] over a custom page-aligned `[start, end)` IOVA window.
+    pub fn with_window(id: DomainId, name: &'static str, start: u64, end: u64) -> Self {
+        Self {
+            id,
+            name,
+            allocator: IovaAllocator::new(start, end),
+            active: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl DmaDomain for X86VtdDomain {
+    fn id(&self) -> DomainId {
+        self.id
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn capabilities(&self) -> DomainCapabilities {
+        DomainCapabilities {
+            requires_contiguous: false,
+            min_device_addr: Self::IOVA_WINDOW_START,
+            max_device_addr: Self::IOVA_WINDOW_END - 1,
+            is_cache_coherent: true,
+            supports_scatter_gather: true,
+        }
+    }
+
+    fn map_frames(
+        &self,
+        _buf_id: u64,
+        frames: &[UFrame],
+        _access: DmaAccess,
+    ) -> Result<DeviceAddrRange, DmaDomainError> {
+        if frames.is_empty() {
+            return Err(DmaDomainError::NotContiguous);
+        }
+        if !has_iommu_remapping() {
+            return Err(DmaDomainError::MappingFailed);
+        }
+        let len = frames.len() * PAGE_SIZE;
+        let iova = self.allocator.alloc(len)?;
+        let mut mapped = Vec::with_capacity(frames.len());
+        for (idx, frame) in frames.iter().enumerate() {
+            let page_iova = (iova as usize) + idx * PAGE_SIZE;
+            match IommuMappedFrame::map(page_iova, frame.clone()) {
+                Ok(entry) => mapped.push(entry),
+                Err(_) => {
+                    // Dropping `mapped` unmaps every previously installed page.
+                    drop(mapped);
+                    self.allocator.free(iova, len);
+                    return Err(DmaDomainError::MappingFailed);
+                }
+            }
+        }
+        self.active.lock().insert(iova, mapped);
+        Ok(DeviceAddrRange { iova, len })
+    }
+
+    fn unmap_and_invalidate(&self, range: DeviceAddrRange) {
+        // Removing and dropping the `Vec<IommuMappedFrame>` invokes
+        // `ostd::arch::iommu::unmap` on every page before releasing frames.
+        let removed = self.active.lock().remove(&range.iova);
+        drop(removed);
+        self.allocator.free(range.iova, range.len);
     }
 }

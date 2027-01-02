@@ -23,6 +23,7 @@ mod test;
 mod dma_coherent;
 mod dma_stream;
 mod dma_window;
+mod iommu_mapping;
 mod uncached_view;
 #[cfg(target_arch = "riscv64")]
 mod usb_kernel_op;
@@ -31,6 +32,7 @@ mod util;
 pub use dma_coherent::DmaCoherent;
 pub use dma_stream::{DmaDirection, DmaStream, FromAndToDevice, FromDevice, ToDevice};
 pub use dma_window::DmaWindow;
+pub use iommu_mapping::{IommuMappedFrame, has_iommu_remapping};
 pub use uncached_view::{
     UncachedView, sync_frame_slice_to_device, sync_frames_to_device, sync_segment_rect_to_device,
     sync_segment_to_device,

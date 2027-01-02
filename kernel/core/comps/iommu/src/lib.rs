@@ -30,7 +30,7 @@ pub use self::{
     cache::{CacheStats, DomainMappingCache},
     domain::{
         DeviceAddrRange, DmaDomain, DmaDomainError, DomainCapabilities, DomainId, IdentityDomain,
-        IovaAllocator, WindowDomain,
+        IovaAllocator, WindowDomain, X86VtdDomain,
     },
     mapping::DomainMapping,
 };
