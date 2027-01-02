@@ -3,9 +3,8 @@
 use ostd::mm::VmIo;
 
 use super::SyscallReturn;
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
-use crate::{arch::ptrace as arch_ptrace, util::UserIoVec};
 use crate::{
+    arch::ptrace as arch_ptrace,
     prelude::*,
     process::{
         pid_table,
@@ -21,6 +20,7 @@ use crate::{
         },
     },
     thread::{Thread, Tid},
+    util::UserIoVec,
 };
 
 pub(super) fn sys_ptrace(
@@ -148,7 +148,6 @@ pub(super) fn sys_ptrace(
                 .read_val::<arch_ptrace::CUserRegsStruct>(data)?;
             tracee.ptrace_set_regs(regs)?;
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         PtraceRequest::PTRACE_GETREGSET => {
             let tracee = ctx.posix_thread.get_tracee(tid)?;
             let tracee = tracee.as_posix_thread().unwrap();
@@ -168,7 +167,6 @@ pub(super) fn sys_ptrace(
 
             user_space.write_val(data + core::mem::offset_of!(UserIoVec, len), &len)?;
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         PtraceRequest::PTRACE_SETREGSET => {
             let tracee = ctx.posix_thread.get_tracee(tid)?;
             let tracee = tracee.as_posix_thread().unwrap();
@@ -322,10 +320,8 @@ enum PtraceRequest {
     /// Gets the `siginfo` of the last ptrace-stop.
     PTRACE_GETSIGINFO = 0x4202,
     /// Gets the register set selected by the ELF note type in `addr`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     PTRACE_GETREGSET = 0x4204,
     /// Sets the register set selected by the ELF note type in `addr`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     PTRACE_SETREGSET = 0x4205,
     // TODO: Support other operations.
     // /// Gets all floating-point registers used by the thread.

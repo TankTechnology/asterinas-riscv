@@ -17,7 +17,7 @@ use paste::paste;
 use spin::Once;
 use x86_64::registers::rflags::RFlags;
 
-use crate::{prelude::*, process::posix_thread::SuppUserContext};
+use crate::{prelude::*, process::posix_thread::ThreadLocal};
 
 /// The system-wide mask of valid MXCSR bits, detected on the boot CPU.
 ///
@@ -275,23 +275,24 @@ impl PtraceState {
     const NOT_A_SYSCALL: usize = usize::MAX;
 
     /// Creates the x86-64 ptrace state from saved registers.
-    pub(crate) fn new(
-        user_context: &UserContext,
-        supp_context: &SuppUserContext,
-        orig_syscall_ret: Option<usize>,
-    ) -> Self {
+    pub(crate) fn new(user_context: &UserContext, thread_local: &ThreadLocal) -> Self {
+        let supp_context = thread_local.supp_user_context();
         Self {
             user_context: user_context.clone(),
             fs_base: supp_context.fs_base().get(),
             gs_base: supp_context.gs_base().get(),
-            orig_syscall_ret: orig_syscall_ret.unwrap_or(Self::NOT_A_SYSCALL),
+            orig_syscall_ret: thread_local
+                .orig_syscall_ret()
+                .unwrap_or(Self::NOT_A_SYSCALL),
             fpu_context: supp_context.fpu().get(),
             is_fpu_dirty: false,
         }
     }
 
     /// Restores the possibly modified registers when the tracee resumes.
-    pub(crate) fn restore(self, user_context: &mut UserContext, supp_context: &SuppUserContext) {
+    pub(crate) fn restore(self, user_context: &mut UserContext, thread_local: &ThreadLocal) {
+        thread_local.set_orig_syscall_ret(self.orig_syscall_ret());
+        let supp_context = thread_local.supp_user_context();
         *user_context = self.user_context;
         supp_context.fs_base().set(self.fs_base);
         supp_context.gs_base().set(self.gs_base);
@@ -303,7 +304,7 @@ impl PtraceState {
     /// Returns the saved syscall-return register value, including any tracer modifications.
     ///
     /// Returns `None` if the value indicates a non-syscall entry.
-    pub(crate) fn orig_syscall_ret(&self) -> Option<usize> {
+    fn orig_syscall_ret(&self) -> Option<usize> {
         (self.orig_syscall_ret != Self::NOT_A_SYSCALL).then_some(self.orig_syscall_ret)
     }
 

@@ -458,6 +458,19 @@ impl FpuContext {
         unsafe { load_fpu_context(registers, supported_fpu_units()) };
     }
 
+    /// Resets the FPU context to its initial state in place without heap allocation.
+    pub fn reset_in_place(&mut self) -> bool {
+        if let Some(registers) = self.registers.as_deref_mut() {
+            *registers = Default::default();
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Recomputes cached state after mutating raw FPU bytes via `as_bytes_mut`.
+    pub fn refresh_is_zero(&mut self) {}
+
     /// Returns the FPU context as a byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         self.registers.as_deref().map_or(&[], IntoBytes::as_bytes)

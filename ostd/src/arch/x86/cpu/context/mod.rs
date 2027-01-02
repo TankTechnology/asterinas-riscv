@@ -633,6 +633,15 @@ impl FpuContext {
         debug!("Load FPU context");
     }
 
+    /// Resets the FPU context to its initial state in place without heap allocation.
+    pub fn reset_in_place(&mut self) -> bool {
+        *self.xsave_area = XSaveArea::new();
+        false
+    }
+
+    /// Recomputes cached state after mutating raw FPU bytes via `as_bytes_mut`.
+    pub fn refresh_is_zero(&mut self) {}
+
     /// Returns the FPU context as a byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         &self.xsave_area.as_bytes()[..self.area_size]

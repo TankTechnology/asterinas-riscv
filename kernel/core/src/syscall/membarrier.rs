@@ -39,11 +39,11 @@ pub(super) fn sys_membarrier(
         | PRIVATE_EXPEDITED
         | REGISTER_PRIVATE_EXPEDITED
         | GET_REGISTRATIONS;
-    #[cfg(target_arch = "riscv64")]
-    const SUPPORTED: u32 =
-        BASE_SUPPORTED | PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
-    #[cfg(not(target_arch = "riscv64"))]
-    const SUPPORTED: u32 = BASE_SUPPORTED;
+    const SUPPORTED: u32 = if crate::arch::SUPPORTS_MEMBARRIER_SYNC_CORE {
+        BASE_SUPPORTED | PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    } else {
+        BASE_SUPPORTED
+    };
 
     let user_space = ctx.user_space();
     let vmar = user_space.vmar();
@@ -79,34 +79,30 @@ pub(super) fn sys_membarrier(
             Ok(SyscallReturn::Return(0))
         }
         REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
-            #[cfg(not(target_arch = "riscv64"))]
-            return Err(errno!(EINVAL, "sync-core membarrier is unsupported"));
-
-            #[cfg(target_arch = "riscv64")]
-            {
-                if vmar.membarrier_registrations() & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE == 0 {
-                    synchronize_all_cpus();
-                    vmar.register_membarrier(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE);
-                }
-                Ok(SyscallReturn::Return(0))
+            if !crate::arch::SUPPORTS_MEMBARRIER_SYNC_CORE {
+                return Err(errno!(EINVAL, "sync-core membarrier is unsupported"));
             }
+
+            if vmar.membarrier_registrations() & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE == 0 {
+                synchronize_all_cpus();
+                vmar.register_membarrier(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE);
+            }
+            Ok(SyscallReturn::Return(0))
         }
         PRIVATE_EXPEDITED_SYNC_CORE => {
-            #[cfg(not(target_arch = "riscv64"))]
-            return Err(errno!(EINVAL, "sync-core membarrier is unsupported"));
-
-            #[cfg(target_arch = "riscv64")]
-            {
-                if vmar.membarrier_registrations() & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE == 0 {
-                    return Err(errno!(
-                        EPERM,
-                        "private expedited sync-core membarrier is not registered"
-                    ));
-                }
-                synchronize_all_cpus();
-                vmar.vm_space().flush_icache(false)?;
-                Ok(SyscallReturn::Return(0))
+            if !crate::arch::SUPPORTS_MEMBARRIER_SYNC_CORE {
+                return Err(errno!(EINVAL, "sync-core membarrier is unsupported"));
             }
+
+            if vmar.membarrier_registrations() & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE == 0 {
+                return Err(errno!(
+                    EPERM,
+                    "private expedited sync-core membarrier is not registered"
+                ));
+            }
+            synchronize_all_cpus();
+            crate::arch::flush_icache_for_membarrier(vmar.vm_space())?;
+            Ok(SyscallReturn::Return(0))
         }
         GET_REGISTRATIONS => Ok(SyscallReturn::Return(
             vmar.membarrier_registrations() as isize

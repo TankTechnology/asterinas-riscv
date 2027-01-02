@@ -19,11 +19,7 @@ pub(crate) mod signals;
 use align_ext::AlignExt;
 use c_types::{siginfo_t, ucontext_t};
 use constants::SIGSEGV;
-use ostd::{
-    arch::cpu::context::{FpuContext, UserContext},
-    mm::VmIo,
-    user::UserContextApi,
-};
+use ostd::{arch::cpu::context::UserContext, mm::VmIo, user::UserContextApi};
 pub(crate) use pause::{Pause, PauseReason, with_sigmask_changed};
 pub(crate) use pending::{DequeuedSignal, HandlePendingSignal};
 pub(crate) use poll::{PollAdaptor, Pollee, Poller};
@@ -466,7 +462,8 @@ pub(crate) fn handle_user_signal(
                 ucontext.uc_flags = UC_FP_XSTATE;
             }
             target_arch = "riscv64" => {
-                const FP_STATE_SIZE: usize = FpuContext::MAX_SIZE + 3 * size_of::<u32>();
+                const FP_STATE_SIZE: usize =
+                    ostd::arch::cpu::context::FpuContext::MAX_SIZE + 3 * size_of::<u32>();
 
                 let ucontext_addr = alloc_aligned_in_user_stack(
                     stack_pointer,
@@ -491,12 +488,9 @@ pub(crate) fn handle_user_signal(
         user_space.write_val(ucontext_addr as _, &ucontext)?;
         Ok(ucontext_addr)
     })?;
-    #[cfg(target_arch = "riscv64")]
     supp.fpu().with_mut(|fpu| {
         fpu.reset_in_place();
     });
-    #[cfg(not(target_arch = "riscv64"))]
-    supp.fpu().set(FpuContext::new());
 
     // Align the SP to the 16-byte boundary. This is required by the x86-64 ABI before calling any
     // function.

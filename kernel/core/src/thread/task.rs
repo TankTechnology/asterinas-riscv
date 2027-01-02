@@ -10,11 +10,10 @@ use ostd::{
 };
 
 use super::{Thread, oops};
-#[cfg(target_arch = "riscv64")]
-use crate::first_process_diag::FirstProcessDiagnostics;
 use crate::{
     context::current_userspace,
     cpu::LinuxAbi,
+    first_process_diag::FirstProcessDiagnostics,
     prelude::*,
     process::{
         posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
@@ -70,23 +69,17 @@ pub(crate) fn create_new_user_task(
             task: &current_task,
         };
 
-        #[cfg(target_arch = "riscv64")]
         let mut first_process_diagnostics = None;
 
         // The startup method is only executed when the first user thread starts up.
         if ctx.posix_thread.tid() == FIRST_POSIX_TID {
             crate::init::on_first_process_startup(&ctx);
-            #[cfg(target_arch = "riscv64")]
-            {
-                first_process_diagnostics = FirstProcessDiagnostics::new_if_active();
-            }
+            first_process_diagnostics = FirstProcessDiagnostics::new_if_active();
         }
 
         let prepare_user_entry = |ctx: &Context,
                                   user_ctx: &mut UserContext,
-                                  #[cfg(target_arch = "riscv64")] diagnostics: &mut Option<
-            FirstProcessDiagnostics,
-        >|
+                                  diagnostics: &mut Option<FirstProcessDiagnostics>|
          -> bool {
             // Fast path: skip signal/group-stop processing when nothing is pending.
             if ctx.has_kernel_event() {
@@ -119,7 +112,6 @@ pub(crate) fn create_new_user_task(
             {
                 restart_syscall_if_needed(user_ctx, ctx);
             }
-            #[cfg(target_arch = "riscv64")]
             if let Some(diagnostics) = diagnostics.as_mut() {
                 diagnostics.on_user_enter(user_ctx);
             }
@@ -132,7 +124,6 @@ pub(crate) fn create_new_user_task(
         if prepare_user_entry(
             &ctx,
             user_mode.context_mut(),
-            #[cfg(target_arch = "riscv64")]
             &mut first_process_diagnostics,
         ) {
             return;
@@ -144,7 +135,6 @@ pub(crate) fn create_new_user_task(
             match return_reason {
                 ReturnReason::UserException => {
                     let exception = user_ctx.take_exception().unwrap();
-                    #[cfg(target_arch = "riscv64")]
                     if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                         diagnostics.on_user_exception(user_ctx, &exception);
                     }
@@ -152,7 +142,6 @@ pub(crate) fn create_new_user_task(
                     handle_exception(ctx, user_ctx, exception)
                 }
                 ReturnReason::UserSyscall => {
-                    #[cfg(target_arch = "riscv64")]
                     if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                         diagnostics.on_user_syscall_trap(user_ctx);
                     }
@@ -166,12 +155,10 @@ pub(crate) fn create_new_user_task(
                             PtraceStopResult::Interrupted
                         );
                     if !interrupted {
-                        #[cfg(target_arch = "riscv64")]
                         if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                             diagnostics.on_syscall_enter(user_ctx);
                         }
                         handle_syscall(ctx, user_ctx);
-                        #[cfg(target_arch = "riscv64")]
                         if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                             diagnostics.on_syscall_return(user_ctx);
                         }
@@ -182,7 +169,6 @@ pub(crate) fn create_new_user_task(
                     }
                 }
                 ReturnReason::KernelEvent => {
-                    #[cfg(target_arch = "riscv64")]
                     if let Some(diagnostics) = first_process_diagnostics.as_mut() {
                         diagnostics.on_kernel_event(user_ctx);
                     }
@@ -199,12 +185,7 @@ pub(crate) fn create_new_user_task(
                 crate::pressure::throttle_memory_high();
             }
 
-            prepare_user_entry(
-                ctx,
-                user_ctx,
-                #[cfg(target_arch = "riscv64")]
-                &mut first_process_diagnostics,
-            )
+            prepare_user_entry(ctx, user_ctx, &mut first_process_diagnostics)
         });
     };
 

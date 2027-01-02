@@ -49,7 +49,6 @@ pub mod device;
 mod driver;
 pub mod error;
 pub mod events;
-#[cfg(target_arch = "riscv64")]
 mod first_process_diag;
 pub mod fs;
 #[cfg(target_arch = "riscv64")]

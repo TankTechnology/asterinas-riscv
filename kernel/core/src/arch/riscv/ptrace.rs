@@ -7,7 +7,7 @@ use ostd::{
     user::UserContextApi,
 };
 
-use crate::{prelude::*, process::posix_thread::SuppUserContext};
+use crate::{prelude::*, process::posix_thread::ThreadLocal};
 
 /// Linux `struct user_regs_struct` in the `NT_PRSTATUS` regset.
 ///
@@ -164,7 +164,8 @@ pub(crate) struct PtraceState {
 }
 
 impl PtraceState {
-    pub(crate) fn new(ctx: &UserContext, supp: &SuppUserContext) -> Self {
+    pub(crate) fn new(ctx: &UserContext, thread_local: &ThreadLocal) -> Self {
+        let supp = thread_local.supp_user_context();
         Self {
             general: GeneralRegs::from_user_context(ctx),
             fpu: supp.fpu().get(),
@@ -172,7 +173,8 @@ impl PtraceState {
         }
     }
 
-    pub(crate) fn restore(self, ctx: &mut UserContext, supp: &SuppUserContext) {
+    pub(crate) fn restore(self, ctx: &mut UserContext, thread_local: &ThreadLocal) {
+        let supp = thread_local.supp_user_context();
         self.general.apply_to_user_context(ctx);
         if self.is_fpu_dirty {
             supp.fpu().set(self.fpu);

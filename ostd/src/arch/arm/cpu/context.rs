@@ -397,6 +397,17 @@ impl FpuContext {
         load_fpsimd_context(self.fpsimd.as_ref());
     }
 
+    /// Resets the FPU context to its initial state in place without heap allocation.
+    pub fn reset_in_place(&mut self) -> bool {
+        *self.fpsimd = FpSimdContext::default();
+        self.fpsimd.magic = Self::FPSIMD_MAGIC;
+        self.fpsimd.size = size_of::<FpSimdContext>() as u32;
+        false
+    }
+
+    /// Recomputes cached state after mutating raw FPU bytes via `as_bytes_mut`.
+    pub fn refresh_is_zero(&mut self) {}
+
     /// Returns the FPU context as a byte slice.
     pub fn as_bytes(&self) -> &[u8] {
         self.fpsimd.as_bytes()
