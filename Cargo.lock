@@ -186,6 +186,7 @@ dependencies = [
  "aster-softirq",
  "aster-sync",
  "aster-systree",
+ "aster-thermal",
  "aster-time",
  "aster-usb",
  "aster-util",
@@ -466,8 +467,10 @@ version = "0.1.0"
 dependencies = [
  "aster-core",
  "aster-dmabuf",
+ "aster-thermal",
  "component",
  "device-id",
+ "fdt",
  "ostd",
  "ostd-pod",
  "spin 0.9.9",
@@ -502,6 +505,14 @@ dependencies = [
  "component",
  "id-alloc",
  "inherit-methods-macro",
+ "ostd",
+ "spin 0.9.9",
+]
+
+[[package]]
+name = "aster-thermal"
+version = "0.1.0"
+dependencies = [
  "ostd",
  "spin 0.9.9",
 ]
