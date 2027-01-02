@@ -16,16 +16,19 @@
 //!   allocated as uncached `DmaCoherent` frames so the non-coherent EIC7700X
 //!   TCU table walker always observes CPU writes immediately.
 
-use core::sync::atomic::{Ordering, fence};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+use core::{
+    fmt,
+    sync::atomic::{Ordering, fence},
+};
 
 use ostd::{
     arch::boot::DEVICE_TREE,
     io::IoMem,
-    mm::{HasPaddr, VmIo, VmIoOnce, dma::DmaCoherent},
+    mm::{HasPaddr, PAGE_SIZE, VmIo, VmIoOnce, dma::DmaCoherent},
+    sync::Mutex,
 };
 use spin::Once;
-
-use crate::prelude::*;
 
 // EIC7700X Die-0 SMMUv3, CRG, and SCU Syscon addresses.
 const SMMU0_BASE: usize = 0x50c0_0000;
@@ -184,7 +187,7 @@ impl SmmuMemAttr {
     }
 }
 
-fn alloc_uncached_page() -> core::result::Result<DmaCoherent, &'static str> {
+fn alloc_uncached_page() -> Result<DmaCoherent, &'static str> {
     let dma = DmaCoherent::alloc(1, false)
         .map_err(|_| "smmu_dma_alloc_failed")?
         .into_uncached()
@@ -218,7 +221,7 @@ fn write_reg_sync(
     val: u32,
     reg_off: usize,
     ack_off: usize,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     let _ = io.write_once(reg_off, &val);
     for _ in 0..200_000 {
         if io.read_once::<u32>(ack_off).unwrap_or(!val) == val {
@@ -230,7 +233,7 @@ fn write_reg_sync(
 }
 
 /// Global EIC7700X Die-0 ARM SMMUv3 controller.
-pub(crate) struct SmmuController {
+pub struct SmmuController {
     base: IoMem,
     page1: IoMem,
     s_base: Option<IoMem>,
@@ -247,16 +250,16 @@ pub(crate) struct SmmuController {
     has_stall: bool,
 }
 
-static SMMU0: Once<core::result::Result<Mutex<SmmuController>, &'static str>> = Once::new();
+static SMMU0: Once<Result<Mutex<SmmuController>, &'static str>> = Once::new();
 static SYSCON_HANDSHAKE_LOCK: Mutex<()> = Mutex::new(());
 // `IoMem::acquire` does not recycle physical ranges on drop in OSTD, so shared
 // Syscon MMIO apertures used across all 4 DSP cores must be acquired once.
-static SYSCON_DYMN_CSR_IO: Once<core::result::Result<IoMem, &'static str>> = Once::new();
-static SYSCON_TBU7_PWR_IO: Once<core::result::Result<IoMem, &'static str>> = Once::new();
+static SYSCON_DYMN_CSR_IO: Once<Result<IoMem, &'static str>> = Once::new();
+static SYSCON_TBU7_PWR_IO: Once<Result<IoMem, &'static str>> = Once::new();
 
 /// Triggers `win2030_dynm_sid_enable(0)` so newly programmed DSP dynamic
 /// StreamIDs take effect on the EIC7700X interconnect.
-pub(crate) fn win2030_dynm_sid_enable() -> core::result::Result<(), &'static str> {
+pub(crate) fn win2030_dynm_sid_enable() -> Result<(), &'static str> {
     let _guard = SYSCON_HANDSHAKE_LOCK.lock();
     let io = SYSCON_DYMN_CSR_IO
         .call_once(|| {
@@ -290,7 +293,7 @@ pub(crate) fn win2030_dynm_sid_enable() -> core::result::Result<(), &'static str
 pub(crate) fn win2030_tbu_power_dsp(
     core_id: usize,
     power_up: bool,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     if core_id >= 4 {
         return Err("dsp_tbu_bad_core");
     }
@@ -356,7 +359,7 @@ fn ensure_tcu_clocks_and_resets() {
     }
 }
 
-fn init_smmu0_once() -> core::result::Result<Mutex<SmmuController>, &'static str> {
+fn init_smmu0_once() -> Result<Mutex<SmmuController>, &'static str> {
     let tree = DEVICE_TREE.get().ok_or("smmu0_no_fdt")?;
     if tree.find_compatible(&["arm,smmu-v3"]).is_none()
         || tree
@@ -499,7 +502,7 @@ fn init_smmu0_once() -> core::result::Result<Mutex<SmmuController>, &'static str
     Ok(Mutex::new(ctrl))
 }
 
-pub(crate) fn smmu0() -> core::result::Result<&'static Mutex<SmmuController>, &'static str> {
+pub fn smmu0() -> Result<&'static Mutex<SmmuController>, &'static str> {
     SMMU0.call_once(init_smmu0_once).as_ref().map_err(|e| *e)
 }
 
@@ -512,7 +515,7 @@ impl SmmuController {
         (1u32 << log2) - 1
     }
 
-    fn push_cmd(&mut self, cmd0: u64, cmd1: u64) -> core::result::Result<(), &'static str> {
+    fn push_cmd(&mut self, cmd0: u64, cmd1: u64) -> Result<(), &'static str> {
         let wrap_mask = Self::queue_wrap_mask(self.cmdq_log2);
         let idx_mask = Self::queue_idx_mask(self.cmdq_log2);
         let idx = (self.cmdq_prod & idx_mask) as usize;
@@ -532,7 +535,7 @@ impl SmmuController {
         &mut self,
         cmd0: u64,
         cmd1: u64,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         self.push_cmd(cmd0, cmd1)?;
         // CMD_SYNC with CS=0 (SIG_NONE): full barrier, advances CONS without IRQ/SEV.
         self.push_cmd(CMDQ_OP_CMD_SYNC, 0)?;
@@ -593,7 +596,7 @@ impl SmmuController {
         &mut self,
         sid: u32,
         cd_paddr: usize,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         let idx = sid as usize;
         if idx >= self.num_stes {
             return Err("smmu_sid_out_of_range");
@@ -626,13 +629,13 @@ impl SmmuController {
     }
 
     /// Invalidates all Stage-1 TLB entries tagged with `asid`.
-    pub(crate) fn tlbi_asid(&mut self, asid: u16) -> core::result::Result<(), &'static str> {
+    pub(crate) fn tlbi_asid(&mut self, asid: u16) -> Result<(), &'static str> {
         let cmd0 = CMDQ_OP_TLBI_NH_ASID | ((asid as u64) << 48);
         self.issue_cmd_sync(cmd0, 0)
     }
 
     /// Drains and logs any recorded SMMU Event Queue entries (translation/access faults).
-    pub(crate) fn drain_eventq(&mut self) -> usize {
+    pub fn drain_eventq(&mut self) -> usize {
         let wrap_mask = Self::queue_wrap_mask(self.evtq_log2);
         let idx_mask = Self::queue_idx_mask(self.evtq_log2);
         let prod = self.page1.read_once::<u32>(ARM_SMMU_EVTQ_PROD).unwrap_or(0) & wrap_mask;
@@ -682,7 +685,7 @@ impl IovaAllocator {
         }
     }
 
-    fn alloc(&mut self, size: u32, align: u32) -> core::result::Result<u32, &'static str> {
+    fn alloc(&mut self, size: u32, align: u32) -> Result<u32, &'static str> {
         let align = align.max(PAGE_SIZE as u32);
         if !align.is_power_of_two() || size == 0 {
             return Err("smmu_bad_iova_alloc");
@@ -752,7 +755,7 @@ pub(crate) struct SmmuDomain {
 
 impl SmmuDomain {
     /// Creates a new Stage-1 domain, installs its Context Descriptor and STE on `SMMU0`.
-    pub(crate) fn new(sid: u32, asid: u16) -> core::result::Result<Self, &'static str> {
+    pub(crate) fn new(sid: u32, asid: u16) -> Result<Self, &'static str> {
         let smmu_lock = smmu0()?;
         let mut smmu = smmu_lock.lock();
 
@@ -790,7 +793,7 @@ impl SmmuDomain {
         })
     }
 
-    fn ensure_l2(&mut self, l1_idx: usize) -> core::result::Result<(), &'static str> {
+    fn ensure_l2(&mut self, l1_idx: usize) -> Result<(), &'static str> {
         if self.l2_tables.contains_key(&l1_idx) {
             return Ok(());
         }
@@ -806,7 +809,7 @@ impl SmmuDomain {
         &mut self,
         l1_idx: usize,
         l2_idx: usize,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         self.ensure_l2(l1_idx)?;
         if self.l3_tables.contains_key(&(l1_idx, l2_idx)) {
             return Ok(());
@@ -827,7 +830,7 @@ impl SmmuDomain {
         paddr: usize,
         size: usize,
         attr: SmmuMemAttr,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         if (iova as usize) & (PAGE_SIZE - 1) != 0
             || paddr & (PAGE_SIZE - 1) != 0
             || size == 0
@@ -883,7 +886,7 @@ impl SmmuDomain {
         iova: u32,
         frames: &[ostd::mm::UFrame],
         attr: SmmuMemAttr,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         if (iova as usize) & (PAGE_SIZE - 1) != 0 || frames.is_empty() {
             return Err("smmu_unaligned_map");
         }
@@ -929,7 +932,7 @@ impl SmmuDomain {
         &mut self,
         iova: u32,
         size: usize,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         if size == 0 || (iova as usize) & (PAGE_SIZE - 1) != 0 || size & (PAGE_SIZE - 1) != 0 {
             return Err("smmu_unaligned_unmap");
         }
@@ -967,7 +970,7 @@ impl SmmuDomain {
         size: usize,
         align: u32,
         attr: SmmuMemAttr,
-    ) -> core::result::Result<u32, &'static str> {
+    ) -> Result<u32, &'static str> {
         let aligned_size = size.div_ceil(PAGE_SIZE) * PAGE_SIZE;
         let size_u32 = u32::try_from(aligned_size).map_err(|_| "smmu_size_too_large")?;
         let iova = self.iova_alloc.alloc(size_u32, align)?;
@@ -1001,15 +1004,6 @@ pub(crate) struct SmmuV3DomainAdapter {
     inner: Mutex<SmmuDomain>,
 }
 
-impl Debug for SmmuV3DomainAdapter {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SmmuV3DomainAdapter")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .finish()
-    }
-}
-
 impl SmmuV3DomainAdapter {
     /// Wraps an initialized [`SmmuDomain`] as a unified [`aster_iommu::DmaDomain`].
     pub(crate) fn new(sid: u32, name: &'static str, domain: SmmuDomain) -> Self {
@@ -1027,7 +1021,7 @@ impl SmmuV3DomainAdapter {
         paddr: usize,
         size: usize,
         align: u32,
-    ) -> core::result::Result<u32, &'static str> {
+    ) -> Result<u32, &'static str> {
         self.inner
             .lock()
             .map_dynamic(paddr, size, align, SmmuMemAttr::NormalNc)
@@ -1036,6 +1030,15 @@ impl SmmuV3DomainAdapter {
     /// Unmaps a previously mapped aligned operator code segment.
     pub(crate) fn unmap_aligned_code(&self, iova: u32, size: usize) {
         self.inner.lock().unmap_dynamic(iova, size);
+    }
+}
+
+impl fmt::Debug for SmmuV3DomainAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmmuV3DomainAdapter")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish()
     }
 }
 
@@ -1063,7 +1066,7 @@ impl aster_iommu::DmaDomain for SmmuV3DomainAdapter {
         _buf_id: u64,
         frames: &[ostd::mm::UFrame],
         _access: aster_dmabuf::DmaAccess,
-    ) -> core::result::Result<aster_iommu::DeviceAddrRange, aster_iommu::DmaDomainError> {
+    ) -> Result<aster_iommu::DeviceAddrRange, aster_iommu::DmaDomainError> {
         let len = frames.len() * PAGE_SIZE;
         let size_u32 = u32::try_from(len).map_err(|_| aster_iommu::DmaDomainError::OutOfIova)?;
         let mut domain = self.inner.lock();

@@ -9,7 +9,7 @@ use super::{
     },
     engine::AddrResolver,
 };
-use crate::prelude::*;
+use aster_core::prelude::*;
 
 const EDMA_BUFFER_LEN: u32 = 2048;
 const EDMA_BUFFER_LEN_OFFSET: u32 = 11;

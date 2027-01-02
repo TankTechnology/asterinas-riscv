@@ -8,47 +8,76 @@
 //! - Phase 2: 10-core SiFive E31 `.nim` firmware loader (`e31.rs`),
 //!   `/dev/dma_heap/{system,mmz_nid_0_part_0}` (`dmabuf.rs`), `ES_NPU_IOCTL_*`.
 
-use alloc::collections::VecDeque;
+
+#![no_std]
+#![deny(unsafe_code)]
+#![cfg_attr(target_arch = "riscv64", feature(format_args_nl))]
+
+#[cfg(target_arch = "riscv64")]
+extern crate alloc;
+
+#[cfg(target_arch = "riscv64")]
+#[macro_use]
+extern crate ostd_pod;
+
+#[cfg(target_arch = "riscv64")]
+macro_rules! __log_prefix {
+    () => {
+        "npu-eic7700: "
+    };
+}
+
+#[cfg(target_arch = "riscv64")]
+mod abi;
+#[cfg(target_arch = "riscv64")]
+mod dmabuf;
+#[cfg(target_arch = "riscv64")]
+mod e31;
+#[cfg(target_arch = "riscv64")]
+mod engine;
+#[cfg(target_arch = "riscv64")]
+mod hw_dsp;
+#[cfg(target_arch = "riscv64")]
+mod mbox;
+#[cfg(target_arch = "riscv64")]
+mod ops_conv_event;
+#[cfg(target_arch = "riscv64")]
+mod ops_dsp;
+#[cfg(target_arch = "riscv64")]
+mod ops_edma;
+#[cfg(target_arch = "riscv64")]
+mod ops_sdp;
+
+#[cfg(target_arch = "riscv64")]
+mod driver {
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+use core::fmt::Debug;
 
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
     io::IoMem,
-    mm::{VmIo, VmIoOnce},
+    mm::{VmIoOnce, VmReader, VmWriter},
     sync::Mutex,
 };
 use spin::Once;
 
-use self::{
-    dmabuf::{NPU_SPRAM_USABLE_SIZE, NpuSramFile},
+use crate::{
+    dmabuf::{NPU_SPRAM_USABLE_SIZE, export_npu_sram_fd},
     engine::FrameExecOutcome,
 };
-use crate::{
-    context::current_userspace,
-    device::{Device, DeviceType, DevtmpfsNodeMeta, registry::char},
+use aster_core::{
+    context::{read_user_bytes, read_user_val, write_user_bytes, write_user_val},
+    device::{Device, DeviceType, registry::char},
     events::IoEvents,
     fs::{
-        file::{
-            PerOpenFileOps, StatusFlags,
-            file_table::{FdFlags, FileTableInsert},
-            mkmod,
-        },
-        vfs::inode::FileOps,
+        devtmpfs::DevtmpfsNodeMeta,
+        file::{PerOpenFileOps, StatusFlags},
+        vfs::{inode::FileOps, path::Path},
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
     util::ioctl::RawIoctl,
 };
-
-mod abi;
-pub(crate) mod dmabuf;
-mod e31;
-mod engine;
-mod hw_dsp;
-mod mbox;
-mod ops_conv_event;
-mod ops_dsp;
-mod ops_edma;
-mod ops_sdp;
 
 const NPU_MAJOR: u16 = 240;
 const NPU_MINOR: u32 = 0;
@@ -153,15 +182,15 @@ struct SramInfo {
     size: u32,
 }
 
-pub(super) struct NpuHwIo {
+pub(crate) struct NpuHwIo {
     pub(super) crg_rst: IoMem,
     pub(super) top_io: IoMem,
-    pub(super) spram_io: Option<IoMem>,
+    pub(crate) spram_io: Option<IoMem>,
 }
 
 static NPU_HW_IO: Once<NpuHwIo> = Once::new();
 
-pub(super) fn hw_io() -> Option<&'static NpuHwIo> {
+pub(crate) fn hw_io() -> Option<&'static NpuHwIo> {
     NPU_HW_IO.get()
 }
 
@@ -329,7 +358,7 @@ fn probe_eic7700_npu() -> core::result::Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn read_spram(offset: usize, dst: &mut [u8]) -> Result<()> {
+pub(crate) fn read_spram(offset: usize, dst: &mut [u8]) -> Result<()> {
     let hw = NPU_HW_IO
         .get()
         .ok_or_else(|| errno!(ENODEV, "npu hw not initialized"))?;
@@ -363,7 +392,7 @@ pub(super) fn read_spram(offset: usize, dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn write_spram(offset: usize, src: &[u8]) -> Result<()> {
+pub(crate) fn write_spram(offset: usize, src: &[u8]) -> Result<()> {
     let hw = NPU_HW_IO
         .get()
         .ok_or_else(|| errno!(ENODEV, "npu hw not initialized"))?;
@@ -416,12 +445,12 @@ impl Drop for NpuFile {
     fn drop(&mut self) {
         let ids: Vec<u16> = core::mem::take(&mut *self.loaded_models.lock());
         for id in ids {
-            let _ = engine::unload_model(id);
+            let _ = crate::engine::unload_model(id);
         }
     }
 }
 
-impl core::fmt::Debug for NpuFile {
+impl Debug for NpuFile {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NpuFile").finish()
     }
@@ -494,63 +523,56 @@ impl PerOpenFileOps for NpuFile {
         false
     }
 
-    fn ioctl(&self, _path: &crate::fs::vfs::path::Path, raw_ioctl: RawIoctl) -> Result<i32> {
+    fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
         match raw_ioctl.cmd() {
             ES_NPU_IOCTL_GET_VERSION => {
-                current_userspace!().write_bytes(raw_ioctl.arg(), NPU_VERSION_STR)?;
+                write_user_bytes(raw_ioctl.arg(), NPU_VERSION_STR)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_GET_NUM_DEV => {
-                current_userspace!().write_val(raw_ioctl.arg(), &1u32)?;
+                write_user_val(raw_ioctl.arg(), &1u32)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_GET_PROPERTY => {
-                let mask = e31::active_mask();
-                current_userspace!().write_val(raw_ioctl.arg(), &mask)?;
+                let mask = crate::e31::active_mask();
+                write_user_val(raw_ioctl.arg(), &mask)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_GET_SRAM_FD => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
-                let sram_file = NpuSramFile::new(NPU_SPRAM_USABLE_SIZE as usize);
-                let current_task = ostd::task::Task::current().ok_or_else(|| errno!(ESRCH))?;
-                let thread_local = current_task
-                    .as_thread_local()
-                    .ok_or_else(|| errno!(ESRCH))?;
-                let file_table = thread_local.borrow_file_table();
-                let fd = file_table.lock_and_insert(sram_file, FdFlags::CLOEXEC)?;
-                let fd_num: i32 = fd.into();
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
+                let fd_num = export_npu_sram_fd(NPU_SPRAM_USABLE_SIZE as usize)?;
                 let info = SramInfo {
                     fd: fd_num,
                     size: NPU_SPRAM_USABLE_SIZE,
                 };
-                current_userspace!().write_val(win_arg.data as usize, &info)?;
+                write_user_val(win_arg.data as usize, &info)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_MODEL_LOAD => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
-                let model_id = engine::load_model(win_arg.shm_fd())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
+                let model_id = crate::engine::load_model(win_arg.shm_fd())?;
                 self.loaded_models.lock().push(model_id);
                 let ret_u64 = model_id as u64;
-                current_userspace!().write_val(win_arg.pret as usize, &ret_u64)?;
+                write_user_val(win_arg.pret as usize, &ret_u64)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_MODEL_UNLOAD => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
                 self.loaded_models
                     .lock()
                     .retain(|&id| id != win_arg.model_idx);
-                engine::unload_model(win_arg.model_idx)?;
+                crate::engine::unload_model(win_arg.model_idx)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_TASK_SUBMIT => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
                 let tensor_size = win_arg.tensor_size();
                 if tensor_size == 0 || tensor_size > 64 * 1024 {
                     return Err(errno!(EINVAL, "invalid NPU io tensor_size"));
                 }
                 let mut io_raw = vec![0u8; tensor_size];
-                current_userspace!().read_bytes(win_arg.data as usize, &mut io_raw)?;
-                let outcome = engine::submit_and_wait_frame(win_arg.model_idx, &io_raw)?;
+                read_user_bytes(win_arg.data as usize, &mut io_raw)?;
+                let outcome = crate::engine::submit_and_wait_frame(win_arg.model_idx, &io_raw)?;
                 if win_arg.hetero_cmd == SYNC_EXECUTE_TASK {
                     let ev_id = if outcome.event_count > 0 {
                         outcome.events[0] as i64 as u64
@@ -559,10 +581,10 @@ impl PerOpenFileOps for NpuFile {
                     };
                     let hw_err = outcome.hw_error as u64;
                     if win_arg.data != 0 {
-                        current_userspace!().write_val(win_arg.data as usize, &ev_id)?;
+                        write_user_val(win_arg.data as usize, &ev_id)?;
                     }
                     if win_arg.pret != 0 {
-                        current_userspace!().write_val(win_arg.pret as usize, &hw_err)?;
+                        write_user_val(win_arg.pret as usize, &hw_err)?;
                     }
                 } else {
                     self.push_outcome_events(&outcome);
@@ -570,7 +592,7 @@ impl PerOpenFileOps for NpuFile {
                 Ok(0)
             }
             ES_NPU_IOCTL_GET_EVENT => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
                 let mut q = self.pending_events.lock();
                 let mut ev_slots = [-1i16; 4];
                 let mut err_slots = [0u16; 4];
@@ -594,19 +616,19 @@ impl PerOpenFileOps for NpuFile {
                     ev_u64 |= ((ev_slots[i] as u16) as u64) << (i * 16);
                     err_u64 |= (err_slots[i] as u64) << (i * 16);
                 }
-                current_userspace!().write_val(win_arg.data as usize, &ev_u64)?;
-                current_userspace!().write_val(win_arg.pret as usize, &err_u64)?;
+                write_user_val(win_arg.data as usize, &ev_u64)?;
+                write_user_val(win_arg.pret as usize, &err_u64)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_SET_EVENT => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
-                engine::send_event_source(win_arg.model_idx, win_arg.event_source_val())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
+                crate::engine::send_event_source(win_arg.model_idx, win_arg.event_source_val())?;
                 Ok(0)
             }
             ES_NPU_IOCTL_QUERY_TASK_STATUS => {
-                let win_arg: WinIoctlArgs = current_userspace!().read_val(raw_ioctl.arg())?;
+                let win_arg: WinIoctlArgs = read_user_val(raw_ioctl.arg())?;
                 let busy: u8 = 0;
-                current_userspace!().write_val(win_arg.data as usize, &busy)?;
+                write_user_val(win_arg.data as usize, &busy)?;
                 Ok(0)
             }
             ES_NPU_IOCTL_MUTEX_LOCK
@@ -639,22 +661,22 @@ impl Device for NpuDevice {
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::with_mode("npu0", mkmod!(a+rw)).ok()
+        DevtmpfsNodeMeta::new_world_rw("npu0").ok()
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
         // Lazily initialize mailbox and boot all 10 E31 cores on first open.
-        if let Err(reason) = mbox::mailbox() {
+        if let Err(reason) = crate::mbox::mailbox() {
             aster_logger::println!("ASTERINAS_NPU_MBOX status=deferred reason={}", reason);
         }
-        if let Err(reason) = e31::ensure_e31_booted() {
+        if let Err(reason) = crate::e31::ensure_e31_booted() {
             aster_logger::println!("ASTERINAS_NPU_E31 status=deferred reason={}", reason);
         }
         Ok(Box::new(NpuFile::new()))
     }
 }
 
-pub(super) fn init_in_first_kthread() {
+pub(super) fn init_npu() {
     if !has_npu_cmdline() {
         return;
     }
@@ -677,4 +699,17 @@ pub(super) fn init_in_first_kthread() {
             aster_logger::println!("ASTERINAS_NPU_PROBE status=unavailable reason={}", reason);
         }
     }
+}
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) use driver::{hw_io, read_spram, write_spram};
+
+use component::{ComponentInitError, init_component};
+
+#[init_component(process)]
+fn init_process() -> Result<(), ComponentInitError> {
+    #[cfg(target_arch = "riscv64")]
+    driver::init_npu();
+    Ok(())
 }

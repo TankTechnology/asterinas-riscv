@@ -12,11 +12,12 @@ use super::{
     },
     engine::AddrResolver,
 };
-use crate::prelude::*;
+use aster_core::prelude::*;
 
 const NUM_MAJOR_CORES: usize = 8;
 
 /// Port of `conv.c::processor_conv_program` + `conv_prepare_io_tensor`.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn prepare_conv_op(
     resolver: &mut AddrResolver,
     is_v1: bool,

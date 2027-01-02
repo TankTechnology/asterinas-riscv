@@ -8,10 +8,10 @@
 //! LP64 headers.
 
 /// Number of Vision DSP cores on EIC7700X Die 0.
-pub(crate) const NUM_DSP_CORES: usize = 4;
+pub const NUM_DSP_CORES: usize = 4;
 
 /// Maximum buffers per `ES_DSP_TASK_S` / `es_dsp_flat1_desc`.
-pub(crate) const BUFFER_CNT_MAXSIZE: usize = 64;
+pub const BUFFER_CNT_MAXSIZE: usize = 64;
 
 /// Maximum operator name / directory lengths (`es_dsp_op_types.h`).
 pub(crate) const OPERATOR_NAME_MAXLEN: usize = 128;
@@ -64,8 +64,8 @@ pub(crate) const DSP_IOCTL_GET_CUR_OP_PERF_DATA: u32 = 0x0000_651a;
 
 /// Verified packed struct sizes (bytes) from `dsp_ioctl_if.h` & `es_dsp_internal.h`.
 pub(crate) const FLAT1_DESC_HEADER_SIZE: usize = 64; // sizeof(struct es_dsp_flat1_desc)
-pub(crate) const FLAT1_BUFFERS_OFFSET: usize = 20; // offsetof(struct es_dsp_flat1_desc, buffers)
-pub(crate) const FLAT1_BUFFER_ENTRY_SIZE: usize = 8; // sizeof(es_dsp_buffer)
+pub const FLAT1_BUFFERS_OFFSET: usize = 20; // offsetof(struct es_dsp_flat1_desc, buffers)
+pub const FLAT1_BUFFER_ENTRY_SIZE: usize = 8; // sizeof(es_dsp_buffer)
 pub(crate) const DEV_BUF_SIZE: usize = 32; // sizeof(ES_DEV_BUF_S)
 pub(crate) const IOCTL_LOAD_SIZE: usize = 24; // sizeof(dsp_ioctl_load_s)
 pub(crate) const IOCTL_UNLOAD_SIZE: usize = 8; // sizeof(dsp_ioctl_unload_s)
@@ -121,20 +121,20 @@ pub(crate) fn wr_u64(b: &mut [u8], off: usize, v: u64) {
 
 /// Resolved Xtensa DSP operator entry-point IOVAs (`struct operator_funcs`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OperatorFuncs {
-    pub(crate) prepare_fn: u32,
-    pub(crate) eval_fn: u32,
+pub struct OperatorFuncs {
+    pub prepare_fn: u32,
+    pub eval_fn: u32,
 }
 
 /// Single buffer entry inside `es_dsp_flat1_desc` (`es_dsp_buffer`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Flat1Buffer {
-    pub(crate) addr: u32,
-    pub(crate) size: u32,
+pub struct Flat1Buffer {
+    pub addr: u32,
+    pub size: u32,
 }
 
 /// Encodes a 64-bit `es_dsp_h2d_msg` word pair `(low32, hi32)` for `DSP_CMD_FLAT1`.
-pub(crate) const fn pack_h2d_flat1(
+pub const fn pack_h2d_flat1(
     flat1_iova: u32,
     sync_cache: bool,
     allow_eval: bool,
@@ -180,7 +180,7 @@ impl D2hMsg {
 
 /// Serializes an `es_dsp_flat1_desc` plus its `buffers` array into a cache-line-aligned
 /// byte buffer (`sizeof(es_dsp_flat1_desc) + buffers.len() * 8`, rounded up to 64 B).
-pub(crate) fn encode_flat1_desc(
+pub fn encode_flat1_desc(
     funcs: OperatorFuncs,
     input_index: u32,
     output_index: u32,
@@ -200,21 +200,21 @@ pub(crate) fn encode_flat1_desc(
 }
 
 /// Computes the byte allocation size for a `flat1_desc` with `num_buffers` entries.
-pub(crate) const fn flat1_alloc_size(num_buffers: usize) -> usize {
+pub const fn flat1_alloc_size(num_buffers: usize) -> usize {
     let raw = FLAT1_DESC_HEADER_SIZE + num_buffers * FLAT1_BUFFER_ENTRY_SIZE;
     raw.div_ceil(64) * 64
 }
 
 /// Snapshot of DSP firmware diagnostic state in DRAM1 (`DSP_FW_STATE_ADDR`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DspFwState {
-    pub(crate) exccause: u32,
-    pub(crate) ps: u32,
-    pub(crate) pc: u32,
-    pub(crate) fw_state: u8,
-    pub(crate) npu_task_state: u8,
-    pub(crate) dsp_task_state: u8,
-    pub(crate) func_state: u8,
+pub struct DspFwState {
+    pub exccause: u32,
+    pub ps: u32,
+    pub pc: u32,
+    pub fw_state: u8,
+    pub npu_task_state: u8,
+    pub dsp_task_state: u8,
+    pub func_state: u8,
 }
 
 impl DspFwState {
@@ -233,22 +233,22 @@ impl DspFwState {
 
 /// Snapshot of DSP hardware performance counters in DRAM1 (`DSP_PERF_START_ADDR`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DspHwPerfInfo {
-    pub(crate) core_id: u32,
-    pub(crate) op_index: u32,
-    pub(crate) op_type: u32,
-    pub(crate) flat1_start_time: u32,
-    pub(crate) prepare_start_time: u32,
-    pub(crate) prepare_end_time: u32,
-    pub(crate) eval_start_time: u32,
-    pub(crate) eval_end_time: u32,
-    pub(crate) notify_start_time: u32,
-    pub(crate) flat1_end_time: u32,
-    pub(crate) task_cnt: u32,
-    pub(crate) send_prepare_to_npu: u32,
-    pub(crate) send_eval_to_npu: u32,
-    pub(crate) invalid_cmd_cnt: u32,
-    pub(crate) total_ran_time: u64,
+pub struct DspHwPerfInfo {
+    pub core_id: u32,
+    pub op_index: u32,
+    pub op_type: u32,
+    pub flat1_start_time: u32,
+    pub prepare_start_time: u32,
+    pub prepare_end_time: u32,
+    pub eval_start_time: u32,
+    pub eval_end_time: u32,
+    pub notify_start_time: u32,
+    pub flat1_end_time: u32,
+    pub task_cnt: u32,
+    pub send_prepare_to_npu: u32,
+    pub send_eval_to_npu: u32,
+    pub invalid_cmd_cnt: u32,
+    pub total_ran_time: u64,
 }
 
 impl DspHwPerfInfo {
@@ -437,7 +437,7 @@ mod tests {
     use ostd::prelude::ktest;
 
     use super::*;
-    use crate::prelude::vec;
+    use alloc::vec;
 
     #[ktest]
     fn dsp_h2d_and_d2h_message_packing() {

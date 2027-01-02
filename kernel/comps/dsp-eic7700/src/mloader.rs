@@ -9,7 +9,9 @@
 //! `drivers/soc/eswin/ai_driver/dsp/mloader/`.
 
 use super::abi::{DSP_2M_SIZE, DSP_IDDR_IOVA, OperatorFuncs, rd_i32, rd_u16, rd_u32};
-use crate::{fs::vfs::path::FsPath, prelude::*};
+use alloc::{vec, vec::Vec};
+
+use aster_core::fs::read_vfs_file;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -156,41 +158,15 @@ fn align_addr(base: u32, align: u32, paddr: u32) -> u32 {
 pub(crate) fn read_operator_file(
     op_dir: &str,
     op_name: &str,
-) -> core::result::Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, &'static str> {
     let path_str = alloc::format!("{}/es_{}.pkg.lib", op_dir, op_name);
-    let current_task = ostd::task::Task::current().ok_or("no_current_task")?;
-    let thread_local = current_task.as_thread_local().ok_or("no_thread_local")?;
-    let fs_path = FsPath::try_from(path_str.as_str()).map_err(|_| "invalid_op_path")?;
-    let path = thread_local
-        .borrow_fs()
-        .resolver()
-        .read()
-        .lookup(&fs_path)
-        .map_err(|_| "op_file_not_found")?;
-    let size = path.inode().size();
-    if !(64..=16 * 1024 * 1024).contains(&size) {
-        return Err("op_file_bad_size");
-    }
-    let mut buf = vec![0u8; size];
-    let mut off = 0usize;
-    while off < size {
-        let n = path
-            .inode()
-            .read_bytes_at(off, &mut buf[off..])
-            .map_err(|_| "op_file_read_failed")?;
-        if n == 0 {
-            break;
-        }
-        off += n;
-    }
-    buf.truncate(off);
-    Ok(buf)
+    read_vfs_file(path_str.as_str(), 64, 16 * 1024 * 1024)
 }
 
 /// Parses and validates an Xtensa `.pkg.lib` ELF32 `ET_DYN` image.
 pub(crate) fn parse_operator_lib(
     elf: Vec<u8>,
-) -> core::result::Result<ParsedOperatorLib, &'static str> {
+) -> Result<ParsedOperatorLib, &'static str> {
     if elf.len() < 52 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS32 {
         return Err("mloader_bad_elf_magic");
     }
@@ -356,7 +332,7 @@ impl ParsedOperatorLib {
     pub(crate) fn relocate_at(
         &self,
         iova_base: u32,
-    ) -> core::result::Result<RelocatedOperator, &'static str> {
+    ) -> Result<RelocatedOperator, &'static str> {
         let mut code_image = vec![0u8; self.shared_seg_size];
         let mut placed = Vec::with_capacity(self.sections.len());
 
@@ -533,7 +509,7 @@ impl ParsedOperatorLib {
     fn resolve_op_funcs(
         &self,
         placed: &[PlacedSection],
-    ) -> core::result::Result<OperatorFuncs, &'static str> {
+    ) -> Result<OperatorFuncs, &'static str> {
         let shoff = rd_u32(&self.elf, 32) as usize;
         let shentsize = rd_u16(&self.elf, 46) as usize;
         let shnum = rd_u16(&self.elf, 48) as usize;
@@ -618,26 +594,25 @@ impl ParsedOperatorLib {
 }
 
 fn find_section(placed: &[PlacedSection], addr: u32, sep: u32) -> Option<PlacedSection> {
-    for &sec in placed {
-        if addr.saturating_add(sep) >= sec.src_offs
-            && addr < sec.src_offs.saturating_add(sec.size).saturating_add(sep)
-        {
-            return Some(sec);
-        }
-    }
-    None
+    placed
+        .iter()
+        .find(|&&sec| {
+            addr.saturating_add(sep) >= sec.src_offs
+                && addr < sec.src_offs.saturating_add(sec.size).saturating_add(sep)
+        })
+        .copied()
 }
 
 fn resolve_iova(
     placed: &[PlacedSection],
     addr: u32,
     sep: u32,
-) -> core::result::Result<u32, &'static str> {
+) -> Result<u32, &'static str> {
     let sec = find_section(placed, addr, sep).ok_or("mloader_reloc_target_not_found")?;
     Ok(sec.dsp_iova.wrapping_add(addr.wrapping_sub(sec.src_offs)))
 }
 
-fn read_unaligned_u32(buf: &[u8], off: usize) -> core::result::Result<u32, &'static str> {
+fn read_unaligned_u32(buf: &[u8], off: usize) -> Result<u32, &'static str> {
     let bytes: [u8; 4] = buf
         .get(off..off + 4)
         .ok_or("mloader_patch_oob")?
@@ -650,7 +625,7 @@ fn write_unaligned_u32(
     buf: &mut [u8],
     off: usize,
     val: u32,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     let dst = buf.get_mut(off..off + 4).ok_or("mloader_patch_oob")?;
     dst.copy_from_slice(&val.to_le_bytes());
     Ok(())
@@ -677,7 +652,7 @@ fn relocate_const16_op(
     off: usize,
     _slot: usize,
     value: u32,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     // Read first 4 bytes to decode bundle format length.
     let insn0 = read_unaligned_u32(buf, off)?;
     let fmt_bits = xtimm_get_format_length(insn0);

@@ -33,6 +33,7 @@ pub(super) const IDX_EVENT_SOURCE: usize = 10;
 pub(super) const NUM_OP_TYPE: usize = 11;
 
 // Memory types (`dla_interface.h`)
+#[expect(dead_code)]
 pub(super) const DLA_MEM_MC: u16 = 0;
 pub(super) const DLA_MEM_CV: u16 = 1;
 pub(super) const DLA_MEM_HW: u16 = 2;

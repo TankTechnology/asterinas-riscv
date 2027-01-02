@@ -14,7 +14,9 @@ use ostd::{
 };
 use spin::Once;
 
-use crate::{fs::vfs::path::FsPath, prelude::*};
+use alloc::vec::Vec;
+
+use aster_core::fs::read_vfs_file;
 
 pub(super) const NUM_NPU_CORES: usize = 10;
 
@@ -23,9 +25,7 @@ const DIE0_DRAM_START: usize = 0x8000_0000;
 const DIE0_DRAM_END: usize = 0x1_0000_0000;
 
 // CRG & NPU control physical bases
-const CRG_NPU_RST_CTRL_PHYS: usize = 0x5182_8418;
 const NPU_CTRL_BASE: usize = 0x51d8_0000;
-const NPU_TOP_CSR_BASE: usize = 0x51d9_8000;
 const NPU_CPU_BASE: usize = 0x5a00_0000;
 const NPU_CPU_STRIDE: usize = 0x0010_0000;
 const NPU_ITIM_OFF: usize = 0x0000_0000;
@@ -84,14 +84,14 @@ const E31_FW_PATH: &str = "/lib/firmware/eic7700_die0_e31_fw";
 
 pub(super) struct NpuE31Runtime {
     _boot_dma: DmaCoherent,
-    pub(super) boot_dma_addr: u32,
+    _boot_dma_addr: u32,
     pub(super) active_mask: u32,
-    pub(super) ctrl_io: IoMem,
+    _ctrl_io: IoMem,
     pub(super) emission_dtim: IoMem,
     pub(super) program_dtim: IoMem,
 }
 
-static E31_RUNTIME: Once<core::result::Result<NpuE31Runtime, &'static str>> = Once::new();
+static E31_RUNTIME: Once<Result<NpuE31Runtime, &'static str>> = Once::new();
 
 fn read_le_u16(buf: &[u8], off: usize) -> Option<u16> {
     let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
@@ -103,36 +103,8 @@ fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-fn load_firmware_file_from_vfs(path_str: &str) -> core::result::Result<Vec<u8>, &'static str> {
-    let current_task = ostd::task::Task::current().ok_or("no_current_task")?;
-    let thread_local = current_task.as_thread_local().ok_or("no_thread_local")?;
-    let fs_path = FsPath::try_from(path_str).map_err(|_| "invalid_fw_path")?;
-    let path = thread_local
-        .borrow_fs()
-        .resolver()
-        .read()
-        .lookup(&fs_path)
-        .map_err(|_| "fw_not_found")?;
-    let size = path.inode().size();
-    if size < 64 || size > 1024 * 1024 {
-        return Err("fw_bad_size");
-    }
-    let mut buf = vec![0u8; size];
-    let mut off = 0usize;
-    while off < size {
-        let n = path
-            .inode()
-            .read_bytes_at(off, &mut buf[off..])
-            .map_err(|_| "fw_read_failed")?;
-        if n == 0 {
-            break;
-        }
-        off += n;
-    }
-    if off < size {
-        buf.truncate(off);
-    }
-    Ok(buf)
+fn load_firmware_file_from_vfs(path_str: &str) -> Result<Vec<u8>, &'static str> {
+    read_vfs_file(path_str, 64, 1024 * 1024)
 }
 
 fn validate_elf32(elf: &[u8]) -> bool {
@@ -176,7 +148,7 @@ fn write_slice_to_iomem(
     io: &IoMem,
     dst_off: usize,
     data: &[u8],
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     let mut i = 0usize;
     while i + 4 <= data.len() {
         let w = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
@@ -196,7 +168,7 @@ fn load_elf_to_core_tim(
     elf: &[u8],
     itim: &IoMem,
     dtim: &IoMem,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     if !validate_elf32(elf) {
         return Err("invalid_core_elf32");
     }
@@ -251,7 +223,7 @@ fn activate_bootloader(ctrl: &IoMem, core: usize, boot_dma_addr: u32) {
     let _ = ctrl.write_once(NPU_E31_CORE_REST, &(v & !bit));
 }
 
-fn boot_e31_cores_once() -> core::result::Result<NpuE31Runtime, &'static str> {
+fn boot_e31_cores_once() -> Result<NpuE31Runtime, &'static str> {
     aster_logger::println!("ASTERINAS_NPU_E31_STEP step=start");
     let nim = load_firmware_file_from_vfs(E31_FW_PATH)?;
     let token = read_le_u32(&nim, 0).ok_or("nim_short")?;
@@ -360,9 +332,9 @@ fn boot_e31_cores_once() -> core::result::Result<NpuE31Runtime, &'static str> {
     aster_logger::println!("ASTERINAS_NPU_E31_STEP step=elf_loaded");
 
     // Write `cpu_node.node_id` (DTIM + 4) and send `IRQ_E31_INTER_CORE_COMM` to wake each core.
-    for core in 0..NUM_NPU_CORES {
-        let _ = dtims[core].write_once(0, &0u32);
-        let _ = dtims[core].write_once(4, &(core as u32));
+    for (core, dtim) in dtims.iter().enumerate().take(NUM_NPU_CORES) {
+        let _ = dtim.write_once(0, &0u32);
+        let _ = dtim.write_once(4, &(core as u32));
         let _ = ctrl_io.write_once(int_set_bits_off(core), &IRQ_E31_INTER_CORE_COMM);
         if core == 0 {
             for _ in 0..50_000 {
@@ -376,9 +348,9 @@ fn boot_e31_cores_once() -> core::result::Result<NpuE31Runtime, &'static str> {
     let mut active_mask: u32 = 0;
     let target_mask: u32 = (1u32 << NUM_NPU_CORES) - 1;
     for _ in 0..20_000 {
-        for core in 0..NUM_NPU_CORES {
+        for (core, dtim) in dtims.iter().enumerate().take(NUM_NPU_CORES) {
             if (active_mask & (1u32 << core)) == 0
-                && dtims[core].read_once::<u32>(0).unwrap_or(0) == NODE_SIGNATURE
+                && dtim.read_once::<u32>(0).unwrap_or(0) == NODE_SIGNATURE
             {
                 active_mask |= 1u32 << core;
             }
@@ -414,15 +386,15 @@ fn boot_e31_cores_once() -> core::result::Result<NpuE31Runtime, &'static str> {
 
     Ok(NpuE31Runtime {
         _boot_dma: boot_dma,
-        boot_dma_addr,
+        _boot_dma_addr: boot_dma_addr,
         active_mask,
-        ctrl_io,
+        _ctrl_io: ctrl_io,
         emission_dtim,
         program_dtim,
     })
 }
 
-pub(super) fn ensure_e31_booted() -> core::result::Result<&'static NpuE31Runtime, &'static str> {
+pub(super) fn ensure_e31_booted() -> Result<&'static NpuE31Runtime, &'static str> {
     E31_RUNTIME
         .call_once(boot_e31_cores_once)
         .as_ref()

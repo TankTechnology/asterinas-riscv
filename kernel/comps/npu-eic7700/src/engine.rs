@@ -20,7 +20,7 @@ use super::{
         CONV_DEV_HDR_SIZE, DLA_COMMON_OP_DESC_SIZE, DLA_EVENT_OP_COMPLETED, DLA_EVENT_OP_ENABLED,
         DLA_EVENT_OP_PROGRAMMED, DLA_KMD_OP_DSP_0, DLA_KMD_OP_DSP_1, DLA_KMD_OP_DSP_2,
         DLA_KMD_OP_DSP_3, DLA_MEM_CV, DLA_MEM_HW, DLA_OP_CONTAINER_SIZE, DLA_OP_CONV, DLA_OP_EDMA,
-        DLA_OP_EVENT_SINK, DLA_OP_EVENT_SOURCE, DLA_OP_PDP, DLA_OP_RUBIK, DLA_OP_SDP,
+        DLA_OP_EVENT_SINK, DLA_OP_EVENT_SOURCE, DLA_OP_SDP,
         DLA_SURF_CONTAINER_SIZE, DSP_DEV_SIZE, DSP_EVAL_DONE, DataCube, EDMA_DEV_SIZE,
         EMISSION_FRAME_DESC_OFF, EMISSION_HOST_BASE_ADDR_OFF, EVENT_DEV_SIZE, FRAME_DONE,
         FRAME_READY, HETERO_IPC_FRAME_SIZE, IDX_CONV, IDX_EDMA, IDX_EVENT_SINK, IDX_EVENT_SOURCE,
@@ -42,13 +42,10 @@ use super::{
     ops_edma::prepare_edma_op,
     ops_sdp::prepare_sdp_op,
 };
-use crate::{
-    device::{
-        dmabuf::import_fd,
-        dsp::{DspMode, dsp_mode},
-    },
-    prelude::*,
-};
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use aster_core::{device::dmabuf::import_fd, prelude::*};
+use aster_dsp_eic7700::{DspMode, dsp_mode};
 
 const NPU_EDMA_S_BASE: usize = 0x51d1_0000;
 const NPU_RDMA_WRAPPER_S_BASE: usize = 0x51d2_8000;
@@ -447,10 +444,10 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
 
     // Allocate staging Vec<u8> for each non-empty processor type
     let mut prog_staging: [Vec<u8>; NUM_OP_TYPE] = core::array::from_fn(|pcer| {
-        if op_counts[pcer] > 0 {
-            if let Some(stride) = pcer_stride(pcer) {
-                return vec![0u8; op_counts[pcer] * stride];
-            }
+        if op_counts[pcer] > 0
+            && let Some(stride) = pcer_stride(pcer)
+        {
+            return vec![0u8; op_counts[pcer] * stride];
         }
         Vec::new()
     });
@@ -907,15 +904,15 @@ pub(super) fn submit_and_wait_frame(
                 if let Some((d0, _d1)) = mb.try_recv_dsp_from_e31(dsp_idx) {
                     activity = true;
                     dsp_proxied += 1;
-                    if let Some(plan) = model.dsp_ops.get(&d0) {
-                        if let Err(err) = execute_dsp_op(plan, &frame_io, &mut guard.dsp_scratch) {
-                            aster_logger::println!(
-                                "ASTERINAS_NPU_DSP_ERR model={} op={} err={:?}",
-                                model_id,
-                                d0,
-                                err
-                            );
-                        }
+                    if let Some(plan) = model.dsp_ops.get(&d0)
+                        && let Err(err) = execute_dsp_op(plan, &frame_io, &mut guard.dsp_scratch)
+                    {
+                        aster_logger::println!(
+                            "ASTERINAS_NPU_DSP_ERR model={} op={} err={:?}",
+                            model_id,
+                            d0,
+                            err
+                        );
                     }
                     let _ = mb.send_to_e31(MsgPayload {
                         msg_type: DSP_EVAL_DONE,
@@ -946,9 +943,9 @@ pub(super) fn submit_and_wait_frame(
         if let Some(ref hw_dsp) = model.hw_dsp {
             hw_dsp.log_timeout_diagnostics();
         }
-        let (tx_fifo, tx_d1, rx_fifo, dsp0_fifo) = mb.debug_status();
-        let em_sig = rt.emission_dtim.read_once::<u32>(0).unwrap_or(0);
-        let pr_sig = rt.program_dtim.read_once::<u32>(0).unwrap_or(0);
+        let (_tx_fifo, _tx_d1, _rx_fifo, _dsp0_fifo) = mb.debug_status();
+        let _em_sig = rt.emission_dtim.read_once::<u32>(0).unwrap_or(0);
+        let _pr_sig = rt.program_dtim.read_once::<u32>(0).unwrap_or(0);
         let rem_base = EMISSION_FRAME_DESC_OFF + (tiktok as usize) * HETERO_IPC_FRAME_SIZE + 88;
         let rem = |p: usize| -> u16 {
             let w = rt
@@ -973,12 +970,12 @@ pub(super) fn submit_and_wait_frame(
             .unwrap_or(0xdead);
         let drp_st = IoMem::acquire(0x51d3_a000..0x51d3_a050)
             .ok()
-            .and_then(|io| {
-                Some((
+            .map(|io| {
+                (
                     io.read_once::<u32>(0x00).unwrap_or(0),
                     io.read_once::<u32>(0x04).unwrap_or(0),
                     io.read_once::<u32>(0x44).unwrap_or(0),
-                ))
+                )
             })
             .unwrap_or((0xdead, 0xdead, 0xdead));
         ostd::info!(

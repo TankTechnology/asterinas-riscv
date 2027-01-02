@@ -112,3 +112,42 @@ fn lookup_or_create_dev(path_resolver: &PathResolver) -> Result<Path> {
         result => result,
     }
 }
+
+/// Reads an entire regular file from the current task's VFS namespace into a
+/// byte vector, validating that its size lies within `min_size..=max_size`.
+///
+/// Intended for Layer 2 hardware drivers loading firmware or operator binaries
+/// from `/lib/firmware/...` or similar VFS paths.
+pub fn read_vfs_file(
+    path_str: &str,
+    min_size: usize,
+    max_size: usize,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let current_task = ostd::task::Task::current().ok_or("no_current_task")?;
+    let thread_local = current_task.as_thread_local().ok_or("no_thread_local")?;
+    let fs_path = FsPath::try_from(path_str).map_err(|_| "invalid_vfs_path")?;
+    let path = thread_local
+        .borrow_fs()
+        .resolver()
+        .read()
+        .lookup(&fs_path)
+        .map_err(|_| "vfs_file_not_found")?;
+    let size = path.inode().size();
+    if !(min_size..=max_size).contains(&size) {
+        return Err("vfs_file_bad_size");
+    }
+    let mut buf = vec![0u8; size];
+    let mut off = 0usize;
+    while off < size {
+        let n = path
+            .inode()
+            .read_bytes_at(off, &mut buf[off..])
+            .map_err(|_| "vfs_file_read_failed")?;
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    buf.truncate(off);
+    Ok(buf)
+}

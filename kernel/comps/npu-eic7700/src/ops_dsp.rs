@@ -20,7 +20,9 @@ use super::{
     engine::AddrResolver,
     read_spram, write_spram,
 };
-use crate::prelude::*;
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use aster_core::prelude::*;
 
 const DSP_CFG_HEADER_SIZE: usize = 400;
 
@@ -627,7 +629,7 @@ fn q16_to_f16(v: i32) -> u16 {
         let sub = (mag << 8).min(0x03ff) as u16;
         return sign | sub;
     }
-    let mut frac = if msb > 10 {
+    let frac = if msb > 10 {
         let shift = (msb - 10) as u32;
         let round = 1u32 << (shift - 1);
         let shifted = mag.wrapping_add(round) >> shift;

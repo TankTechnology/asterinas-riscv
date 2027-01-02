@@ -394,6 +394,123 @@ pub fn export_fd_rw(buf: Arc<DmaBuf>, cloexec: bool) -> Result<i32> {
     export_fd(buf, AccessMode::O_RDWR, fd_flags)
 }
 
+#[derive(Debug)]
+struct IoMemDmaBufMapHandle;
+
+impl MappedObject for IoMemDmaBufMapHandle {
+    fn dup_at_offset(&self, _offset: usize) -> Box<dyn MappedObject> {
+        Box::new(Self)
+    }
+}
+
+struct IoMemDmaBufFile {
+    common: FileCommon,
+    exp_name: &'static str,
+    iomem: ostd::io::IoMem,
+    size: usize,
+}
+
+impl Debug for IoMemDmaBufFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IoMemDmaBufFile")
+            .field("exp_name", &self.exp_name)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl Mappable for IoMemDmaBufFile {
+    fn map(&self, offset: usize, mut handle: MapHandle) -> Result<Box<dyn MappedObject>> {
+        if offset >= self.size {
+            return Err(errno!(EINVAL, "iomem dmabuf mmap offset out of range"));
+        }
+        let len = self.size - offset;
+        let sliced = self.iomem.slice(offset..offset + len);
+        handle.map_iomem(0, sliced);
+        Ok(Box::new(IoMemDmaBufMapHandle))
+    }
+}
+
+impl Pollable for IoMemDmaBufFile {
+    fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
+        mask & (IoEvents::IN | IoEvents::OUT)
+    }
+}
+
+impl FileLike for IoMemDmaBufFile {
+    fn common(&self) -> &FileCommon {
+        &self.common
+    }
+
+    fn mappable(&self, _request: FileMmapRequest) -> Result<MappableObject<'_>> {
+        Ok(MappableObject::Device(self))
+    }
+
+    fn seek(&self, seek_from: SeekFrom) -> Result<usize> {
+        match seek_from {
+            SeekFrom::Start(0) | SeekFrom::Current(0) => Ok(0),
+            SeekFrom::End(0) => Ok(self.size),
+            _ => Err(errno!(EINVAL)),
+        }
+    }
+
+    fn ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
+        match raw_ioctl.cmd() {
+            DMA_BUF_IOCTL_SYNC | DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            _ => Err(errno!(ENOTTY)),
+        }
+    }
+
+    fn dump_proc_fdinfo(self: Arc<Self>, _fd_flags: FdFlags) -> Box<dyn Display> {
+        struct Info {
+            size: usize,
+            exp_name: &'static str,
+        }
+        impl Display for Info {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writeln!(f, "size:\t{}", self.size)?;
+                writeln!(f, "exp_name:\t{}", self.exp_name)
+            }
+        }
+        Box::new(Info {
+            size: self.size,
+            exp_name: self.exp_name,
+        })
+    }
+}
+
+/// Installs an mmap-able `IoMem` region as an anonymous `dma-buf`-compatible
+/// file descriptor in the current process (e.g. NPU on-chip SRAM).
+pub fn export_iomem_fd(
+    exp_name: &'static str,
+    iomem: ostd::io::IoMem,
+    size: usize,
+    cloexec: bool,
+) -> Result<i32> {
+    let file = Arc::new(IoMemDmaBufFile {
+        common: FileCommon::new(
+            AnonInodeFs::new_path(|_| "dmabuf:[iomem]".to_string()),
+            AccessMode::O_RDWR,
+            StatusFlags::empty(),
+        ),
+        exp_name,
+        iomem,
+        size,
+    });
+    let fd_flags = if cloexec {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::empty()
+    };
+    let current_task = Task::current().ok_or_else(|| errno!(ESRCH, "no current task"))?;
+    let thread_local = current_task
+        .as_thread_local()
+        .ok_or_else(|| errno!(ESRCH, "no thread-local storage"))?;
+    let file_table = thread_local.borrow_file_table();
+    let fd = file_table.lock_and_insert(file, fd_flags)?;
+    Ok(fd.into())
+}
+
 /// Extracts the underlying [`DmaBuf`] from a `FileLike` if it is a [`DmaBufFile`].
 pub(crate) fn lookup_file(file: &dyn FileLike) -> Option<Arc<DmaBuf>> {
     file.downcast_ref::<DmaBufFile>().map(DmaBufFile::dmabuf)

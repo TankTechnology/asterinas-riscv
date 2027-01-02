@@ -49,6 +49,15 @@ mod rtc;
 
 use component::{ComponentInitError, init_component};
 
+/// Sets clock-enable bits in `LSP_CLK_EN1` (`0x5182_8204`) on EIC7700 SoCs.
+///
+/// Exposed for sibling Layer 2 EIC7700 peripheral drivers (such as mailbox
+/// clocks for `aster-dsp-eic7700` and `aster-npu-eic7700`).
+#[cfg(target_arch = "riscv64")]
+pub fn enable_lsp_clk_en1(mask: u32) -> bool {
+    aster_core::eic7700_clk::enable_lsp_clk_en1(mask)
+}
+
 /// Returns `true` when running on an EIC7700 / Win2030 SoC according to the
 /// boot device tree. On QEMU or non-EIC7700 boards this returns `false` so no
 /// SoC memory pools, sensors, I2C buses, or device nodes are created.

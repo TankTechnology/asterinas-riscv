@@ -28,9 +28,11 @@ members = [
     "ostd/libs/padding-struct",
     "kernel",
     "kernel/comps/drm",
+    "kernel/comps/dsp-eic7700",
     "kernel/comps/dwmac",
     "kernel/comps/i8042",
     "kernel/comps/mmc",
+    "kernel/comps/npu-eic7700",
     "kernel/comps/simpledrm",
     "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
@@ -93,9 +95,11 @@ default-members = [
     "ostd",
     "kernel",
     "kernel/comps/drm",
+    "kernel/comps/dsp-eic7700",
     "kernel/comps/dwmac",
     "kernel/comps/i8042",
     "kernel/comps/mmc",
+    "kernel/comps/npu-eic7700",
     "kernel/comps/simpledrm",
     "kernel/comps/soc-eic7700",
     "kernel/comps/uart",
@@ -190,9 +194,11 @@ aster-core = { path = "kernel/core", default-features = false }
 
 # Crates under kernel/comps
 aster-drm = { path = "kernel/comps/drm" }
+aster-dsp-eic7700 = { path = "kernel/comps/dsp-eic7700" }
 aster-dwmac = { path = "kernel/comps/dwmac" }
 aster-i8042 = { path = "kernel/comps/i8042" }
 aster-mmc = { path = "kernel/comps/mmc" }
+aster-npu-eic7700 = { path = "kernel/comps/npu-eic7700" }
 aster-simpledrm = { path = "kernel/comps/simpledrm" }
 aster-soc-eic7700 = { path = "kernel/comps/soc-eic7700" }
 aster-uart = { path = "kernel/comps/uart" }

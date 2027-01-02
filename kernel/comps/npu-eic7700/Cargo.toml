@@ -1,0 +1,25 @@
+[package]
+name = "aster-npu-eic7700"
+version = "0.1.0"
+edition.workspace = true
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+component.workspace = true
+
+[target.riscv64imac-unknown-none-elf.dependencies]
+aster-core.workspace = true
+aster-dmabuf.workspace = true
+aster-dsp-eic7700.workspace = true
+aster-logger.workspace = true
+aster-soc-eic7700.workspace = true
+aster-sync.workspace = true
+device-id.workspace = true
+ostd.workspace = true
+ostd-pod.workspace = true
+spin.workspace = true
+zerocopy.workspace = true
+
+[lints]
+workspace = true

@@ -12,11 +12,44 @@
 //! - Default (absent or `asterinas.dsp=0`/`sw`): leaves SMMU0 untouched and
 //!   keeps `npu::ops_dsp` software proxy behavior unchanged.
 
+
+#![no_std]
+#![deny(unsafe_code)]
+
+#[cfg(target_arch = "riscv64")]
+extern crate alloc;
+
+#[cfg(target_arch = "riscv64")]
+macro_rules! __log_prefix {
+    () => {
+        "dsp-eic7700: "
+    };
+}
+
+#[cfg(target_arch = "riscv64")]
+pub mod abi;
+#[cfg(target_arch = "riscv64")]
+mod firmware;
+#[cfg(target_arch = "riscv64")]
+pub mod hw;
+#[cfg(target_arch = "riscv64")]
+mod mloader;
+#[cfg(target_arch = "riscv64")]
+pub mod smmu;
+
+#[cfg(target_arch = "riscv64")]
+mod driver {
+use alloc::{boxed::Box, collections::{BTreeMap, VecDeque}, sync::Arc, vec, vec::Vec};
+use core::fmt::Debug;
+
 use aster_dmabuf::DmaBuf;
 use device_id::{DeviceId, MajorId, MinorId};
-use ostd::mm::VmIo;
+use ostd::{
+    mm::{VmReader, VmWriter},
+    sync::Mutex,
+};
 
-use self::{
+use crate::{
     abi::{
         BUFFER_CNT_MAXSIZE, DEV_BUF_SIZE, DSP_FW_PERF_SIZE, DSP_IOCTL_ENABLE_PERF,
         DSP_IOCTL_GET_CUR_OP_PERF_DATA, DSP_IOCTL_GET_FW_PERF_DATA, DSP_IOCTL_GET_PERF_DATA,
@@ -30,30 +63,25 @@ use self::{
     },
     hw::{LoadedDspOp, ensure_core_booted, ensure_subsys_ready},
 };
-use crate::{
-    context::current_userspace,
-    device::{Device, DeviceType, DevtmpfsNodeMeta, dmabuf::import_fd, registry::char},
+use aster_core::{
+    context::{read_user_bytes, read_user_cstring, read_user_val, write_user_bytes},
+    device::{Device, DeviceType, dmabuf::import_fd, registry::char},
     events::IoEvents,
     fs::{
-        file::{PerOpenFileOps, StatusFlags, mkmod},
-        vfs::inode::FileOps,
+        devtmpfs::DevtmpfsNodeMeta,
+        file::{PerOpenFileOps, StatusFlags},
+        vfs::{inode::FileOps, path::Path},
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
     util::ioctl::RawIoctl,
 };
 
-pub(crate) mod abi;
-mod firmware;
-pub(crate) mod hw;
-mod mloader;
-pub(crate) mod smmu;
-
 const DSP_MAJOR: u16 = 243;
 
 /// Vision DSP execution mode selected from the kernel command line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DspMode {
+pub enum DspMode {
     /// Disabled: hardware DSP untouched, NPU uses CPU software-DSP proxy.
     Disabled,
     /// Strict hardware Vision DSP mode (`asterinas.dsp=1` / `asterinas.dsp=hw`).
@@ -62,7 +90,7 @@ pub(crate) enum DspMode {
     Auto,
 }
 
-pub(crate) fn dsp_mode() -> DspMode {
+pub fn dsp_mode() -> DspMode {
     for word in ostd::boot::boot_info().kernel_cmdline.split_whitespace() {
         match word {
             "asterinas.dsp=1" | "asterinas.dsp=hw" => return DspMode::Hardware,
@@ -75,28 +103,8 @@ pub(crate) fn dsp_mode() -> DspMode {
 }
 
 /// Returns whether hardware Vision DSP mode (`hw` or `auto`) is enabled.
-pub(crate) fn is_hw_dsp_enabled() -> bool {
+pub fn is_hw_dsp_enabled() -> bool {
     dsp_mode() != DspMode::Disabled
-}
-
-fn read_user_cstring(user_ptr: u64, max_len: usize) -> Result<String> {
-    if user_ptr == 0 {
-        return Err(errno!(EFAULT, "null user string pointer"));
-    }
-    let mut raw = vec![0u8; max_len];
-    // Read byte-by-byte up to NUL so short strings near page boundaries never fault.
-    let mut len = 0usize;
-    while len < max_len {
-        let b: u8 = current_userspace!().read_val((user_ptr as usize) + len)?;
-        if b == 0 {
-            break;
-        }
-        raw[len] = b;
-        len += 1;
-    }
-    let s = core::str::from_utf8(&raw[..len])
-        .map_err(|_| errno!(EINVAL, "non-UTF8 DSP operator string"))?;
-    Ok(String::from(s))
 }
 
 struct PreparedDma {
@@ -183,7 +191,7 @@ impl DspFile {
 
     fn resolve_or_map_buf(
         &self,
-        core: &mut hw::DspCoreRuntime,
+        core: &mut crate::hw::DspCoreRuntime,
         mem_fd: i32,
     ) -> Result<(Arc<DmaBuf>, u32, bool)> {
         if let Some(prep) = self.state.lock().prepared_dma.get(&mem_fd) {
@@ -354,24 +362,30 @@ impl PerOpenFileOps for DspFile {
         false
     }
 
-    fn ioctl(&self, _path: &crate::fs::vfs::path::Path, raw_ioctl: RawIoctl) -> Result<i32> {
+    fn ioctl(&self, _path: &Path, raw_ioctl: RawIoctl) -> Result<i32> {
         match raw_ioctl.cmd() {
             DSP_IOCTL_LOAD_OP => {
                 let mut raw = [0u8; IOCTL_LOAD_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw)?;
                 let mut req = IoctlLoadOp::parse(&raw);
 
-                let op_name = read_user_cstring(req.op_name_ptr, OPERATOR_NAME_MAXLEN)?;
-                let op_dir = if req.op_lib_dir_ptr != 0 {
-                    Some(read_user_cstring(req.op_lib_dir_ptr, OPERATOR_DIR_MAXLEN)?)
+                let op_name_c = read_user_cstring(req.op_name_ptr as usize, OPERATOR_NAME_MAXLEN)?;
+                let op_name = op_name_c.to_str().map_err(|_| errno!(EINVAL))?;
+                let op_dir_c = if req.op_lib_dir_ptr != 0 {
+                    Some(read_user_cstring(
+                        req.op_lib_dir_ptr as usize,
+                        OPERATOR_DIR_MAXLEN,
+                    )?)
                 } else {
                     None
                 };
+                let op_dir = match op_dir_c.as_ref() {
+                    Some(c) => Some(c.to_str().map_err(|_| errno!(EINVAL))?),
+                    None => None,
+                };
 
                 let core_lock = ensure_core_booted(self.core_id).map_err(|_| errno!(ENODEV))?;
-                let loaded = core_lock
-                    .lock()
-                    .load_operator(op_dir.as_deref(), &op_name)?;
+                let loaded = core_lock.lock().load_operator(op_dir, op_name)?;
 
                 let handle = {
                     let mut st = self.state.lock();
@@ -381,20 +395,20 @@ impl PerOpenFileOps for DspFile {
                 };
                 req.op_handle = handle;
                 req.encode(&mut raw);
-                current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                write_user_bytes(raw_ioctl.arg(), &raw)?;
                 Ok(0)
             }
             DSP_IOCTL_UNLOAD_OP => {
                 // `dsp_ioctl_unload_op` in Linux copies `int fd` (first 4 bytes).
                 let mut raw = [0u8; IOCTL_UNLOAD_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw[..4])?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw[..4])?;
                 let handle = rd_i32(&raw, 0);
                 self.state.lock().op_handles.remove(&handle);
                 Ok(0)
             }
             DSP_IOCTL_PREPARE_DMA => {
                 let mut raw = [0u8; DEV_BUF_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw)?;
                 let desc = DevBufDesc::parse(&raw);
                 {
                     let mut st = self.state.lock();
@@ -417,7 +431,7 @@ impl PerOpenFileOps for DspFile {
                 Ok(0)
             }
             DSP_IOCTL_UNPREPARE_DMA => {
-                let fd: i32 = current_userspace!().read_val(raw_ioctl.arg())?;
+                let fd: i32 = read_user_val(raw_ioctl.arg())?;
                 let removed = {
                     let mut st = self.state.lock();
                     let do_remove = if let Some(entry) = st.prepared_dma.get_mut(&fd) {
@@ -442,17 +456,17 @@ impl PerOpenFileOps for DspFile {
             }
             DSP_IOCTL_SUBMIT_TSK | DSP_IOCTL_SUBMIT_TSK_ASYNC => {
                 let mut raw = [0u8; IOCTL_TASK_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw)?;
                 let mut task = IoctlTask::parse(&raw);
                 let is_async = raw_ioctl.cmd() == DSP_IOCTL_SUBMIT_TSK_ASYNC;
                 self.execute_one_task(&mut task, is_async)?;
                 task.write_back_handles(&mut raw);
-                current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                write_user_bytes(raw_ioctl.arg(), &raw)?;
                 Ok(0)
             }
             DSP_IOCTL_SUBMIT_TSKS_ASYNC => {
                 let mut first_raw = [0u8; IOCTL_TASK_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut first_raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut first_raw)?;
                 let first = IoctlTask::parse(&first_raw);
                 let num = first.task_num as usize;
                 if num == 0 || num > 256 {
@@ -461,18 +475,18 @@ impl PerOpenFileOps for DspFile {
                 for i in 0..num {
                     let off = raw_ioctl.arg() + i * IOCTL_TASK_SIZE;
                     let mut raw = [0u8; IOCTL_TASK_SIZE];
-                    current_userspace!().read_bytes(off, &mut raw)?;
+                    read_user_bytes(off, &mut raw)?;
                     let mut task = IoctlTask::parse(&raw);
                     let notify = i + 1 == num;
                     self.execute_one_task(&mut task, notify)?;
                     task.write_back_handles(&mut raw);
-                    current_userspace!().write_bytes(off, &raw)?;
+                    write_user_bytes(off, &raw)?;
                 }
                 Ok(0)
             }
             DSP_IOCTL_QUERY_TASK => {
                 let mut raw = [0u8; IOCTL_QUERY_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw)?;
                 let mut req = IoctlQueryTask::parse(&raw);
                 let found = {
                     let mut st = self.state.lock();
@@ -485,20 +499,20 @@ impl PerOpenFileOps for DspFile {
                     Some(done) => {
                         req.finish = done.finish;
                         req.encode(&mut raw);
-                        current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                        write_user_bytes(raw_ioctl.arg(), &raw)?;
                         Ok(0)
                     }
                     None => {
                         req.finish = -61; // -ENODATA
                         req.encode(&mut raw);
-                        current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                        write_user_bytes(raw_ioctl.arg(), &raw)?;
                         Err(errno!(ENODATA))
                     }
                 }
             }
             DSP_IOCTL_PROCESS_REPORT => {
                 let mut raw = [0u8; IOCTL_ASYNC_PROCESS_SIZE];
-                current_userspace!().read_bytes(raw_ioctl.arg(), &mut raw)?;
+                read_user_bytes(raw_ioctl.arg(), &mut raw)?;
                 let mut req = IoctlAsyncProcess::parse(&raw);
                 if req.task_num == 0 || req.task_num > 4096 {
                     return Err(errno!(EINVAL, "invalid process report task_num"));
@@ -524,14 +538,14 @@ impl PerOpenFileOps for DspFile {
                         out_bytes[i * TASK_STATUS_SIZE..(i + 1) * TASK_STATUS_SIZE]
                             .copy_from_slice(&slot);
                     }
-                    current_userspace!().write_bytes(req.task_ptr as usize, &out_bytes)?;
+                    write_user_bytes(req.task_ptr as usize, &out_bytes)?;
                 }
                 req.encode(&mut raw);
-                current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                write_user_bytes(raw_ioctl.arg(), &raw)?;
                 Ok(0)
             }
             DSP_IOCTL_ENABLE_PERF => {
-                let en: u32 = current_userspace!().read_val(raw_ioctl.arg())?;
+                let en: u32 = read_user_val(raw_ioctl.arg())?;
                 if let Ok(core_lock) = ensure_core_booted(self.core_id) {
                     core_lock.lock().perf_enabled = en != 0;
                 }
@@ -542,7 +556,7 @@ impl PerOpenFileOps for DspFile {
                 let hw_perf = core_lock.lock().read_hw_perf();
                 let mut raw = [0u8; DSP_FW_PERF_SIZE];
                 hw_perf.encode_fw_perf(0, &mut raw);
-                current_userspace!().write_bytes(raw_ioctl.arg(), &raw)?;
+                write_user_bytes(raw_ioctl.arg(), &raw)?;
                 Ok(0)
             }
             DSP_IOCTL_GET_PERF_DATA => Ok(0),
@@ -575,7 +589,7 @@ impl Device for DspDevice {
     }
 
     fn devtmpfs_meta(&self) -> Option<DevtmpfsNodeMeta> {
-        DevtmpfsNodeMeta::with_mode(self.node_name, mkmod!(a+rw)).ok()
+        DevtmpfsNodeMeta::new_world_rw(self.node_name).ok()
     }
 
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
@@ -592,7 +606,7 @@ impl Device for DspDevice {
     }
 }
 
-pub(super) fn init_in_first_kthread() {
+pub(super) fn init_dsp() {
     let mode = dsp_mode();
     if mode == DspMode::Disabled {
         return;
@@ -628,4 +642,17 @@ pub(super) fn init_in_first_kthread() {
             );
         }
     }
+}
+}
+
+#[cfg(target_arch = "riscv64")]
+pub use driver::{DspMode, dsp_mode, is_hw_dsp_enabled};
+
+use component::{ComponentInitError, init_component};
+
+#[init_component(process)]
+fn init_process() -> Result<(), ComponentInitError> {
+    #[cfg(target_arch = "riscv64")]
+    driver::init_dsp();
+    Ok(())
 }

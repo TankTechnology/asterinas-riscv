@@ -278,6 +278,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aster-dsp-eic7700"
+version = "0.1.0"
+dependencies = [
+ "aster-core",
+ "aster-dmabuf",
+ "aster-iommu",
+ "aster-soc-eic7700",
+ "component",
+ "device-id",
+ "ostd",
+ "spin 0.9.9",
+]
+
+[[package]]
 name = "aster-dwmac"
 version = "0.1.0"
 dependencies = [
@@ -416,6 +430,24 @@ dependencies = [
  "component",
  "ostd",
  "spin 0.9.9",
+]
+
+[[package]]
+name = "aster-npu-eic7700"
+version = "0.1.0"
+dependencies = [
+ "aster-core",
+ "aster-dmabuf",
+ "aster-dsp-eic7700",
+ "aster-logger",
+ "aster-soc-eic7700",
+ "aster-sync",
+ "component",
+ "device-id",
+ "ostd",
+ "ostd-pod",
+ "spin 0.9.9",
+ "zerocopy",
 ]
 
 [[package]]
@@ -653,9 +685,11 @@ version = "0.1.0"
 dependencies = [
  "aster-core",
  "aster-drm",
+ "aster-dsp-eic7700",
  "aster-dwmac",
  "aster-i8042",
  "aster-mmc",
+ "aster-npu-eic7700",
  "aster-simpledrm",
  "aster-soc-eic7700",
  "aster-uart",

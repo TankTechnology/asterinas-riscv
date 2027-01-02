@@ -7,6 +7,7 @@ core = { name = "aster-core" }
 device = { name = "aster-device" }
 dmabuf = { name = "aster-dmabuf" }
 drm = { name = "aster-drm" }
+dsp-eic7700 = { name = "aster-dsp-eic7700" }
 dwmac = { name = "aster-dwmac" }
 framebuffer = { name = "aster-framebuffer" }
 i2c = { name = "aster-i2c" }
@@ -17,6 +18,7 @@ logger = { name = "aster-logger" }
 mlsdisk = { name = "aster-mlsdisk" }
 mmc = { name = "aster-mmc" }
 network = { name = "aster-network" }
+npu-eic7700 = { name = "aster-npu-eic7700" }
 nvme = { name = "aster-nvme" }
 pci = { name = "aster-pci" }
 simpledrm = { name = "aster-simpledrm" }

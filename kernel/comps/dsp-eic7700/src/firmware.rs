@@ -7,7 +7,9 @@ use aster_dmabuf::DmaBuf;
 use ostd::{io::IoMem, mm::VmIoOnce};
 
 use super::abi::{DSP_FIRMWARE_IOVA, DSP_FIRMWARE_IOVA_SIZE, rd_u16, rd_u32};
-use crate::{fs::vfs::path::FsPath, prelude::*};
+use alloc::{vec, vec::Vec};
+
+use aster_core::fs::read_vfs_file;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -42,7 +44,7 @@ pub(crate) struct DspLocalSramIo {
 }
 
 impl DspLocalSramIo {
-    pub(crate) fn acquire(core_id: usize) -> core::result::Result<Self, &'static str> {
+    pub(crate) fn acquire(core_id: usize) -> Result<Self, &'static str> {
         if core_id >= 4 {
             return Err("dsp_bad_core_id");
         }
@@ -58,7 +60,7 @@ impl DspLocalSramIo {
         Ok(Self { iram, dram0, dram1 })
     }
 
-    fn resolve_segment<'a>(&'a self, dev_addr: u32, memsz: u32) -> Option<(&'a IoMem, usize)> {
+    fn resolve_segment(&self, dev_addr: u32, memsz: u32) -> Option<(&IoMem, usize)> {
         if memsz == 0 {
             return None;
         }
@@ -103,34 +105,8 @@ pub(crate) fn translate_dsp_local_sram(core_id: usize, dev_addr: u32, memsz: u32
 /// Reads the DSP base firmware ELF from VFS.
 pub(crate) fn read_firmware_from_vfs(
     path_str: &str,
-) -> core::result::Result<Vec<u8>, &'static str> {
-    let current_task = ostd::task::Task::current().ok_or("no_current_task")?;
-    let thread_local = current_task.as_thread_local().ok_or("no_thread_local")?;
-    let fs_path = FsPath::try_from(path_str).map_err(|_| "invalid_dsp_fw_path")?;
-    let path = thread_local
-        .borrow_fs()
-        .resolver()
-        .read()
-        .lookup(&fs_path)
-        .map_err(|_| "dsp_fw_not_found")?;
-    let size = path.inode().size();
-    if !(64..=DSP_FIRMWARE_IOVA_SIZE).contains(&size) {
-        return Err("dsp_fw_bad_size");
-    }
-    let mut buf = vec![0u8; size];
-    let mut off = 0usize;
-    while off < size {
-        let n = path
-            .inode()
-            .read_bytes_at(off, &mut buf[off..])
-            .map_err(|_| "dsp_fw_read_failed")?;
-        if n == 0 {
-            break;
-        }
-        off += n;
-    }
-    buf.truncate(off);
-    Ok(buf)
+) -> Result<Vec<u8>, &'static str> {
+    read_vfs_file(path_str, 64, DSP_FIRMWARE_IOVA_SIZE)
 }
 
 fn write_iomem_aligned32(
@@ -138,7 +114,7 @@ fn write_iomem_aligned32(
     base_off: usize,
     src: &[u8],
     memsz: usize,
-) -> core::result::Result<(), &'static str> {
+) -> Result<(), &'static str> {
     let filesz_aligned = src.len().div_ceil(4) * 4;
     let memsz_aligned = memsz.div_ceil(4) * 4;
     let mut off = 0usize;
@@ -167,7 +143,7 @@ pub(crate) fn load_dsp_firmware_elf(
     elf: &[u8],
     fw_dram_buf: &DmaBuf,
     sram: &DspLocalSramIo,
-) -> core::result::Result<usize, &'static str> {
+) -> Result<usize, &'static str> {
     if elf.len() < 52 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS32 {
         return Err("dsp_fw_bad_elf_magic");
     }

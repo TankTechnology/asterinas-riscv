@@ -8,7 +8,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use aster_dmabuf::{DmaAccess, DmaBuf, alloc_contiguous, alloc_contiguous_with_cache};
 use aster_iommu::{DmaDomain, DomainMapping, DomainMappingCache};
-use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
+use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::{PAGE_SIZE, VmIoOnce}};
 use spin::Once;
 
 use super::{
@@ -27,7 +27,10 @@ use super::{
         win2030_dynm_sid_enable, win2030_tbu_power_dsp,
     },
 };
-use crate::prelude::*;
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
+
+use aster_core::prelude::*;
+use ostd::sync::Mutex;
 
 // EIC7700X Die-0 PMU power domains for DSP1..3 (`eswin-win2030-die0-soc.dtsi`).
 // DSP0 lives in the always-on domain.
@@ -174,7 +177,7 @@ fn init_dsp_subsys_once() -> core::result::Result<Mutex<DspSubsysHw>, &'static s
     }
 
     // 4. Ensure clocks and resets for Mailboxes 4, 5, and 8..=15 are enabled/deasserted.
-    let _ = crate::arch::eic7700_clk::enable_lsp_clk_en1(MBOX_DSP_ALL_MASK);
+    let _ = aster_soc_eic7700::enable_lsp_clk_en1(MBOX_DSP_ALL_MASK);
     if let Ok(mrst) = IoMem::acquire(CRG_MBOX_RST_CTRL..CRG_MBOX_RST_CTRL + 4) {
         let cur = mrst.read_once::<u32>(0).unwrap_or(0);
         let _ = mrst.write_once(0, &(cur | MBOX_DSP_ALL_MASK));
@@ -219,8 +222,8 @@ pub(crate) fn ensure_subsys_ready() -> core::result::Result<(), &'static str> {
 }
 
 /// Loaded Xtensa operator cached in a DSP core's 32-bit IOVA address space.
-pub(crate) struct LoadedDspOp {
-    pub(crate) funcs: OperatorFuncs,
+pub struct LoadedDspOp {
+    pub funcs: OperatorFuncs,
     _code_buf: Arc<DmaBuf>,
 }
 
@@ -229,14 +232,14 @@ pub(crate) struct LoadedDspOp {
 /// Teardown is pure RAII through [`DomainMapping`]: dropping this handle
 /// waits on attached fences, unmaps + invalidates the SMMUv3 IOTLB, and only
 /// then releases the backing [`DmaBuf`] without re-acquiring the core mutex.
-pub(crate) struct DspMappedBuf {
+pub struct DspMappedBuf {
     _mapping: DomainMapping,
-    pub(crate) buf: Arc<DmaBuf>,
-    pub(crate) iova: u32,
+    pub buf: Arc<DmaBuf>,
+    pub iova: u32,
 }
 
 impl DspMappedBuf {
-    pub(crate) fn flush(&self) {
+    pub fn flush(&self) {
         fence(Ordering::SeqCst);
         self.buf.flush_cache();
     }
@@ -253,7 +256,7 @@ const DSP_DOMAIN_NAMES: [&str; NUM_DSP_CORES] =
     ["smmu-dsp0", "smmu-dsp1", "smmu-dsp2", "smmu-dsp3"];
 
 /// Per-core Vision DSP runtime state.
-pub(crate) struct DspCoreRuntime {
+pub struct DspCoreRuntime {
     core_id: usize,
     domain: Arc<SmmuV3DomainAdapter>,
     io_cache: DomainMappingCache,
@@ -549,7 +552,7 @@ fn read_fw_state_from_dram1(dram1: &IoMem) -> DspFwState {
 }
 
 /// Ensures DSP core `core_id` (`0..4`) is powered on, SMMU-configured, and booted.
-pub(crate) fn ensure_core_booted(
+pub fn ensure_core_booted(
     core_id: usize,
 ) -> core::result::Result<&'static Mutex<DspCoreRuntime>, &'static str> {
     if core_id >= NUM_DSP_CORES {
@@ -562,11 +565,11 @@ pub(crate) fn ensure_core_booted(
 }
 
 impl DspCoreRuntime {
-    pub(crate) fn core_id(&self) -> usize {
+    pub fn core_id(&self) -> usize {
         self.core_id
     }
 
-    pub(crate) fn sram_iova(&self, spram_offset: usize) -> Result<u32> {
+    pub fn sram_iova(&self, spram_offset: usize) -> Result<u32> {
         if spram_offset >= NPU_SPRAM_SIZE {
             return Err(errno!(EINVAL, "SPRAM offset out of range"));
         }
@@ -574,12 +577,12 @@ impl DspCoreRuntime {
     }
 
     /// Reads the live firmware state struct from DRAM1 (`DSP_FW_STATE_ADDR`).
-    pub(crate) fn read_fw_state(&self) -> DspFwState {
+    pub fn read_fw_state(&self) -> DspFwState {
         read_fw_state_from_dram1(&self.sram_io.dram1)
     }
 
     /// Reads the live hardware performance counters from DRAM1 (`DSP_PERF_START_ADDR`).
-    pub(crate) fn read_hw_perf(&self) -> DspHwPerfInfo {
+    pub fn read_hw_perf(&self) -> DspHwPerfInfo {
         let io = &self.sram_io.dram1;
         let base = DSP_DRAM1_PERF_OFF;
         let lo = io.read_once::<u32>(base + 56).unwrap_or(0) as u64;
@@ -647,7 +650,7 @@ impl DspCoreRuntime {
 
     /// Maps a [`DmaBuf`] into this DSP core's 32-bit SMMUv3 IOVA space
     /// through [`aster_iommu::DomainMappingCache`] (refcounted by `paddr`).
-    pub(crate) fn map_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
+    pub fn map_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
         let pa = buf
             .contiguous_paddr()
             .ok_or_else(|| errno!(EINVAL, "DSP requires physically contiguous DMA-BUF"))?;
@@ -681,14 +684,14 @@ impl DspCoreRuntime {
 
     /// Clears cached runtime IO SMMUv3 mappings so model teardown releases
     /// 32-bit IOVA ranges promptly via [`aster_iommu::DomainMappingCache::clear`].
-    pub(crate) fn evict_dead_io_dmabufs(&mut self) {
+    pub fn evict_dead_io_dmabufs(&mut self) {
         self.io_cache.clear();
     }
 
     /// Maps (or reuses a cached SMMUv3 mapping for) a per-frame runtime IO [`DmaBuf`]
     /// via [`aster_iommu::DomainMappingCache`] without per-frame page-table rebuilds
     /// or `TLBI_NH_ASID` churn.
-    pub(crate) fn map_cached_io_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
+    pub fn map_cached_io_dmabuf(&mut self, buf: &Arc<DmaBuf>) -> Result<u32> {
         if let Some(pa) = buf.contiguous_paddr()
             && let Some(entry) = self.mapped_dmabufs.get(&pa)
         {
@@ -704,7 +707,7 @@ impl DspCoreRuntime {
     }
 
     /// Decrements refcount and unmaps a previously mapped [`DmaBuf`] when it reaches zero.
-    pub(crate) fn unmap_dmabuf(&mut self, paddr: usize) {
+    pub fn unmap_dmabuf(&mut self, paddr: usize) {
         let remove = if let Some(entry) = self.mapped_dmabufs.get_mut(&paddr) {
             entry.refcount = entry.refcount.saturating_sub(1);
             entry.refcount == 0
@@ -719,7 +722,7 @@ impl DspCoreRuntime {
 
     /// Allocates a contiguous uncached DMA buffer and maps it into this DSP core's
     /// 32-bit IOVA space (used for `es_dsp_flat1_desc` staging with zero L3 flush cost).
-    pub(crate) fn alloc_mapped_buf(&mut self, size: usize) -> Result<DspMappedBuf> {
+    pub fn alloc_mapped_buf(&mut self, size: usize) -> Result<DspMappedBuf> {
         let buf = alloc_contiguous_with_cache(size, true)?;
         let domain: Arc<dyn DmaDomain> = Arc::clone(&self.domain) as Arc<dyn DmaDomain>;
         let mapping = match DomainMapping::attach(
@@ -745,7 +748,7 @@ impl DspCoreRuntime {
 
     /// Loads (or retrieves from per-core cache) an Xtensa operator `.pkg.lib`, maps its
     /// relocated code segment at a 2 MiB-aligned IOVA, and notifies DSP to invalidate I-cache.
-    pub(crate) fn load_operator(
+    pub fn load_operator(
         &mut self,
         op_dir: Option<&str>,
         op_name: &str,

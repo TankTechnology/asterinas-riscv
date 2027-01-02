@@ -22,16 +22,16 @@ use super::{
     engine::AddrResolver,
     ops_dsp::FrameIoBufs,
 };
-use crate::{
-    device::dsp::{
-        abi::{
-            BUFFER_CNT_MAXSIZE, FLAT1_BUFFER_ENTRY_SIZE, FLAT1_BUFFERS_OFFSET, Flat1Buffer,
-            NUM_DSP_CORES, encode_flat1_desc, flat1_alloc_size, pack_h2d_flat1,
-        },
-        hw::{DspMappedBuf, LoadedDspOp, ensure_core_booted},
-        smmu::smmu0,
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
+
+use aster_core::prelude::*;
+use aster_dsp_eic7700::{
+    abi::{
+        BUFFER_CNT_MAXSIZE, FLAT1_BUFFER_ENTRY_SIZE, FLAT1_BUFFERS_OFFSET, Flat1Buffer,
+        NUM_DSP_CORES, encode_flat1_desc, flat1_alloc_size, pack_h2d_flat1,
     },
-    prelude::*,
+    hw::{DspCoreRuntime, DspMappedBuf, LoadedDspOp, ensure_core_booted},
+    smmu::smmu0,
 };
 
 const DSP_CFG_HEADER_SIZE: usize = 400; // offsetof(struct dsp_op_desc, dsp_core_id)
@@ -190,7 +190,7 @@ impl HwDspModelState {
             let mut core = core_lock.lock();
 
             let mut mapped_by_pa: BTreeMap<usize, u32> = BTreeMap::new();
-            let mut map_static = |core: &mut crate::device::dsp::hw::DspCoreRuntime,
+            let mut map_static = |core: &mut DspCoreRuntime,
                                   buf: &Arc<DmaBuf>|
              -> Result<u32> {
                 let pa = buf

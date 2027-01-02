@@ -23,6 +23,7 @@ const MBOX_INT_CTRL: usize = 0x18;
 const MBOX_WR_LOCK: usize = 0x1c;
 
 const MBOX_FIFO_FULL_BIT: u32 = 1 << 0;
+#[expect(dead_code)]
 const MBOX_FIFO_EMPTY_BIT: u32 = 1 << 1;
 const MBOX_WRITE_FIFO_BIT: u32 = 1 << 31;
 
@@ -59,11 +60,11 @@ pub(super) struct NpuMailbox {
     tx_lock: Mutex<()>,
 }
 
-static NPU_MAILBOX: Once<core::result::Result<NpuMailbox, &'static str>> = Once::new();
+static NPU_MAILBOX: Once<Result<NpuMailbox, &'static str>> = Once::new();
 
-fn init_mailbox_once() -> core::result::Result<NpuMailbox, &'static str> {
+fn init_mailbox_once() -> Result<NpuMailbox, &'static str> {
     // Ensure clocks & resets for Mailboxes 4, 5, 8, 9, 10, 12, 14 are enabled/deasserted.
-    let _ = crate::arch::eic7700_clk::enable_lsp_clk_en1(MBOX_USED_MASK);
+    let _ = aster_soc_eic7700::enable_lsp_clk_en1(MBOX_USED_MASK);
     if let Ok(rst) = IoMem::acquire(CRG_MBOX_RST_CTRL..CRG_MBOX_RST_CTRL + 4) {
         let cur = rst.read_once::<u32>(0).unwrap_or(0);
         let _ = rst.write_once(0, &(cur | MBOX_USED_MASK));
@@ -92,7 +93,7 @@ fn init_mailbox_once() -> core::result::Result<NpuMailbox, &'static str> {
     // When hardware Vision DSP is enabled (`asterinas.dsp=1|hw|auto`), leave
     // Mailboxes 8/10/12/14 unacquired so `device::dsp::hw` owns TX and host
     // software polling never steals E31 -> DSP messages.
-    let acquire_sw_dsp = !crate::device::dsp::is_hw_dsp_enabled();
+    let acquire_sw_dsp = !aster_dsp_eic7700::is_hw_dsp_enabled();
     let dsp_rx: [Option<IoMem>; 4] = core::array::from_fn(|i| {
         if !acquire_sw_dsp {
             return None;
@@ -128,7 +129,7 @@ fn acquire_sw_dsp_mbox(i: usize) -> Option<IoMem> {
     Some(io)
 }
 
-pub(super) fn mailbox() -> core::result::Result<&'static NpuMailbox, &'static str> {
+pub(super) fn mailbox() -> Result<&'static NpuMailbox, &'static str> {
     NPU_MAILBOX
         .call_once(init_mailbox_once)
         .as_ref()
@@ -139,7 +140,7 @@ impl NpuMailbox {
     pub(super) fn send_to_e31(
         &self,
         payload: MsgPayload,
-    ) -> core::result::Result<(), &'static str> {
+    ) -> Result<(), &'static str> {
         let _guard = self.tx_lock.lock();
         let mut locked = false;
         for _ in 0..64 {
