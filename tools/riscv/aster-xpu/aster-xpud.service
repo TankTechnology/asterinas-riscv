@@ -1,0 +1,16 @@
+[Unit]
+Description=Asterinas Heterogeneous XPU Scheduler & Edge Media/Vision Daemon
+After=local-fs.target
+ConditionPathExists=/proc/asterinas_xpu
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/aster-xpu/aster_xpud.py --socket /run/aster-xpud.sock --http-host 127.0.0.1 --http-port 18770
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=aster-xpu
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

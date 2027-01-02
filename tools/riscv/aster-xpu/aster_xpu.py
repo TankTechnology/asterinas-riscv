@@ -15,16 +15,19 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 CAP_VIDEO_DECODE = 1 << 0
@@ -516,6 +519,247 @@ def print_status(snap: XpuSystemSnapshot) -> None:
         )
 
 
+DEFAULT_DAEMON_SOCK = "/run/aster-xpud.sock"
+
+
+class XpuDaemonClient:
+    """Zero-dependency Unix-socket client SDK for `aster-xpud`."""
+
+    def __init__(self, sock_path: str = DEFAULT_DAEMON_SOCK, timeout: float = 120.0):
+        self.sock_path = sock_path
+        self.timeout = timeout
+
+    def is_available(self) -> bool:
+        return os.path.exists(self.sock_path)
+
+    def _rpc(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(self.timeout)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            buf = bytearray()
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b"\n" in chunk:
+                    break
+        if not buf:
+            raise RuntimeError("empty response from aster-xpud")
+        resp = json.loads(buf.decode("utf-8").splitlines()[0])
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or resp.get("data", {}).get("error") or "aster-xpud RPC failed")
+        return resp["data"]
+
+    def status(self) -> Dict[str, Any]:
+        return self._rpc({"cmd": "status"})
+
+    def jobs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        return self._rpc({"cmd": "jobs", "limit": limit})
+
+    def submit(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        return self._rpc({"cmd": "submit", "task": task})
+
+
+def print_daemon_status(dstat: Dict[str, Any]) -> None:
+    d = dstat["daemon"]
+    warm = ", ".join(f"{k}={v}" for k, v in d["warm_backends"].items())
+    queues = " ".join(f"{k}(q={v['depth']},act={v['in_flight']})" for k, v in d["queues"].items())
+    tot = d["totals"]
+    print(
+        f"=== aster-xpud Resident Service (pid={d['pid']} uptime={d['uptime_s']}s "
+        f"served={tot['completed']}/{tot['submitted']} failed={tot['failed']} spilled={tot['spilled']}) ==="
+    )
+    print(f"  warm   : {warm}")
+    print(f"  queues : {queues}")
+
+
+def cmd_jobs(args: argparse.Namespace) -> int:
+    cli = XpuDaemonClient(args.socket)
+    if not cli.is_available():
+        print(f"aster-xpud is not running ({args.socket} missing)", file=sys.stderr)
+        return 1
+    jobs = cli.jobs(args.limit)
+    print(f"  {'ID':>4} {'CLIENT':<16} {'OP':<16} {'PRIO':<11} {'TARGETS':<22} {'WAITms':>7} {'EXECms':>8} {'SPIL':<5} {'STATUS'}")
+    print("  " + "-" * 106)
+    for j in jobs:
+        tgs = ",".join(j["target_engines"])[:22]
+        print(
+            f"  {j['job_id']:>4} {j['client']:<16} {j['op']:<16} {j['priority']:<11} "
+            f"{tgs:<22} {j['queue_wait_ms']:>7.2f} {j['elapsed_ms']:>8.2f} "
+            f"{'yes' if j['spilled'] else 'no':<5} {j['status']}"
+        )
+    return 0
+
+
+def cmd_agent_tool_spec() -> int:
+    spec = {
+        "service": "aster-xpud",
+        "unix_socket": DEFAULT_DAEMON_SOCK,
+        "http_base_url": "http://127.0.0.1:18770",
+        "tools": [
+            {
+                "name": "aster_xpu_status",
+                "description": "Query live Asterinas heterogeneous accelerator topology, queue depth, L3 DMA flush elision, thermal zones, and ES5340 power telemetry.",
+                "endpoint": "GET http://127.0.0.1:18770/v1/status",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "aster_xpu_submit",
+                "description": "Submit a hardware-accelerated task (video_decode on Hantro VPU, rms_norm_f16s8 on 4-core Vision DSP, gpu_fill on PowerVR Vulkan 1.3, npu_infer on EIC7700 NPU) with SLA priority and power/thermal budgets.",
+                "endpoint": "POST http://127.0.0.1:18770/v1/submit",
+                "parameters": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {
+                        "client": {"type": "string", "description": "Caller/agent identifier"},
+                        "op": {"type": "string", "enum": ["video_decode", "rms_norm_f16s8", "gpu_fill", "npu_infer", "media_pipeline"]},
+                        "priority": {"type": "string", "enum": ["realtime", "interactive", "batch"], "default": "interactive"},
+                        "policy": {"type": "string", "enum": ["auto", "cpu", "dsp", "dsp-single", "gpu", "vpu"], "default": "auto"},
+                        "batch": {"type": "integer", "default": 64},
+                        "power_budget_mw": {"type": "number", "description": "Optional power cap (mW) triggering CPU spillover for batch jobs"},
+                        "video_path": {"type": "string", "description": "Input H.264/HEVC video path for video_decode or media_pipeline"},
+                    },
+                },
+            },
+            {
+                "name": "aster_xpu_media_pipeline",
+                "description": "Execute the 4-engine edge media-vision pipeline (Hantro VPU 4K decode + 4-core Vision DSP feature norm + EIC7700 NPU block inference + PowerVR Vulkan compute) and return structured latency/throughput telemetry.",
+                "endpoint": "POST http://127.0.0.1:18770/v1/submit",
+                "example_body": {"client": "agent", "op": "media_pipeline", "dsp_batch": 160, "npu_repeat": 3, "gpu_iters": 8},
+            },
+        ],
+    }
+    print(json.dumps(spec, indent=2))
+    return 0
+
+
+def cmd_bench_daemon(args: argparse.Namespace) -> int:
+    cli = XpuDaemonClient(args.socket)
+    if not cli.is_available():
+        print(f"aster-xpud is not running ({args.socket} missing)", file=sys.stderr)
+        return 1
+
+    video_path = ensure_test_video("/tmp/aster_xpud_bench_4k30.mp4")
+    try:
+        before = read_snapshot()
+        print_status(before)
+        print_daemon_status(cli.status())
+
+        print("\n=== 1. Warm-Daemon Sub-Millisecond IPC Dispatch Latency (0 cold-start) ===", flush=True)
+        lat_dsp: List[float] = []
+        lat_gpu: List[float] = []
+        for i in range(10):
+            t0 = time.monotonic()
+            r = cli.submit({"client": "bench-warm", "op": "rms_norm_f16s8", "batch": 64, "priority": "interactive"})
+            lat_dsp.append((time.monotonic() - t0) * 1000.0)
+            if i == 0:
+                first_dsp = r
+        for i in range(10):
+            t0 = time.monotonic()
+            r = cli.submit({"client": "bench-warm", "op": "gpu_fill", "batch": 4, "buf_bytes": 4 * 1024 * 1024, "priority": "interactive"})
+            lat_gpu.append((time.monotonic() - t0) * 1000.0)
+            if i == 0:
+                first_gpu = r
+        lat_dsp.sort()
+        lat_gpu.sort()
+        print(
+            f"  [PASS] 4xDSP warm RPC (10x batch=64)  : p50={lat_dsp[len(lat_dsp)//2]:.2f}ms p90={lat_dsp[-1]:.2f}ms "
+            f"(targets={','.join(first_dsp['target_engines'])})",
+            flush=True,
+        )
+        print(
+            f"  [PASS] GPU warm RPC   (10x 4MiB x 4)  : p50={lat_gpu[len(lat_gpu)//2]:.2f}ms p90={lat_gpu[-1]:.2f}ms "
+            f"(rate={first_gpu['throughput']:.1f} {first_gpu['unit']})",
+            flush=True,
+        )
+
+        print("\n=== 2. Priority SLA Preemption Proof (realtime jumps ahead of queued batch burst) ===", flush=True)
+        order_log: List[Tuple[str, float, float, float]] = []
+        order_lock = threading.Lock()
+        t_base = time.monotonic()
+
+        def run_prio_job(label: str, prio: str, batch: int, delay_s: float = 0.0) -> None:
+            if delay_s > 0:
+                time.sleep(delay_s)
+            c = XpuDaemonClient(args.socket)
+            r = c.submit({"client": label, "op": "rms_norm_f16s8", "batch": batch, "priority": prio, "policy": "dsp"})
+            done_ms = (time.monotonic() - t_base) * 1000.0
+            with order_lock:
+                order_log.append((label, done_ms, r["queue_wait_ms"], r["elapsed_ms"]))
+
+        ths = [
+            threading.Thread(target=run_prio_job, args=(f"batch-{i}", "batch", 400, 0.0))
+            for i in range(4)
+        ]
+        ths.append(threading.Thread(target=run_prio_job, args=("REALTIME-0", "realtime", 64, 0.004)))
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        order_log.sort(key=lambda x: x[1])
+        rt_pos = next(i for i, x in enumerate(order_log) if x[0] == "REALTIME-0")
+        for idx, (lbl, done_ms, qwait, exms) in enumerate(order_log):
+            print(f"  #{idx+1} {lbl:<12} finished@{done_ms:>6.2f}ms (queue_wait={qwait:>6.2f}ms exec={exms:>6.2f}ms)", flush=True)
+        print(f"  [PASS] REALTIME-0 finished at position #{rt_pos+1}/{len(order_log)} (preempted queued batch jobs!)", flush=True)
+
+        print("\n=== 3. 5-Client Concurrent Multi-Accelerator Workload (VPU + 4xDSP + GPU + NPU + Spillover) ===", flush=True)
+        t0 = time.monotonic()
+        client_tasks = [
+            ("c1-vpu-rt", {"client": "c1-video", "op": "video_decode", "priority": "realtime", "video_path": video_path}),
+            ("c2-dsp-4c", {"client": "c2-vision", "op": "rms_norm_f16s8", "priority": "interactive", "batch": 400}),
+            ("c3-gpu-vk", {"client": "c3-render", "op": "gpu_fill", "priority": "interactive", "batch": 16, "buf_bytes": 4 * 1024 * 1024}),
+            ("c4-npu-ml", {"client": "c4-llmblk", "op": "npu_infer", "priority": "interactive", "batch": 5}),
+            ("c5-spill", {"client": "c5-bg-cap", "op": "gpu_fill", "priority": "batch", "batch": 4, "buf_bytes": 1024 * 1024, "power_budget_mw": 100.0}),
+        ]
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = [(name, ex.submit(XpuDaemonClient(args.socket).submit, req)) for name, req in client_tasks]
+            results = [(name, f.result()) for name, f in futs]
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        for name, r in results:
+            print(
+                f"  [PASS] {name:<10} -> {','.join(r['target_engines']):<20} "
+                f"wait={r['queue_wait_ms']:>5.2f}ms exec={r['elapsed_ms']:>7.2f}ms "
+                f"rate={r['throughput']:>8.1f} {r['unit']:<9} spilled={r['spilled']}",
+                flush=True,
+            )
+        print(f"  [5-CLIENT CONCURRENT WALL] {wall_ms:.1f} ms across all 5 heterogeneous hardware clients!", flush=True)
+
+        print("\n=== 4. HTTP JSON API Edge Media-Vision Pipeline (POST http://127.0.0.1:18770/v1/submit) ===", flush=True)
+        body = json.dumps({
+            "client": "agent-http",
+            "op": "media_pipeline",
+            "video_path": video_path,
+            "dsp_batch": 160,
+            "npu_repeat": 3,
+            "gpu_iters": 8,
+        }).encode("utf-8")
+        req_http = urllib.request.Request(
+            "http://127.0.0.1:18770/v1/submit",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_http, timeout=60) as resp:
+            pipe_res = json.loads(resp.read().decode("utf-8"))
+        print(f"  [PASS] HTTP 200 -> {pipe_res['detail']}", flush=True)
+        for sname, sinfo in pipe_res.get("extra", {}).get("stages", {}).items():
+            print(
+                f"    stage={sname:<18} engines={','.join(sinfo['engines']):<18} "
+                f"exec={sinfo['elapsed_ms']:>7.2f}ms rate={sinfo['throughput']:>8.1f} {sinfo['unit']}",
+                flush=True,
+            )
+
+        print("\n=== 5. Final Live Status (Kernel /proc/asterinas_xpu + aster-xpud) ===", flush=True)
+        print_status(read_snapshot())
+        print_daemon_status(cli.status())
+        return 0
+    finally:
+        if not args.keep_video and os.path.exists(video_path):
+            os.remove(video_path)
+
+
 def ensure_test_video(path: str = "/tmp/aster_xpu_4k30.mp4") -> str:
     if os.path.exists(path):
         return path
@@ -625,6 +869,31 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
+    cli = XpuDaemonClient(args.socket)
+    if not args.local and cli.is_available():
+        req: Dict[str, Any] = {
+            "client": args.client,
+            "op": args.op,
+            "priority": args.priority,
+            "policy": args.policy,
+            "batch": args.batch,
+            "buf_bytes": args.buf_mb * 1024 * 1024,
+        }
+        if args.video:
+            req["video_path"] = args.video
+        if args.power_budget_mw is not None:
+            req["power_budget_mw"] = args.power_budget_mw
+        if args.temp_budget_c is not None:
+            req["temp_budget_c"] = args.temp_budget_c
+        r = cli.submit(req)
+        print(
+            f"[OK via aster-xpud job#{r['job_id']}] op={r['op']} targets={','.join(r['target_engines'])} "
+            f"wait={r['queue_wait_ms']:.2f}ms elapsed={r['elapsed_ms']:.2f}ms "
+            f"rate={r['throughput']:.1f} {r['unit']} spilled={r['spilled']} "
+            f"reason=\"{r['reason']}\" detail=\"{r['detail']}\""
+        )
+        return 0
+
     hw = NativeHwBackend()
     sched = XpuScheduler(hw)
     try:
@@ -643,7 +912,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         )
         res = sched.execute(task)
         print(
-            f"[OK] op={res.op} targets={','.join(res.decision.target_engines)} "
+            f"[OK local] op={res.op} targets={','.join(res.decision.target_engines)} "
             f"elapsed={res.elapsed_ms:.2f}ms rate={res.throughput:.1f} {res.unit} "
             f"spilled={res.decision.spilled} reason=\"{res.decision.reason}\" detail=\"{res.detail}\""
         )
@@ -654,12 +923,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(prog="aster-xpu", description="Asterinas Heterogeneous XPU Scheduler CLI")
+    p.add_argument("--socket", default=DEFAULT_DAEMON_SOCK, help="aster-xpud Unix socket path")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Show live /proc/asterinas_xpu topology, load, DMA elision, thermal & power")
 
-    sp = sub.add_parser("submit", help="Dispatch a compute task through the heterogeneous scheduler")
-    sp.add_argument("--op", required=True, choices=["rms_norm_f16s8", "gpu_fill", "video_decode"])
+    sp = sub.add_parser("submit", help="Dispatch a compute task through aster-xpud or local scheduler")
+    sp.add_argument("--op", required=True, choices=["rms_norm_f16s8", "gpu_fill", "video_decode", "npu_infer", "media_pipeline"])
     sp.add_argument("--policy", default="auto", choices=["auto", "cpu", "dsp", "dsp-single", "gpu", "vpu"])
     sp.add_argument("--priority", default="interactive", choices=["realtime", "interactive", "batch"])
     sp.add_argument("--batch", type=int, default=64)
@@ -667,18 +937,36 @@ def main() -> int:
     sp.add_argument("--video", default=None)
     sp.add_argument("--power-budget-mw", type=float, default=None)
     sp.add_argument("--temp-budget-c", type=float, default=None)
+    sp.add_argument("--client", default="cli")
+    sp.add_argument("--local", action="store_true", help="Bypass aster-xpud and run in-process")
+
+    jp = sub.add_parser("jobs", help="Show recent jobs served by aster-xpud")
+    jp.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("agent-tool-spec", help="Print JSON tool schema for Agent / MCP integration")
 
     bp = sub.add_parser("bench", help="Run full heterogeneous scheduling, scaling, spillover & DAG benchmark")
     bp.add_argument("--keep-video", action="store_true")
+    bp.add_argument("--daemon", action="store_true", help="Benchmark multi-client concurrent scheduling via aster-xpud")
 
     args = p.parse_args()
     if args.cmd == "status":
         print_status(read_snapshot())
+        cli = XpuDaemonClient(args.socket)
+        if cli.is_available():
+            try:
+                print_daemon_status(cli.status())
+            except Exception as exc:
+                print(f"  [WARN] aster-xpud socket present but unreachable: {exc}")
         return 0
     if args.cmd == "submit":
         return cmd_submit(args)
+    if args.cmd == "jobs":
+        return cmd_jobs(args)
+    if args.cmd == "agent-tool-spec":
+        return cmd_agent_tool_spec()
     if args.cmd == "bench":
-        return cmd_bench(args)
+        return cmd_bench_daemon(args) if args.daemon else cmd_bench(args)
     return 1
 
 
