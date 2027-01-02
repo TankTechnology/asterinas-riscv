@@ -94,7 +94,6 @@ enum Inner {
     Both(KVirtArea, Paddr, USegment),
 }
 
-#[cfg(target_arch = "riscv64")]
 pub(super) const fn needs_guaranteed_uncached_view(
     is_cache_coherent: bool,
     can_sync_dma: bool,
@@ -106,13 +105,9 @@ fn create_uncached_alias(
     paddr_range: Range<Paddr>,
     is_cache_coherent: bool,
 ) -> Result<Option<IoMem>, Error> {
-    #[cfg(target_arch = "riscv64")]
     if needs_guaranteed_uncached_view(is_cache_coherent, can_sync_dma()) {
         return crate::arch::mm::create_uncached_dma_alias(paddr_range);
     }
-
-    #[cfg(not(target_arch = "riscv64"))]
-    let _ = (paddr_range, is_cache_coherent);
 
     Ok(None)
 }

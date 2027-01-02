@@ -105,6 +105,13 @@ pub(crate) fn map_eic7700_uncached_dram_alias(
     }))
 }
 
+pub(crate) const fn non_coherent_dma_cache_policy() -> CachePolicy {
+    // Svpbmt distinguishes ordinary non-cacheable main memory (PBMT_NC)
+    // from strongly ordered MMIO (PBMT_IO). The RISC-V page-table backend
+    // uses WriteCombining as its lossless representation of PBMT_NC.
+    CachePolicy::WriteCombining
+}
+
 pub(crate) fn create_uncached_dma_alias(physical_range: Range<Paddr>) -> Result<Option<IoMem>> {
     use eic7700_cache::UncachedDmaPath;
 

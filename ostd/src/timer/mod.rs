@@ -68,11 +68,7 @@ where
 /// RISC-V uses the hardware timer as a one-shot deadline source. Other architectures retain
 /// their periodic-tick behavior until they provide an equivalent one-shot implementation.
 pub fn request_interrupt_after(duration: Duration) {
-    #[cfg(target_arch = "riscv64")]
     crate::arch::request_timer_interrupt_after(duration);
-
-    #[cfg(not(target_arch = "riscv64"))]
-    let _ = duration;
 }
 
 pub(crate) fn call_timer_callback_functions(_: &TrapFrame) {

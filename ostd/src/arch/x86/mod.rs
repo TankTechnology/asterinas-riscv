@@ -277,4 +277,6 @@ macro_rules! if_tdx_enabled {
     }};
 }
 
+pub(crate) fn request_timer_interrupt_after(_duration: core::time::Duration) {}
+
 pub use if_tdx_enabled;

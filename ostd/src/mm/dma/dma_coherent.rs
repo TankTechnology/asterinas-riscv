@@ -143,17 +143,9 @@ impl DmaCoherent {
             return Err(Error::InvalidArgs);
         }
 
-        #[cfg(target_arch = "riscv64")]
-        {
-            let mut dma = self;
-            dma.uncached_alias = crate::arch::mm::create_uncached_dma_alias(dma.paddr_range())?;
-            Ok(dma)
-        }
-
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            Ok(self)
-        }
+        let mut dma = self;
+        dma.uncached_alias = crate::arch::mm::create_uncached_dma_alias(dma.paddr_range())?;
+        Ok(dma)
     }
 
     /// Returns the physical start of the platform uncached alias, if one is active.

@@ -12,10 +12,16 @@ use x86_64::{
     structures::paging::PhysFrame,
 };
 
-use crate::mm::{
-    PAGE_SIZE, Paddr, PagingConstsTrait, PagingLevel, PodOnce, Vaddr,
-    page_prop::{PageFlags, PageProperty, PageTableFlags, PrivilegedPageFlags as PrivFlags},
-    page_table::{PteScalar, PteTrait},
+use crate::{
+    Result,
+    io::IoMem,
+    mm::{
+        PAGE_SIZE, Paddr, PagingConstsTrait, PagingLevel, PodOnce, Vaddr,
+        page_prop::{
+            CachePolicy, PageFlags, PageProperty, PageTableFlags, PrivilegedPageFlags as PrivFlags,
+        },
+        page_table::{PteScalar, PteTrait},
+    },
 };
 
 mod pat;
@@ -112,8 +118,30 @@ pub(crate) fn tlb_flush_all_including_global() {
     }
 }
 
+/// Flushes all TLB entries for the current address space, excluding global entries.
+pub(crate) fn tlb_flush_current_asid() {
+    tlb_flush_all_excluding_global();
+}
+
 pub(crate) fn can_sync_dma() -> bool {
     true
+}
+
+pub(crate) const fn non_coherent_dma_cache_policy() -> CachePolicy {
+    CachePolicy::Uncacheable
+}
+
+pub(crate) fn create_uncached_dma_alias(_physical_range: Range<Paddr>) -> Result<Option<IoMem>> {
+    Ok(None)
+}
+
+pub(crate) fn sync_io_mem_to_device(
+    _physical_range: Range<Paddr>,
+    _virtual_range: Range<Vaddr>,
+    _cache_policy: CachePolicy,
+) -> Result<()> {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// # Safety

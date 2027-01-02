@@ -106,14 +106,7 @@ const fn dma_cache_policy(is_cache_coherent: bool) -> CachePolicy {
         return CachePolicy::Writeback;
     }
 
-    // Svpbmt distinguishes ordinary non-cacheable main memory (PBMT_NC)
-    // from strongly ordered MMIO (PBMT_IO). The RISC-V page-table backend
-    // uses WriteCombining as its lossless representation of PBMT_NC.
-    #[cfg(target_arch = "riscv64")]
-    return CachePolicy::WriteCombining;
-
-    #[cfg(not(target_arch = "riscv64"))]
-    return CachePolicy::Uncacheable;
+    crate::arch::mm::non_coherent_dma_cache_policy()
 }
 
 pub(super) fn alloc_kva(

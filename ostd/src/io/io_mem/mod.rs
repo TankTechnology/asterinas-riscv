@@ -258,28 +258,19 @@ impl IoMem<Insensitive> {
             return Ok(());
         }
 
-        #[cfg(target_arch = "riscv64")]
-        {
-            let virtual_start = self
-                .base()
-                .checked_add(range.start)
-                .ok_or(Error::InvalidArgs)?;
-            let virtual_end = self
-                .base()
-                .checked_add(range.end)
-                .ok_or(Error::InvalidArgs)?;
-            crate::arch::mm::sync_io_mem_to_device(
-                physical_range,
-                virtual_start..virtual_end,
-                self.cache_policy,
-            )
-        }
-
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
+        let virtual_start = self
+            .base()
+            .checked_add(range.start)
+            .ok_or(Error::InvalidArgs)?;
+        let virtual_end = self
+            .base()
+            .checked_add(range.end)
+            .ok_or(Error::InvalidArgs)?;
+        crate::arch::mm::sync_io_mem_to_device(
+            physical_range,
+            virtual_start..virtual_end,
+            self.cache_policy,
+        )
     }
 
     /// Reads from MMIO into fallible memory and returns the copied length.

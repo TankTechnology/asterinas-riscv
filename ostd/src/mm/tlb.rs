@@ -392,10 +392,7 @@ impl OpsStack {
 
     fn flush_all_local_user(&mut self) {
         if self.need_flush_all() {
-            #[cfg(target_arch = "riscv64")]
             crate::arch::mm::tlb_flush_current_asid();
-            #[cfg(not(target_arch = "riscv64"))]
-            crate::arch::mm::tlb_flush_all_excluding_global();
         } else {
             self.ops_iter().for_each(|op| {
                 op.perform_on_current();

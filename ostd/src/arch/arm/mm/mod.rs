@@ -6,12 +6,16 @@ pub(crate) use util::{
     __atomic_cmpxchg_fallible, __atomic_load_fallible, __memcpy_fallible, __memset_fallible,
 };
 
-use crate::mm::{
-    PAGE_SIZE, Paddr, PagingConstsTrait, PagingLevel, PodOnce, Vaddr,
-    page_prop::{
-        CachePolicy, PageFlags, PageProperty, PageTableFlags, PrivilegedPageFlags as PrivFlags,
+use crate::{
+    Result,
+    io::IoMem,
+    mm::{
+        PAGE_SIZE, Paddr, PagingConstsTrait, PagingLevel, PodOnce, Vaddr,
+        page_prop::{
+            CachePolicy, PageFlags, PageProperty, PageTableFlags, PrivilegedPageFlags as PrivFlags,
+        },
+        page_table::{PteScalar, PteTrait},
     },
-    page_table::{PteScalar, PteTrait},
 };
 
 mod util;
@@ -116,8 +120,29 @@ pub(crate) fn tlb_flush_all_including_global() {
     unsafe { asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb") };
 }
 
+pub(crate) fn tlb_flush_current_asid() {
+    tlb_flush_all_excluding_global();
+}
+
 pub(crate) fn can_sync_dma() -> bool {
     true
+}
+
+pub(crate) const fn non_coherent_dma_cache_policy() -> CachePolicy {
+    CachePolicy::Uncacheable
+}
+
+pub(crate) fn create_uncached_dma_alias(_physical_range: Range<Paddr>) -> Result<Option<IoMem>> {
+    Ok(None)
+}
+
+pub(crate) fn sync_io_mem_to_device(
+    _physical_range: Range<Paddr>,
+    _virtual_range: Range<Vaddr>,
+    _cache_policy: CachePolicy,
+) -> Result<()> {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// # Safety

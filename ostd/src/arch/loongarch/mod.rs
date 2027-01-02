@@ -97,4 +97,6 @@ pub fn read_random() -> Option<u64> {
     None
 }
 
+pub(crate) fn request_timer_interrupt_after(_duration: core::time::Duration) {}
+
 pub(crate) fn enable_cpu_features() {}
