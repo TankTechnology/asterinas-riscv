@@ -251,13 +251,22 @@ pub(crate) struct SmmuController {
 
 static SMMU0: Once<core::result::Result<Mutex<SmmuController>, &'static str>> = Once::new();
 static SYSCON_HANDSHAKE_LOCK: Mutex<()> = Mutex::new(());
+// `IoMem::acquire` does not recycle physical ranges on drop in OSTD, so shared
+// Syscon MMIO apertures used across all 4 DSP cores must be acquired once.
+static SYSCON_DYMN_CSR_IO: Once<core::result::Result<IoMem, &'static str>> = Once::new();
+static SYSCON_TBU7_PWR_IO: Once<core::result::Result<IoMem, &'static str>> = Once::new();
 
 /// Triggers `win2030_dynm_sid_enable(0)` so newly programmed DSP dynamic
 /// StreamIDs take effect on the EIC7700X interconnect.
 pub(crate) fn win2030_dynm_sid_enable() -> core::result::Result<(), &'static str> {
     let _guard = SYSCON_HANDSHAKE_LOCK.lock();
-    let io = IoMem::acquire(SYSCON_DYMN_CSR_BASE..SYSCON_DYMN_CSR_BASE + 8)
-        .map_err(|_| "syscon_dymn_csr_unavailable")?;
+    let io = SYSCON_DYMN_CSR_IO
+        .call_once(|| {
+            IoMem::acquire(SYSCON_DYMN_CSR_BASE..SYSCON_DYMN_CSR_BASE + 8)
+                .map_err(|_| "syscon_dymn_csr_unavailable")
+        })
+        .as_ref()
+        .map_err(|e| *e)?;
     let en = io.read_once::<u32>(0).unwrap_or(0);
     let _ = io.write_once(0, &(en | MCPU_SP0_DYMN_CSR_EN_BIT));
 
@@ -290,8 +299,13 @@ pub(crate) fn win2030_tbu_power_dsp(
     let qreqn_bit: u32 = 1u32 << (7 + core_id * 8);
     let qacceptn_bit: u32 = 1u32 << (6 + core_id * 8);
     let _guard = SYSCON_HANDSHAKE_LOCK.lock();
-    let io = IoMem::acquire(SYSCON_TBU7_PWR_REG..SYSCON_TBU7_PWR_REG + 4)
-        .map_err(|_| "syscon_tbu7_unavailable")?;
+    let io = SYSCON_TBU7_PWR_IO
+        .call_once(|| {
+            IoMem::acquire(SYSCON_TBU7_PWR_REG..SYSCON_TBU7_PWR_REG + 4)
+                .map_err(|_| "syscon_tbu7_unavailable")
+        })
+        .as_ref()
+        .map_err(|e| *e)?;
     let cur = io.read_once::<u32>(0).unwrap_or(0);
     if power_up {
         let _ = io.write_once(0, &(cur | qreqn_bit));
@@ -471,7 +485,7 @@ fn init_smmu0_once() -> core::result::Result<Mutex<SmmuController>, &'static str
     enables |= CR0_SMMUEN;
     write_reg_sync(&ctrl.base, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK)?;
 
-    aster_logger::println!(
+    ostd::info!(
         "ASTERINAS_SMMU0 status=ready iidr={:#x} idr0={:#x} idr1={:#x} idr5={:#x} stes={} cmdq={} evtq={} oas={} cr0={:#x}",
         iidr,
         idr0,
@@ -532,7 +546,7 @@ impl SmmuController {
             if err != 0 {
                 let gerr = self.base.read_once::<u32>(ARM_SMMU_GERROR).unwrap_or(0);
                 let gerrn = self.base.read_once::<u32>(ARM_SMMU_GERRORN).unwrap_or(0);
-                aster_logger::println!(
+                ostd::info!(
                     "ASTERINAS_SMMU0_CMDQ_ERR err={} prod={:#x} cons={:#x} gerr={:#x} gerrn={:#x}",
                     err,
                     self.cmdq_prod,
@@ -548,7 +562,7 @@ impl SmmuController {
             core::hint::spin_loop();
         }
         let cons = self.base.read_once::<u32>(ARM_SMMU_CMDQ_CONS).unwrap_or(0);
-        aster_logger::println!(
+        ostd::info!(
             "ASTERINAS_SMMU0_CMDQ_TIMEOUT prod={:#x} cons={:#x} tcu_status={:#x}",
             self.cmdq_prod,
             cons,
@@ -635,7 +649,7 @@ impl SmmuController {
             let e3 = read_dma_u64(&self.evtq, byte_off + 24);
             let ev_id = (e0 & 0xff) as u8;
             let sid = (e0 >> 32) as u32;
-            aster_logger::println!(
+            ostd::info!(
                 "ASTERINAS_SMMU0_EVENT id={:#x} sid={} iova={:#x} flags={:#x} ipa={:#x}",
                 ev_id,
                 sid,

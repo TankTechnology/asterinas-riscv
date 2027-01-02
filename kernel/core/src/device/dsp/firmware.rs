@@ -32,6 +32,49 @@ const DSP_DRAM_PHYS_BASE: usize = 0x5b10_0000;
 const DSP_DRAM_PHYS_STRIDE: usize = 0x4_0000;
 const DSP_DRAM1_PHYS_OFF: usize = 0x2_0000;
 
+/// Per-core local SRAM MMIO apertures acquired once during core boot so
+/// multi-segment firmware loading and DRAM1 telemetry never re-acquire ranges.
+pub(crate) struct DspLocalSramIo {
+    pub(crate) iram: IoMem,
+    pub(crate) dram0: IoMem,
+    pub(crate) dram1: IoMem,
+}
+
+impl DspLocalSramIo {
+    pub(crate) fn acquire(core_id: usize) -> core::result::Result<Self, &'static str> {
+        if core_id >= 4 {
+            return Err("dsp_bad_core_id");
+        }
+        let iram_base = DSP_IRAM_PHYS_BASE + core_id * DSP_IRAM_PHYS_STRIDE;
+        let dram0_base = DSP_DRAM_PHYS_BASE + core_id * DSP_DRAM_PHYS_STRIDE;
+        let dram1_base = dram0_base + DSP_DRAM1_PHYS_OFF;
+        let iram = IoMem::acquire(iram_base..iram_base + DSP_LOCAL_IRAM_SIZE as usize)
+            .map_err(|_| "dsp_iram_iomem_unavailable")?;
+        let dram0 = IoMem::acquire(dram0_base..dram0_base + DSP_LOCAL_DRAM0_SIZE as usize)
+            .map_err(|_| "dsp_dram0_iomem_unavailable")?;
+        let dram1 = IoMem::acquire(dram1_base..dram1_base + DSP_LOCAL_DRAM1_SIZE as usize)
+            .map_err(|_| "dsp_dram1_iomem_unavailable")?;
+        Ok(Self { iram, dram0, dram1 })
+    }
+
+    fn resolve_segment<'a>(&'a self, dev_addr: u32, memsz: u32) -> Option<(&'a IoMem, usize)> {
+        if memsz == 0 {
+            return None;
+        }
+        let end = dev_addr.checked_add(memsz)?;
+        if dev_addr >= DSP_LOCAL_IRAM_DEV && end <= DSP_LOCAL_IRAM_DEV + DSP_LOCAL_IRAM_SIZE {
+            return Some((&self.iram, (dev_addr - DSP_LOCAL_IRAM_DEV) as usize));
+        }
+        if dev_addr >= DSP_LOCAL_DRAM0_DEV && end <= DSP_LOCAL_DRAM0_DEV + DSP_LOCAL_DRAM0_SIZE {
+            return Some((&self.dram0, (dev_addr - DSP_LOCAL_DRAM0_DEV) as usize));
+        }
+        if dev_addr >= DSP_LOCAL_DRAM1_DEV && end <= DSP_LOCAL_DRAM1_DEV + DSP_LOCAL_DRAM1_SIZE {
+            return Some((&self.dram1, (dev_addr - DSP_LOCAL_DRAM1_DEV) as usize));
+        }
+        None
+    }
+}
+
 /// Translates a DSP-local SRAM address (`0x2800_0000` / `0x2810_0000` / `0x2812_0000`)
 /// to its Die-0 host physical address for `core_id` (`0..4`).
 pub(crate) fn translate_dsp_local_sram(core_id: usize, dev_addr: u32, memsz: u32) -> Option<usize> {
@@ -91,6 +134,7 @@ pub(crate) fn read_firmware_from_vfs(
 
 fn write_iomem_aligned32(
     io: &IoMem,
+    base_off: usize,
     src: &[u8],
     memsz: usize,
 ) -> core::result::Result<(), &'static str> {
@@ -103,12 +147,12 @@ fn write_iomem_aligned32(
         let b2 = src.get(off + 2).copied().unwrap_or(0);
         let b3 = src.get(off + 3).copied().unwrap_or(0);
         let w = u32::from_le_bytes([b0, b1, b2, b3]);
-        io.write_once(off, &w)
+        io.write_once(base_off + off, &w)
             .map_err(|_| "dsp_sram_write_failed")?;
         off += 4;
     }
     while off < memsz_aligned {
-        io.write_once(off, &0u32)
+        io.write_once(base_off + off, &0u32)
             .map_err(|_| "dsp_sram_zero_failed")?;
         off += 4;
     }
@@ -121,6 +165,7 @@ pub(crate) fn load_dsp_firmware_elf(
     core_id: usize,
     elf: &[u8],
     fw_dram_buf: &NpuDmaBuf,
+    sram: &DspLocalSramIo,
 ) -> core::result::Result<usize, &'static str> {
     if elf.len() < 52 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS32 {
         return Err("dsp_fw_bad_elf_magic");
@@ -190,12 +235,12 @@ pub(crate) fn load_dsp_firmware_elf(
                 }
             }
         } else {
-            let phys = translate_dsp_local_sram(core_id, p_paddr, p_memsz as u32)
+            let _ = translate_dsp_local_sram(core_id, p_paddr, p_memsz as u32)
                 .ok_or("dsp_fw_local_addr_unmapped")?;
-            let map_len = p_memsz.div_ceil(4) * 4;
-            let io = IoMem::acquire(phys..phys + map_len)
-                .map_err(|_| "dsp_fw_local_iomem_unavailable")?;
-            write_iomem_aligned32(&io, seg_src, p_memsz)?;
+            let (io, seg_off) = sram
+                .resolve_segment(p_paddr, p_memsz as u32)
+                .ok_or("dsp_fw_local_addr_unmapped")?;
+            write_iomem_aligned32(io, seg_off, seg_src, p_memsz)?;
         }
         loaded_segments += 1;
     }

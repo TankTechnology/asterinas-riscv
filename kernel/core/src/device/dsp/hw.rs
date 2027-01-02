@@ -4,6 +4,8 @@
 //! power/clock/reset control, mailbox IPC, SMMU-mapped DMA buffers, and
 //! per-core operator/task runtime.
 
+use core::sync::atomic::{Ordering, fence};
+
 use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
 use spin::Once;
 
@@ -16,7 +18,7 @@ use super::{
         DSP_UART_MUTEX_IOVA_SIZE, DspFwState, DspHwPerfInfo, NUM_DSP_CORES, OperatorFuncs,
         pack_h2d_flat1, pack_h2d_invalid_icache,
     },
-    firmware::{load_dsp_firmware_elf, read_firmware_from_vfs},
+    firmware::{DspLocalSramIo, load_dsp_firmware_elf, read_firmware_from_vfs},
     mloader::{parse_operator_lib, read_operator_file},
     smmu::{
         SmmuDomain, SmmuMemAttr, WIN2030_SID_DSP_0, smmu0, win2030_dynm_sid_enable,
@@ -97,10 +99,10 @@ const MBOX_FIFO_FULL_BIT: u32 = 1 << 0;
 const MBOX_WRITE_FIFO_BIT: u32 = 1 << 31;
 const MBOX_LOCK_BIT_U84: u32 = 1 << 0;
 
-// DSP DRAM1 telemetry addresses (`dsp_platform.c`).
-const DSP_FW_STATE_BASE: usize = 0x5b13_ffb0;
-const DSP_PERF_START_BASE: usize = 0x5b13_ffc0;
-const DSP_CORE_DRAM_STRIDE: usize = 0x4_0000;
+// DSP DRAM1 telemetry offsets relative to per-core DRAM1 base (`0x5b12_0000 + core * 0x4_0000`).
+// Matches `dsp_platform.c`: `DSP_FW_STATE_ADDR = 0x5b13ffb0`, `DSP_PERF_START_ADDR = 0x5b13ffc0`.
+const DSP_DRAM1_FW_STATE_OFF: usize = 0x1_ffb0;
+const DSP_DRAM1_PERF_OFF: usize = 0x1_ffc0;
 
 struct DspSubsysHw {
     subsys_io: IoMem,
@@ -143,12 +145,15 @@ fn init_dsp_subsys_once() -> core::result::Result<Mutex<DspSubsysHw>, &'static s
     // 1. Power on PMU domains for DSP1..3 (DSP0 is always-on).
     power_on_dsp_pmu_domains();
 
-    // 2. Enable DSPT ACLK & CFG clocks.
+    // 2. Enable DSPT ACLK & CFG clocks and capture live CRG divider state.
+    let (mut aclk_val, mut cfg_val) = (0u32, 0u32);
     if let Ok(clk) = IoMem::acquire(CRG_DSP_ACLK_CTRL..CRG_DSP_CFG_CTRL + 4) {
         let aclk = clk.read_once::<u32>(0).unwrap_or(0);
         let cfg = clk.read_once::<u32>(4).unwrap_or(0);
-        let _ = clk.write_once(0, &(aclk | (1 << 31)));
-        let _ = clk.write_once(4, &(cfg | (1 << 31)));
+        aclk_val = aclk | (1 << 31);
+        cfg_val = cfg | (1 << 31);
+        let _ = clk.write_once(0, &aclk_val);
+        let _ = clk.write_once(4, &cfg_val);
     }
     for _ in 0..2_000 {
         core::hint::spin_loop();
@@ -189,11 +194,15 @@ fn init_dsp_subsys_once() -> core::result::Result<Mutex<DspSubsysHw>, &'static s
     let _ = uart_mutex.write_once(UART_MUTEX_UNIT_OFF, &0u32);
 
     // Ensure SMMU0 is initialized in bypass-preserving mode before any DSP core boots.
-    let _ = smmu0()?;
+    let smmu_lock = smmu0()?;
+    let tcu_st = smmu_lock.lock().tcu_node_status();
 
-    aster_logger::println!(
-        "ASTERINAS_DSP_SUBSYS status=ready base={:#x}",
-        DSP_SUBSYS_BASE
+    ostd::info!(
+        "ASTERINAS_DSP_SUBSYS status=ready base={:#x} tcu_status={:#x} aclk_ctrl={:#x} cfg_ctrl={:#x}",
+        DSP_SUBSYS_BASE,
+        tcu_st,
+        aclk_val,
+        cfg_val
     );
 
     Ok(Mutex::new(DspSubsysHw {
@@ -226,6 +235,7 @@ pub(crate) struct DspMappedBuf {
 
 impl DspMappedBuf {
     pub(crate) fn flush(&self) {
+        fence(Ordering::SeqCst);
         self.buf.flush_cache();
     }
 }
@@ -247,6 +257,15 @@ struct DmaMapEntry {
     _buf: Arc<NpuDmaBuf>,
 }
 
+struct CachedIoDmaEntry {
+    iova: u32,
+    size: usize,
+    weak: Weak<NpuDmaBuf>,
+    last_used: u64,
+}
+
+const MAX_CACHED_IO_DMABUFS: usize = 64;
+
 /// Per-core Vision DSP runtime state.
 pub(crate) struct DspCoreRuntime {
     core_id: usize,
@@ -257,10 +276,11 @@ pub(crate) struct DspCoreRuntime {
     mbox_tx: IoMem,
     mbox_rx: IoMem,
     mbox_irq_bit: u32,
-    fw_state_io: Option<IoMem>,
-    perf_io: Option<IoMem>,
+    sram_io: DspLocalSramIo,
     loaded_ops: BTreeMap<String, Arc<LoadedDspOp>>,
     mapped_dmabufs: BTreeMap<usize, DmaMapEntry>,
+    cached_io_dmabufs: BTreeMap<usize, CachedIoDmaEntry>,
+    io_cache_seq: u64,
     pub(crate) perf_enabled: bool,
 }
 
@@ -427,14 +447,9 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
         let _ = subsys.uart_mutex.write_once(UART_MUTEX_UNIT_OFF, &0u32);
     }
 
-    // 7. Load `eic7700_dsp_fw` ELF32 segments into firmware DRAM + local IRAM/DRAM0/DRAM1.
-    let seg_count = load_dsp_firmware_elf(core_id, &fw_elf, &fw_buf)?;
-
-    // Acquire telemetry apertures in DRAM1 after ELF load drops temporary DRAM1 IoMem.
-    let fw_state_phys = DSP_FW_STATE_BASE + core_id * DSP_CORE_DRAM_STRIDE;
-    let perf_phys = DSP_PERF_START_BASE + core_id * DSP_CORE_DRAM_STRIDE;
-    let fw_state_io = IoMem::acquire(fw_state_phys..fw_state_phys + 0x10).ok();
-    let perf_io = IoMem::acquire(perf_phys..perf_phys + 0x40).ok();
+    // 7. Acquire per-core IRAM/DRAM0/DRAM1 once and load `eic7700_dsp_fw` ELF32 segments.
+    let sram_io = DspLocalSramIo::acquire(core_id)?;
+    let seg_count = load_dsp_firmware_elf(core_id, &fw_elf, &fw_buf, &sram_io)?;
 
     // 8. Release RUNSTALL (`es_dsp_release`) so Xtensa DSP starts executing at `0xfe00_0000`.
     {
@@ -462,7 +477,7 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
         core::hint::spin_loop();
     }
 
-    let fw_st = read_fw_state_from_io(fw_state_io.as_ref());
+    let fw_st = read_fw_state_from_dram1(&sram_io.dram1);
     if !ready {
         // Halt core on sync failure and dump SMMU EventQ + firmware telemetry.
         let subsys = subsys_lock.lock();
@@ -473,7 +488,7 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
         drop(subsys);
 
         let smmu_events = smmu0().map(|s| s.lock().drain_eventq()).unwrap_or(0);
-        aster_logger::println!(
+        ostd::info!(
             "ASTERINAS_DSP_CORE core={} status=timeout sid={} segs={} sram_iova={:#x} last_msg={:?} fw_state=({},{},{},{}) exc={:#x} ps={:#x} pc={:#x} smmu_evts={}",
             core_id,
             sid,
@@ -492,7 +507,7 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
         return Err("dsp_core_sync_timeout");
     }
 
-    aster_logger::println!(
+    ostd::info!(
         "ASTERINAS_DSP_CORE core={} status=ready sid={} segs={} fw_len={} sram_iova={:#x} fw_state={}",
         core_id,
         sid,
@@ -511,23 +526,27 @@ fn boot_dsp_core_once(core_id: usize) -> core::result::Result<Mutex<DspCoreRunti
         mbox_tx,
         mbox_rx,
         mbox_irq_bit,
-        fw_state_io,
-        perf_io,
+        sram_io,
         loaded_ops: BTreeMap::new(),
         mapped_dmabufs: BTreeMap::new(),
+        cached_io_dmabufs: BTreeMap::new(),
+        io_cache_seq: 0,
         perf_enabled: false,
     }))
 }
 
-fn read_fw_state_from_io(io: Option<&IoMem>) -> DspFwState {
-    let Some(io) = io else {
-        return DspFwState::default();
-    };
+fn read_fw_state_from_dram1(dram1: &IoMem) -> DspFwState {
     DspFwState::from_words(
-        io.read_once::<u32>(0).unwrap_or(0),
-        io.read_once::<u32>(4).unwrap_or(0),
-        io.read_once::<u32>(8).unwrap_or(0),
-        io.read_once::<u32>(12).unwrap_or(0),
+        dram1.read_once::<u32>(DSP_DRAM1_FW_STATE_OFF).unwrap_or(0),
+        dram1
+            .read_once::<u32>(DSP_DRAM1_FW_STATE_OFF + 4)
+            .unwrap_or(0),
+        dram1
+            .read_once::<u32>(DSP_DRAM1_FW_STATE_OFF + 8)
+            .unwrap_or(0),
+        dram1
+            .read_once::<u32>(DSP_DRAM1_FW_STATE_OFF + 12)
+            .unwrap_or(0),
     )
 }
 
@@ -572,31 +591,30 @@ impl DspCoreRuntime {
 
     /// Reads the live firmware state struct from DRAM1 (`DSP_FW_STATE_ADDR`).
     pub(crate) fn read_fw_state(&self) -> DspFwState {
-        read_fw_state_from_io(self.fw_state_io.as_ref())
+        read_fw_state_from_dram1(&self.sram_io.dram1)
     }
 
     /// Reads the live hardware performance counters from DRAM1 (`DSP_PERF_START_ADDR`).
     pub(crate) fn read_hw_perf(&self) -> DspHwPerfInfo {
-        let Some(ref io) = self.perf_io else {
-            return DspHwPerfInfo::default();
-        };
-        let lo = io.read_once::<u32>(56).unwrap_or(0) as u64;
-        let hi = io.read_once::<u32>(60).unwrap_or(0) as u64;
+        let io = &self.sram_io.dram1;
+        let base = DSP_DRAM1_PERF_OFF;
+        let lo = io.read_once::<u32>(base + 56).unwrap_or(0) as u64;
+        let hi = io.read_once::<u32>(base + 60).unwrap_or(0) as u64;
         DspHwPerfInfo {
-            core_id: io.read_once::<u32>(0).unwrap_or(self.core_id as u32),
-            op_index: io.read_once::<u32>(4).unwrap_or(0),
-            op_type: io.read_once::<u32>(8).unwrap_or(0),
-            flat1_start_time: io.read_once::<u32>(12).unwrap_or(0),
-            prepare_start_time: io.read_once::<u32>(16).unwrap_or(0),
-            prepare_end_time: io.read_once::<u32>(20).unwrap_or(0),
-            eval_start_time: io.read_once::<u32>(24).unwrap_or(0),
-            eval_end_time: io.read_once::<u32>(28).unwrap_or(0),
-            notify_start_time: io.read_once::<u32>(32).unwrap_or(0),
-            flat1_end_time: io.read_once::<u32>(36).unwrap_or(0),
-            task_cnt: io.read_once::<u32>(40).unwrap_or(0),
-            send_prepare_to_npu: io.read_once::<u32>(44).unwrap_or(0),
-            send_eval_to_npu: io.read_once::<u32>(48).unwrap_or(0),
-            invalid_cmd_cnt: io.read_once::<u32>(52).unwrap_or(0),
+            core_id: io.read_once::<u32>(base).unwrap_or(self.core_id as u32),
+            op_index: io.read_once::<u32>(base + 4).unwrap_or(0),
+            op_type: io.read_once::<u32>(base + 8).unwrap_or(0),
+            flat1_start_time: io.read_once::<u32>(base + 12).unwrap_or(0),
+            prepare_start_time: io.read_once::<u32>(base + 16).unwrap_or(0),
+            prepare_end_time: io.read_once::<u32>(base + 20).unwrap_or(0),
+            eval_start_time: io.read_once::<u32>(base + 24).unwrap_or(0),
+            eval_end_time: io.read_once::<u32>(base + 28).unwrap_or(0),
+            notify_start_time: io.read_once::<u32>(base + 32).unwrap_or(0),
+            flat1_end_time: io.read_once::<u32>(base + 36).unwrap_or(0),
+            task_cnt: io.read_once::<u32>(base + 40).unwrap_or(0),
+            send_prepare_to_npu: io.read_once::<u32>(base + 44).unwrap_or(0),
+            send_eval_to_npu: io.read_once::<u32>(base + 48).unwrap_or(0),
+            invalid_cmd_cnt: io.read_once::<u32>(base + 52).unwrap_or(0),
             total_ran_time: lo | (hi << 32),
         }
     }
@@ -650,6 +668,31 @@ impl DspCoreRuntime {
             entry.refcount += 1;
             return Ok(entry.iova);
         }
+        // Promote an existing live cached IO mapping if one already covers this buffer.
+        if let Some(cached) = self.cached_io_dmabufs.remove(&pa) {
+            let still_same = cached.size == buf.size()
+                && cached
+                    .weak
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, buf));
+            if still_same {
+                let iova = cached.iova;
+                self.mapped_dmabufs.insert(
+                    pa,
+                    DmaMapEntry {
+                        iova,
+                        size: cached.size,
+                        refcount: 1,
+                        _buf: Arc::clone(buf),
+                    },
+                );
+                return Ok(iova);
+            }
+            self.domain.unmap_dynamic(cached.iova, cached.size);
+        }
+        // Reclaim any dead cached runtime IO mappings before allocating fresh IOVA space
+        // so consecutive model loads cannot accumulate stale IOVA ranges.
+        self.evict_dead_io_dmabufs();
         let iova = self
             .domain
             .map_dynamic(pa, buf.size(), PAGE_SIZE as u32, SmmuMemAttr::NormalNc)
@@ -661,6 +704,77 @@ impl DspCoreRuntime {
                 size: buf.size(),
                 refcount: 1,
                 _buf: Arc::clone(buf),
+            },
+        );
+        Ok(iova)
+    }
+
+    /// Reclaims cached runtime IO SMMU mappings whose owning `NpuDmaBuf` was dropped.
+    pub(crate) fn evict_dead_io_dmabufs(&mut self) {
+        let dead: Vec<usize> = self
+            .cached_io_dmabufs
+            .iter()
+            .filter_map(|(&pa, entry)| (entry.weak.strong_count() == 0).then_some(pa))
+            .collect();
+        for pa in dead {
+            if let Some(entry) = self.cached_io_dmabufs.remove(&pa) {
+                self.domain.unmap_dynamic(entry.iova, entry.size);
+            }
+        }
+    }
+
+    /// Maps (or reuses a cached SMMU mapping for) a per-frame runtime IO `NpuDmaBuf`
+    /// without per-frame page-table rebuilds or `TLBI_NH_ASID` churn.
+    ///
+    /// Safety against physical-address reuse: each cache entry stores a `Weak<NpuDmaBuf>`
+    /// and verifies `Arc::ptr_eq` on hit; dropped buffers are unmapped automatically.
+    pub(crate) fn map_cached_io_dmabuf(&mut self, buf: &Arc<NpuDmaBuf>) -> Result<u32> {
+        let pa = buf.paddr();
+        if let Some(entry) = self.mapped_dmabufs.get(&pa) {
+            return Ok(entry.iova);
+        }
+        self.io_cache_seq = self.io_cache_seq.wrapping_add(1);
+        let seq = self.io_cache_seq;
+        if let Some(entry) = self.cached_io_dmabufs.get_mut(&pa) {
+            if entry.size == buf.size()
+                && entry
+                    .weak
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, buf))
+            {
+                entry.last_used = seq;
+                return Ok(entry.iova);
+            }
+            if let Some(stale) = self.cached_io_dmabufs.remove(&pa) {
+                self.domain.unmap_dynamic(stale.iova, stale.size);
+            }
+        }
+
+        // Sweep any dead entries, and enforce bounded cache size via LRU eviction.
+        self.evict_dead_io_dmabufs();
+        while self.cached_io_dmabufs.len() >= MAX_CACHED_IO_DMABUFS {
+            let Some((&victim_pa, _)) = self
+                .cached_io_dmabufs
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            if let Some(victim) = self.cached_io_dmabufs.remove(&victim_pa) {
+                self.domain.unmap_dynamic(victim.iova, victim.size);
+            }
+        }
+        let iova = self
+            .domain
+            .map_dynamic(pa, buf.size(), PAGE_SIZE as u32, SmmuMemAttr::NormalNc)
+            .map_err(|_| errno!(ENOMEM, "failed to map cached IO DMA-BUF into DSP SMMU"))?;
+        self.cached_io_dmabufs.insert(
+            pa,
+            CachedIoDmaEntry {
+                iova,
+                size: buf.size(),
+                weak: Arc::downgrade(buf),
+                last_used: seq,
             },
         );
         Ok(iova)
@@ -679,10 +793,11 @@ impl DspCoreRuntime {
         }
     }
 
-    /// Allocates a contiguous DMA buffer and maps it into this DSP core's 32-bit IOVA space
-    /// (used for `es_dsp_flat1_desc` staging).
+    /// Allocates a contiguous uncached DMA buffer and maps it into this DSP core's
+    /// 32-bit IOVA space (used for `es_dsp_flat1_desc` staging with zero L3 flush cost).
     pub(crate) fn alloc_mapped_buf(&mut self, size: usize) -> Result<DspMappedBuf> {
-        let buf = NpuDmaBuf::alloc(size)?;
+        self.evict_dead_io_dmabufs();
+        let buf = NpuDmaBuf::alloc_with_cache(size, true)?;
         let iova = self
             .domain
             .map_dynamic(
@@ -720,6 +835,7 @@ impl DspCoreRuntime {
         let parsed = parse_operator_lib(raw)
             .map_err(|_| errno!(EINVAL, "failed to parse Xtensa DSP operator package"))?;
 
+        self.evict_dead_io_dmabufs();
         let seg_size = parsed.shared_seg_size;
         let code_buf = NpuDmaBuf::alloc(seg_size)?;
         let iova_base = self
@@ -736,7 +852,7 @@ impl DspCoreRuntime {
             Ok(rel) => rel,
             Err(reason) => {
                 self.domain.unmap_dynamic(iova_base, code_buf.size());
-                aster_logger::println!(
+                ostd::info!(
                     "ASTERINAS_DSP_OP_ERR core={} op={} reason={}",
                     self.core_id,
                     op_name,
@@ -762,7 +878,7 @@ impl DspCoreRuntime {
         self.loaded_ops
             .insert(String::from(op_name), Arc::clone(&loaded));
 
-        aster_logger::println!(
+        ostd::info!(
             "ASTERINAS_DSP_OP_LOADED core={} op={} iova={:#x} size={:#x} prepare={:#x} eval={:#x}",
             self.core_id,
             op_name,
@@ -800,7 +916,7 @@ impl DspCoreRuntime {
 
         let fw_st = self.read_fw_state();
         let smmu_evts = smmu0().map(|s| s.lock().drain_eventq()).unwrap_or(0);
-        aster_logger::println!(
+        ostd::info!(
             "ASTERINAS_DSP_TASK_TIMEOUT core={} flat1={:#x} fw_state=({},{},{},{}) exc={:#x} pc={:#x} smmu_evts={}",
             self.core_id,
             flat1_iova,

@@ -13,6 +13,8 @@
 //!   directly to the real Vision DSP cores and receives `DSP_EVAL_DONE` back
 //!   over Mailbox 4 without host U84 CPU involvement.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use super::{
     abi::{DLA_MEM_CV, DLA_MEM_HW, DataCube, INVALID_TENSOR_IDX, rd_u32, wr_u32},
     dmabuf::NpuDmaBuf,
@@ -33,11 +35,12 @@ use crate::{
 
 const DSP_CFG_HEADER_SIZE: usize = 400; // offsetof(struct dsp_op_desc, dsp_core_id)
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct HwDspIoPatch {
     flat1_byte_off: usize,
     io_slot: usize,
     tensor_offset: u32,
+    last_addr: AtomicU32,
 }
 
 struct HwDspCorePlan {
@@ -50,14 +53,12 @@ struct HwDspCorePlan {
 
 impl Drop for HwDspCorePlan {
     fn drop(&mut self) {
-        if self.static_mapped_paddrs.is_empty() {
-            return;
-        }
         if let Ok(core_lock) = ensure_core_booted(self.core_id) {
             let mut core = core_lock.lock();
             for &pa in &self.static_mapped_paddrs {
                 core.unmap_dmabuf(pa);
             }
+            core.evict_dead_io_dmabufs();
         }
     }
 }
@@ -65,22 +66,6 @@ impl Drop for HwDspCorePlan {
 /// Hardware Vision DSP resources owned by a loaded NPU model.
 pub(super) struct HwDspModelState {
     cores: [Option<HwDspCorePlan>; NUM_DSP_CORES],
-}
-
-/// RAII guard that unmaps per-frame runtime I/O DMA-BUFs from DSP SMMU domains
-/// once a frame completes (or errors).
-pub(super) struct FrameDspIoGuard {
-    unmaps: Vec<(usize, usize)>, // (core_id, paddr)
-}
-
-impl Drop for FrameDspIoGuard {
-    fn drop(&mut self) {
-        for &(core_id, paddr) in &self.unmaps {
-            if let Ok(core_lock) = ensure_core_booted(core_id) {
-                core_lock.lock().unmap_dmabuf(paddr);
-            }
-        }
-    }
 }
 
 /// Parsed raw descriptor for one DSP op inside a model before building `flat1_set`.
@@ -193,8 +178,14 @@ impl HwDspModelState {
             if core_totals[core_id] == 0 {
                 continue;
             }
-            let core_lock = ensure_core_booted(core_id)
-                .map_err(|_| errno!(ENODEV, "Vision DSP core boot unavailable"))?;
+            let core_lock = ensure_core_booted(core_id).map_err(|reason| {
+                ostd::info!(
+                    "ASTERINAS_NPU_HW_DSP_BUILD_ERR core={} stage=boot reason={}",
+                    core_id,
+                    reason
+                );
+                errno!(ENODEV, "Vision DSP core boot unavailable")
+            })?;
             let mut core = core_lock.lock();
 
             let mut mapped_by_pa: BTreeMap<usize, u32> = BTreeMap::new();
@@ -269,12 +260,16 @@ impl HwDspModelState {
                         } else {
                             let (buf_opt, off, io_idx) = resolver.resolve_cube_buf(cube)?;
                             if io_idx != INVALID_TENSOR_IDX {
+                                if (io_idx as usize) >= 16 {
+                                    return Err(errno!(EINVAL, "DSP IO tensor slot out of range"));
+                                }
                                 io_patches.push(HwDspIoPatch {
                                     flat1_byte_off: op.flat1_off
                                         + FLAT1_BUFFERS_OFFSET
                                         + buf_slot * FLAT1_BUFFER_ENTRY_SIZE,
                                     io_slot: io_idx as usize,
                                     tensor_offset: cube.offset,
+                                    last_addr: AtomicU32::new(u32::MAX),
                                 });
                                 cube.offset
                             } else {
@@ -315,6 +310,11 @@ impl HwDspModelState {
             })();
 
             if let Err(err) = build_res {
+                ostd::info!(
+                    "ASTERINAS_NPU_HW_DSP_BUILD_ERR core={} stage=plan err={:?}",
+                    core_id,
+                    err
+                );
                 for &pa in mapped_by_pa.keys() {
                     core.unmap_dmabuf(pa);
                 }
@@ -335,46 +335,52 @@ impl HwDspModelState {
         Ok((Self { cores }, eval_params))
     }
 
-    /// Maps runtime I/O DMA-BUFs into each active DSP core's SMMU domain and patches
-    /// their 32-bit IOVAs into `flat1_set` before sending `FRAME_READY` to E31.
-    pub(super) fn prepare_frame_io(&self, frame_io: &FrameIoBufs) -> Result<FrameDspIoGuard> {
-        let mut unmaps = Vec::new();
-
+    /// Resolves runtime I/O DMA-BUFs through each active DSP core's cached SMMU
+    /// mapping table and patches only changed 32-bit IOVAs into `flat1_set`
+    /// before sending `FRAME_READY` to E31.
+    pub(super) fn prepare_frame_io(&self, frame_io: &FrameIoBufs) -> Result<()> {
         for core_plan in self.cores.iter().flatten() {
             if core_plan.io_patches.is_empty() {
                 continue;
             }
             let core_lock = ensure_core_booted(core_plan.core_id).map_err(|_| errno!(ENODEV))?;
             let mut core = core_lock.lock();
-            let mut slot_iovas: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+            let mut slot_iovas: [Option<(u32, u32)>; 16] = [None; 16];
+            let mut dirty = false;
 
             for patch in &core_plan.io_patches {
-                let (base_iova, base_off) = if let Some(&pair) = slot_iovas.get(&patch.io_slot) {
+                let (base_iova, base_off) = if let Some(pair) = slot_iovas[patch.io_slot] {
                     pair
                 } else {
                     let (buf, base_off) = frame_io.slots[patch.io_slot]
                         .as_ref()
                         .ok_or_else(|| errno!(EINVAL, "missing runtime DSP IO tensor slot"))?;
-                    let iova = core.map_dmabuf(buf)?;
-                    unmaps.push((core_plan.core_id, buf.paddr()));
-                    slot_iovas.insert(patch.io_slot, (iova, *base_off as u32));
-                    (iova, *base_off as u32)
+                    let iova = core.map_cached_io_dmabuf(buf)?;
+                    let pair = (iova, *base_off as u32);
+                    slot_iovas[patch.io_slot] = Some(pair);
+                    pair
                 };
 
                 let addr = base_iova
                     .wrapping_add(base_off)
                     .wrapping_add(patch.tensor_offset);
-                let mut w = [0u8; 4];
-                wr_u32(&mut w, 0, addr);
-                core_plan
-                    .flat1_set
-                    .buf
-                    .write_bytes(patch.flat1_byte_off, &w)?;
+                if patch.last_addr.load(Ordering::Relaxed) != addr {
+                    let mut w = [0u8; 4];
+                    wr_u32(&mut w, 0, addr);
+                    core_plan
+                        .flat1_set
+                        .buf
+                        .write_bytes(patch.flat1_byte_off, &w)?;
+                    patch.last_addr.store(addr, Ordering::Relaxed);
+                    dirty = true;
+                }
             }
-            core_plan.flat1_set.flush();
+            if dirty {
+                core_plan.flat1_set.flush();
+            }
         }
 
-        Ok(FrameDspIoGuard { unmaps })
+        Ok(())
     }
 
     /// Logs hardware DSP firmware state and SMMU events when an NPU frame times out.
@@ -384,7 +390,7 @@ impl HwDspModelState {
                 let core = core_lock.lock();
                 let st = core.read_fw_state();
                 let perf = core.read_hw_perf();
-                aster_logger::println!(
+                ostd::info!(
                     "ASTERINAS_NPU_HW_DSP_DIAG core={} fw_state=({},{},{},{}) exc={:#x} pc={:#x} tasks={} prep_to_npu={} eval_to_npu={} inv_cmd={} ran_time={}",
                     core.core_id(),
                     st.fw_state,

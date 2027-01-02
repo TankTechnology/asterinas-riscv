@@ -104,7 +104,7 @@ fn init_mailbox_once() -> core::result::Result<NpuMailbox, &'static str> {
         acquire_sw_dsp_mbox(i)
     });
 
-    aster_logger::println!(
+    ostd::info!(
         "ASTERINAS_NPU_MBOX status=ready tx={:#x} rx={:#x} dsp_rx={} hw_dsp={}",
         MBOX_TX_BASE,
         MBOX_RX_BASE,

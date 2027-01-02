@@ -52,7 +52,7 @@ pub(crate) mod hw;
 mod mloader;
 pub(crate) mod smmu;
 
-const DSP_MAJOR: u16 = 242;
+const DSP_MAJOR: u16 = 243;
 
 /// Vision DSP execution mode selected from the kernel command line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -546,7 +546,7 @@ impl PerOpenFileOps for DspFile {
             }
             DSP_IOCTL_GET_PERF_DATA => Ok(0),
             other => {
-                aster_logger::println!(
+                ostd::info!(
                     "ASTERINAS_DSP_IOCTL core={} unhandled cmd={:#x}",
                     self.core_id,
                     other
@@ -580,7 +580,7 @@ impl Device for DspDevice {
     fn open(&self) -> Result<Box<dyn PerOpenFileOps>> {
         // Lazily power on and boot this Vision DSP core on first open (after rootfs mount).
         if let Err(reason) = ensure_core_booted(self.core_id) {
-            aster_logger::println!(
+            ostd::info!(
                 "ASTERINAS_DSP_OPEN core={} status=failed reason={}",
                 self.core_id,
                 reason
@@ -615,15 +615,16 @@ pub(super) fn init_in_first_kthread() {
                     registered += 1;
                 }
             }
-            aster_logger::println!(
-                "ASTERINAS_DSP_DEV status=registered mode={:?} cores={}/{} nodes=/dev/es-dsp0..3",
+            ostd::info!(
+                "ASTERINAS_DSP_DEV status=registered mode={:?} major={} cores={}/{} nodes=/dev/es-dsp0..3",
                 mode,
+                DSP_MAJOR,
                 registered,
                 NUM_DSP_CORES
             );
         }
         Err(reason) => {
-            aster_logger::println!(
+            ostd::info!(
                 "ASTERINAS_DSP_SUBSYS status=unavailable mode={:?} reason={}",
                 mode,
                 reason

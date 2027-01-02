@@ -551,20 +551,24 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
                         dep_info_set_lut_addr(&mut slot[0..NPU_DEP_INFO_SIZE], p.eval_param);
                     }
                     hw_dsp = Some(state);
-                    aster_logger::println!(
-                        "ASTERINAS_NPU_DSP_MODE mode=hw ops={}",
-                        raw_dsp_items.len()
-                    );
+                    ostd::info!("ASTERINAS_NPU_DSP_MODE mode=hw ops={}", raw_dsp_items.len());
                 }
                 Err(err) if mode == DspMode::Auto => {
-                    aster_logger::println!(
+                    ostd::info!(
                         "ASTERINAS_NPU_DSP_FALLBACK mode=sw ops={} err={:?}",
                         raw_dsp_items.len(),
                         err
                     );
                     use_sw_proxy = true;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    ostd::info!(
+                        "ASTERINAS_NPU_DSP_ERR mode=hw ops={} err={:?}",
+                        raw_dsp_items.len(),
+                        err
+                    );
+                    return Err(err);
+                }
             }
         }
         if use_sw_proxy {
@@ -592,7 +596,7 @@ pub(super) fn load_model(shm_fd: i32) -> Result<u16> {
                 )?;
                 dsp_ops.insert(item.op_idx, plan);
             }
-            aster_logger::println!("ASTERINAS_NPU_DSP_MODE mode=sw ops={}", raw_dsp_items.len());
+            ostd::info!("ASTERINAS_NPU_DSP_MODE mode=sw ops={}", raw_dsp_items.len());
         }
     }
 
@@ -803,14 +807,12 @@ pub(super) fn submit_and_wait_frame(
         &io_bytes,
     );
 
-    // If hardware Vision DSP offload is active for this model, map runtime I/O
-    // DMA-BUFs into DSP SMMU space and patch `es_dsp_flat1_desc` buffers before
-    // E31 starts executing the DAG.
-    let _hw_dsp_io_guard = if let Some(ref hw_dsp) = model.hw_dsp {
-        Some(hw_dsp.prepare_frame_io(&frame_io)?)
-    } else {
-        None
-    };
+    // If hardware Vision DSP offload is active for this model, ensure runtime I/O
+    // DMA-BUFs are SMMU-mapped and patch any changed `es_dsp_flat1_desc` IOVAs
+    // before E31 starts executing the DAG.
+    if let Some(ref hw_dsp) = model.hw_dsp {
+        hw_dsp.prepare_frame_io(&frame_io)?;
+    }
 
     // Send `FRAME_READY` over `d0_mbox2` TX
     mb.send_to_e31(MsgPayload {
@@ -934,7 +936,7 @@ pub(super) fn submit_and_wait_frame(
                 ))
             })
             .unwrap_or((0xdead, 0xdead, 0xdead));
-        aster_logger::println!(
+        ostd::info!(
             "ASTERINAS_NPU_TIMEOUT model={} tiktok={} dsp_ops={} rem=[E={},C={},S={},D0={},EvS={}] hw=[sdp={:#x},srdma={:#x},drp=({:#x},{:#x},{:#x})]",
             model_id,
             tiktok,
