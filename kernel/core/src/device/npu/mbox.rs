@@ -6,7 +6,6 @@ use ostd::{io::IoMem, mm::VmIoOnce, sync::Mutex};
 use spin::Once;
 
 // Physical bases (`eswin-win2030-die0-soc.dtsi`: `d0_mbox2: mbox@50a40000`)
-const CRG_LSP_CLK_EN1: usize = 0x5182_8204;
 const CRG_MBOX_RST_CTRL: usize = 0x5182_8430;
 const MBOX_USED_MASK: u32 = 0xff00 | (1 << 4) | (1 << 5);
 const MBOX_TX_BASE: usize = 0x50a4_0000; // Mailbox 4: U84/DSP -> NPU0
@@ -64,10 +63,7 @@ static NPU_MAILBOX: Once<core::result::Result<NpuMailbox, &'static str>> = Once:
 
 fn init_mailbox_once() -> core::result::Result<NpuMailbox, &'static str> {
     // Ensure clocks & resets for Mailboxes 4, 5, 8, 9, 10, 12, 14 are enabled/deasserted.
-    if let Ok(clk) = IoMem::acquire(CRG_LSP_CLK_EN1..CRG_LSP_CLK_EN1 + 4) {
-        let cur = clk.read_once::<u32>(0).unwrap_or(0);
-        let _ = clk.write_once(0, &(cur | MBOX_USED_MASK));
-    }
+    let _ = crate::arch::eic7700_clk::enable_lsp_clk_en1(MBOX_USED_MASK);
     if let Ok(rst) = IoMem::acquire(CRG_MBOX_RST_CTRL..CRG_MBOX_RST_CTRL + 4) {
         let cur = rst.read_once::<u32>(0).unwrap_or(0);
         let _ = rst.write_once(0, &(cur | MBOX_USED_MASK));

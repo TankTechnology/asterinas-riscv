@@ -6,18 +6,24 @@ use aster_systree::{
     AttrLessBranchNodeFields, BranchNodeFields, NormalNodeFields, Result as SysTreeResult,
     SysAttrSetBuilder, SysObj, SysPerms, SysStr, inherit_sys_branch_node, inherit_sys_leaf_node,
 };
+use aster_thermal::OppController;
 use aster_util::printer::VmPrinter;
 use inherit_methods_macro::inherit_methods;
 use ostd::{
     cpu::{all_cpus, num_cpus},
     util::id_set::Id,
 };
+use spin::Once;
 
 use crate::prelude::*;
+
+static CPU_ROOT_NODE: Once<Arc<CpuRootSysNode>> = Once::new();
+static CPUFREQ_ROOT_NODE: Once<Arc<CpufreqRootSysNode>> = Once::new();
 
 pub(super) fn init_in_first_kthread() {
     let system_node = SystemSysNode::new();
     let cpu_node = build().expect("failed to build /sys/devices/system/cpu");
+    CPU_ROOT_NODE.call_once(|| Arc::clone(&cpu_node));
     system_node
         .add_child(cpu_node)
         .expect("failed to attach cpu node under /sys/devices/system");
@@ -25,7 +31,31 @@ pub(super) fn init_in_first_kthread() {
         .expect("failed to register /sys/devices/system");
 }
 
-fn build() -> SysTreeResult<Arc<dyn SysObj>> {
+/// Publishes an [`OppController`] as `/sys/devices/system/cpu/cpufreq/policy{id}`.
+pub(super) fn attach_cpufreq_policy(id: usize, opp: Arc<dyn OppController>) {
+    let Some(cpu_root) = CPU_ROOT_NODE.get() else {
+        return;
+    };
+    let cpufreq_root = CPUFREQ_ROOT_NODE.call_once(|| {
+        let node = CpufreqRootSysNode::new();
+        if let Err(err) = cpu_root.add_child(Arc::clone(&node) as Arc<dyn SysObj>) {
+            warn!(
+                "cpufreq: failed to attach /sys/devices/system/cpu/cpufreq: {:?}",
+                err
+            );
+        }
+        node
+    });
+    let policy = CpufreqPolicySysNode::new(id, opp);
+    if let Err(err) = cpufreq_root.add_child(policy) {
+        warn!(
+            "cpufreq: failed to attach /sys/devices/system/cpu/cpufreq/policy{}: {:?}",
+            id, err
+        );
+    }
+}
+
+fn build() -> SysTreeResult<Arc<CpuRootSysNode>> {
     let cpu = CpuRootSysNode::new();
     let publish_topology = has_single_package_topology();
     for cpu_id in all_cpus() {
@@ -274,3 +304,156 @@ fn cpumask_range(first: usize, count: usize) -> String {
     }
     text
 }
+
+/// `/sys/devices/system/cpu/cpufreq`.
+#[derive(Debug)]
+struct CpufreqRootSysNode {
+    fields: AttrLessBranchNodeFields<dyn SysObj, Self>,
+}
+
+#[inherit_methods(from = "self.fields")]
+impl CpufreqRootSysNode {
+    fn new() -> Arc<Self> {
+        Arc::new_cyclic(|weak_self| Self {
+            fields: AttrLessBranchNodeFields::new(SysStr::from("cpufreq"), weak_self.clone()),
+        })
+    }
+
+    fn add_child(&self, new_child: Arc<dyn SysObj>) -> SysTreeResult<()>;
+}
+
+inherit_sys_branch_node!(CpufreqRootSysNode, fields, {
+    fn perms(&self) -> SysPerms {
+        SysPerms::DEFAULT_RO_PERMS
+    }
+});
+
+/// `/sys/devices/system/cpu/cpufreq/policyN`.
+#[derive(Debug)]
+struct CpufreqPolicySysNode {
+    fields: NormalNodeFields<Self>,
+    opp: Arc<dyn OppController>,
+}
+
+impl CpufreqPolicySysNode {
+    fn new(id: usize, opp: Arc<dyn OppController>) -> Arc<Self> {
+        let mut builder = SysAttrSetBuilder::new();
+        for name in [
+            "scaling_cur_freq",
+            "scaling_available_frequencies",
+            "scaling_min_freq",
+            "scaling_max_freq",
+            "scaling_governor",
+            "affected_cpus",
+        ] {
+            builder.add(SysStr::from(name), SysPerms::DEFAULT_RO_ATTR_PERMS);
+        }
+        let setspeed_perms = if opp.supports_set_freq() {
+            SysPerms::DEFAULT_RW_ATTR_PERMS
+        } else {
+            SysPerms::DEFAULT_RO_ATTR_PERMS
+        };
+        builder.add(SysStr::from("scaling_setspeed"), setspeed_perms);
+        let attrs = builder
+            .build()
+            .expect("failed to build the cpufreq policy attribute set");
+        Arc::new_cyclic(|weak_self| Self {
+            fields: NormalNodeFields::new(
+                SysStr::from(alloc::format!("policy{id}")),
+                attrs,
+                weak_self.clone(),
+            ),
+            opp,
+        })
+    }
+}
+
+inherit_sys_leaf_node!(CpufreqPolicySysNode, fields, {
+    fn read_attr_at(
+        &self,
+        name: &str,
+        offset: usize,
+        writer: &mut VmWriter,
+    ) -> SysTreeResult<usize> {
+        let mut printer = VmPrinter::new_skip(writer, offset);
+        let freqs = self.opp.available_freqs_khz();
+        match name {
+            "scaling_cur_freq" | "scaling_setspeed" => {
+                let khz = self
+                    .opp
+                    .cur_freq_khz()
+                    .ok_or(aster_systree::Error::AttributeError)?;
+                writeln!(printer, "{khz}")?;
+            }
+            "scaling_available_frequencies" => {
+                for (i, khz) in freqs.iter().enumerate() {
+                    if i > 0 {
+                        write!(printer, " ")?;
+                    }
+                    write!(printer, "{khz}")?;
+                }
+                writeln!(printer)?;
+            }
+            "scaling_min_freq" => {
+                let min_khz = freqs
+                    .first()
+                    .copied()
+                    .ok_or(aster_systree::Error::AttributeError)?;
+                writeln!(printer, "{min_khz}")?;
+            }
+            "scaling_max_freq" => {
+                let max_khz = freqs
+                    .last()
+                    .copied()
+                    .ok_or(aster_systree::Error::AttributeError)?;
+                writeln!(printer, "{max_khz}")?;
+            }
+            "scaling_governor" => {
+                if self.opp.supports_set_freq() {
+                    writeln!(printer, "userspace")?;
+                } else {
+                    writeln!(printer, "performance")?;
+                }
+            }
+            "affected_cpus" => {
+                for cpu_id in all_cpus() {
+                    if cpu_id.as_usize() > 0 {
+                        write!(printer, " ")?;
+                    }
+                    write!(printer, "{}", cpu_id.as_usize())?;
+                }
+                writeln!(printer)?;
+            }
+            _ => return Err(aster_systree::Error::AttributeError),
+        }
+        Ok(printer.bytes_written())
+    }
+
+    fn write_attr(&self, name: &str, reader: &mut VmReader) -> SysTreeResult<usize> {
+        if name != "scaling_setspeed" {
+            return Err(aster_systree::Error::PermissionDenied);
+        }
+        if !self.opp.supports_set_freq() {
+            return Err(aster_systree::Error::PermissionDenied);
+        }
+        let mut buf = [0u8; 64];
+        let mut writer = VmWriter::from(buf.as_mut_slice());
+        let len = reader
+            .read_fallible(&mut writer)
+            .map_err(|_| aster_systree::Error::PageFault)?;
+        let text = core::str::from_utf8(&buf[..len])
+            .map_err(|_| aster_systree::Error::InvalidOperation)?;
+        let freq_khz = text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| aster_systree::Error::InvalidOperation)?;
+        self.opp
+            .set_freq_khz(freq_khz)
+            .map_err(|_| aster_systree::Error::InvalidOperation)?;
+        Ok(len)
+    }
+
+    fn perms(&self) -> SysPerms {
+        SysPerms::DEFAULT_RO_PERMS
+    }
+});

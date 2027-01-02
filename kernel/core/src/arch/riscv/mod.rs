@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 pub(crate) mod cpu;
-mod eic7700_clk;
+pub mod eic7700_clk;
 pub(crate) mod first_process_diag;
 mod power;
 pub(crate) mod ptrace;

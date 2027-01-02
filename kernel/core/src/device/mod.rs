@@ -21,6 +21,7 @@ pub mod registry;
 pub(crate) mod shm;
 mod snd;
 pub mod sync_file;
+pub mod thermal;
 pub(crate) mod tty;
 #[cfg(target_arch = "riscv64")]
 mod vpu;
@@ -89,6 +90,7 @@ pub(crate) fn init_in_first_kthread() {
     aster_usb::init_pci_xhci();
     registry::init_in_first_kthread();
     dmabuf::init_in_first_kthread();
+    thermal::init_in_first_kthread();
     loopback::init();
     kmsg::init_in_first_kthread();
     mem::init_in_first_kthread();
@@ -111,6 +113,7 @@ pub(crate) fn init_in_first_kthread() {
 pub(crate) fn init_in_first_process() -> Result<()> {
     tty::init_in_first_process()?;
     registry::init_in_first_process()?;
+    thermal::sync_sysfs_and_start_governor();
 
     Ok(())
 }

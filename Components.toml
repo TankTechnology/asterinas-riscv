@@ -22,6 +22,7 @@ soc_eic7700 = { name = "aster-soc-eic7700" }
 softirq = { name = "aster-softirq" }
 sync = { name = "aster-sync" }
 systree = { name = "aster-systree" }
+thermal = { name = "aster-thermal" }
 time = { name = "aster-time" }
 uart = { name = "aster-uart" }
 usb = { name = "aster-usb" }

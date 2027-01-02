@@ -4,9 +4,12 @@
 //!
 //! Lives outside `aster-core` in Asterinas Layer 2 (`kernel/comps/`) and is
 //! linked only when selected by the assembler crate (`kernel/Cargo.toml`).
-//! Registers SoC-specific DMA cache/uncached-alias hooks, boot-reserved MMZ
-//! contiguous pools, and `/dev/dma_heap/mmz_*` + `/dev/mmz_vb` devices into
-//! the hardware-agnostic `aster-dmabuf` subsystem.
+//! Registers:
+//! - SoC-specific DMA cache/uncached-alias hooks, boot-reserved MMZ pools, and
+//!   `/dev/dma_heap/mmz_*` + `/dev/mmz_vb` devices into `aster-dmabuf`.
+//! - EIC7700X PVT temperature/voltage sensors (`pvt0` CPU, `pvt1` DDR), DWC
+//!   PWM0 + fan tachometer cooling device, and SiFive P550 CPU OPP controller
+//!   into the hardware-agnostic `aster-thermal` subsystem.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -23,12 +26,20 @@ macro_rules! __log_prefix {
 }
 
 mod dma;
+#[cfg(target_arch = "riscv64")]
+mod fan;
+#[cfg(target_arch = "riscv64")]
+mod opp;
+#[cfg(target_arch = "riscv64")]
+mod platform;
+#[cfg(target_arch = "riscv64")]
+mod pvt;
 
 use component::{ComponentInitError, init_component};
 
 /// Returns `true` when running on an EIC7700 / Win2030 SoC according to the
 /// boot device tree. On QEMU or non-EIC7700 boards this returns `false` so no
-/// SoC memory pools or device nodes are created.
+/// SoC memory pools, thermal sensors, or device nodes are created.
 pub fn is_eic7700_soc() -> bool {
     #[cfg(target_arch = "riscv64")]
     {
@@ -49,6 +60,44 @@ pub fn is_eic7700_soc() -> bool {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+fn init_thermal_and_opp() {
+    use alloc::{sync::Arc, vec};
+
+    use aster_thermal::{
+        CoolingBinding, ThermalTrip, ThermalTripType, bind_zone_cooling, register_cooling_device,
+        register_opp_controller, register_thermal_zone,
+    };
+
+    let sensors = pvt::probe_all();
+    let fan_entry = fan::probe().map(|fan_dev| register_cooling_device(fan_dev));
+
+    for sensor in sensors {
+        let trips = vec![
+            ThermalTrip::new(ThermalTripType::Active, 45_000, 3_000),
+            ThermalTrip::new(ThermalTripType::Active, 55_000, 3_000),
+            ThermalTrip::new(ThermalTripType::Active, 65_000, 3_000),
+            ThermalTrip::new(ThermalTripType::Active, 75_000, 3_000),
+            ThermalTrip::new(ThermalTripType::Critical, 95_000, 0),
+        ];
+        let zone = register_thermal_zone(Arc::clone(&sensor) as _, trips);
+        if let Some(ref cooler) = fan_entry {
+            for (trip_index, target_state) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+                let _ = bind_zone_cooling(CoolingBinding {
+                    zone_id: zone.id(),
+                    cooling_id: cooler.id(),
+                    trip_index,
+                    target_state,
+                });
+            }
+        }
+    }
+
+    if let Some(cpu_opp) = opp::Eic7700CpuOpp::probe() {
+        register_opp_controller(cpu_opp);
+    }
+}
+
 #[init_component(kthread)]
 fn init_kthread() -> Result<(), ComponentInitError> {
     if !is_eic7700_soc() {
@@ -64,5 +113,7 @@ fn init_process() -> Result<(), ComponentInitError> {
         return Ok(());
     }
     dma::register_eic7700_heap_devices();
+    #[cfg(target_arch = "riscv64")]
+    init_thermal_and_opp();
     Ok(())
 }

@@ -41,7 +41,6 @@ const PMU_PD_STATUS_MASK: u32 = 0x03;
 const CRG_DSP_ACLK_CTRL: usize = 0x5182_8138;
 const CRG_DSP_CFG_CTRL: usize = 0x5182_813c;
 const CRG_DSP_RST_CTRL: usize = 0x5182_8408;
-const CRG_LSP_CLK_EN1: usize = 0x5182_8204;
 const CRG_MBOX_RST_CTRL: usize = 0x5182_8430;
 // AXI(0) | CFG(1) | DIV4(2) | DIV_0(4) | DIV_1(5) | DIV_2(6) | DIV_3(7)
 const DSP_SUBSYS_RST_ALL_MASK: u32 = 0xf7;
@@ -174,10 +173,7 @@ fn init_dsp_subsys_once() -> core::result::Result<Mutex<DspSubsysHw>, &'static s
     }
 
     // 4. Ensure clocks and resets for Mailboxes 4, 5, and 8..=15 are enabled/deasserted.
-    if let Ok(mclk) = IoMem::acquire(CRG_LSP_CLK_EN1..CRG_LSP_CLK_EN1 + 4) {
-        let cur = mclk.read_once::<u32>(0).unwrap_or(0);
-        let _ = mclk.write_once(0, &(cur | MBOX_DSP_ALL_MASK));
-    }
+    let _ = crate::arch::eic7700_clk::enable_lsp_clk_en1(MBOX_DSP_ALL_MASK);
     if let Ok(mrst) = IoMem::acquire(CRG_MBOX_RST_CTRL..CRG_MBOX_RST_CTRL + 4) {
         let cur = mrst.read_once::<u32>(0).unwrap_or(0);
         let _ = mrst.write_once(0, &(cur | MBOX_DSP_ALL_MASK));

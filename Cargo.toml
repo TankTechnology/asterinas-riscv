@@ -50,6 +50,7 @@ members = [
     "kernel/core/comps/softirq",
     "kernel/core/comps/sync",
     "kernel/core/comps/systree",
+    "kernel/core/comps/thermal",
     "kernel/core/comps/time",
     "kernel/core/comps/usb",
     "kernel/core/comps/virtio",
@@ -111,6 +112,7 @@ default-members = [
     "kernel/core/comps/softirq",
     "kernel/core/comps/sync",
     "kernel/core/comps/systree",
+    "kernel/core/comps/thermal",
     "kernel/core/comps/time",
     "kernel/core/comps/usb",
     "kernel/core/comps/virtio",
@@ -204,6 +206,7 @@ aster-pci = { path = "kernel/core/comps/pci" }
 aster-softirq = { path = "kernel/core/comps/softirq" }
 aster-sync = { path = "kernel/core/comps/sync" }
 aster-systree = { path = "kernel/core/comps/systree" }
+aster-thermal = { path = "kernel/core/comps/thermal" }
 aster-time = { path = "kernel/core/comps/time" }
 aster-usb = { path = "kernel/core/comps/usb" }
 aster-virtio = { path = "kernel/core/comps/virtio" }

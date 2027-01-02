@@ -1,0 +1,14 @@
+[package]
+name = "aster-thermal"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+ostd.workspace = true
+spin.workspace = true
+
+[features]
+riscv_sv39_mode = ["ostd/riscv_sv39_mode"]
+
+[lints]
+workspace = true

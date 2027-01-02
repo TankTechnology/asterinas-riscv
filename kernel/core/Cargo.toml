@@ -24,6 +24,7 @@ aster-rights-proc.workspace = true
 aster-softirq.workspace = true
 aster-sync.workspace = true
 aster-systree.workspace = true
+aster-thermal.workspace = true
 aster-time.workspace = true
 aster-util.workspace = true
 aster-virtio.workspace = true
