@@ -29,6 +29,7 @@ mod test;
 mod dma_coherent;
 mod dma_stream;
 mod dma_window;
+mod uncached_view;
 #[cfg(target_arch = "riscv64")]
 mod usb_kernel_op;
 mod util;
@@ -36,6 +37,7 @@ mod util;
 pub use dma_coherent::DmaCoherent;
 pub use dma_stream::{DmaDirection, DmaStream, FromAndToDevice, FromDevice, ToDevice};
 pub use dma_window::DmaWindow;
+pub use uncached_view::{UncachedView, sync_segment_rect_to_device, sync_segment_to_device};
 #[cfg(target_arch = "riscv64")]
 pub use usb_kernel_op::UsbKernelOp;
 

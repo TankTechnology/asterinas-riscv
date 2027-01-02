@@ -192,7 +192,7 @@ mod dma_window {
 
 #[cfg(target_arch = "riscv64")]
 mod usb_kernel_op {
-    use core::{alloc::Layout, num::NonZeroUsize, ops::Range, ptr::NonNull};
+    use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
 
     use dma_api::{DmaConstraints, DmaDirection as ApiDirection, DmaOp};
 
@@ -488,5 +488,94 @@ mod dma_stream {
         dma_stream.sync_from_device(0..PAGE_SIZE).unwrap();
         dma_stream.read_bytes(0, &mut buf_read).unwrap();
         assert_eq!(buf_write, buf_read);
+    }
+}
+
+mod uncached_view {
+    use core::ops::Range;
+
+    use super::{
+        FrameAllocOptions, PAGE_SIZE, UncachedView, ktest, sync_segment_rect_to_device,
+        sync_segment_to_device,
+    };
+    use crate::{Error, mm::USegment};
+
+    #[ktest]
+    fn validates_segment_sync_bounds() {
+        let seg: USegment = FrameAllocOptions::new()
+            .alloc_segment_with(2, |_| ())
+            .unwrap()
+            .into();
+
+        // Valid full, partial, and empty ranges succeed.
+        assert!(sync_segment_to_device(&seg, 0..2 * PAGE_SIZE).is_ok());
+        assert!(sync_segment_to_device(&seg, 64..PAGE_SIZE + 64).is_ok());
+        assert!(sync_segment_to_device(&seg, PAGE_SIZE..PAGE_SIZE).is_ok());
+
+        // Out-of-bounds and reversed ranges are rejected deterministically.
+        assert_eq!(
+            sync_segment_to_device(&seg, 0..2 * PAGE_SIZE + 1),
+            Err(Error::InvalidArgs)
+        );
+        let reversed = Range {
+            start: 128,
+            end: 64,
+        };
+        assert_eq!(
+            sync_segment_to_device(&seg, reversed),
+            Err(Error::InvalidArgs)
+        );
+    }
+
+    #[ktest]
+    fn validates_segment_rect_sync_bounds_and_overflow() {
+        let seg: USegment = FrameAllocOptions::new()
+            .alloc_segment_with(2, |_| ())
+            .unwrap()
+            .into();
+
+        // Valid 2D rectangle (4 rows, 256B pitch, 128B row width).
+        assert!(sync_segment_rect_to_device(&seg, 0, 256, 128, 4).is_ok());
+        assert!(sync_segment_rect_to_device(&seg, PAGE_SIZE, 256, 256, 16).is_ok());
+
+        // Invalid dimensions and out-of-bounds/overflowing spans are rejected.
+        assert_eq!(
+            sync_segment_rect_to_device(&seg, 0, 256, 128, 0),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            sync_segment_rect_to_device(&seg, 0, 256, 0, 4),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            sync_segment_rect_to_device(&seg, 0, 128, 256, 4),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            sync_segment_rect_to_device(&seg, PAGE_SIZE, 256, 256, 17),
+            Err(Error::InvalidArgs)
+        );
+        assert_eq!(
+            sync_segment_rect_to_device(&seg, usize::MAX - 16, 64, 32, 2),
+            Err(Error::InvalidArgs)
+        );
+    }
+
+    #[ktest]
+    fn validates_uncached_view_bounds() {
+        let seg: USegment = FrameAllocOptions::new()
+            .alloc_segment_with(1, |_| ())
+            .unwrap()
+            .into();
+
+        // On QEMU/x86_64 without EIC7700 alias, valid range cleanly returns Ok(None).
+        assert!(
+            UncachedView::try_from_segment(&seg, 0..PAGE_SIZE)
+                .unwrap()
+                .is_none()
+        );
+        // Empty and out-of-bounds ranges must fail closed even without hardware alias.
+        assert!(UncachedView::try_from_segment(&seg, 0..0).is_err());
+        assert!(UncachedView::try_from_segment(&seg, 0..PAGE_SIZE + 1).is_err());
     }
 }

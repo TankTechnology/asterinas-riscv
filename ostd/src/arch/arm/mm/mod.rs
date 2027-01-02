@@ -145,6 +145,25 @@ pub(crate) fn sync_io_mem_to_device(
     Ok(())
 }
 
+pub(crate) fn sync_platform_dram_to_device(_physical_range: Range<Paddr>) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn sync_platform_dram_rect_to_device(
+    _first_row_start: Paddr,
+    _pitch: usize,
+    _row_bytes: usize,
+    _rows: usize,
+) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn map_platform_uncached_dram_alias(
+    _physical_range: Range<Paddr>,
+) -> Result<Option<IoMem>> {
+    Ok(None)
+}
+
 /// # Safety
 ///
 /// The caller must ensure that
