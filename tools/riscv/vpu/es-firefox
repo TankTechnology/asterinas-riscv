@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+export MOZ_ENABLE_WAYLAND=1
+export NO_AT_BRIDGE=1
+export MOZ_DISABLE_WAYLAND_PROXY=1
+export MOZ_DISABLE_RDD_SANDBOX=1
+export MOZ_DRM_DEVICE=/dev/dri/renderD129
+export ES_FIREFOX_V4L2="${ES_FIREFOX_V4L2:-1}"
+export __EGL_VENDOR_LIBRARY_FILENAMES="/opt/powervr-userspace/pvr_egl.json"
+export LIBGL_DRIVERS_PATH="/opt/powervr-userspace/dri"
+export LD_LIBRARY_PATH="/opt/powervr-userspace:/opt/eswin-vpu/ff-only${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_PRELOAD="/opt/eswin-vpu/usr/lib/libff_esmpp_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /usr/bin/firefox-esr "$@"

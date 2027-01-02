@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/* Asterinas Milk-V Megrez Smooth-Web Stylesheet
+ * Cuts redundant CSS animations, multi-pass GPU shadows/filters, and offscreen layout/paint
+ * on heavy SPAs (especially Bilibili) without breaking thumbnails, playback, comments, or login.
+ */
+
+@-moz-document domain("bilibili.com") {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* Isolate offscreen homepage & sidebar cards from layout/paint during scrolling */
+  .bili-video-card,
+  .feed-card,
+  .floor-single-card,
+  .video-page-card-small,
+  .reply-item,
+  .sub-reply-item,
+  .reco_list .card-box {
+    content-visibility: auto !important;
+    contain-intrinsic-size: 280px 240px !important;
+    contain: layout style paint !important;
+  }
+
+  /* Skip animated hover-preview mask layers that trigger heavy repaints on mouse sweep */
+  .bili-video-card__image--hover {
+    display: none !important;
+  }
+}

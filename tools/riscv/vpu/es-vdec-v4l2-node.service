@@ -1,0 +1,12 @@
+[Unit]
+Description=Create /dev/video0 probe node for Firefox V4L2-DRM zero-copy VC8000D bridge
+After=local-fs.target
+Before=asterinas-weston-desktop.service graphical.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/ln -sf /dev/null /dev/video0
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
