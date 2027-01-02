@@ -278,7 +278,7 @@ fn boot_e31_cores_once() -> core::result::Result<NpuE31Runtime, &'static str> {
     boot_dma
         .write_bytes(0, boot_sec)
         .map_err(|_| "e31_boot_dma_write_failed")?;
-    let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + 4096);
+    let _ = boot_dma.sync_to_device();
     let boot_dma_addr = paddr as u32;
     aster_logger::println!(
         "ASTERINAS_NPU_E31_STEP step=fw_staged boot_dma={:#x} boot_len={}",

@@ -23,12 +23,11 @@ use aster_core::{
     util::ioctl::RawIoctl,
 };
 use aster_dmabuf::{
-    ContiguousBacking, DmaBuf, DmaBufError, DmaDirection, DmaHeap, PlatformDmaOps,
+    ContiguousBacking, DmaBuf, DmaBufError, DmaHeap, PlatformDmaOps,
     register_default_contiguous_heap, register_heap, register_platform_dma_ops,
 };
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::{
-    io::IoMem,
     mm::{FrameAllocOptions, HasSize, PAGE_SIZE, Paddr, USegment, VmReader, VmWriter},
     sync::Mutex,
 };
@@ -47,31 +46,6 @@ struct Eic7700DmaOps;
 impl PlatformDmaOps for Eic7700DmaOps {
     fn preferred_dram_range(&self) -> Option<Range<Paddr>> {
         Some(DIE0_DRAM_START..DIE0_DRAM_END)
-    }
-
-    fn sync_dram_range(&self, range: Range<Paddr>, _dir: DmaDirection) {
-        #[cfg(target_arch = "riscv64")]
-        {
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(range);
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            let _ = range;
-        }
-    }
-
-    fn map_uncached_alias(&self, range: Range<Paddr>) -> Option<IoMem> {
-        #[cfg(target_arch = "riscv64")]
-        {
-            ostd::mm::dma::map_eic7700_uncached_dram_alias(range)
-                .ok()
-                .flatten()
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            let _ = range;
-            None
-        }
     }
 }
 

@@ -32,7 +32,7 @@ use core::{
 };
 
 use aster_framebuffer::{framebuffer::FrameBuffer, pixel::PixelFormat};
-use ostd::mm::{HasSize, VmIo, io::util::HasVmReaderWriter};
+use ostd::mm::{HasSize, USegment, VmIo, io::util::HasVmReaderWriter};
 use spin::Once;
 
 use super::cursor::CursorPosition;
@@ -122,6 +122,14 @@ impl ScanoutBuffer {
             .ok_or_else(|| errno!(ENOMEM, "scanout backing is not contiguous"))
     }
 
+    pub(super) fn source_segment(&self) -> Option<&USegment> {
+        self.source.contiguous_segment()
+    }
+
+    pub(super) fn source_offset_bytes(&self) -> usize {
+        self.source_offset_bytes
+    }
+
     pub(super) fn pitch_bytes(&self) -> usize {
         self.pitch_bytes
     }
@@ -172,6 +180,14 @@ impl CursorScanoutBuffer {
             x: position.x,
             y: position.y,
         }
+    }
+
+    pub(super) fn source_segment(&self) -> Option<&USegment> {
+        self.source.contiguous_segment()
+    }
+
+    pub(super) fn source_offset_bytes(&self) -> usize {
+        self.source_offset_bytes
     }
 
     pub(super) fn paddr(&self) -> Result<u64> {

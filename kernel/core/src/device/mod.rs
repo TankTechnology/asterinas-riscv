@@ -71,6 +71,10 @@ pub enum DeviceType {
     Block,
 }
 
+pub(crate) fn dma_snapshot_line() -> String {
+    dmabuf::dma_snapshot_line()
+}
+
 pub(crate) fn drm_scanout_snapshot_line() -> Option<String> {
     #[cfg(target_arch = "riscv64")]
     {

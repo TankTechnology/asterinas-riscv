@@ -286,7 +286,10 @@ impl DmaBuf {
         let plan = self.backing.mmap_plan(offset, max_len)?;
         match &plan {
             DmaBufMmapPlan::IoMemRuns(_) => self.coherency.check_cpu_mapping_policy(true)?,
-            DmaBufMmapPlan::Frames(_) => self.coherency.check_cpu_mapping_policy(false)?,
+            DmaBufMmapPlan::Frames(_) => {
+                self.coherency.check_cpu_mapping_policy(false)?;
+                self.coherency.mark_cpu_mapped_dirty();
+            }
             DmaBufMmapPlan::Delegated => {}
         }
         Ok(plan)

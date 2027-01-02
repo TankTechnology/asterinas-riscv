@@ -189,8 +189,7 @@ fn alloc_uncached_page() -> core::result::Result<DmaCoherent, &'static str> {
         .map_err(|_| "smmu_dma_alloc_failed")?
         .into_uncached()
         .map_err(|_| "smmu_dma_uncached_failed")?;
-    let paddr = dma.paddr();
-    let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
+    let _ = dma.sync_to_device();
     Ok(dma)
 }
 
@@ -206,8 +205,7 @@ fn read_dma_u64(dma: &DmaCoherent, byte_off: usize) -> u64 {
 
 fn flush_dma_page(dma: &DmaCoherent) {
     fence(Ordering::SeqCst);
-    let paddr = dma.paddr();
-    let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + PAGE_SIZE);
+    let _ = dma.sync_to_device();
 }
 
 fn write_u64_mmio(io: &IoMem, off: usize, val: u64) {

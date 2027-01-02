@@ -192,7 +192,7 @@ mod dma_window {
 
 #[cfg(target_arch = "riscv64")]
 mod usb_kernel_op {
-    use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
+    use core::{alloc::Layout, num::NonZeroUsize, ops::Range, ptr::NonNull};
 
     use dma_api::{DmaConstraints, DmaDirection as ApiDirection, DmaOp};
 
@@ -492,13 +492,17 @@ mod dma_stream {
 }
 
 mod uncached_view {
+    use alloc::vec::Vec;
     use core::ops::Range;
 
     use super::{
-        FrameAllocOptions, PAGE_SIZE, UncachedView, ktest, sync_segment_rect_to_device,
-        sync_segment_to_device,
+        DmaCoherent, FrameAllocOptions, PAGE_SIZE, UncachedView, ktest, sync_frame_slice_to_device,
+        sync_frames_to_device, sync_segment_rect_to_device, sync_segment_to_device,
     };
-    use crate::{Error, mm::USegment};
+    use crate::{
+        Error,
+        mm::{UFrame, USegment},
+    };
 
     #[ktest]
     fn validates_segment_sync_bounds() {
@@ -577,5 +581,35 @@ mod uncached_view {
         // Empty and out-of-bounds ranges must fail closed even without hardware alias.
         assert!(UncachedView::try_from_segment(&seg, 0..0).is_err());
         assert!(UncachedView::try_from_segment(&seg, 0..PAGE_SIZE + 1).is_err());
+    }
+
+    #[ktest]
+    fn validates_frame_slice_and_coherent_sync() {
+        let seg: USegment = FrameAllocOptions::new()
+            .alloc_segment_with(2, |_| ())
+            .unwrap()
+            .into();
+        let frames: Vec<UFrame> = seg.into_iter().collect();
+
+        assert!(sync_frames_to_device(&frames).is_ok());
+        assert!(sync_frame_slice_to_device(&frames, 0..2 * PAGE_SIZE).is_ok());
+        assert!(sync_frame_slice_to_device(&frames, 128..PAGE_SIZE + 64).is_ok());
+        assert!(sync_frame_slice_to_device(&frames, PAGE_SIZE..PAGE_SIZE).is_ok());
+        assert_eq!(
+            sync_frame_slice_to_device(&frames, 0..2 * PAGE_SIZE + 1),
+            Err(Error::InvalidArgs)
+        );
+        let reversed = Range { start: 64, end: 32 };
+        assert_eq!(
+            sync_frame_slice_to_device(&frames, reversed),
+            Err(Error::InvalidArgs)
+        );
+
+        assert!(UncachedView::try_from_frame(&frames[0]).unwrap().is_none());
+        assert!(UncachedView::try_from_frames(&frames).unwrap().is_none());
+        assert!(UncachedView::try_from_frames(&[]).is_err());
+
+        let dma = DmaCoherent::alloc(1, false).unwrap();
+        assert!(dma.sync_to_device().is_ok());
     }
 }

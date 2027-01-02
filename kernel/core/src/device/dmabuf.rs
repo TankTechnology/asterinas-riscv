@@ -10,7 +10,7 @@
 use core::fmt::{self, Display};
 
 use aster_dmabuf::{
-    DmaBuf, DmaBufError, DmaBufMmapPlan, DmaDirection, DmaHeap, SystemContiguousHeap,
+    DmaAccess, DmaBuf, DmaBufError, DmaBufMmapPlan, DmaHeap, SystemContiguousHeap,
     alloc_contiguous_with_cache, find_heap, register_heap,
 };
 use aster_sync::DmaResvUsage;
@@ -265,12 +265,18 @@ impl FileLike for DmaBufFile {
                         let _ = self.buf.resv().wait(is_write);
                     }
                     if is_read {
-                        self.buf.sync_for_cpu(DmaDirection::FromDevice, None);
+                        let access = if is_write {
+                            DmaAccess::ReadWrite
+                        } else {
+                            DmaAccess::Read
+                        };
+                        self.buf.begin_cpu_access(access);
                     } else if is_write {
                         self.buf.prepare_cpu_write();
+                        self.buf.begin_cpu_access(DmaAccess::Write);
                     }
                 } else if is_write {
-                    self.buf.sync_for_device(DmaDirection::ToDevice, None);
+                    self.buf.end_cpu_access(DmaAccess::Write, true);
                 }
                 Ok(0)
             }
@@ -520,6 +526,26 @@ pub fn register_dma_heap_device(
 
 static SYSTEM_HEAP_REGISTERED: Once<()> = Once::new();
 static DEFAULT_SYSTEM_DOMAIN: Once<Arc<dyn aster_iommu::DmaDomain>> = Once::new();
+
+/// Formats live heterogeneous DMA and coherency telemetry for `/proc/asterinas_dma`.
+pub(crate) fn dma_snapshot_line() -> String {
+    let stats = aster_dmabuf::global_coherency_snapshot();
+    let domain = default_system_domain();
+    let caps = domain.capabilities();
+    alloc::format!(
+        "raw_paddr_escape_hatches=0 buffers_created={} uncached_buffers_created={} coherency_flushes_executed={} coherency_flushes_elided={} alias_rejections={} default_domain={} domain_coherent={} domain_requires_contiguous={} domain_min={:#x} domain_max={:#x}\n",
+        stats.buffers_created,
+        stats.uncached_buffers_created,
+        stats.flushes_executed,
+        stats.flushes_elided,
+        stats.alias_rejections,
+        domain.name(),
+        u8::from(caps.is_cache_coherent),
+        u8::from(caps.requires_contiguous),
+        caps.min_device_addr,
+        caps.max_device_addr,
+    )
+}
 
 /// Returns the platform's default direct-addressing [`aster_iommu::DmaDomain`].
 ///

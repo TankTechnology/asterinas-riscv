@@ -27,11 +27,14 @@ pub use self::{
     backing::{
         CachePolicy, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection, PhysSegment,
     },
-    coherency::{CoherencyAction, CoherencyState, CoherencyStats, CoherencyTracker, DmaAccess},
+    coherency::{
+        CoherencyAction, CoherencyState, CoherencyStats, CoherencyTracker, DmaAccess,
+        GlobalCoherencySnapshot, global_coherency_snapshot,
+    },
     heap::{
         ContiguousBacking, DmaHeap, PlatformDmaOps, SystemContiguousHeap, alloc_contiguous,
-        alloc_contiguous_with_cache, find_heap, map_platform_uncached_alias, platform_dma_ops,
-        register_default_contiguous_heap, register_heap, register_platform_dma_ops,
-        sync_platform_dram_range,
+        alloc_contiguous_with_cache, find_heap, map_platform_uncached_frames,
+        map_platform_uncached_segment, platform_dma_ops, register_default_contiguous_heap,
+        register_heap, register_platform_dma_ops, sync_platform_frames, sync_platform_segment,
     },
 };

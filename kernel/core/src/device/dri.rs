@@ -520,7 +520,7 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
                 #[cfg(target_arch = "riscv64")]
                 if eic7700::native_scanout_requested() {
                     let native = prepare_native_pool()
-                        .and_then(|pool_addr| eic7700::native_backend(&framebuffer, pool_addr));
+                        .and_then(|pool| eic7700::native_backend(&framebuffer, &pool));
                     match native {
                         Ok(native) => {
                             if ostd::boot::boot_info()
@@ -565,7 +565,7 @@ fn display_device(source: DisplaySource) -> Result<DisplayDevice> {
 /// selecting native scanout. A failed bounded allocation leaves the default
 /// firmware presenter available instead of failing Xorg's first mode set.
 #[cfg(target_arch = "riscv64")]
-fn prepare_native_pool() -> Result<usize> {
+fn prepare_native_pool() -> Result<VmoHandle> {
     const DC_DMA_LIMIT: usize = 1usize << 32;
 
     // Display selection precedes DRM-node registration, so no client can have
@@ -574,6 +574,7 @@ fn prepare_native_pool() -> Result<usize> {
     let address = pool
         .paddr()
         .ok_or_else(|| errno!(ENOMEM, "native GEM pool has no memory"))?;
+    let pool_clone = pool.clone_handle();
     let mut objects = GEM_OBJECTS.lock();
     debug_assert!(objects.pool.is_none());
     objects.pool = Some(pool);
@@ -583,7 +584,7 @@ fn prepare_native_pool() -> Result<usize> {
         address,
         DUMB_POOL_SIZE,
     );
-    Ok(address)
+    Ok(pool_clone)
 }
 
 /// Per-open-file DRM state.

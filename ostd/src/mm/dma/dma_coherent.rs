@@ -156,6 +156,13 @@ impl DmaCoherent {
         self.uncached_alias.as_ref().map(HasPaddr::paddr)
     }
 
+    /// Cleans CPU caches covering this coherent DMA allocation so non-coherent
+    /// devices observe prior CPU writes (for example, initial zeroing before a
+    /// device reads page tables or staged firmware).
+    pub fn sync_to_device(&self) -> Result<(), Error> {
+        crate::arch::mm::sync_platform_dram_to_device(self.paddr_range())
+    }
+
     #[cfg(target_arch = "riscv64")]
     pub(super) fn as_non_null_ptr(&self) -> NonNull<u8> {
         if let Some(alias) = &self.uncached_alias {

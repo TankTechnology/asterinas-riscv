@@ -5,7 +5,8 @@
 use core::{ops::Range, sync::atomic::AtomicUsize};
 
 use align_ext::AlignExt;
-use ostd::mm::{FrameAllocOptions, Paddr, frame::linked_list::Link};
+use ostd::mm::{FrameAllocOptions, Paddr, USegment, frame::linked_list::Link};
+use spin::Once;
 use xarray::XArray;
 
 use super::{TmpfsPagePool, TmpfsPages, Vmo, VmoFlags, VmoHandle, WritableMappingStatus};
@@ -56,6 +57,7 @@ impl VmoOptions {
             writable_mapping_status: WritableMappingStatus::default(),
             rmap: Mutex::new(Rmap::new()),
             tmpfs: Some(TmpfsPages::new(pool)),
+            contiguous_segment: Once::new(),
             num_handles: AtomicUsize::new(1),
         })))
     }
@@ -121,6 +123,7 @@ impl VmoOptions {
             writable_mapping_status: WritableMappingStatus::default(),
             rmap: Mutex::new(Rmap::new()),
             tmpfs: None,
+            contiguous_segment: Once::new(),
             num_handles: AtomicUsize::new(1),
         }));
         if flags.contains(VmoFlags::CONTIGUOUS) {
@@ -143,6 +146,7 @@ impl VmoOptions {
             writable_mapping_status: WritableMappingStatus::default(),
             rmap: Mutex::new(Rmap::new()),
             tmpfs: None,
+            contiguous_segment: Once::new(),
             num_handles: AtomicUsize::new(1),
         }));
         commit_contiguous_pages(&vmo, size, Some(paddr_range))?;
@@ -169,6 +173,8 @@ fn commit_contiguous_pages(
             Link::new(meta)
         })?,
     };
+    let segment_cap: USegment = segment.clone().into();
+    vmo.contiguous_segment.call_once(|| segment_cap);
     let mut locked_pages = vmo.pages.lock();
     let mut cursor = locked_pages.cursor_mut(0);
     for frame in segment {

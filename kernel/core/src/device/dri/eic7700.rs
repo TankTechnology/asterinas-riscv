@@ -25,8 +25,8 @@ use ostd::{
     boot::boot_info,
     io::IoMem,
     mm::{
-        HasPaddr, VmIoOnce,
-        dma::{sync_eic7700_dram_rect_to_device, sync_eic7700_dram_to_device},
+        HasPaddr, USegment, VmIoOnce,
+        dma::{sync_segment_rect_to_device, sync_segment_to_device},
     },
     sync::WaitQueue,
 };
@@ -93,9 +93,9 @@ pub(super) fn native_scanout_requested() -> bool {
 
 pub(super) fn native_backend(
     framebuffer: &FrameBuffer,
-    initial_scanout_paddr: usize,
+    initial_scanout_pool: &Vmo,
 ) -> Result<Arc<Eic7700Scanout>> {
-    let backend = Arc::new(Eic7700Scanout::new(framebuffer, initial_scanout_paddr)?);
+    let backend = Arc::new(Eic7700Scanout::new(framebuffer, initial_scanout_pool)?);
     NATIVE_BACKEND.call_once(|| Arc::clone(&backend));
     Ok(backend)
 }
@@ -172,7 +172,7 @@ pub(super) struct Eic7700Scanout {
 }
 
 impl Eic7700Scanout {
-    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_paddr: usize) -> Result<Self> {
+    pub(super) fn new(framebuffer: &FrameBuffer, initial_scanout_pool: &Vmo) -> Result<Self> {
         if !native_scanout_requested() {
             return Err(errno!(EOPNOTSUPP, "native scanout was not requested"));
         }
@@ -228,9 +228,9 @@ impl Eic7700Scanout {
         let mut active_width = width;
         let mut active_height = height;
         let mut active_stride = stride;
-        if let Ok(scanout_u32) = u32::try_from(initial_scanout_paddr)
+        if let Some(scanout_seg) = initial_scanout_pool.contiguous_segment()
             && let Some(upgraded) =
-                eic7700_hdmi::try_upgrade_edid_mode(&registers, width, height, scanout_u32)
+                eic7700_hdmi::try_upgrade_edid_mode(&registers, width, height, scanout_seg)
         {
             active_width = upgraded.width;
             active_height = upgraded.height;
@@ -322,10 +322,11 @@ impl Eic7700Scanout {
         Ok(())
     }
 
-    fn clean_range(range: Range<usize>) -> Result<u64> {
+    fn clean_range(segment: &USegment, range: Range<usize>) -> Result<u64> {
         let bytes = u64::try_from(range.len()).unwrap_or(u64::MAX);
         for start in (range.start..range.end).step_by(DMA_CLEAN_CHUNK_BYTES) {
-            sync_eic7700_dram_to_device(
+            sync_segment_to_device(
+                segment,
                 start..range.end.min(start.saturating_add(DMA_CLEAN_CHUNK_BYTES)),
             )
             .map_err(|_| errno!(EIO, "DC DMA cache clean failed"))?;
@@ -333,9 +334,14 @@ impl Eic7700Scanout {
         Ok(bytes)
     }
 
-    fn clean_damage(&self, frame: Range<usize>, damage: &[DamageRect]) -> Result<u64> {
+    fn clean_damage(
+        &self,
+        segment: &USegment,
+        frame_range: Range<usize>,
+        damage: &[DamageRect],
+    ) -> Result<u64> {
         if damage.is_empty() {
-            return Self::clean_range(frame);
+            return Self::clean_range(segment, frame_range);
         }
         let mut total_bytes = 0u64;
         let exact = EXACT_DAMAGE.load(Ordering::Relaxed);
@@ -349,9 +355,9 @@ impl Eic7700Scanout {
                 .checked_mul(4)
                 .ok_or_else(|| errno!(EINVAL, "damage X end overflows"))?;
             if columns == (0..self.mode_width) {
-                let start = frame.start + y1 as usize * self.mode_pitch;
-                let end = frame.start + y2 as usize * self.mode_pitch;
-                total_bytes = total_bytes.saturating_add(Self::clean_range(start..end)?);
+                let start = frame_range.start + y1 as usize * self.mode_pitch;
+                let end = frame_range.start + y2 as usize * self.mode_pitch;
+                total_bytes = total_bytes.saturating_add(Self::clean_range(segment, start..end)?);
             } else {
                 let row_bytes = x_end - x_start;
                 // Wide damage used to go through clean_range. Bound the
@@ -364,8 +370,9 @@ impl Eic7700Scanout {
                 let mut y = y1;
                 while y < y2 {
                     let rows = (y2 - y).min(max_rows);
-                    let first_row = frame.start + y as usize * self.mode_pitch + x_start;
-                    sync_eic7700_dram_rect_to_device(
+                    let first_row = frame_range.start + y as usize * self.mode_pitch + x_start;
+                    sync_segment_rect_to_device(
+                        segment,
                         first_row,
                         self.mode_pitch,
                         row_bytes,
@@ -427,6 +434,10 @@ impl Eic7700Scanout {
             .displayed
             .as_ref()
             .is_some_and(|previous| previous.paddr().ok() == Some(address as u64));
+        let segment = buffer
+            .source_segment()
+            .ok_or_else(|| errno!(ENOMEM, "scanout backing segment is not contiguous"))?;
+        let seg_range = buffer.source_offset_bytes()..buffer.source_offset_bytes() + range.len();
         let (is_dirty, cleaned_bytes) = if buffer.is_gpu_rendered() {
             // Ensure any in-flight asynchronous PowerVR compositor render has
             // finished writing into this scanout buffer before flipping DC8000.
@@ -435,11 +446,11 @@ impl Eic7700Scanout {
             (false, 0)
         } else if was_displayed {
             match damage {
-                Some(rects) => (true, self.clean_damage(range, rects)?),
-                None => (false, Self::clean_range(range)?),
+                Some(rects) => (true, self.clean_damage(segment, seg_range, rects)?),
+                None => (false, Self::clean_range(segment, seg_range)?),
             }
         } else {
-            (false, Self::clean_range(range)?)
+            (false, Self::clean_range(segment, seg_range)?)
         };
         let elapsed_ns = started.map_or(0, |started| {
             let cleaned_at = aster_time::read_monotonic_time();
@@ -569,7 +580,14 @@ impl CursorBackend for Eic7700Scanout {
             return Err(errno!(EINVAL, "cursor buffer outside DC 32-bit DMA window"));
         }
 
-        Self::clean_range(addr..end)?;
+        let segment = buffer
+            .source_segment()
+            .ok_or_else(|| errno!(ENOMEM, "cursor backing segment is not contiguous"))?;
+        let seg_offset = buffer.source_offset_bytes();
+        let seg_end = seg_offset
+            .checked_add(required_bytes)
+            .ok_or_else(|| errno!(EINVAL, "cursor segment span overflows"))?;
+        Self::clean_range(segment, seg_offset..seg_end)?;
 
         let (x, y) = buffer.position();
         let mut state = self.state.lock();
@@ -693,8 +711,8 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
         return;
     }
 
-    let Some(end) = pool_addr.checked_add(FULL_HD_FRAME_BYTES) else {
-        ostd::warn!("ASTERINAS_DC_DMA_PROBE skipped=address_overflow");
+    let Some(segment) = pool.contiguous_segment() else {
+        ostd::warn!("ASTERINAS_DC_DMA_PROBE skipped=no_contiguous_segment");
         return;
     };
     if FULL_HD_FRAME_BYTES > pool.size() {
@@ -703,10 +721,13 @@ pub(super) fn log_handoff_probe(pool: &Vmo) {
     };
 
     let started = aster_time::read_monotonic_time();
-    let clean_result = (pool_addr..end)
+    let clean_result = (0..FULL_HD_FRAME_BYTES)
         .step_by(DMA_CLEAN_CHUNK_BYTES)
         .try_for_each(|start| {
-            sync_eic7700_dram_to_device(start..end.min(start.saturating_add(DMA_CLEAN_CHUNK_BYTES)))
+            sync_segment_to_device(
+                segment,
+                start..FULL_HD_FRAME_BYTES.min(start.saturating_add(DMA_CLEAN_CHUNK_BYTES)),
+            )
         });
     match clean_result {
         Ok(()) => {

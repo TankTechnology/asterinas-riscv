@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-use aster_dmabuf::{DmaBuf, alloc_contiguous, alloc_contiguous_with_cache};
+use aster_dmabuf::{DmaAccess, DmaBuf, alloc_contiguous, alloc_contiguous_with_cache};
 use ostd::{arch::boot::DEVICE_TREE, io::IoMem, mm::VmIoOnce};
 use spin::Once;
 
@@ -667,6 +667,11 @@ impl DspCoreRuntime {
         let pa = buf
             .contiguous_paddr()
             .ok_or_else(|| errno!(EINVAL, "DSP requires physically contiguous DMA-BUF"))?;
+        buf.prepare_for_device(
+            WIN2030_SID_DSP_0 + self.core_id as u32,
+            DmaAccess::ReadWrite,
+            false,
+        );
         if let Some(entry) = self.mapped_dmabufs.get_mut(&pa) {
             entry.refcount += 1;
             return Ok(entry.iova);
@@ -735,6 +740,11 @@ impl DspCoreRuntime {
         let pa = buf
             .contiguous_paddr()
             .ok_or_else(|| errno!(EINVAL, "DSP requires physically contiguous IO DMA-BUF"))?;
+        buf.prepare_for_device(
+            WIN2030_SID_DSP_0 + self.core_id as u32,
+            DmaAccess::ReadWrite,
+            false,
+        );
         if let Some(entry) = self.mapped_dmabufs.get(&pa) {
             return Ok(entry.iova);
         }

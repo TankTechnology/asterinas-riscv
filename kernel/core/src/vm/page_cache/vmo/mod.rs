@@ -25,10 +25,12 @@ use align_ext::AlignExt;
 use io_util::batch::IoBatch;
 use ostd::{
     mm::{
-        FrameAllocOptions, HasPaddr, Paddr, frame::linked_list::Link, io::util::HasVmReaderWriter,
+        FrameAllocOptions, HasPaddr, Paddr, USegment, frame::linked_list::Link,
+        io::util::HasVmReaderWriter,
     },
     task::disable_preempt,
 };
+use spin::Once;
 use xarray::{Cursor, LockedXArray, XArray};
 
 use crate::{
@@ -146,6 +148,8 @@ pub struct Vmo {
     pub(super) rmap: Mutex<Rmap>,
     /// Page charges for a user-mounted tmpfs file.
     tmpfs: Option<TmpfsPages>,
+    /// Contiguous [`USegment`] capability for [`VmoFlags::CONTIGUOUS`] VMOs.
+    pub(super) contiguous_segment: Once<USegment>,
     /// Logical owners, excluding temporary references held by reclaim.
     num_handles: AtomicUsize,
 }
@@ -717,8 +721,19 @@ impl Vmo {
         if !self.flags.contains(VmoFlags::CONTIGUOUS) {
             return None;
         }
+        if let Some(seg) = self.contiguous_segment.get() {
+            return Some(seg.paddr());
+        }
         let pages = self.pages.lock();
         pages.cursor(0).load().map(|page| page.paddr())
+    }
+
+    /// Returns the owned contiguous [`USegment`] capability for a contiguous VMO.
+    pub(crate) fn contiguous_segment(&self) -> Option<&USegment> {
+        if !self.flags.contains(VmoFlags::CONTIGUOUS) {
+            return None;
+        }
+        self.contiguous_segment.get()
     }
 }
 

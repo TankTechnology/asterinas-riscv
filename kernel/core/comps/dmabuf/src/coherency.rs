@@ -15,9 +15,38 @@
 //!    `NPU (Write) -> DSP (Read/Write)` stay in device-owned state and require
 //!    only fence synchronization with zero CPU L3 cache flushes.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use ostd::sync::Mutex;
 
 use crate::{CachePolicy, DmaBufError, DmaDirection};
+
+static GLOBAL_BUFFERS_CREATED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_UNCACHED_BUFFERS_CREATED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_FLUSHES_EXECUTED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_FLUSHES_ELIDED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_ALIAS_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// System-wide coherency telemetry across all live and historical [`crate::DmaBuf`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalCoherencySnapshot {
+    pub buffers_created: u64,
+    pub uncached_buffers_created: u64,
+    pub flushes_executed: u64,
+    pub flushes_elided: u64,
+    pub alias_rejections: u64,
+}
+
+/// Returns a snapshot of global DMA-BUF coherency counters.
+pub fn global_coherency_snapshot() -> GlobalCoherencySnapshot {
+    GlobalCoherencySnapshot {
+        buffers_created: GLOBAL_BUFFERS_CREATED.load(Ordering::Relaxed),
+        uncached_buffers_created: GLOBAL_UNCACHED_BUFFERS_CREATED.load(Ordering::Relaxed),
+        flushes_executed: GLOBAL_FLUSHES_EXECUTED.load(Ordering::Relaxed),
+        flushes_elided: GLOBAL_FLUSHES_ELIDED.load(Ordering::Relaxed),
+        alias_rejections: GLOBAL_ALIAS_REJECTIONS.load(Ordering::Relaxed),
+    }
+}
 
 /// Access mode requested by the CPU or a device domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,8 +135,12 @@ pub struct CoherencyTracker {
 impl CoherencyTracker {
     /// Creates a new tracker initialized from the backing's [`CachePolicy`].
     pub fn new(policy: CachePolicy) -> Self {
+        GLOBAL_BUFFERS_CREATED.fetch_add(1, Ordering::Relaxed);
         let initial = match policy {
-            CachePolicy::Uncached => CoherencyState::UncachedExclusive,
+            CachePolicy::Uncached => {
+                GLOBAL_UNCACHED_BUFFERS_CREATED.fetch_add(1, Ordering::Relaxed);
+                CoherencyState::UncachedExclusive
+            }
             CachePolicy::Cached | CachePolicy::WriteCombine => CoherencyState::CpuClean,
         };
         Self {
@@ -117,6 +150,19 @@ impl CoherencyTracker {
                 flushes_elided: 0,
                 alias_rejections: 0,
             }),
+        }
+    }
+
+    /// Marks a cacheable buffer as potentially dirtied through a userspace CPU
+    /// `mmap` so the next non-coherent device attach cleans it once even if
+    /// userspace omits `DMA_BUF_IOCTL_SYNC`.
+    pub fn mark_cpu_mapped_dirty(&self) {
+        let mut inner = self.inner.lock();
+        if matches!(
+            inner.state,
+            CoherencyState::CpuClean | CoherencyState::DeviceClean
+        ) {
+            inner.state = CoherencyState::CpuDirty;
         }
     }
 
@@ -138,6 +184,7 @@ impl CoherencyTracker {
         let is_uncached_exclusive = inner.state == CoherencyState::UncachedExclusive;
         if is_uncached_exclusive != mapping_is_uncached {
             inner.alias_rejections = inner.alias_rejections.saturating_add(1);
+            GLOBAL_ALIAS_REJECTIONS.fetch_add(1, Ordering::Relaxed);
             return Err(DmaBufError::AliasConflict);
         }
         Ok(())
@@ -149,10 +196,12 @@ impl CoherencyTracker {
         match inner.state {
             CoherencyState::UncachedExclusive => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::None
             }
             CoherencyState::DeviceDirty(_) => {
                 inner.flushes_executed = inner.flushes_executed.saturating_add(1);
+                GLOBAL_FLUSHES_EXECUTED.fetch_add(1, Ordering::Relaxed);
                 if access.has_write() {
                     inner.state = CoherencyState::CpuDirty;
                     CoherencyAction::SyncBidirectional
@@ -168,10 +217,12 @@ impl CoherencyTracker {
                     inner.state = CoherencyState::CpuClean;
                 }
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::None
             }
             CoherencyState::CpuDirty => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::None
             }
         }
@@ -188,15 +239,18 @@ impl CoherencyTracker {
         match inner.state {
             CoherencyState::UncachedExclusive => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::None
             }
             CoherencyState::CpuDirty if eager_clean && access.has_write() => {
                 inner.state = CoherencyState::CpuClean;
                 inner.flushes_executed = inner.flushes_executed.saturating_add(1);
+                GLOBAL_FLUSHES_EXECUTED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::SyncToDevice
             }
             _ => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 CoherencyAction::None
             }
         }
@@ -219,6 +273,7 @@ impl CoherencyTracker {
 
         if inner.state == CoherencyState::UncachedExclusive {
             inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+            GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
             return CoherencyAction::None;
         }
 
@@ -227,12 +282,14 @@ impl CoherencyTracker {
                 inner.state = CoherencyState::CpuClean;
             }
             inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+            GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
             return CoherencyAction::None;
         }
 
         match inner.state {
             CoherencyState::CpuDirty => {
                 inner.flushes_executed = inner.flushes_executed.saturating_add(1);
+                GLOBAL_FLUSHES_EXECUTED.fetch_add(1, Ordering::Relaxed);
                 inner.state = if access.has_write() {
                     CoherencyState::DeviceDirty(domain_bit)
                 } else {
@@ -242,6 +299,7 @@ impl CoherencyTracker {
             }
             CoherencyState::CpuClean | CoherencyState::DeviceClean => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 inner.state = if access.has_write() {
                     CoherencyState::DeviceDirty(domain_bit)
                 } else {
@@ -251,6 +309,7 @@ impl CoherencyTracker {
             }
             CoherencyState::DeviceDirty(mask) => {
                 inner.flushes_elided = inner.flushes_elided.saturating_add(1);
+                GLOBAL_FLUSHES_ELIDED.fetch_add(1, Ordering::Relaxed);
                 if access.has_write() {
                     inner.state = CoherencyState::DeviceDirty(mask | domain_bit);
                 }

@@ -8,7 +8,10 @@ use core::{any::Any, fmt, ops::Range};
 
 use ostd::{
     io::IoMem,
-    mm::{FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, Paddr, USegment, VmIo, VmIoOnce},
+    mm::{
+        FrameAllocOptions, HasPaddr, HasSize, PAGE_SIZE, Paddr, UFrame, USegment, VmIo, VmIoOnce,
+        dma::{UncachedView, sync_frames_to_device, sync_segment_to_device},
+    },
     sync::Mutex,
 };
 use spin::Once;
@@ -24,13 +27,34 @@ pub trait PlatformDmaOps: Send + Sync + 'static {
         None
     }
 
-    /// Cleans/invalidates a physical DRAM range for non-coherent DMA devices.
-    fn sync_dram_range(&self, _range: Range<Paddr>, _dir: DmaDirection) {}
+    /// Cleans/invalidates a validated byte range within an owned contiguous
+    /// [`USegment`] for non-coherent DMA devices.
+    fn sync_segment(&self, segment: &USegment, range: Range<usize>, _dir: DmaDirection) {
+        let _ = sync_segment_to_device(segment, range);
+    }
 
-    /// Maps an already-cleaned contiguous DRAM range through a platform
-    /// hardware uncached alias, if supported.
-    fn map_uncached_alias(&self, _range: Range<Paddr>) -> Option<IoMem> {
-        None
+    /// Cleans/invalidates a slice of owned [`UFrame`] pages for non-coherent
+    /// DMA devices.
+    fn sync_frames(&self, frames: &[UFrame], _dir: DmaDirection) {
+        let _ = sync_frames_to_device(frames);
+    }
+
+    /// Maps an already-cleaned byte range of an owned [`USegment`] through a
+    /// platform hardware uncached alias, if supported.
+    fn map_uncached_segment(
+        &self,
+        segment: &USegment,
+        range: Range<usize>,
+    ) -> Option<UncachedView> {
+        UncachedView::try_from_segment(segment, range)
+            .ok()
+            .flatten()
+    }
+
+    /// Maps a slice of owned [`UFrame`] pages through a platform hardware
+    /// uncached alias (coalesced into contiguous runs), if supported.
+    fn map_uncached_frames(&self, frames: &[UFrame]) -> Option<Vec<(usize, UncachedView)>> {
+        UncachedView::try_from_frames(frames).ok().flatten()
     }
 }
 
@@ -46,18 +70,49 @@ pub fn platform_dma_ops() -> Option<&'static Arc<dyn PlatformDmaOps>> {
     PLATFORM_DMA_OPS.get()
 }
 
-/// Dispatches a physical DRAM cache sync to the active [`PlatformDmaOps`], if registered.
-pub fn sync_platform_dram_range(range: Range<Paddr>, dir: DmaDirection) {
+/// Dispatches a contiguous segment cache sync to the active [`PlatformDmaOps`]
+/// (or directly to OSTD's frame-bound sync helper if none is registered).
+pub fn sync_platform_segment(segment: &USegment, range: Range<usize>, dir: DmaDirection) {
     if let Some(ops) = PLATFORM_DMA_OPS.get() {
-        ops.sync_dram_range(range, dir);
+        ops.sync_segment(segment, range, dir);
+    } else {
+        let _ = sync_segment_to_device(segment, range);
     }
 }
 
-/// Attempts to map a physical DRAM range through the platform's uncached alias.
-pub fn map_platform_uncached_alias(range: Range<Paddr>) -> Option<IoMem> {
-    PLATFORM_DMA_OPS
-        .get()
-        .and_then(|ops| ops.map_uncached_alias(range))
+/// Dispatches a frame-slice cache sync to the active [`PlatformDmaOps`]
+/// (or directly to OSTD's frame-bound sync helper if none is registered).
+pub fn sync_platform_frames(frames: &[UFrame], dir: DmaDirection) {
+    if let Some(ops) = PLATFORM_DMA_OPS.get() {
+        ops.sync_frames(frames, dir);
+    } else {
+        let _ = sync_frames_to_device(frames);
+    }
+}
+
+/// Attempts to map a byte range of an owned [`USegment`] through the platform's
+/// hardware uncached DRAM alias.
+pub fn map_platform_uncached_segment(
+    segment: &USegment,
+    range: Range<usize>,
+) -> Option<UncachedView> {
+    if let Some(ops) = PLATFORM_DMA_OPS.get() {
+        ops.map_uncached_segment(segment, range)
+    } else {
+        UncachedView::try_from_segment(segment, range)
+            .ok()
+            .flatten()
+    }
+}
+
+/// Attempts to map a slice of owned [`UFrame`] pages through the platform's
+/// hardware uncached DRAM alias.
+pub fn map_platform_uncached_frames(frames: &[UFrame]) -> Option<Vec<(usize, UncachedView)>> {
+    if let Some(ops) = PLATFORM_DMA_OPS.get() {
+        ops.map_uncached_frames(frames)
+    } else {
+        UncachedView::try_from_frames(frames).ok().flatten()
+    }
 }
 
 /// Physically contiguous [`DmaBufBacking`] with optional hardware uncached alias
@@ -65,9 +120,9 @@ pub fn map_platform_uncached_alias(range: Range<Paddr>) -> Option<IoMem> {
 /// boot-reserved contiguous MMZ/CMA pools).
 pub struct ContiguousBacking {
     exporter_name: &'static str,
+    uncached_view: Option<UncachedView>,
     segment: USegment,
     size: usize,
-    uncached_io: Option<IoMem>,
     on_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -85,7 +140,7 @@ impl fmt::Debug for ContiguousBacking {
             .field("exporter", &self.exporter_name)
             .field("paddr", &self.segment.paddr())
             .field("size", &self.size)
-            .field("uncached", &self.uncached_io.is_some())
+            .field("uncached", &self.uncached_view.is_some())
             .finish()
     }
 }
@@ -102,41 +157,39 @@ impl ContiguousBacking {
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> Arc<Self> {
         let size = segment.size();
-        let paddr = segment.paddr();
-        sync_platform_dram_range(paddr..paddr + size, DmaDirection::ToDevice);
-        let uncached_io = if uncached {
-            map_platform_uncached_alias(paddr..paddr + size)
+        sync_platform_segment(&segment, 0..size, DmaDirection::ToDevice);
+        let uncached_view = if uncached {
+            map_platform_uncached_segment(&segment, 0..size)
         } else {
             None
         };
         Arc::new(Self {
             exporter_name,
+            uncached_view,
             segment,
             size,
-            uncached_io,
             on_drop: Mutex::new(on_drop),
         })
     }
 
     fn sync_range_inner(&self, dir: DmaDirection, range: Option<Range<usize>>) {
-        if self.uncached_io.is_some() {
+        if self.uncached_view.is_some() {
             return;
         }
-        let base = self.segment.paddr();
         let (start, end) = match range {
-            None => (base, base + self.size),
+            None => (0, self.size),
             Some(r) => {
                 if r.start >= self.size || r.start >= r.end {
                     return;
                 }
                 let end_off = r.end.min(self.size);
-                let s = (base + r.start) & !63usize;
-                let e = ((base + end_off + 63) & !63usize).min(base + self.size);
+                let s = r.start & !63usize;
+                let e = ((end_off + 63) & !63usize).min(self.size);
                 (s, e)
             }
         };
         if start < end {
-            sync_platform_dram_range(start..end, dir);
+            sync_platform_segment(&self.segment, start..end, dir);
         }
     }
 }
@@ -151,7 +204,7 @@ impl DmaBufBacking for ContiguousBacking {
     }
 
     fn cache_policy(&self) -> CachePolicy {
-        if self.uncached_io.is_some() {
+        if self.uncached_view.is_some() {
             CachePolicy::Uncached
         } else {
             CachePolicy::Cached
@@ -163,7 +216,7 @@ impl DmaBufBacking for ContiguousBacking {
     }
 
     fn uncached_iomem(&self) -> Option<&IoMem> {
-        self.uncached_io.as_ref()
+        self.uncached_view.as_ref().map(UncachedView::io_mem)
     }
 
     fn sync_for_device(&self, dir: DmaDirection, range: Option<Range<usize>>) {
@@ -181,7 +234,7 @@ impl DmaBufBacking for ContiguousBacking {
         {
             return Err(DmaBufError::OutOfBounds);
         }
-        if let Some(ref io) = self.uncached_io {
+        if let Some(io) = self.uncached_view.as_ref().map(UncachedView::io_mem) {
             let mut i = 0usize;
             if (offset & 7) == 0 {
                 while i + 8 <= dst.len() {
@@ -219,7 +272,7 @@ impl DmaBufBacking for ContiguousBacking {
         {
             return Err(DmaBufError::OutOfBounds);
         }
-        if let Some(ref io) = self.uncached_io {
+        if let Some(io) = self.uncached_view.as_ref().map(UncachedView::io_mem) {
             let mut i = 0usize;
             if (offset & 7) == 0 {
                 while i + 8 <= src.len() {

@@ -3,26 +3,34 @@
 //! Frame-capability-bound DMA cache maintenance and uncached CPU views.
 //!
 //! Unlike raw physical-address helpers, every API in this module requires an
-//! owned [`USegment`] handle as proof of memory ownership, validates all byte
-//! offsets against [`HasSize::size`], and pins the backing frames for the full
-//! lifetime of any returned [`UncachedView`].
+//! owned [`USegment`] or [`UFrame`] slice as proof of memory ownership,
+//! validates all byte offsets against the owned frame bounds, and pins the
+//! backing frames for the full lifetime of any returned [`UncachedView`].
 
+use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use crate::{
     Error,
     io::IoMem,
-    mm::{HasPaddr, HasSize, Paddr, USegment, VmIo},
+    mm::{HasPaddr, HasSize, PAGE_SIZE, Paddr, UFrame, USegment, VmIo},
 };
 
-/// An uncached CPU [`IoMem`] view pinned to the lifetime of its backing [`USegment`].
+#[derive(Clone, Debug)]
+enum UncachedBacking {
+    Segment { _segment: USegment },
+    Frame { _frame: UFrame },
+    Frames { _frames: Arc<[UFrame]> },
+}
+
+/// An uncached CPU [`IoMem`] view pinned to the lifetime of its backing frames.
 ///
 /// Field declaration order guarantees that `io_mem` is dropped before
 /// `_backing`, preventing dangling uncached-alias mappings to reclaimed frames.
 #[derive(Clone, Debug)]
 pub struct UncachedView {
     io_mem: IoMem,
-    _backing: USegment,
+    _backing: UncachedBacking,
 }
 
 impl UncachedView {
@@ -46,8 +54,70 @@ impl UncachedView {
         };
         Ok(Some(Self {
             io_mem,
-            _backing: segment.clone(),
+            _backing: UncachedBacking::Segment {
+                _segment: segment.clone(),
+            },
         }))
+    }
+
+    /// Creates a platform uncached alias view covering one owned [`UFrame`].
+    ///
+    /// Returns `Ok(None)` on platforms without a hardware uncached DRAM alias.
+    pub fn try_from_frame(frame: &UFrame) -> Result<Option<Self>, Error> {
+        let start = frame.paddr();
+        let end = start.checked_add(PAGE_SIZE).ok_or(Error::InvalidArgs)?;
+        let Some(io_mem) = crate::arch::mm::map_platform_uncached_dram_alias(start..end)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            io_mem,
+            _backing: UncachedBacking::Frame {
+                _frame: frame.clone(),
+            },
+        }))
+    }
+
+    /// Coalesces `frames` into maximal physically contiguous runs and maps each
+    /// run through the platform uncached DRAM alias.
+    ///
+    /// Returns `(byte_offset_in_slice, UncachedView)` pairs, or `Ok(None)` when
+    /// the platform does not expose a hardware uncached DRAM alias for any run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgs`] if `frames` is empty.
+    pub fn try_from_frames(frames: &[UFrame]) -> Result<Option<Vec<(usize, Self)>>, Error> {
+        if frames.is_empty() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut views = Vec::new();
+        let mut i = 0;
+        while i < frames.len() {
+            let run_start_idx = i;
+            let run_start = frames[i].paddr();
+            let mut run_end = run_start.checked_add(PAGE_SIZE).ok_or(Error::InvalidArgs)?;
+            i += 1;
+            while i < frames.len() && frames[i].paddr() == run_end {
+                run_end = run_end.checked_add(PAGE_SIZE).ok_or(Error::InvalidArgs)?;
+                i += 1;
+            }
+            let Some(io_mem) =
+                crate::arch::mm::map_platform_uncached_dram_alias(run_start..run_end)?
+            else {
+                return Ok(None);
+            };
+            let run_frames: Arc<[UFrame]> = frames[run_start_idx..i].iter().cloned().collect();
+            views.push((
+                run_start_idx * PAGE_SIZE,
+                Self {
+                    io_mem,
+                    _backing: UncachedBacking::Frames {
+                        _frames: run_frames,
+                    },
+                },
+            ));
+        }
+        Ok(Some(views))
     }
 
     /// Borrows the underlying uncached [`IoMem`] aperture.
@@ -138,6 +208,48 @@ pub fn sync_segment_rect_to_device(
         .checked_add(start_offset)
         .ok_or(Error::InvalidArgs)?;
     crate::arch::mm::sync_platform_dram_rect_to_device(first_row_paddr, pitch, row_bytes, rows)
+}
+
+/// Cleans all pages in `frames`, coalescing maximal physically contiguous runs.
+pub fn sync_frames_to_device(frames: &[UFrame]) -> Result<(), Error> {
+    let mut i = 0;
+    while i < frames.len() {
+        let run_start = frames[i].paddr();
+        let mut run_end = run_start.checked_add(PAGE_SIZE).ok_or(Error::InvalidArgs)?;
+        i += 1;
+        while i < frames.len() && frames[i].paddr() == run_end {
+            run_end = run_end.checked_add(PAGE_SIZE).ok_or(Error::InvalidArgs)?;
+            i += 1;
+        }
+        crate::arch::mm::sync_platform_dram_to_device(run_start..run_end)?;
+    }
+    Ok(())
+}
+
+/// Cleans the pages covering `byte_range` within `frames`, coalescing maximal
+/// physically contiguous runs.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgs`] if `byte_range` is reversed or exceeds
+/// `frames.len() * PAGE_SIZE`.
+pub fn sync_frame_slice_to_device(
+    frames: &[UFrame],
+    byte_range: Range<usize>,
+) -> Result<(), Error> {
+    let total_size = frames
+        .len()
+        .checked_mul(PAGE_SIZE)
+        .ok_or(Error::InvalidArgs)?;
+    if byte_range.start > byte_range.end || byte_range.end > total_size {
+        return Err(Error::InvalidArgs);
+    }
+    if byte_range.start == byte_range.end {
+        return Ok(());
+    }
+    let start_page = byte_range.start / PAGE_SIZE;
+    let end_page = byte_range.end.div_ceil(PAGE_SIZE);
+    sync_frames_to_device(&frames[start_page..end_page])
 }
 
 fn checked_segment_paddr_range(

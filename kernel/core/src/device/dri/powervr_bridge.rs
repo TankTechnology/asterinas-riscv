@@ -15,12 +15,12 @@ use core::{
 };
 
 use aster_dmabuf::{
-    CachePolicy, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection,
-    map_platform_uncached_alias,
+    CachePolicy, DmaAccess, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection,
+    map_platform_uncached_frames,
 };
-use ostd::{
-    io::IoMem,
-    mm::{FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, VmIoOnce},
+use ostd::mm::{
+    FrameAllocOptions, HasPaddr, Paddr, UFrame, VmIo, VmIoOnce,
+    dma::{UncachedView, sync_frame_slice_to_device, sync_frames_to_device},
 };
 
 static KICK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -388,23 +388,6 @@ impl Debug for PvrPmr {
     }
 }
 
-/// Calls `f(run_start_page_idx, run_start_paddr, run_end_paddr)` for each
-/// maximally contiguous physical address run in `paddrs`.
-fn for_each_contiguous_run(paddrs: &[usize], mut f: impl FnMut(usize, usize, usize)) {
-    let mut i = 0;
-    while i < paddrs.len() {
-        let run_start_idx = i;
-        let run_start = paddrs[i];
-        let mut run_end = run_start + PAGE_SIZE;
-        i += 1;
-        while i < paddrs.len() && paddrs[i] == run_end {
-            run_end += PAGE_SIZE;
-            i += 1;
-        }
-        f(run_start_idx, run_start, run_end);
-    }
-}
-
 impl PvrPmr {
     fn alloc(size: usize, flags: u64) -> Result<Arc<Self>> {
         Self::alloc_with_alias(size, flags, false)
@@ -487,31 +470,20 @@ impl PvrPmr {
     /// always succeed.
     pub(super) fn map_into_userspace(&self, start_page: usize, handle: &mut MapHandle) {
         self.mark_cpu_mapped();
-        let slice_paddrs = self.paddrs.get(start_page..).unwrap_or(&[]);
+        let slice_frames = self.frames.get(start_page..).unwrap_or(&[]);
         if !self.is_cpu_cached()
             && self.allow_uncached_alias
             && self.size >= UNCACHED_ALIAS_MIN_BYTES
-            && !slice_paddrs.is_empty()
+            && !slice_frames.is_empty()
+            && let Ok(Some(alias_runs)) = UncachedView::try_from_frames(slice_frames)
+            && !alias_runs.is_empty()
         {
-            let mut alias_runs = Vec::new();
-            let mut all_ok = true;
-            for_each_contiguous_run(slice_paddrs, |rel_page, run_start, run_end| {
-                if !all_ok {
-                    return;
-                }
-                match ostd::mm::dma::map_eic7700_uncached_dram_alias(run_start..run_end) {
-                    Ok(Some(io_mem)) => alias_runs.push((rel_page * PAGE_SIZE, io_mem)),
-                    _ => all_ok = false,
-                }
-            });
-            if all_ok && !alias_runs.is_empty() {
-                for (offset_bytes, io_mem) in alias_runs {
-                    handle.map_iomem(offset_bytes, io_mem);
-                }
-                self.cpu_mapped_uncached_alias
-                    .store(true, Ordering::Relaxed);
-                return;
+            for (offset_bytes, view) in alias_runs {
+                handle.map_iomem(offset_bytes, view.io_mem().clone());
             }
+            self.cpu_mapped_uncached_alias
+                .store(true, Ordering::Relaxed);
+            return;
         }
 
         for (i, frame) in self.frames.iter().skip(start_page).enumerate() {
@@ -537,17 +509,13 @@ impl PvrPmr {
     }
 
     fn flush_range(&self, offset: usize, size: usize) {
-        if size == 0 || self.paddrs.is_empty() {
+        if size == 0 || self.frames.is_empty() {
             return;
         }
-        let start_page = (offset / PAGE_SIZE).min(self.paddrs.len());
-        let end_page = offset
-            .saturating_add(size)
-            .div_ceil(PAGE_SIZE)
-            .min(self.paddrs.len());
-        for_each_contiguous_run(&self.paddrs[start_page..end_page], |_, start, end| {
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..end);
-        });
+        let total = self.frames.len() * PAGE_SIZE;
+        let start = offset.min(total);
+        let end = offset.saturating_add(size).min(total);
+        let _ = sync_frame_slice_to_device(&self.frames, start..end);
     }
 
     fn write_bytes_at(&self, mut offset: usize, data: &[u8]) {
@@ -571,16 +539,14 @@ impl PvrPmr {
     }
 
     pub(super) fn flush_cache(&self) {
-        for_each_contiguous_run(&self.paddrs, |_, start, end| {
-            let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..end);
-        });
+        let _ = sync_frames_to_device(&self.frames);
     }
 }
 
 struct SyncBlock {
     pmr_handle: u64,
     fw_obj: FwObject,
-    uncached_io: Option<IoMem>,
+    uncached_view: Option<UncachedView>,
 }
 
 struct DevMemCtx {
@@ -859,7 +825,7 @@ impl PvrBridgeState {
     pub(super) fn flush_sync_blocks(&self) {
         for sb in self.sync_blocks.values() {
             if let Some(pmr) = self.pmrs.get(&sb.pmr_handle)
-                && !(sb.uncached_io.is_some() && pmr.is_mapped_uncached_alias())
+                && !(sb.uncached_view.is_some() && pmr.is_mapped_uncached_alias())
             {
                 pmr.flush_cache();
             }
@@ -1087,9 +1053,7 @@ impl PvrBridgeState {
         // a 64-byte CPU cache line shared with live GPU SyncPrim updates.
         let pmr = PvrPmr::alloc_with_alias(PAGE_SIZE, 0, true)?;
         let paddr = pmr.paddrs[0];
-        let uncached_io = ostd::mm::dma::map_eic7700_uncached_dram_alias(paddr..paddr + PAGE_SIZE)
-            .ok()
-            .flatten();
+        let uncached_view = UncachedView::try_from_frame(&pmr.frames[0]).ok().flatten();
         let fw_obj =
             match with_runtime(|rt| rt.map_fw_external_pages(&[paddr], false, false, false)) {
                 Ok(obj) => obj,
@@ -1107,7 +1071,7 @@ impl PvrBridgeState {
             SyncBlock {
                 pmr_handle,
                 fw_obj,
-                uncached_io,
+                uncached_view,
             },
         );
         // out: { hSyncHandle: u64 (0), hhSyncPMR: u64 (8), eError: u32 (16), ui32SyncPrimBlockSize: u32 (20), ui32SyncPrimVAddr: u32 (24) }
@@ -1131,8 +1095,8 @@ impl PvrBridgeState {
         if let Some(pmr) = self.pmrs.get(&sb.pmr_handle)
             && idx * 4 + 4 <= pmr.size
         {
-            if let Some(ref io) = sb.uncached_io {
-                let _ = io.write_once(idx * 4, &val);
+            if let Some(ref view) = sb.uncached_view {
+                let _ = view.io_mem().write_once(idx * 4, &val);
                 core::sync::atomic::fence(Ordering::SeqCst);
             } else {
                 let _ = pmr.frames[0].write_bytes(idx * 4, &val.to_le_bytes());
@@ -1555,13 +1519,14 @@ impl PvrBridgeState {
             if dmabuf.resv().has_unsignalled(false) {
                 let _ = dmabuf.resv().wait(false);
             }
-            dmabuf.sync_for_device(DmaDirection::ToDevice, None);
+            const POWERVR_DOMAIN_ID: u32 = 2;
+            dmabuf.prepare_for_device(POWERVR_DOMAIN_ID, DmaAccess::ReadWrite, false);
             let Ok((frames, paddrs)) = dmabuf.export_frames() else {
                 write_u32(out_buf, 24, PVRSRV_ERROR_OUT_OF_MEMORY);
                 return Ok(());
             };
             let size = (frames.len() * PAGE_SIZE).max(dmabuf.size());
-            let pmr = Arc::new(PvrPmr {
+            Arc::new(PvrPmr {
                 size,
                 frames,
                 paddrs,
@@ -1569,9 +1534,7 @@ impl PvrBridgeState {
                 allow_uncached_alias: true,
                 cpu_mapped: AtomicBool::new(false),
                 cpu_mapped_uncached_alias: AtomicBool::new(false),
-            });
-            pmr.flush_cache();
-            pmr
+            })
         };
         let size = pmr.size;
         let handle = self.alloc_handle();
@@ -1593,7 +1556,7 @@ impl PvrBridgeState {
             write_u32(out_buf, 4, u32::MAX);
             return Ok(());
         };
-        let dmabuf = DmaBuf::new(Arc::new(PvrPmrBacking { pmr }));
+        let dmabuf = DmaBuf::new(Arc::new(PvrPmrBacking::new(pmr)));
         let fd_num = export_fd(dmabuf, AccessMode::O_RDWR, FdFlags::CLOEXEC)?;
         write_u32(out_buf, 0, PVRSRV_OK);
         write_u32(out_buf, 4, fd_num as u32);
@@ -2803,10 +2766,27 @@ fn write_u64(buf: &mut [u8], off: usize, val: u64) {
 /// Weston, PowerVR, or any other accelerator through `aster-dmabuf`.
 #[derive(Debug)]
 pub(super) struct PvrPmrBacking {
+    uncached_views: Option<Vec<(usize, UncachedView)>>,
     pmr: Arc<PvrPmr>,
 }
 
 impl PvrPmrBacking {
+    fn new(pmr: Arc<PvrPmr>) -> Self {
+        let uncached_views = if !pmr.is_cpu_cached()
+            && pmr.allow_uncached_alias
+            && pmr.size >= UNCACHED_ALIAS_MIN_BYTES
+            && !pmr.frames.is_empty()
+        {
+            map_platform_uncached_frames(&pmr.frames).filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        Self {
+            uncached_views,
+            pmr,
+        }
+    }
+
     pub(super) fn pmr(&self) -> Arc<PvrPmr> {
         Arc::clone(&self.pmr)
     }
@@ -2815,7 +2795,7 @@ impl PvrPmrBacking {
 /// Wraps a PowerVR [`PvrPmr`] in a unified [`DmaBufFile`].
 pub(super) fn new_pmr_dmabuf_file(pmr: Arc<PvrPmr>) -> Arc<DmaBufFile> {
     new_file(
-        DmaBuf::new(Arc::new(PvrPmrBacking { pmr })),
+        DmaBuf::new(Arc::new(PvrPmrBacking::new(pmr))),
         AccessMode::O_RDWR,
     )
 }
@@ -2830,10 +2810,10 @@ impl DmaBufBacking for PvrPmrBacking {
     }
 
     fn cache_policy(&self) -> CachePolicy {
-        if self.pmr.is_cpu_cached() {
-            CachePolicy::Cached
-        } else {
+        if self.uncached_views.is_some() {
             CachePolicy::Uncached
+        } else {
+            CachePolicy::Cached
         }
     }
 
@@ -2860,33 +2840,30 @@ impl DmaBufBacking for PvrPmrBacking {
         offset: usize,
         _max_len: usize,
     ) -> core::result::Result<DmaBufMmapPlan, DmaBufError> {
-        if offset >= self.pmr.size || (offset % PAGE_SIZE) != 0 {
+        if offset >= self.pmr.size || !offset.is_multiple_of(PAGE_SIZE) {
             return Err(DmaBufError::InvalidArgument);
         }
         let start_page = offset / PAGE_SIZE;
         self.pmr.mark_cpu_mapped();
-        let slice_paddrs = self.pmr.paddrs.get(start_page..).unwrap_or(&[]);
-        if !self.pmr.is_cpu_cached()
-            && self.pmr.allow_uncached_alias
-            && self.pmr.size >= UNCACHED_ALIAS_MIN_BYTES
-            && !slice_paddrs.is_empty()
-        {
-            let mut alias_runs = Vec::new();
-            let mut all_ok = true;
-            for_each_contiguous_run(slice_paddrs, |rel_page, run_start, run_end| {
-                if !all_ok {
-                    return;
+        if let Some(ref views) = self.uncached_views {
+            let mut io_runs = Vec::new();
+            for (run_off, view) in views {
+                let run_end = run_off.saturating_add(view.size());
+                if run_end <= offset {
+                    continue;
                 }
-                match map_platform_uncached_alias(run_start..run_end) {
-                    Some(io_mem) => alias_runs.push((rel_page * PAGE_SIZE, io_mem)),
-                    None => all_ok = false,
+                if *run_off >= offset {
+                    io_runs.push((*run_off - offset, view.io_mem().clone()));
+                } else {
+                    let skip = offset - *run_off;
+                    io_runs.push((0, view.io_mem().slice(skip..view.size())));
                 }
-            });
-            if all_ok && !alias_runs.is_empty() {
+            }
+            if !io_runs.is_empty() {
                 self.pmr
                     .cpu_mapped_uncached_alias
                     .store(true, Ordering::Relaxed);
-                return Ok(DmaBufMmapPlan::IoMemRuns(alias_runs));
+                return Ok(DmaBufMmapPlan::IoMemRuns(io_runs));
             }
         }
         let frames: Vec<UFrame> = self.pmr.frames.iter().skip(start_page).cloned().collect();

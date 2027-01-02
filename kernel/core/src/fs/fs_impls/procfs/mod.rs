@@ -44,6 +44,7 @@ use crate::{
 };
 
 mod asound;
+mod asterinas_dma;
 mod buddyinfo;
 mod cgroups;
 mod cmdline;
@@ -215,6 +216,11 @@ impl RootDirOps {
             kallsyms::KallsymsFileOps::new_inode,
         ),
         ("sysvipc", InodeType::Dir, sysvipc::SysvipcDirOps::new_inode),
+        (
+            "asterinas_dma",
+            InodeType::File,
+            asterinas_dma::AsterinasDmaFileOps::new_inode,
+        ),
         (
             "asterinas_drm_scanout",
             InodeType::File,

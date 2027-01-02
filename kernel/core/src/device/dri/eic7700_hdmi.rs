@@ -18,7 +18,7 @@ use ostd::{
     arch::boot::DEVICE_TREE,
     boot::boot_info,
     io::IoMem,
-    mm::VmIoOnce,
+    mm::{HasPaddr, HasSize, USegment, VmIoOnce},
 };
 use spin::Once;
 
@@ -158,14 +158,54 @@ struct EswinPhyEntry {
 }
 
 const ESWIN_MPLL_CURR_8BPP: &[EswinPhyEntry] = &[
-    EswinPhyEntry { max_pclk_hz: 27_000_000, cpce: 0x0003, gmp: 0x0628, curr: 0x0283 },
-    EswinPhyEntry { max_pclk_hz: 54_000_000, cpce: 0x0002, gmp: 0x0614, curr: 0x1183 },
-    EswinPhyEntry { max_pclk_hz: 74_250_000, cpce: 0x0002, gmp: 0x0214, curr: 0x1142 },
-    EswinPhyEntry { max_pclk_hz: 108_000_000, cpce: 0x0001, gmp: 0x060a, curr: 0x20c0 },
-    EswinPhyEntry { max_pclk_hz: 148_500_000, cpce: 0x0001, gmp: 0x020a, curr: 0x2080 },
-    EswinPhyEntry { max_pclk_hz: 235_690_000, cpce: 0x0000, gmp: 0x0605, curr: 0x3040 },
-    EswinPhyEntry { max_pclk_hz: 297_000_000, cpce: 0x0000, gmp: 0x0205, curr: 0x3041 },
-    EswinPhyEntry { max_pclk_hz: 371_370_000, cpce: 0x0640, gmp: 0x0205, curr: 0x3041 },
+    EswinPhyEntry {
+        max_pclk_hz: 27_000_000,
+        cpce: 0x0003,
+        gmp: 0x0628,
+        curr: 0x0283,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 54_000_000,
+        cpce: 0x0002,
+        gmp: 0x0614,
+        curr: 0x1183,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 74_250_000,
+        cpce: 0x0002,
+        gmp: 0x0214,
+        curr: 0x1142,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 108_000_000,
+        cpce: 0x0001,
+        gmp: 0x060a,
+        curr: 0x20c0,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 148_500_000,
+        cpce: 0x0001,
+        gmp: 0x020a,
+        curr: 0x2080,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 235_690_000,
+        cpce: 0x0000,
+        gmp: 0x0605,
+        curr: 0x3040,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 297_000_000,
+        cpce: 0x0000,
+        gmp: 0x0205,
+        curr: 0x3041,
+    },
+    EswinPhyEntry {
+        max_pclk_hz: 371_370_000,
+        cpce: 0x0640,
+        gmp: 0x0205,
+        curr: 0x3041,
+    },
 ];
 
 struct EswinTxConfig {
@@ -176,9 +216,24 @@ struct EswinTxConfig {
 }
 
 const ESWIN_PHY_TX_CFG: &[EswinTxConfig] = &[
-    EswinTxConfig { max_pclk_hz: 165_000_000, sym_ctr: 0x8088, term: 0x0007, vlev_ctr: 0x0180 },
-    EswinTxConfig { max_pclk_hz: 297_000_000, sym_ctr: 0x80c8, term: 0x0004, vlev_ctr: 0x0180 },
-    EswinTxConfig { max_pclk_hz: 594_000_000, sym_ctr: 0x80f3, term: 0x0000, vlev_ctr: 0x0180 },
+    EswinTxConfig {
+        max_pclk_hz: 165_000_000,
+        sym_ctr: 0x8088,
+        term: 0x0007,
+        vlev_ctr: 0x0180,
+    },
+    EswinTxConfig {
+        max_pclk_hz: 297_000_000,
+        sym_ctr: 0x80c8,
+        term: 0x0004,
+        vlev_ctr: 0x0180,
+    },
+    EswinTxConfig {
+        max_pclk_hz: 594_000_000,
+        sym_ctr: 0x80f3,
+        term: 0x0000,
+        vlev_ctr: 0x0180,
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -206,9 +261,7 @@ static SHARED_HDMI_MMIO: Once<Option<Mutex<IoMem>>> = Once::new();
 /// enabled in the device tree. Shared safely between display modesetting and
 /// `eic7700_i2s` HDMI audio.
 pub(crate) fn shared_hdmi_regs() -> Option<&'static Mutex<IoMem>> {
-    SHARED_HDMI_MMIO
-        .call_once(probe_hdmi_mmio)
-        .as_ref()
+    SHARED_HDMI_MMIO.call_once(probe_hdmi_mmio).as_ref()
 }
 
 fn probe_hdmi_mmio() -> Option<Mutex<IoMem>> {
@@ -234,7 +287,11 @@ fn probe_hdmi_mmio() -> Option<Mutex<IoMem>> {
     match IoMem::acquire(HDMI_REG_START..HDMI_REG_START + HDMI_REG_SIZE) {
         Ok(io) => Some(Mutex::new(io)),
         Err(err) => {
-            ostd::warn!("eic7700-hdmi: failed to acquire MMIO {:#x}: {:?}", HDMI_REG_START, err);
+            ostd::warn!(
+                "eic7700-hdmi: failed to acquire MMIO {:#x}: {:?}",
+                HDMI_REG_START,
+                err
+            );
             None
         }
     }
@@ -272,7 +329,10 @@ fn edid_modeset_disabled() -> bool {
 fn read_edid(hdmi: &IoMem) -> Option<([u8; 256], usize)> {
     let phy_stat = hdmi_read(hdmi, HDMI_PHY_STAT0);
     if phy_stat & (PHY_STAT0_HPD as u8) == 0 {
-        ostd::info!("ASTERINAS_HDMI_EDID skipped=no_hpd phy_stat={:#x}", phy_stat);
+        ostd::info!(
+            "ASTERINAS_HDMI_EDID skipped=no_hpd phy_stat={:#x}",
+            phy_stat
+        );
         return None;
     }
 
@@ -355,7 +415,9 @@ fn read_edid(hdmi: &IoMem) -> Option<([u8; 256], usize)> {
                     }
                 }
                 if ext_ok {
-                    let sum1 = edid[128..256].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+                    let sum1 = edid[128..256]
+                        .iter()
+                        .fold(0u8, |acc, &b| acc.wrapping_add(b));
                     if sum1 == 0 {
                         total_len = 256;
                     }
@@ -435,8 +497,16 @@ fn parse_dtd(d: &[u8], sink_is_hdmi: bool) -> Option<HdmiTiming> {
         return None;
     }
     let digital_sep = (flags & 0x18) == 0x18;
-    let h_sync_pos = if digital_sep { (flags & 0x02) != 0 } else { true };
-    let v_sync_pos = if digital_sep { (flags & 0x04) != 0 } else { true };
+    let h_sync_pos = if digital_sep {
+        (flags & 0x02) != 0
+    } else {
+        true
+    };
+    let v_sync_pos = if digital_sep {
+        (flags & 0x04) != 0
+    } else {
+        true
+    };
 
     let h_total = width + h_blank;
     let v_total = height + v_blank;
@@ -458,7 +528,10 @@ fn parse_dtd(d: &[u8], sink_is_hdmi: bool) -> Option<HdmiTiming> {
     if actual_pclk_hz > target_hz.saturating_mul(102) / 100 {
         let scaled = ((u64::from(h_total) * actual_pclk_hz + target_hz / 2) / target_hz) as u32;
         let even_scaled = (scaled + 1) & !1;
-        if even_scaled > h_total && even_scaled < 0x8000 && even_scaled.saturating_sub(width) <= 0x1fff {
+        if even_scaled > h_total
+            && even_scaled < 0x8000
+            && even_scaled.saturating_sub(width) <= 0x1fff
+        {
             adj_h_total = even_scaled;
         }
     }
@@ -551,11 +624,17 @@ fn select_upgrade_mode(
     candidates
         .into_iter()
         .filter(is_safe_2k_upgrade)
-        .max_by_key(|m| (m.width * m.height, 100u32.saturating_sub(m.vrefresh_hz.abs_diff(60))))
+        .max_by_key(|m| {
+            (
+                m.width * m.height,
+                100u32.saturating_sub(m.vrefresh_hz.abs_diff(60)),
+            )
+        })
 }
 
 fn phy_i2c_wait_done(hdmi: &IoMem, timeout_ms: u64) -> bool {
-    let deadline = aster_time::read_monotonic_time().saturating_add(Duration::from_millis(timeout_ms));
+    let deadline =
+        aster_time::read_monotonic_time().saturating_add(Duration::from_millis(timeout_ms));
     loop {
         let val = hdmi_read(hdmi, HDMI_IH_I2CMPHY_STAT0);
         if val & 0x03 != 0 {
@@ -579,7 +658,10 @@ fn phy_i2c_write(hdmi: &IoMem, data: u16, addr: u8) -> bool {
 }
 
 fn phy_configure_eswin(hdmi: &IoMem, pclk_hz: u64) -> bool {
-    let Some(mpll) = ESWIN_MPLL_CURR_8BPP.iter().find(|e| pclk_hz <= e.max_pclk_hz) else {
+    let Some(mpll) = ESWIN_MPLL_CURR_8BPP
+        .iter()
+        .find(|e| pclk_hz <= e.max_pclk_hz)
+    else {
         return false;
     };
     let Some(tx) = ESWIN_PHY_TX_CFG.iter().find(|e| pclk_hz <= e.max_pclk_hz) else {
@@ -626,7 +708,8 @@ fn phy_configure_eswin(hdmi: &IoMem, pclk_hz: u64) -> bool {
             || !phy_i2c_write(hdmi, tx.term, PHY_3D_TXTERM)
             || !phy_i2c_write(hdmi, tx.sym_ctr, PHY_3D_CKSYMTXCTRL)
             || !phy_i2c_write(hdmi, tx.vlev_ctr, PHY_3D_VLEVCTRL)
-            || !phy_i2c_write(hdmi, 0x8000, PHY_3D_CKCALCTRL) // OVERRIDE
+            || !phy_i2c_write(hdmi, 0x8000, PHY_3D_CKCALCTRL)
+        // OVERRIDE
         {
             return false;
         }
@@ -708,7 +791,11 @@ fn program_dw_hdmi(hdmi: &IoMem, m: &HdmiTiming) -> bool {
     hdmi_write(hdmi, HDMI_MC_FLOWCTRL, 0x00); // CSC bypass (RGB888 -> RGB888)
 
     // Update HDMI audio clock regenerator (48 kHz, auto-CTS) and re-enable AUDCLK.
-    let audio_n: u32 = if m.actual_pclk_hz == 297_000_000 { 5120 } else { 6144 };
+    let audio_n: u32 = if m.actual_pclk_hz == 297_000_000 {
+        5120
+    } else {
+        6144
+    };
     hdmi_write(hdmi, HDMI_AUD_CTS3, 0x00);
     hdmi_write(hdmi, HDMI_AUD_CTS2, 0x00);
     hdmi_write(hdmi, HDMI_AUD_CTS1, 0x00);
@@ -744,7 +831,10 @@ fn program_dc8000(dc: &IoMem, m: &HdmiTiming, scanout_paddr: u32, base_cfg: u32)
     let clean_cfg = base_cfg & !(DC_SHADOW_FREEZE_BIT | DC_UNDERFLOW_BIT | DC_FLIP_IN_PROGRESS_BIT);
     // Freeze shadow latching and disable output during timing update.
     if dc
-        .write_once(DC_PRIMARY_CONFIG, &((clean_cfg | DC_SHADOW_FREEZE_BIT) & !DC_OUTPUT_ENABLE_BIT))
+        .write_once(
+            DC_PRIMARY_CONFIG,
+            &((clean_cfg | DC_SHADOW_FREEZE_BIT) & !DC_OUTPUT_ENABLE_BIT),
+        )
         .is_err()
     {
         return false;
@@ -791,8 +881,9 @@ pub(super) fn try_upgrade_edid_mode(
     dc: &IoMem,
     fw_width: u32,
     fw_height: u32,
-    initial_scanout_paddr: u32,
+    initial_scanout_segment: &USegment,
 ) -> Option<HdmiTiming> {
+    let initial_scanout_paddr = u32::try_from(initial_scanout_segment.paddr()).ok()?;
     if edid_modeset_disabled() {
         ostd::info!("ASTERINAS_HDMI_EDID skipped=disabled_by_cmdline");
         return None;
@@ -817,7 +908,8 @@ pub(super) fn try_upgrade_edid_mode(
     let (edid, edid_len) = read_edid(&hdmi)?;
     let target = select_upgrade_mode(&edid, edid_len, fw_width, fw_height)?;
 
-    let vo_pixel_io = match IoMem::acquire(SYSCRG_VO_PIXEL_CTRL_ADDR..SYSCRG_VO_PIXEL_CTRL_ADDR + 4) {
+    let vo_pixel_io = match IoMem::acquire(SYSCRG_VO_PIXEL_CTRL_ADDR..SYSCRG_VO_PIXEL_CTRL_ADDR + 4)
+    {
         Ok(io) => io,
         Err(err) => {
             ostd::warn!("ASTERINAS_HDMI_MODESET skipped=vo_pixel_busy err={:?}", err);
@@ -838,11 +930,13 @@ pub(super) fn try_upgrade_edid_mode(
 
     // Ensure the clean zeroed initial 2K scanout buffer in the DMA pool is
     // flushed to Die-0 DRAM before DC8000 scans from it.
-    let frame_bytes = (target.width as usize) * (target.height as usize) * 4;
-    let paddr_start = initial_scanout_paddr as usize;
-    let paddr_end = paddr_start.saturating_add(frame_bytes);
-    for chunk in (paddr_start..paddr_end).step_by(256 * 1024) {
-        let _ = ostd::mm::dma::sync_eic7700_dram_to_device(chunk..paddr_end.min(chunk + 256 * 1024));
+    let frame_bytes = ((target.width as usize) * (target.height as usize) * 4)
+        .min(initial_scanout_segment.size());
+    for chunk in (0..frame_bytes).step_by(256 * 1024) {
+        let _ = ostd::mm::dma::sync_segment_to_device(
+            initial_scanout_segment,
+            chunk..frame_bytes.min(chunk + 256 * 1024),
+        );
     }
 
     // 1. Update SYSCRG VO_PIXEL_CTRL (parent = VPLL_FOUT1 1188 MHz, div = target.vo_pixel_div).

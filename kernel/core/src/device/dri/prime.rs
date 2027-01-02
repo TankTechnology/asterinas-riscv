@@ -12,7 +12,8 @@
 use core::{fmt, ops::Range};
 
 use aster_dmabuf::{
-    DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection, sync_platform_dram_range,
+    DmaAccess, DmaBuf, DmaBufBacking, DmaBufError, DmaBufMmapPlan, DmaDirection,
+    sync_platform_frames,
 };
 use ostd::mm::{Paddr, UFrame};
 
@@ -70,10 +71,8 @@ impl DmaBufBacking for DriGemBacking {
     }
 
     fn sync_for_device(&self, dir: DmaDirection, _range: Option<Range<usize>>) {
-        if let Ok((_size, _frames, paddrs)) = super::prime_object_backing(self.object_id) {
-            for pa in paddrs {
-                sync_platform_dram_range(pa..pa + PAGE_SIZE, dir);
-            }
+        if let Ok((_size, frames, _paddrs)) = super::prime_object_backing(self.object_id) {
+            sync_platform_frames(&frames, dir);
         }
     }
 
@@ -106,6 +105,9 @@ pub(super) fn handle_to_fd(
 
     let backing = Arc::new(DriGemBacking { object_id, size });
     let dmabuf = DmaBuf::new(backing);
+    // DRM GEM dumb buffers may be written by userspace via the delegated GEM
+    // VMO mmap without explicit `DMA_BUF_IOCTL_SYNC`, so start them CpuDirty.
+    dmabuf.begin_cpu_access(DmaAccess::Write);
     let file = new_file_with_vmo(dmabuf, access_mode, pool);
 
     Ok((file, fd_flags))

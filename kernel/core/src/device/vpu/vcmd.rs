@@ -72,7 +72,7 @@ const IRQ_ENABLE_MASK: u32 = IRQ_ENDCMD | IRQ_ERR_MASK | IRQ_JMPD | IRQ_JMPP;
 /// Contiguous 2 MiB VCMD buffer pool backed by EIC7700 Uncached DRAM alias.
 pub(super) struct VcmdPool {
     segment: USegment,
-    uncached_io: Option<IoMem>,
+    uncached_view: Option<ostd::mm::dma::UncachedView>,
     paddr: usize,
     size: usize,
 }
@@ -89,14 +89,13 @@ impl VcmdPool {
         let paddr = segment.paddr();
         let actual_size = segment.size();
         // Clean CPU-zeroed lines once so dirty zero cachelines never evict over DMA.
-        let _ = ostd::mm::dma::sync_eic7700_dram_to_device(paddr..paddr + actual_size);
-        let uncached_io =
-            ostd::mm::dma::map_eic7700_uncached_dram_alias(paddr..paddr + actual_size)
-                .ok()
-                .flatten();
+        let _ = ostd::mm::dma::sync_segment_to_device(&segment, 0..actual_size);
+        let uncached_view = ostd::mm::dma::UncachedView::try_from_segment(&segment, 0..actual_size)
+            .ok()
+            .flatten();
         Ok(Arc::new(Self {
             segment,
-            uncached_io,
+            uncached_view,
             paddr,
             size: actual_size,
         }))
@@ -111,8 +110,8 @@ impl VcmdPool {
     }
 
     fn read_u32(&self, byte_off: usize) -> u32 {
-        if let Some(ref io) = self.uncached_io {
-            io.read_once::<u32>(byte_off).unwrap_or(0)
+        if let Some(ref view) = self.uncached_view {
+            view.io_mem().read_once::<u32>(byte_off).unwrap_or(0)
         } else {
             let mut b = [0u8; 4];
             let _ = self.segment.read_bytes(byte_off, &mut b);
@@ -121,27 +120,28 @@ impl VcmdPool {
     }
 
     fn write_u32(&self, byte_off: usize, val: u32) {
-        if let Some(ref io) = self.uncached_io {
-            let _ = io.write_once(byte_off, &val);
+        if let Some(ref view) = self.uncached_view {
+            let _ = view.io_mem().write_once(byte_off, &val);
         } else {
             let _ = self.segment.write_bytes(byte_off, &val.to_le_bytes());
         }
     }
 
     fn flush_slot(&self, slot_id: u16) {
-        if self.uncached_io.is_some() {
+        if self.uncached_view.is_some() {
             return;
         }
-        let start = self.paddr + (slot_id as usize) * CMDBUF_UNIT_SIZE;
-        let _ = ostd::mm::dma::sync_eic7700_dram_to_device(start..start + CMDBUF_UNIT_SIZE);
+        let start = (slot_id as usize) * CMDBUF_UNIT_SIZE;
+        let _ =
+            ostd::mm::dma::sync_segment_to_device(&self.segment, start..start + CMDBUF_UNIT_SIZE);
     }
 
     pub(super) fn map_into_userspace(
         self: &Arc<Self>,
         handle: &mut MapHandle,
     ) -> Box<dyn MappedObject> {
-        if let Some(ref io) = self.uncached_io {
-            handle.map_iomem(0, io.clone());
+        if let Some(ref view) = self.uncached_view {
+            handle.map_iomem(0, view.io_mem().clone());
         } else {
             let npages = self.size / PAGE_SIZE;
             for page_idx in 0..npages {
